@@ -3358,3 +3358,25 @@ if(TARGET base_database_tests AND APOLLO_BUILD_APPS)
         set_tests_properties(RouteVersionCompatSmoke PROPERTIES TIMEOUT 60)
     endif()
 endif()
+
+# ========== Lua Property Sync Prototype Tests (APOLLO-LUASYNC-001) ==========
+# 纯 Lua 属性同步原型（BigWorld 式）经 ScriptRuntime 宿主桥跑用例矩阵 +
+# 一致性压力；无门控注册（script 模块零 apollo 依赖，OFF 树同样执行）。
+# 脚本文件随仓绝对路径（四树同源，同 script_tests 的 contract.lua 纪律）。
+add_executable(lua_property_sync_tests test_lua_property_sync.cpp)
+target_compile_definitions(lua_property_sync_tests PRIVATE
+    APOLLO_LUA_PROPERTY_SYNC_DIR="${CMAKE_SOURCE_DIR}/modules/script/lua/property_sync"
+)
+target_link_libraries(lua_property_sync_tests PRIVATE
+    apollo::script
+    GTest::gtest
+    GTest::gtest_main
+)
+if(WIN32)
+    target_link_libraries(lua_property_sync_tests PRIVATE ws2_32)
+    target_compile_definitions(lua_property_sync_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+if(MSVC)
+    target_compile_options(lua_property_sync_tests PRIVATE /utf-8)
+endif()
+add_test(NAME LuaPropertySyncTests COMMAND lua_property_sync_tests)
