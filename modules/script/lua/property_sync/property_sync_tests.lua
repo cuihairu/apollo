@@ -491,6 +491,39 @@ case("converged_replicas_equal_authoritative_views", function()
     end
 end)
 
+
+case("metatable_intercept_matches_explicit_api", function()
+    local sync, e1 = build_world()
+    step(sync)
+    e1.props.hp = 55                     -- intercepted scalar write
+    e1.props.gold = 42                   -- intercepted persistent write
+    e1.props.skills[2].level = 99        -- intercepted deep leaf write
+    step(sync)
+    step(sync)
+    step(sync)  -- tick 4: slow bucket due for the leaf
+    assert_eq(e1:get("hp"), 55, "intercept writes authoritative scalar")
+    assert_eq(sync.replicas.bob.e1.hp, 55, "intercept scalar reaches replica")
+    assert_eq(sync.replicas.alice.e1.gold, 42, "intercept persistent reaches owner")
+    assert_eq(sync.replicas.bob.e1.skills[2].level, 99,
+              "intercept leaf reaches broadcast replica")
+    -- only gold is persistent in the shared schema (skills is not): the
+    -- intercepted write journals exactly like set() would
+    local journal = sync:drain_persistence()
+    assert_eq(#journal, 1, "intercept writes journal through same pipeline")
+    assert_eq(journal[1].path[1], "gold", "intercept journal keeps write order")
+end)
+
+case("metatable_intercept_rejects_length_write", function()
+    local sync, e1 = build_world()
+    assert_error("property_sync: length changes must go through",
+                 function() e1.props.skills[3] = { id = 3, level = 3 } end,
+                 "array length writes stay explicit (documented language limit)")
+    assert_error("property_sync: undeclared property",
+                 function() e1.props.unknown = 7 end,
+                 "intercept respects the schema")
+    assert_eq(#e1:get("skills"), 2, "rejected writes leave state untouched")
+end)
+
 print(string.format("property_sync_tests: %d cases passed", g_pass))
 if g_pass < 12 then
     error("property_sync_tests: expected at least 12 cases, ran " .. g_pass)

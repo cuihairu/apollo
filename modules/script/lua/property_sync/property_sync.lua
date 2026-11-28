@@ -167,6 +167,60 @@ local function path_key(path)
     return table.concat(path, "\1")
 end
 
+-- Transparent write face (the dispatch's "accessor metatable intercepts
+-- writes -> diff queue" face): ent.props.hp = 100 behaves exactly like
+-- ent:set("hp", 100); ent.props.skills[2].level = 99 behaves like
+-- ent:set_leaf("skills", 2, "level", 99). Every intercepted write routes
+-- through the same mark_dirty/persist pipeline, so frames, watermarks and
+-- the journal are identical to the explicit API.
+--
+-- Language limits (honest, not hidden): array length changes are not
+-- interceptable (`#` is read-only and `t[n] = x` on a fresh index is a
+-- __newindex, not a length write) — resize() stays explicit for that.
+local function make_row_proxy(sync, ent, name, slot)
+    local mt = {}
+    mt.__index = ent._state[name][slot]
+    mt.__newindex = function(_, field, value)
+        ent:set_leaf(name, slot, field, value)
+    end
+    return setmetatable({}, mt)
+end
+
+local function make_array_proxy(sync, ent, name)
+    local rows = ent._state[name]
+    local mt = {}
+    mt.__len = function()
+        return rows and #rows or 0
+    end
+    mt.__index = function(_, slot)
+        local i = tonumber(slot)
+        if not i or i < 1 or not rows or i > #rows then
+            return nil
+        end
+        return make_row_proxy(sync, ent, name, i)
+    end
+    mt.__newindex = function(_, slot)
+        fail("length changes must go through ent:resize('" .. name .. "', n); " ..
+             "indexed assignment on the array proxy is not a length write")
+    end
+    return setmetatable({}, mt)
+end
+
+local function make_props(sync, ent)
+    local mt = {}
+    mt.__index = function(_, name)
+        local meta = schema_prop(sync.schema, name)
+        if meta.layout then
+            return make_array_proxy(sync, ent, name)
+        end
+        return ent._state[name]
+    end
+    mt.__newindex = function(_, name, value)
+        ent:set(name, value)
+    end
+    return setmetatable({}, mt)
+end
+
 -- ---------------------------------------------------------------- entity
 
 local Entity = {}
@@ -195,6 +249,8 @@ function PS.new_entity(sync, id, owner, init)
             ent._state[name] = copy_value(sync.schema, name, value)
         end
     end
+    -- Intercepting write face; built after init so proxies see final state.
+    ent.props = make_props(sync, ent)
     return setmetatable(ent, Entity)
 end
 

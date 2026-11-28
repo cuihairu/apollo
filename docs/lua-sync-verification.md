@@ -16,13 +16,14 @@
 | 4. 每属性频率桶 | 桶 period N，`due = now % period == 0`；脏属性等桶到点 | 用例 2、14、15 |
 | 5. 快照 + 增量 | 新观察者下一 tick 收全量投影快照 + 水位前推，之后只收增量；中途挂靠/重挂都走快照 | 用例 10、11、19 |
 | 6. 持久独立通道 | persistent 属性写即入 journal，独立于观察者、桶与可见性 | 用例 18 + 压力 journal 校验 |
+| +（派单实现面）访问器 metatable 拦截写→diff 队列 | `ent.props.hp = 100` 经 `__newindex` 拦截走与 `set()` 完全相同的 mark/persist 管道；`ent.props.skills[2].level = 99` 经行级代理拦截为叶子写 | 用例 23、24 |
 
 ## 二、用例清单与通过率
 
 桥（gtest）三层，**3/3 通过**：
 
 1. `ModuleLoadsUnderProductionBudget` — 模块在生产默认预算（每调用 10 万指令、8 MiB 内存）下装载并暴露完整 API 面。
-2. `SuiteCasesAllPass` — **22/22 用例通过**（派单要求不少于 12）。
+2. `SuiteCasesAllPass` — **24/24 用例通过**（派单要求不少于 12）。
 3. `StressConsistency100Entities5Observers100Ticks` — 一致性压力通过（见下）。
 
 22 例清单：
@@ -49,6 +50,8 @@
 20. same_tick_writes_coalesce_to_final_value — 同拍多次写合并为终值
 21. deliver_is_idempotent_after_drain — 取空后再取零帧
 22. converged_replicas_equal_authoritative_views — 三类观察者副本与权威投影逐字段相等
+23. metatable_intercept_matches_explicit_api — `ent.props.hp = 100` / `ent.props.skills[2].level = 99` 拦截写与显式 API 帧序、水位、journal 完全同管道
+24. metatable_intercept_rejects_length_write — 数组长度写拒绝（语言限制如实声明：`#` 只读，resize 保持显式）、未声明属性拦截同样拒
 
 **一致性压力**（确定性 LCG 驱动，可精确复现）：
 
@@ -78,8 +81,9 @@
 1. **止步帧边界**：帧 = 路径 + 值（`{prop}` 或 `{prop, slot, field}`），不做位级 wire 打包；落地 C++ 时由 wire 层接手。
 2. **无网络丢包模拟**：reliable 有序性以每观察者序号断号检出验证，unreliable 以 latest-wins 语义验证；真实网络重排/丢失属 wire 层职责。
 3. **resize 整 prop 降级**：长度变化发全 prop 帧（BigWorld 同样对结构变化整发）；未做差分编码。
-4. **单线程 tick 模型**：原型验证同步语义，不含多线程/多进程（cell-base 跨进程）编排；那是落地时的宿主侧工作。
-5. **压力写速率与桶周期是测试参数**，不是性能结论（见下）。
+4. **拦截写面的语言边界**：Lua 元表拦得住字段写与行内字段写（`props.hp`、`props.skills[2].level`），拦不住数组长度变化（`#` 只读）——`resize()` 保持显式 API，用例 24 把该边界钉死。
+5. **单线程 tick 模型**：原型验证同步语义，不含多线程/多进程（cell-base 跨进程）编排；那是落地时的宿主侧工作。
+6. **压力写速率与桶周期是测试参数**，不是性能结论（见下）。
 
 ## 六、性能声明
 
