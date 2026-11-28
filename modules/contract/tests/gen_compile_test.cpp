@@ -1,17 +1,18 @@
 /**
  * @file gen_compile_test.cpp
- * @brief 第 ③ 层编译期闸（xml-generation §5）：生成产物必须可编译，
- * 且关键不变量在 static_assert 层面成立。不产生运行时副作用。
+ * @brief Layer ③ compile-time gate (xml-generation §5): the generated artifacts
+ * must compile, and the key invariants must hold at the static_assert level.
+ * Produces no runtime side effects.
  */
 
-#include "apollo_contract.h"  // sdks/cpp/generated/apollo_contract.h（gen 产物）
+#include "apollo_contract.h"  // sdks/cpp/generated/apollo_contract.h (a gen artifact)
 
 #include <cstddef>
 #include <cstdint>
 
 namespace acg = apollo::contract::gen;
 
-// 常量期字符串工具（std::strcmp/std::strlen 非 constexpr）
+// Constant-evaluation string helpers (std::strcmp/std::strlen are not constexpr)
 constexpr bool eqStr(const char* a, const char* b) {
     while (*a != '\0' && *b != '\0') {
         if (*a != *b) return false;
@@ -27,13 +28,14 @@ constexpr size_t strLen(const char* s) {
     return n;
 }
 
-// 生成表完整性与基本不变量
+// Generated table completeness and basic invariants
 static_assert(acg::kContractVersion >= 1, "契约版本必须 >= 1");
 static_assert(acg::kAttrCount == sizeof(acg::kAttrs) / sizeof(acg::kAttrs[0]),
               "kAttrCount 必须与 kAttrs 表长一致");
 static_assert(strLen(acg::kSchemaHash) == 64, "schema hash 应为 64 位十六进制串");
 
-// 按 name 常量查找（返回下标，-1 = 不存在；顺带锁住「表非空且按 id 升序」）
+// Constant lookup by name (returns the index, -1 = absent; also pins down
+// "the table is non-empty and ascending by id")
 constexpr int findAttr(const char* name) {
     for (size_t i = 0; i < acg::kAttrCount; ++i) {
         if (eqStr(acg::kAttrs[i].name, name)) return static_cast<int>(i);
@@ -61,12 +63,13 @@ static_assert(findAttr("weapon_appearance") >= 0 &&
                   (acg::kAttrs[findAttr("weapon_appearance")].sync & acg::kSyncImmediate) != 0,
               "weapon_appearance 应带 APPR|IMMEDIATE");
 
-// 消息
+// Messages
 static_assert(static_cast<uint16_t>(acg::MsgId::move) == 10, "move id 应为 10");
 static_assert(static_cast<uint16_t>(acg::MsgId::attr_batch) == 11, "attr_batch id 应为 11");
 
-// 分域与绑定（sdk-contract §11.3 / §10.6 v3）：按 name 常量查找后锁住
-// domain/binding 的解析结果——框架固定消息族四条全为 client 域 native 绑定。
+// Domains and bindings (sdk-contract §11.3 / §10.6 v3): constant lookup by name,
+// then pin the resolved domain/binding -- all four framework fixed message
+// family entries are client-domain native bound.
 constexpr int findMsg(const char* name) {
     for (size_t i = 0; i < acg::kMsgCount; ++i) {
         if (eqStr(acg::kMsgs[i].name, name)) return static_cast<int>(i);
@@ -82,9 +85,10 @@ static_assert(findMsg("heartbeat") >= 0 &&
                   acg::kMsgs[findMsg("heartbeat")].binding == acg::MsgBinding::Native,
               "control 通道框架族缺省 native 绑定");
 
-// 双域 hash（sdk-contract §11.3 ②）：握手对象 kClientHash 与服务端断言锚点
-// kInternalHash 都必须是 64 位十六进制，且与全量 kSchemaHash 三者互异——
-// 生成器漏算任一份在此层即红。
+// Dual-domain hashes (sdk-contract §11.3 ②): the handshake target kClientHash
+// and the server-side assertion anchor kInternalHash must both be 64-digit hex,
+// and each must differ from the other and from the full kSchemaHash -- if the
+// generator omits any one of them, this layer goes red.
 static_assert(strLen(acg::kClientHash) == 64, "client_hash 应为 64 位十六进制串");
 static_assert(strLen(acg::kInternalHash) == 64, "internal_hash 应为 64 位十六进制串");
 static_assert(!eqStr(acg::kSchemaHash, acg::kClientHash) &&
@@ -92,8 +96,9 @@ static_assert(!eqStr(acg::kSchemaHash, acg::kClientHash) &&
                   !eqStr(acg::kClientHash, acg::kInternalHash),
               "三个 hash 输入不同必互异（域标签行参与 bundle）");
 
-// 继承展开不变量（P2-3 实体链修文：Player 已废删除、Avatar 摘脱怪物族为根、
-// Monster←NPC 单继承保留）
+// Inheritance expansion invariants (P2-3 entity chain revision: Player is
+// deprecated and deleted, Avatar is detached from the monster family as a root,
+// and the Monster<-NPC single inheritance is kept)
 constexpr int findEntity(const char* name) {
     for (size_t i = 0; i < acg::kEntityCount; ++i) {
         if (eqStr(acg::kEntities[i].name, name)) return static_cast<int>(i);
@@ -110,8 +115,10 @@ static_assert(acg::kEntities[findEntity("NPC")].ancestorCount == 1 &&
 static_assert(acg::kEntities[findEntity("Avatar")].ancestorCount == 0,
               "Avatar 为根实体（玩家化身不入怪物族）");
 
-// G-6 展开不变量（2026-10-09 展开批）：EntityMeta.attrs = 本体声明 ∪ 祖先链
-// 并集——按 attr id 严格升序（无重复，重声明在解析层拒绝）、全量落在属性表内。
+// G-6 expansion invariants (2026-10-09 expansion batch): EntityMeta.attrs =
+// own declarations ∪ ancestor-chain union -- strictly ascending by attr id
+// (no duplicates; redeclaration is rejected in the parser) and fully contained
+// in the attribute table.
 constexpr bool entityAttrsSorted(int idx) {
     for (size_t k = 1; k < acg::kEntities[idx].attrCount; ++k) {
         if (static_cast<uint16_t>(acg::kEntities[idx].attrs[k - 1]) >=
@@ -152,6 +159,6 @@ static_assert(acg::kEntities[findEntity("Avatar")].attrCount == 16,
               "Avatar 起步绑定 16 属性（基础/战斗/社交演示面）");
 
 int main() {
-    // 运行时零副作用：编译通过 + 断言成立即绿
+    // Zero runtime side effects: compilation succeeds + assertions hold = green
     return 0;
 }

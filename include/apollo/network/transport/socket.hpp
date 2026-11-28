@@ -9,89 +9,89 @@
 
 namespace apollo::net {
 
-/// 缓冲区大小
+/// Buffer size
 constexpr size_t NET_BUFFER_SIZE = 64 * 1024;
 
-/// 网络Socket封装类
+/// Socket wrapper for networking
 class Socket {
 public:
     Socket();
     explicit Socket(socket_t sockfd, const NetAddress& addr);
     ~Socket();
 
-    // 禁止拷贝，允许移动
+    // No copy, move allowed
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;
     Socket(Socket&& other) noexcept;
     Socket& operator=(Socket&& other) noexcept;
 
-    /// 创建TCP Socket
+    /// Create a TCP socket
     bool CreateTCP();
 
-    /// 创建UDP Socket
+    /// Create a UDP socket
     bool CreateUDP();
 
-    /// 绑定地址
+    /// Bind an address
     bool Bind(const NetAddress& addr);
 
-    /// 监听连接
+    /// Listen for connections
     bool Listen(int backlog = 128);
 
-    /// 接受连接
+    /// Accept a connection
     std::unique_ptr<Socket> Accept();
 
-    /// 连接到服务器
+    /// Connect to a server
     bool Connect(const NetAddress& addr);
 
-    /// 发送数据
+    /// Send data
     NetError Send(const void* data, size_t len, size_t& sent);
 
-    /// 接收数据
+    /// Receive data
     NetError Receive(void* buffer, size_t len, size_t& received);
 
-    /// 发送数据（完整发送）
+    /// Send data (fully)
     bool SendAll(const void* data, size_t len);
 
-    /// 接收数据（完整接收）
+    /// Receive data (fully)
     bool ReceiveAll(void* buffer, size_t len);
 
-    /// 关闭Socket
+    /// Close the socket
     void Close();
 
-    /// 设置非阻塞模式
+    /// Set non-blocking mode
     bool SetNonBlocking(bool nonBlocking);
 
-    /// 设置TCP_NODELAY
+    /// Set TCP_NODELAY
     bool SetTcpNoDelay(bool noDelay);
 
-    /// 设置SO_REUSEADDR
+    /// Set SO_REUSEADDR
     bool SetReuseAddr(bool reuse);
 
-    /// 设置接收缓冲区大小
+    /// Set the receive buffer size
     bool SetRecvBufferSize(size_t size);
 
-    /// 设置发送缓冲区大小
+    /// Set the send buffer size
     bool SetSendBufferSize(size_t size);
 
-    /// 获取本地地址
+    /// Get the local address
     NetAddress GetLocalAddress() const;
 
-    /// 获取远程地址
+    /// Get the remote address
     NetAddress GetRemoteAddress() const;
 
-    /// 获取Socket文件描述符
+    /// Get the socket file descriptor
     socket_t GetFd() const { return sockfd_; }
 
-    /// 是否有效
+    /// Whether valid
     bool IsValid() const { return sockfd_ != INVALID_SOCKET; }
 
-    /// 是否已连接（仅对TCP有效）
+    /// Whether connected (TCP only)
     bool IsConnected() const { return connected_; }
 
-    /// 获取错误码
+    /// Get the error code
     int GetLastError() const;
 
-    /// 获取错误信息
+    /// Get the error message
     std::string GetErrorString() const;
 
 private:
@@ -101,13 +101,13 @@ private:
     bool connected_ = false;
 };
 
-/// 数据缓冲区
+/// Data buffer
 class Buffer {
 public:
     Buffer() = default;
     explicit Buffer(size_t capacity) : buffer_(capacity) {}
 
-    /// 写入数据
+    /// Write data
     void Write(const void* data, size_t len) {
         if (writePos_ + len > buffer_.size()) {
             buffer_.resize(writePos_ + len);
@@ -116,7 +116,7 @@ public:
         writePos_ += len;
     }
 
-    /// 读取数据
+    /// Read data
     size_t Read(void* data, size_t len) {
         size_t readable = GetReadableSize();
         if (len > readable) {
@@ -126,7 +126,7 @@ public:
             std::memcpy(data, buffer_.data() + readPos_, len);
             readPos_ += len;
 
-            // 如果所有数据都被读取了，重置指针
+            // When everything has been read, reset the positions
             if (readPos_ == writePos_) {
                 readPos_ = 0;
                 writePos_ = 0;
@@ -135,12 +135,12 @@ public:
         return len;
     }
 
-    /// 查看数据（不移动读取位置）
+    /// Peek at data (does not advance the read position)
     const void* Peek(size_t offset = 0) const {
         return buffer_.data() + readPos_ + offset;
     }
 
-    /// 丢弃数据
+    /// Discard data
     void Discard(size_t len) {
         size_t readable = GetReadableSize();
         if (len > readable) {
@@ -154,7 +154,7 @@ public:
         }
     }
 
-    /// 压缩缓冲区（将未读取的数据移到开头）
+    /// Compact the buffer (move unread data to the front)
     void Compact() {
         if (readPos_ > 0) {
             size_t readable = GetReadableSize();
@@ -166,27 +166,27 @@ public:
         }
     }
 
-    /// 获取可读字节数
+    /// Number of readable bytes
     size_t GetReadableSize() const {
         return writePos_ - readPos_;
     }
 
-    /// 当前可读数据指针（从 readPos_ 开始）
+    /// Readable data pointer (starting at readPos_)
     const void* Data() const {
         return buffer_.empty() ? nullptr : (buffer_.data() + readPos_);
     }
 
-    /// 当前可读数据长度（同 GetReadableSize）
+    /// Readable data length (same as GetReadableSize)
     size_t Size() const {
         return GetReadableSize();
     }
 
-    /// 获取可写字节数
+    /// Number of writable bytes
     size_t GetWritableSize() const {
         return buffer_.size() - writePos_;
     }
 
-    /// 确保有足够的可写空间
+    /// Ensure enough writable space
     void EnsureWritable(size_t needed) {
         if (GetWritableSize() < needed) {
             Compact();
@@ -196,18 +196,18 @@ public:
         }
     }
 
-    /// 清空缓冲区
+    /// Clear the buffer
     void Clear() {
         readPos_ = 0;
         writePos_ = 0;
     }
 
-    /// 获取缓冲区容量
+    /// Get the buffer capacity
     size_t GetCapacity() const {
         return buffer_.size();
     }
 
-    /// 获取数据指针
+    /// Get the data pointer
     const char* GetData() const {
         return buffer_.data();
     }

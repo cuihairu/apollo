@@ -10,11 +10,15 @@ namespace core {
 namespace log {
 
 /**
- * @brief push 出口 appender（L4：logging.md §5 双出口的第二出口）
+ * @brief Push-outlet appender (L4: the second outlet of logging.md §5's
+ * dual-outlet design)
  *
- * append 在 logger 调用线程发生（任意线程可达）——行格式化后交注入的
- * 传输 sink。本类不知网络、不缓冲、不阻塞：断连降级语义（有界队列 +
- * 顶格丢新 + 重连补投）归传输 sink 承担，收集永不构成运行依赖。
+ * append runs on the logger's calling thread (reachable from any thread) — it
+ * formats the line and hands it to the injected transport sink. This class
+ * knows nothing about networking, does no buffering and never blocks:
+ * disconnected-degradation terms (bounded queue + drop-newest when full +
+ * redelivery on reconnect) belong to the transport sink; collection is never
+ * a runtime dependency.
  */
 class PushAppender : public IAppender {
 public:
@@ -29,7 +33,8 @@ public:
         try {
             sink_(to_structured_line(record));
         } catch (...) {
-            // sink 异常 = 收集面故障：吞掉，本地文件仍是真相源
+            // sink exception = collector-surface failure: swallow it — the
+            // local file remains the source of truth
         }
     }
 

@@ -29,7 +29,7 @@
 
 namespace apollo::net {
 
-/// 网络错误码
+/// Network error codes
 enum class NetError {
     SUCCESS = 0,
     INVALID_PARAM,
@@ -46,7 +46,7 @@ enum class NetError {
     UNKNOWN
 };
 
-/// 网络地址
+/// Network address
 class NetAddress {
 public:
     NetAddress() = default;
@@ -64,13 +64,13 @@ private:
     sockaddr_in addr_{};
 };
 
-/// 网络事件类型
+/// Network event types
 enum class NetEventType : uint8_t {
     NONE  = 0x00,
-    READ  = 0x01,   // 可读事件
-    WRITE = 0x02,   // 可写事件
-    ERR   = 0x04,   // 错误事件
-    CLOSE = 0x08,   // 关闭事件
+    READ  = 0x01,   // readable event
+    WRITE = 0x02,   // writable event
+    ERR   = 0x04,   // error event
+    CLOSE = 0x08,   // close event
 
     // Backward-compatible aliases
     READABLE = READ,
@@ -98,30 +98,30 @@ constexpr bool HasEvent(NetEventType value, NetEventType flag) {
     return static_cast<uint8_t>(value & flag) != 0;
 }
 
-/// 网络事件处理器接口
+/// Network event handler interface
 class INetEventHandler {
 public:
     virtual ~INetEventHandler() = default;
 
-    /// 连接建立
+    /// Connection established
     virtual void OnConnected([[maybe_unused]] socket_t sockfd,
                              [[maybe_unused]] const NetAddress& addr) {}
 
-    /// 连接断开
+    /// Connection closed
     virtual void OnDisconnected([[maybe_unused]] socket_t sockfd) {}
 
-    /// 数据可读
+    /// Data readable
     virtual void OnReadable([[maybe_unused]] socket_t sockfd) {}
 
-    /// 数据可写
+    /// Data writable
     virtual void OnWritable([[maybe_unused]] socket_t sockfd) {}
 
-    /// 错误发生
+    /// Error occurred
     virtual void OnError([[maybe_unused]] socket_t sockfd,
                          [[maybe_unused]] NetError error) {}
 };
 
-/// 网络统计信息
+/// Network statistics
 struct NetStats {
     uint64_t bytesSent = 0;
     uint64_t bytesReceived = 0;

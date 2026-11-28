@@ -99,11 +99,11 @@ void roundtrip_and_base_restart() {
     CHECK(loaded.exp == profile.exp + 37);
 }
 
-// L92 拆分验证：长期字段与模拟位置/运行字段分型（PlayerData / PlayerRuntimeState）。
-// 档案 JSON 键保持平面 x/y/z（老档案可读、跨进程 wire 不变）；位置经 runtime
-// 子结构出入，长期字段不再与模拟位置混排。
+// L92 split verification: persistent fields and simulation-position/runtime fields are separate types (PlayerData / PlayerRuntimeState).
+// Archive JSON keys stay flat x/y/z (legacy archives readable, cross-process wire unchanged); position travels through the runtime
+// sub-structure, and persistent fields are no longer mixed with the simulation position.
 void runtime_field_split() {
-    // 旧档案（拆分前落盘的平面 JSON）可读——位置键进 runtime 子结构。
+    // A legacy archive (flat JSON persisted before the split) stays readable -- position keys land in the runtime sub-structure.
     const std::string legacy =
         R"({"playerId":82,"username":"legacy","level":3,"exp":42,)"
         R"("hp":77,"maxHp":90,"mp":30,"maxMp":50,"x":1.5,"y":2.5,"z":3.5,"writeGen":7})";
@@ -116,7 +116,7 @@ void runtime_field_split() {
     CHECK(restored.runtime.y == 2.5f);
     CHECK(restored.runtime.z == 3.5f);
 
-    // roundtrip：runtime 出入对称，JSON 仍发平面 x/y/z 键（键名兼容）。
+    // Roundtrip: runtime fields are symmetric in and out, and the JSON still emits flat x/y/z keys (key-name compatibility).
     player_store::PlayerData data{};
     data.playerId = 83;
     data.username = "split";
@@ -132,7 +132,7 @@ void runtime_field_split() {
     CHECK(back.runtime.z == 4.25f);
     CHECK(back.exp == 1234);
 
-    // 缺位置键的 JSON 读回 runtime 缺省 0；长期字段不随缺键丢失。
+    // JSON without position keys reads back runtime defaults of 0; persistent fields are not lost along with the missing keys.
     const auto no_pos = player_store::PlayerData::fromJson(R"({"playerId":84,"exp":5})");
     CHECK(no_pos.exp == 5);
     CHECK(no_pos.runtime.x == 0.0f);
@@ -140,12 +140,12 @@ void runtime_field_split() {
     CHECK(no_pos.runtime.z == 0.0f);
 }
 
-// D19 快照转换样本（todo L143 仍缺面）：档案 JSON 新字段 settledIds（L132
-// 结算去重环）旧档缺字段缺省——升级点前旧档无环记忆（不装作记得升级前的
-// 结算），升级后新落档案总带键（空环写空数组，读档不再走缺省分支）；环值
-// roundtrip 对称（环与 exp 同一持久单元）；键形坏（非数组）守卫拒读。
+// D19 snapshot migration sample (todo L143 still lacks a face): the archive JSON gains the new field settledIds (the L132
+// settlement dedup ring); legacy archives missing the field default it -- archives persisted before the upgrade point carry no ring memory (no pretending to
+// remember pre-upgrade settlements), and archives persisted after the upgrade always carry the key (an empty ring writes an empty array, so loading no longer
+// takes the default branch); ring values roundtrip symmetrically (ring and exp share one persistence unit); a bad key shape (non-array) is rejected by the guard.
 void settled_ring_legacy_archive_default() {
-    // 旧档（L132 升级前落盘）：无 settledIds 键 → 环缺省空。
+    // Legacy archive (persisted before the L132 upgrade): no settledIds key -> ring defaults to empty.
     const std::string legacy =
         R"({"playerId":85,"username":"pre-ring","level":2,"exp":77,)"
         R"("hp":50,"maxHp":60,"mp":10,"maxMp":20,"x":0,"y":0,"z":0,"writeGen":3})";
@@ -153,11 +153,11 @@ void settled_ring_legacy_archive_default() {
     CHECK(restored.settledIds.empty());
     CHECK(restored.exp == 77 && restored.writeGen == 3);
 
-    // 升级后首个档案：空环也写空数组（键总在场）。
+    // First archive after the upgrade: an empty ring still writes an empty array (the key is always present).
     const auto first_save = restored.toJson();
     CHECK(first_save.find("\"settledIds\":[]") != std::string::npos);
 
-    // 升级点后结算入环：环值随档案 roundtrip 对称。
+    // Settlements after the upgrade point enter the ring: ring values roundtrip symmetrically with the archive.
     player_store::PlayerData post{};
     post.playerId = 86;
     post.username = "post-ring";
@@ -170,7 +170,7 @@ void settled_ring_legacy_archive_default() {
     CHECK(back.settledIds.size() == 2);
     CHECK(back.settledIds[0] == 5001 && back.settledIds[1] == 5002);
 
-    // 键形坏（非数组）守卫拒读：环缺省空，不炸不部分采纳。
+    // Bad key shape (non-array) is rejected by the guard: ring defaults to empty, no crash and no partial adoption.
     const auto malformed =
         player_store::PlayerData::fromJson(R"({"playerId":87,"settledIds":7})");
     CHECK(malformed.settledIds.empty());
@@ -213,15 +213,15 @@ void reject_bad_requests_and_failures() {
     CHECK(!broken.port());
 }
 
-// L25 崩溃恢复契约（重试/失败/重启三态各自可辨）：database 运行中被终止 →
-// 保存如实失败（传输失败，不假受理成功）、锚点真值保留 → database 同存储
-// 同端口重启 → base 进程亦随编队重启（新存储客户端）→ 载入的是最后一次
-// 已落盘真值而非断链期的未落档增量，断链期失败的写入不得复活，且复活后
-// 新的写入照常落盘。跨崩溃未落档增量的重试缓冲在远程模式下不存在（无本地
-// journal），此为可证明的边界而非回退成功。
+// L25 crash-recovery contract (retry/failure/restart each distinguishable): terminating database mid-run ->
+// saves fail truthfully (transport failure, no fake acceptance success) and the anchor truth is preserved -> database restarts on the same storage
+// and the same port -> the base process also restarts with the formation (new storage client) -> what loads is the last
+// truth already flushed to disk rather than the un-archived increments from the broken-link window; writes that failed during the broken link must not resurrect,
+// and new writes land on disk as usual after the revival. No retry buffer for cross-crash un-archived increments exists in remote mode (no local
+// journal) -- that is a provable boundary, not a fallback success.
 void database_crash_survives_restart() {
     Fixture f;
-    // 直接落盘播种（不经 server，杜绝缓存参与）
+    // Seed by writing straight to disk (bypassing the server, ruling out any cache involvement)
     {
         player_store::DatabaseService seed(f.config.storage);
         CHECK(seed.initialize());
@@ -237,18 +237,18 @@ void database_crash_survives_restart() {
     const auto realPort = server.port();
 
     auto readerCfg = f.client(realPort);
-    readerCfg.timeout = std::chrono::milliseconds(400);  // 断链期快败
-    readerCfg.self_name = "crash-restart-reader";  // 同名互斥：读面独立命名，防被 base 链顶替
+    readerCfg.timeout = std::chrono::milliseconds(400);  // fail fast while the link is broken
+    readerCfg.self_name = "crash-restart-reader";  // same-name is exclusive: the read face gets its own name so the base chain cannot displace it
     auto reader = database::makeClient(readerCfg);
     CHECK(reader->initialize());
 
     auto clientCfg = f.client(realPort);
-    clientCfg.timeout = std::chrono::milliseconds(400);  // 断链期快败
+    clientCfg.timeout = std::chrono::milliseconds(400);  // fail fast while the link is broken
 
     player_store::PlayerStoreConfig baseCfg;
-    baseCfg.dataDir = (f.path / "blocked" / "players").string();  // 远程 base 不触本地档案
+    baseCfg.dataDir = (f.path / "blocked" / "players").string();  // a remote base must not touch local archives
     baseCfg.journalPath = (f.path / "blocked" / "journal.log").string();
-    baseCfg.autoSaveIntervalMs = 60000;  // 手动驱动保存，排除自动保存干扰
+    baseCfg.autoSaveIntervalMs = 60000;  // saves driven manually, ruling out auto-save interference
     baseCfg.workerThreads = 1;
     baseCfg.shutdownFlushTimeoutMs = 4000;
     const auto key = apollo::game::base::AvatarRewardSink::kExpKey;
@@ -268,7 +268,7 @@ void database_crash_survives_restart() {
             {reply.begin() + sizeof(header), reply.end()});
     };
 
-    // ① 正常路径：已落盘真值 100
+    // 1 Normal path: truth of 100 already on disk
     {
         std::unique_ptr<player_store::PlayerStore> base(
             new player_store::PlayerStore(baseCfg, database::makeClient(clientCfg)));
@@ -276,7 +276,7 @@ void database_crash_survives_restart() {
         auto avatar = base->activatePlayer(501);
         CHECK(avatar);
         CHECK(avatar->progress(key) == 1);
-        avatar->add_progress(key, 99);  // 真值 100
+        avatar->add_progress(key, 99);  // truth becomes 100
         CHECK(dispatch_save(base, 501, avatar->progress(key)).success);
         base->stop();
     }
@@ -286,32 +286,32 @@ void database_crash_survives_restart() {
         CHECK(landed.exp == 100);
     }
 
-    // ② 断链：base 先在活链上载入，再终止 server——保存如实失败，锚点真值保留
+    // 2 Broken link: base first loads over the live link, then the server is stopped -- saves fail truthfully and the anchor truth is preserved
     std::unique_ptr<player_store::PlayerStore> base(
         new player_store::PlayerStore(baseCfg, database::makeClient(clientCfg)));
     base->start();
     auto avatar = base->activatePlayer(501);
     CHECK(avatar);
-    CHECK(avatar->progress(key) == 100);  // 断链前真值已可载回
+    CHECK(avatar->progress(key) == 100);  // truth was already loadable before the break
     server.stop();
-    avatar->add_progress(key, 50);  // 未落档增量：真值 150
+    avatar->add_progress(key, 50);  // un-archived increment: truth would be 150
     player_store::PlayerData ghost;
     ghost.playerId = 501;
-    ghost.exp = 999;  // 断链期必败写入，此后不得复活
-    CHECK(!reader->savePlayer(ghost));  // 传输失败：无回执不假成功
+    ghost.exp = 999;  // a write that must fail during the break and never resurrect
+    CHECK(!reader->savePlayer(ghost));  // transport failure: no reply, no fake success
     const auto failed = dispatch_save(base, 501, avatar->progress(key));
-    CHECK(!failed.success);  // 持久失败如实回执
-    CHECK(avatar->progress(key) == 150);  // 失败不吞锚点真值
+    CHECK(!failed.success);  // persistence failure reported truthfully
+    CHECK(avatar->progress(key) == 150);  // failure does not swallow the anchor truth
     base->stop();
 
-    // ③ 复活：旧链路完全收线后，同存储同端口重建 database
+    // 3 Revival: after the old link is fully wound down, rebuild database on the same storage and port
     auto revivedCfg = f.config;
     revivedCfg.port = realPort;
     reader->shutdown();
     database::Server revived(revivedCfg);
     CHECK(revived.start());
 
-    // ④ base 随编队重启（新存储客户端）：载入最后一次已落盘真值
+    // 4 The base restarts with the formation (new storage client): loads the last truth landed on disk
     {
         std::unique_ptr<player_store::PlayerStore> base2;
         for (int attempt = 0; attempt < 20 && !base2; ++attempt) {
@@ -327,13 +327,13 @@ void database_crash_survives_restart() {
         CHECK(base2);
         auto restored = base2->activatePlayer(501);
         CHECK(restored);
-        CHECK(restored->progress(key) == 100);  // 未落档的 150 不复活，已落盘的 100 存活
-        restored->add_progress(key, 5);  // 复活后新的写入
+        CHECK(restored->progress(key) == 100);  // the un-archived 150 does not resurrect; the landed 100 survives
+        restored->add_progress(key, 5);  // a new write after revival
         CHECK(dispatch_save(base2, 501, restored->progress(key)).success);
         base2->stop();
     }
 
-    // ⑤ 终局盘上真值（全新后端，绕过一切缓存）
+    // 5 Final truth on disk (fresh backend, bypassing every cache)
     player_store::DatabaseService disk(f.config.storage);
     CHECK(disk.initialize());
     player_store::PlayerData final;
@@ -365,22 +365,22 @@ void pending_journal_recovery() {
     CHECK(recovered.exp == 123);
 }
 
-// L23 写入代次（database 半）：写端（Base）自持每玩家单调写入代次，
-// database 只验单调不分配——旧进程迟到写（代次更低）如实拒绝、档案不动；
-// 同代次重试幂等回执且不重复落盘（first-landed truth wins）；更高代次落盘；
-// 无版本写端（writeGen=0）兼容受理且不清代次地板（旧代次仍拒）；
-// database 重启后地板从档案恢复，跨重启旧代次依旧被拒。
+// L23 write generation (database half): the writer (Base) owns a monotonic per-player write generation,
+// while database only checks monotonicity and never allocates -- a late write from an old process (lower generation) is rejected truthfully and the archive stays untouched;
+// same-generation retries get an idempotent reply with no duplicate disk write (first-landed truth wins); higher generations land;
+// an unversioned writer (writeGen=0) is accepted for compatibility without clearing the generation floor (old generations are still rejected);
+// after a database restart the floor is restored from the archive, and old generations are still rejected across the restart.
 void write_generation_ordering() {
     Fixture f;
     database::Server server(f.config);
     CHECK(server.start());
     const auto realPort = server.port();
     auto readerCfg = f.client(realPort);
-    readerCfg.self_name = "write-gen-reader";  // 独立读面，防被主链顶替
+    readerCfg.self_name = "write-gen-reader";  // dedicated read face so the main chain cannot displace it
     auto reader = database::makeClient(readerCfg);
     CHECK(reader->initialize());
 
-    // 直发帧助手：显式 writeGen（模拟代次感知写端）；server 实例随步骤显式传入
+    // Direct-frame helper: explicit writeGen (simulating a generation-aware writer); the server instance is passed in per step
     const auto dispatch_gen_save = [](database::Server& srv, std::uint64_t gen,
                                       std::int64_t exp) {
         protocol::DbSaveRequest request;
@@ -398,7 +398,7 @@ void write_generation_ordering() {
             {reply.begin() + sizeof(header), reply.end()});
     };
 
-    // ① 更高代次受理落盘：gen 5 → exp 10，档案 writeGen=5
+    // 1 Higher generation accepted and landed: gen 5 -> exp 10, archive writeGen=5
     auto first = dispatch_gen_save(server, 5, 10);
     CHECK(first.success);
     player_store::PlayerData landed{};
@@ -406,25 +406,25 @@ void write_generation_ordering() {
     CHECK(landed.exp == 10);
     CHECK(landed.writeGen == 5);
 
-    // ② 旧进程迟到写（gen 3 < 地板 5）拒绝，档案不动
+    // 2 Late write from an old process (gen 3 < floor 5) is rejected; archive untouched
     auto stale = dispatch_gen_save(server, 3, 999);
     CHECK(!stale.success);
     CHECK(reader->loadPlayer(601, landed));
     CHECK(landed.exp == 10 && landed.writeGen == 5);
 
-    // ③ 同代次重试（回执丢失重放）：幂等成功但不重复落盘
+    // 3 Same-generation retry (lost-reply replay): succeeds idempotently without a duplicate disk write
     auto replay = dispatch_gen_save(server, 5, 999);
     CHECK(replay.success);
     CHECK(reader->loadPlayer(601, landed));
     CHECK(landed.exp == 10 && landed.writeGen == 5);
 
-    // ④ 更高代次继续落盘：gen 6 → exp 20
+    // 4 A still higher generation lands: gen 6 -> exp 20
     auto next = dispatch_gen_save(server, 6, 20);
     CHECK(next.success);
     CHECK(reader->loadPlayer(601, landed));
     CHECK(landed.exp == 20 && landed.writeGen == 6);
 
-    // ⑤ database 重启：地板从档案恢复，跨重启旧代次仍拒
+    // 5 Database restart: the floor is restored from the archive and old generations remain rejected across the restart
     reader->shutdown();
     server.stop();
     auto revivedCfg = f.config;
@@ -434,22 +434,22 @@ void write_generation_ordering() {
     auto reader2 = database::makeClient(readerCfg);
     CHECK(reader2->initialize());
     CHECK(reader2->loadPlayer(601, landed));
-    CHECK(landed.exp == 20 && landed.writeGen == 6);  // 重启读回带代次
+    CHECK(landed.exp == 20 && landed.writeGen == 6);  // read back with generation after restart
     auto crossRestart = dispatch_gen_save(revived, 2, 999);
     CHECK(!crossRestart.success);
     CHECK(reader2->loadPlayer(601, landed));
     CHECK(landed.exp == 20);
 
-    // ⑥ 无版本写端（writeGen=0）兼容受理且不清代次地板
+    // 6 Unversioned writer (writeGen=0) is accepted for compatibility without clearing the generation floor
     auto legacy = dispatch_gen_save(revived, 0, 30);
     CHECK(legacy.success);
     CHECK(reader2->loadPlayer(601, landed));
     CHECK(landed.exp == 30);
-    CHECK(landed.writeGen == 6);  // 地板保持，后续旧代次仍拒
+    CHECK(landed.writeGen == 6);  // floor retained, later old generations still rejected
     auto staleAfterLegacy = dispatch_gen_save(revived, 4, 999);
     CHECK(!staleAfterLegacy.success);
 
-    // ⑦ 代次感知客户端：PlayerData.writeGen 透传落盘、load 读回
+    // 7 Generation-aware client: PlayerData.writeGen is passed through to disk and read back by load
     auto clientCfg = f.client(realPort);
     clientCfg.self_name = "write-gen-writer";
     auto client = database::makeClient(clientCfg);
@@ -468,20 +468,20 @@ void write_generation_ordering() {
     revived.stop();
 }
 
-// L64 Base 半：写端代次自发分配——store 激活首载播种地板、每次落库
-// 自增代次（database 半只验单调）；重启续代；接管后旧进程迟到写
-//（代次 ≤ 地板）被 database 半拒，长期资料不动。
+// L64 Base half: the writer allocates its own generations -- store activation seeds the floor on first load,
+// and each persistence increments the generation (the database half only checks monotonicity); generations continue across restarts; after takeover, a late write from an old process
+// (generation <= floor) is rejected by the database half, leaving persistent data untouched.
 void base_write_generation_self_managed() {
     Fixture f;
     database::Server server(f.config);
     CHECK(server.start());
     const auto realPort = server.port();
     auto observerCfg = f.client(realPort);
-    observerCfg.self_name = "base-gen-observer";  // 独立读面 + 旧进程替身
+    observerCfg.self_name = "base-gen-observer";  // dedicated read face + stand-in for the old process
     auto observer = database::makeClient(observerCfg);
     CHECK(observer->initialize());
 
-    // 建号（无版本写端兼容受理，地板 0）
+    // Account creation (unversioned writer accepted for compatibility, floor 0)
     player_store::PlayerData profile{};
     profile.playerId = 51;
     profile.username = "base-gen-seed";
@@ -494,7 +494,7 @@ void base_write_generation_self_managed() {
     baseConfig.journalPath = (f.path / "blocked" / "journal.log").string();
     baseConfig.autoSaveIntervalMs = 60000;
 
-    // 磁盘直读（绕开一切 RPC/进程缓存）
+    // Direct disk read (bypassing every RPC/process cache)
     const auto read_archive = [&](std::uint64_t& gen, std::int64_t& exp) {
         player_store::DatabaseService disk(f.config.storage);
         CHECK(disk.initialize());
@@ -507,7 +507,7 @@ void base_write_generation_self_managed() {
     std::uint64_t gen = 0;
     std::int64_t exp = 0;
 
-    // ① 本进程落库：激活首载播种地板 0 → 停机 flush 落库代次 1
+    // 1 This process persists: activation seeds floor 0 on first load -> shutdown flush lands generation 1
     {
         player_store::PlayerStore base(baseConfig, database::makeClient(f.client(realPort)));
         base.start();
@@ -520,7 +520,7 @@ void base_write_generation_self_managed() {
     CHECK(gen == 1);
     CHECK(exp == 105);
 
-    // ② 重启续代：首载播种地板 1 → flush 落库代次 2（单调续进）
+    // 2 Generation continues across restart: first load seeds floor 1 -> flush lands generation 2 (monotonic continuation)
     {
         player_store::PlayerStore base(baseConfig, database::makeClient(f.client(realPort)));
         base.start();
@@ -533,7 +533,7 @@ void base_write_generation_self_managed() {
     CHECK(gen == 2);
     CHECK(exp == 112);
 
-    // ③ 旧进程迟到写（接管后旧 Base 复活持旧代次写）：≤ 地板 → database 半拒
+    // 3 Late write from an old process (old Base revives after takeover and writes with its stale generation): <= floor -> rejected by the database half
     player_store::PlayerData stale{};
     stale.playerId = 51;
     stale.username = "base-gen-seed";
@@ -548,24 +548,24 @@ void base_write_generation_self_managed() {
     server.stop();
 }
 
-// L120 资料写权代次 Base 半跨进程裁决（真链路面）：两活 Base 进程（A/B =
-// 真 PlayerStore + M1 受理面真 listen）共享同一 database::Server（同一写权
-// 地板）；交割走真 wire——933 冻结、937 交权均 StoreDial 直拨（937 带源地址
-// → 目标 MigrationPuller 真拨源 935/936）。断言面：
-//   ① A 落库 gen 1（958 结算入账真受理面 + autoSave 同步落库）；
-//   ② 交权接账：B adopt 首落 gen 2（自快照代次续进，不回卷 1）；
-//   ③ B 续写 gen 3、4——地板随接权单调推进；
-//   ④ 迟到写：停写闸（①）先于地板闸生效，显式归 Online 模拟「停写未生效
-//      /回滚」（933 丢失/超时形态）——A 账自 gen 1 续 → 下次 gen 2 < 地板 4
-//      → database 半拒，档案不动、锚点留脏（迟到写永不落盘）；
-//   ⑤ 重复接管：同 new_epoch 937 再拨目标 → adoptedEpochs_ 高水位拒。
+// L120 cross-process adjudication of the data write-generation, Base half (real chain): two live Base processes (A/B =
+// real PlayerStore + M1 admission face genuinely listening) share one database::Server (one write-authority
+// floor); handover runs over the real wire -- the 933 freeze and the 937 handoff are both StoreDial direct dials (937 carries the source address
+// -> the target MigrationPuller genuinely dials the source 935/936). Assertion face:
+//   1 A lands gen 1 (958 settlement credit via the real admission face + autoSave persisting in step);
+//   2 Handover takeover: B's adopt first lands gen 2 (continuing from its snapshot generation, no rollback to 1);
+//   3 B keeps writing gen 3, 4 -- the floor advances monotonically with the takeover;
+//   4 Late write: the write-stop gate (1) takes effect before the floor gate; explicitly setting Online simulates
+//      "write-stop not applied / rolled back" (the 933 lost/timed-out shape) -- A's ledger continues from gen 1 -> its next write is gen 2 < floor 4
+//      -> rejected by the database half; the archive stays untouched and the anchor stays dirty (a late write never lands);
+//   5 Duplicate takeover: dialing the target again with the same new_epoch over 937 -> rejected by the adoptedEpochs_ high-water mark.
 void write_generation_cross_process_adjudication() {
     Fixture f;
     database::Server server(f.config);
     CHECK(server.start());
     const auto realPort = server.port();
 
-    // 建号（无版本写端，地板 0）
+    // Account creation (unversioned writer, floor 0)
     auto seedCfg = f.client(realPort);
     seedCfg.self_name = "xproc-seed";
     auto seed = database::makeClient(seedCfg);
@@ -576,7 +576,7 @@ void write_generation_cross_process_adjudication() {
     profile.exp = 100;
     CHECK(seed->savePlayer(profile));
 
-    // 权威档案读面（独立 self_name 防主链顶替）
+    // Authoritative archive read face (own self_name so the main chain cannot displace it)
     auto readerCfg = f.client(realPort);
     readerCfg.self_name = "xproc-reader";
     auto reader = database::makeClient(readerCfg);
@@ -590,7 +590,7 @@ void write_generation_cross_process_adjudication() {
         exp = landed.exp;
     };
 
-    // 轮询谓词（10ms 拍；autoSave 异步落库）
+    // Polling predicate (10ms beat; autoSave persists asynchronously)
     const auto pump_until = [](std::function<bool()> done, int timeout_ms,
                                const char* tag) {
         const auto deadline = std::chrono::steady_clock::now() +
@@ -603,12 +603,12 @@ void write_generation_cross_process_adjudication() {
         }
     };
 
-    // 两活 Base：M1 受理面 + 同一 database（共享地板）——storage 客户端
-    // self_name 各异（对端 peer 表同名互顶）。
+    // Two live Bases: M1 admission face + the same database (shared floor) -- the storage clients
+    // use distinct self_names (identical names would displace each other in the peer table).
     player_store::PlayerStoreConfig aCfg;
     aCfg.host = "127.0.0.1";
     aCfg.m1Enabled = true;
-    aCfg.m1Port = 0;                // 内核分配，m1_listen_port() 回读
+    aCfg.m1Port = 0;                // kernel-assigned, read back via m1_listen_port()
     aCfg.m1SelfName = "base";
     aCfg.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
     aCfg.dataDir = (f.path / "a" / "players").string();
@@ -629,7 +629,7 @@ void write_generation_cross_process_adjudication() {
     b.start();
     CHECK(a.m1_listen_port() != 0 && b.m1_listen_port() != 0);
 
-    // 958 结算入账（真链路受理面：StoreDial → M1 → dispatchRequest）
+    // 958 settlement credit (real-chain admission face: StoreDial -> M1 -> dispatchRequest)
     std::uint64_t creditSeq = 0;
     const auto credit = [&](player_store::PlayerStore& store, std::int64_t score) {
         player_store::StoreDial dial(APOLLO_TEST_ROUTE_JSON, "login", "world",
@@ -648,7 +648,7 @@ void write_generation_cross_process_adjudication() {
         CHECK(out.accepted);
     };
 
-    // ① A 激活（首载播种 writeGens_ = 0）→ 958 入账 +50 → autoSave 落 gen 1
+    // 1 A activates (first load seeds writeGens_ = 0) -> 958 credits +50 -> autoSave lands gen 1
     auto avatarA = a.activatePlayer(61);
     CHECK(avatarA);
     CHECK(avatarA->progress(apollo::game::base::AvatarRewardSink::kExpKey) == 100);
@@ -660,8 +660,8 @@ void write_generation_cross_process_adjudication() {
     archive();
     CHECK(gen == 1 && exp == 150);
 
-    // ①' 停写（933 真拨源）：锚点 Transferring（此前写已排平——冻结段不再
-    // 新增代次）
+    // 1' Write-stop (933 genuinely dials the source): the anchor goes Transferring (prior writes already drained -- the frozen stretch
+    // adds no more generations)
     {
         player_store::StoreDial dial(APOLLO_TEST_ROUTE_JSON, "login", "world",
                                      "127.0.0.1", a.m1_listen_port());
@@ -678,8 +678,8 @@ void write_generation_cross_process_adjudication() {
     }
     CHECK(avatarA->state() == apollo::game::base::AvatarState::Transferring);
 
-    // ② 交权（937 真拨目标，带源地址 → MigrationPuller 真拨源 935/936）：
-    // B 接权账自快照代次（1）续进——首落 gen 2（回卷 1 则此处即显形）
+    // 2 Handoff (937 genuinely dials the target, carrying the source address -> MigrationPuller genuinely dials the source 935/936):
+    // B's takeover ledger continues from the snapshot generation (1) -- first landed gen 2 (a rollback to 1 would show up right here)
     {
         player_store::StoreDial dial(APOLLO_TEST_ROUTE_JSON, "login", "world",
                                      "127.0.0.1", b.m1_listen_port());
@@ -703,9 +703,9 @@ void write_generation_cross_process_adjudication() {
     CHECK(avatarB);
     CHECK(avatarB->state() == apollo::game::base::AvatarState::Online);
     archive();
-    CHECK(gen == 2 && exp == 150);  // 接权首落 gen 2——续代不回卷
+    CHECK(gen == 2 && exp == 150);  // takeover lands gen 2 first -- generation continues, no rollback
 
-    // ③ B 续写：+100 → gen 3；+200 → gen 4（地板随接权推进）
+    // 3 B keeps writing: +100 -> gen 3; +200 -> gen 4 (floor advances with the takeover)
     credit(b, 100);
     pump_until([&] {
         archive();
@@ -717,20 +717,20 @@ void write_generation_cross_process_adjudication() {
         return gen == 4 && exp == 450;
     }, 5000, "B continuation write gen 4");
 
-    // ④ 迟到写（旧进程无有效账）：停写闸先于地板闸生效——显式归 Online
-    // 模拟「停写未生效/回滚」（933 丢失或超时形态）。A 账停在 gen 1 → 下次
-    // 落库 gen 2 < 地板 4 → database 半拒：档案不动、锚点留脏。
+    // 4 Late write (the old process holds no valid ledger): the write-stop gate takes effect before the floor gate --
+    // explicitly setting Online simulates "write-stop not applied / rolled back" (the 933 lost or timed-out shape). A's ledger stops at gen 1 -> its next
+    // persist is gen 2 < floor 4 -> rejected by the database half: archive untouched, anchor left dirty.
     avatarA->set_state(apollo::game::base::AvatarState::Online);
     credit(a, 9999);
     pump_until([&] { return avatarA->needs_save(); }, 5000,
                "late write marked dirty");
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // 足数个
-    // autoSave 拍——错误受理必已显形（迟到写若被错收，200ms 内已落档）
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // several full beats
+    // autoSave beats -- a wrong acceptance must already be visible (if the late write were wrongly taken, it would be on disk within 200ms)
     archive();
-    CHECK(gen == 4 && exp == 450);      // 档案不动（迟到写被地板拒）
-    CHECK(avatarA->needs_save());       // 落库被拒——脏位不清（永不落盘面）
+    CHECK(gen == 4 && exp == 450);      // archive untouched (the late write is rejected by the floor)
+    CHECK(avatarA->needs_save());       // persist rejected -- the dirty bit is not cleared (the never-lands face)
 
-    // ⑤ 重复接管（迟到的旧 937 重放）：new_epoch ≤ adoptedEpochs_ 高水位 → 拒
+    // 5 Duplicate takeover (a late replay of the old 937): new_epoch <= the adoptedEpochs_ high-water mark -> rejected
     {
         player_store::StoreDial dial(APOLLO_TEST_ROUTE_JSON, "login", "world",
                                      "127.0.0.1", b.m1_listen_port());
@@ -738,7 +738,7 @@ void write_generation_cross_process_adjudication() {
         player_store::migration::HandoffRequest req;
         req.player_id = 61;
         req.request_id = 902;
-        req.new_epoch = 2;  // 同代重放（≤ 已接代 2）
+        req.new_epoch = 2;  // same-generation replay (<= the already-adopted generation 2)
         req.source_host = "127.0.0.1";
         req.source_port = a.m1_listen_port();
         const auto reply = dial.call(player_store::migration::encodeFrame(req));
@@ -750,7 +750,7 @@ void write_generation_cross_process_adjudication() {
         CHECK(out.error_message.find("duplicate takeover") != std::string::npos);
     }
     archive();
-    CHECK(gen == 4 && exp == 450);  // 不重拉旧档、不二次 adopt
+    CHECK(gen == 4 && exp == 450);  // no re-pull of the old archive, no second adopt
 
     a.stop();
     b.stop();
@@ -760,11 +760,11 @@ void write_generation_cross_process_adjudication() {
 }
 
 void stale_session_bind_rejected() {
-    // 旧会话迟到输入拒（L120，D07 §3.2）：同 session 线内低代次重绑拒。真
-    // PlayerStore 直呼 bindSession（913 受理面经 dispatchRequest 同入此件）：
-    //   ① 首绑 gen1 受理 ② 同线重绑 gen2 受理（重连重绑 +1）③ 迟到 gen1 拒
-    //     （绑定不回卷）④ 跨 session 新线 gen1 受理（网关重启归 1 形态——
-    //     新登录不误杀）⑤ 旧端未声明 0 照收（wire 缺字段解码缺省口径）。
+    // Late input from an old session is rejected (L120, D07 3.2): within the same session line, a rebind with a lower generation is rejected. The real
+    // PlayerStore calls bindSession directly (the 913 admission face enters the same path via dispatchRequest):
+    //   1 first bind gen1 accepted 2 rebind on the same line gen2 accepted (reconnect rebind +1) 3 late gen1 rejected
+    //     (binding does not roll back) 4 gen1 accepted on a new cross-session line (the gateway-restart-to-1 shape --
+    //     a fresh login is not wrongly killed) 5 an old peer that does not declare it, 0, is still accepted (missing wire field -> decode default contract).
     Fixture f;
     database::Server server(f.config);
     CHECK(server.start());
@@ -796,20 +796,20 @@ void stale_session_bind_rejected() {
     b.gateway_id = 1;
     b.gateway_addr = "tcp://127.0.0.1:9002";
 
-    b.session_version = 1;  // ① 首绑
+    b.session_version = 1;  // 1 first bind
     CHECK(base.bindSession(61, b));
-    b.session_version = 2;  // ② 同线重绑 +1
+    b.session_version = 2;  // 2 rebind on the same line, +1
     CHECK(base.bindSession(61, b));
     auto avatar = base.findAvatar(61);
     CHECK(avatar);
     CHECK(avatar->session_binding().session_version == 2);
-    b.session_version = 1;  // ③ 迟到旧代
+    b.session_version = 1;  // 3 late old generation
     CHECK(!base.bindSession(61, b));
-    CHECK(avatar->session_binding().session_version == 2);  // 不回卷
-    b.session_id = 200;     // ④ 跨线新会话（重启归 1 形态）
+    CHECK(avatar->session_binding().session_version == 2);  // no rollback
+    b.session_id = 200;     // 4 new session on a new line (restart-to-1 shape)
     b.session_version = 1;
     CHECK(base.bindSession(61, b));
-    b.session_id = 300;     // ⑤ 旧端未声明
+    b.session_id = 300;     // 5 old peer without a declaration
     b.session_version = 0;
     CHECK(base.bindSession(61, b));
 
@@ -838,10 +838,10 @@ int main(int argc, char** argv) {
             CHECK(loaded.exp == profile.exp);
             return 0;
         }
-        // L132 多 Base 真机编队演练探针（base_multi_base_process_smoke.py）：
-        // 独立进程短连真 M1 面，单行打印结果供脚本断言。
+        // L132 multi-Base real-process formation drill probes (base_multi_base_process_smoke.py):
+        // short-lived standalone processes connect to the real M1 face and print a single result line for script assertions.
         if (argc == 5 && std::string(argv[1]) == "--probe-seed") {
-            // --probe-seed <db_port> <player> <exp>：登录用户档案落库
+            // --probe-seed <db_port> <player> <exp>: persists the login user's profile
             database::ClientConfig config;
             config.port = static_cast<std::uint16_t>(std::stoul(argv[2]));
             config.peer_name = "database";
@@ -859,7 +859,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 4 && std::string(argv[1]) == "--probe-load") {
-            // --probe-load <db_port> <player>：回读档案 exp / 去重环计数
+            // --probe-load <db_port> <player>: reads back the profile's exp / dedup-ring count
             database::ClientConfig config;
             config.port = static_cast<std::uint16_t>(std::stoul(argv[2]));
             config.peer_name = "database";
@@ -876,9 +876,9 @@ int main(int argc, char** argv) {
         }
         if (argc == 7 && std::string(argv[1]) == "--probe-base" &&
             std::string(argv[3]) == "save") {
-            // --probe-base <base_port> save <player> <exp> <request_id>：
-            // 迟到存档注入（D22）——旧 Base 持旧状态直拨 DB 存档 wire，
-            // 冻结锚点须拒（回执 saved=0）；打印回执面供演练断言。
+            // --probe-base <base_port> save <player> <exp> <request_id>:
+            // late-archive injection (D22) -- an old Base with stale state directly dials the DB archive wire,
+            // and the frozen anchor must reject it (reply saved=0); prints the reply face for drill assertions.
             player_store::StoreDial dial(APOLLO_TEST_ROUTE_JSON, "multi-base-probe",
                                          "base", "127.0.0.1",
                                          static_cast<std::uint16_t>(std::stoul(argv[2])));
@@ -907,7 +907,7 @@ int main(int argc, char** argv) {
         if (argc == 8 && std::string(argv[1]) == "--probe-base") {
             // --probe-base <base_port> <activate|credit> <player>
             //              <settlement_id> <score> <request_id>
-            // activate = 0x60 激活锚点；credit = 958 送分（稳定结算 ID）。
+            // activate = 0x60 to activate the anchor; credit = 958 to award score (stable settlement ID).
             player_store::StoreDial dial(APOLLO_TEST_ROUTE_JSON, "multi-base-probe",
                                          "base", "127.0.0.1",
                                          static_cast<std::uint16_t>(std::stoul(argv[2])));
@@ -951,8 +951,8 @@ int main(int argc, char** argv) {
             return res.accepted ? 0 : 2;
         }
         if (argc == 5 && std::string(argv[1]) == "--probe-login") {
-            // --probe-login <admission_port> <username> <password>：真 LOGIN
-            // REQUEST 全链（认证 → base 激活/绑定 → 目录绑定+落点盖章）
+            // --probe-login <admission_port> <username> <password>: the real LOGIN
+            // REQUEST full chain (authentication -> base activation/binding -> directory binding + routing stamp)
             player_store::StoreDial dial(APOLLO_TEST_ROUTE_JSON, "multi-base-probe",
                                          "gateway", "127.0.0.1",
                                          static_cast<std::uint16_t>(std::stoul(argv[2])));

@@ -1,9 +1,9 @@
 /**
  * @file test_bigworld_api.cpp
- * @brief BigWorld 兼容层 API 测试
+ * @brief BigWorld compatibility-layer API tests
  */
 
-// 测试辅助宏 - define before any includes to avoid macro conflicts
+// Test helper macro - define before any includes to avoid macro conflicts
 #define TEST_ASSERT(cond, msg) \
     do { \
         if (!(cond)) { \
@@ -97,7 +97,7 @@ public:
 } // namespace
 
 //==============================================================================
-// 测试用例
+// Test cases
 //==============================================================================
 
 bool test_time_monotonic() {
@@ -374,7 +374,7 @@ bool test_callback_empty_and_exceptions_swallowed() {
     const TimerId okId = callback(0.0, [&]() { ok.fetch_add(1); });
     TEST_ASSERT(okId != 0, "callback created");
 
-    // 如果异常未被 swallow，这里会直接崩溃
+    // If the exception were not swallowed, this would crash outright
     update();
     update();
     TEST_ASSERT(ok.load() == 1, "runtime continues after callback throws");
@@ -408,7 +408,7 @@ bool test_addTimer_invalid_clamp_and_cross_cancel() {
 
     TEST_ASSERT(addTimer(0.0, 0.0, {}) == 0, "addTimer(empty) returns INVALID_TIMER_ID");
 
-    // 负数 offset 会被 clamp 到 0，repeatOffset<0 会被 clamp 到 0（一次性）
+    // A negative offset is clamped to 0, and repeatOffset<0 is clamped to 0 (one-shot)
     std::atomic<int> fired{0};
     const TimerId clampId = addTimer(-1.0, -1.0, [&](TimerId, int32_t) { fired.fetch_add(1); }, 7);
     TEST_ASSERT(clampId != 0, "addTimer returns id");

@@ -5,7 +5,8 @@ namespace world_app {
 
 namespace {
 
-// steady 单调毫秒（在途关联账时戳域；与 cellExpiryMs 同一单调域）。
+// steady monotonic milliseconds (timestamp domain for in-flight correlation
+// accounts; the same monotonic domain as cellExpiryMs).
 std::uint64_t steady_now_ms() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -17,15 +18,20 @@ constexpr std::size_t kM1EvalBacklogMax = 64;
 } // namespace
 
 //==============================================================================
-// M1 管理命令中继（944/952/956 受理转发 + 945/953/957/929 回程收账 +
-// 在途关联账撤销与过期清扫）
+// M1 admin-command relay (944/952/956 acceptance forwarding + 945/953/957/929
+// return-path accounting + in-flight correlation account revocation and
+// expiry sweep)
 //==============================================================================
 
 void WorldApp::dropCellReplyAccountsForPeer(const std::string& peer) {
-    // 在途关联账撤销（L101 断连存疑切片同上下文）：目标 cell 断连后永无
-    // 回执——按 cell_peer 匹配撤账，并显式回「cell link lost」替代静默悬
-    // 挂（eval/rollout/drain 三账同型）。账内条目本就应关联目标 cell；不
-    // 匹配 peer 的条目保留（另一 cell 链路不受牵连）。
+    // In-flight correlation account revocation (same context as the L101
+    // disconnect-suspect slice): once the target cell disconnects, a receipt
+    // never arrives - match on cell_peer to revoke the accounts and reply
+    // explicitly with the "cell link lost" error instead of leaving the caller
+    // hanging silently (the eval/rollout/drain accounts share this shape).
+    // Entries in the accounts are meant to reference the target cell anyway;
+    // entries whose peer does not match are kept (another cell's link is not
+    // dragged in).
     auto drop = [&](auto& map, auto&& reply_fn) {
         for (auto it = map.begin(); it != map.end();) {
             if (it->second.cell_peer == peer) {
@@ -54,9 +60,12 @@ void WorldApp::dropCellReplyAccountsForPeer(const std::string& peer) {
 }
 
 void WorldApp::sweepExpiredCellReplyAccounts(std::uint64_t now_ms) {
-    // 过期清扫（管理泵每拍，同注册表 driveCellRegistry 口径）：cell 回执
-    // 在 cellExpiryMs 内未到即撤账（cell 死亡/回执丢失——断连面已撤，此
-    // 面兜底挂起不回的链路级失效）。0 = 永不过期（同注册表面口径）。
+    // Expiry sweep (every management pump tick, same contract as the registry
+    // driveCellRegistry): revoke the account if a cell receipt has not arrived
+    // within cellExpiryMs (cell death / receipt lost - the disconnect surface
+    // already revokes those; this surface is the backstop for link-level
+    // failures that hang without ever replying). 0 = never expires (same
+    // contract as the registry surface).
     if (config_.cellExpiryMs == 0) {
         return;
     }
@@ -88,12 +97,13 @@ void WorldApp::sweepExpiredCellReplyAccounts(std::uint64_t now_ms) {
 }
 
 void WorldApp::onM1DebugEval(const std::string& peer, const DebugEvalRequest& request) {
-    // 944 受理（§7.1 attach transport；管理泵上下文）：切片2 转发——World
-    // 只承载管理命令，debug eval 经注册 cell 连接反向发送；cell 宿主处理后
-    // 回 945（onCellEvalResult 按原 fleetctl peer 回传）。无合格 cell = 即时
-    // 回执。
+    // 944 acceptance (§7.1 attach transport; management pump context): slice-2
+    // forwarding - World only carries admin commands; the debug eval is sent
+    // back down the registered cell connection, and the cell host replies with
+    // 945 once it has processed it (onCellEvalResult routes the reply back to
+    // the original fleetctl peer). No qualified cell = immediate receipt.
     if (request.eval_id == 0) {
-        return;  // 0 保留（admin 关联键缺位，拒收面都不给）
+        return;  // 0 reserved (admin correlation key absent; the rejection path grants none)
     }
     if (evalReplyPeers_.size() >= kM1EvalBacklogMax) {
         sendM1EvalReply(peer, request.eval_id, false, "", "eval backlog full");
@@ -111,9 +121,11 @@ void WorldApp::onM1DebugEval(const std::string& peer, const DebugEvalRequest& re
 
 void WorldApp::onM1ModuleRollout(const std::string& peer,
                                  const ModuleRolloutRequest& request) {
-    // 952 受理：切片2 转发——World 只承载管理命令，模块投递经注册 cell
-    // 连接反向发送；cell 宿主处理后回 953（onCellRolloutReply 按原
-    // fleetctl peer 回传）。无合格 cell = 即时回执。
+    // 952 acceptance: slice-2 forwarding - World only carries admin commands;
+    // the module delivery is sent back down the registered cell connection, and
+    // the cell host replies with 953 once it has processed it
+    // (onCellRolloutReply routes the reply back to the original fleetctl peer).
+    // No qualified cell = immediate receipt.
     if (request.request_id == 0) {
         return;
     }
@@ -131,9 +143,11 @@ void WorldApp::onM1ModuleRollout(const std::string& peer,
 
 void WorldApp::onM1WorldDrain(const std::string& peer,
                               const WorldDrainRequest& request) {
-    // 956 受理：切片2 转发——World 只承载管理命令，排空命令经注册 cell
-    // 连接反向发送；cell 宿主处理后回 957（onCellDrainReply 按原
-    // fleetctl peer 回传）。无合格 cell = 即时回执。
+    // 956 acceptance: slice-2 forwarding - World only carries admin commands;
+    // the drain command is sent back down the registered cell connection, and
+    // the cell host replies with 957 once it has processed it (onCellDrainReply
+    // routes the reply back to the original fleetctl peer). No qualified cell =
+    // immediate receipt.
     if (request.request_id == 0) {
         return;
     }
@@ -157,8 +171,10 @@ void WorldApp::sendM1EvalReply(const std::string& peer, std::uint64_t eval_id, b
 
 void WorldApp::onCellEvalResult(const std::string& /*peer*/,
                                 const CellEvalResult& result) {
-    // 切片2 转发收账：cell 宿主回 945（经注册连接），按 eval_id 关联原
-    // fleetctl/admin peer 后回传。关联键缺位/未知 = 静默弃（尽力面）。
+    // Slice-2 forwarding accounting: the cell host replies with 945 (via the
+    // registered connection), correlate by eval_id back to the original
+    // fleetctl/admin peer and route the reply there. Missing/unknown correlation
+    // key = silent drop (best-effort surface).
     const auto it = evalReplyPeers_.find(result.eval_id);
     if (it == evalReplyPeers_.end()) {
         return;
@@ -194,8 +210,9 @@ void WorldApp::onCellDrainReply(const std::string& /*peer*/,
 
 void WorldApp::onCellIntentAck(const std::string& /*peer*/,
                                const CellIntentAck& ack) {
-    // 切片2 意图转发回程：cell 宿主的 929 经 gateway_link() 转发 gateway
-    //（sendIntentAck 已按 gateway_link 寻路）。0 关联键 = 拒收面静默。
+    // Slice-2 intent-forwarding return path: the cell host's 929 is forwarded
+    // to the gateway via gateway_link() (sendIntentAck already routes by
+    // gateway_link). Correlation key 0 = silent on the rejection path.
     if (m1Link_ && ack.request_id != 0) {
         m1Link_->sendIntentAck(ack.request_id, ack.code, ack.message);
     }

@@ -35,19 +35,21 @@ bool OrderFulfillment::open(RewardApply apply) {
 OrderFulfillment::Result OrderFulfillment::fulfill(std::uint64_t order_id,
                                                    const BaseEndpoint& via,
                                                    std::int64_t now_ms) {
-    // 校验①：受理账（未受理单号不发货）。
+    // Check ①: acceptance ledger (never fulfill an unaccepted order id).
     const OrderRecord* found = store_.find(order_id);
     if (found == nullptr) {
         return {false, false, true, "unknown order"};
     }
-    const OrderRecord record = *found;  // 拷贝：不持 OrderStore 锁跨本类临界区
-    // 校验②：载荷行格式双保险。
+    const OrderRecord record = *found;  // copy: do not hold the OrderStore lock across this class's
+                                        // critical section
+    // Check ②: payload line-format double guard.
     if (record.player_id == 0 || record.payload.empty() ||
         record.payload.find('\n') != std::string::npos ||
         record.payload.find('|') != std::string::npos) {
         return {false, false, true, "invalid order payload"};
     }
-    // 校验③：Base 唯一写权（订单按稳定玩家身份查当前归属，同址同代次才可履约）。
+    // Check ③: unique Base write authority (orders look up the current owner by the stable player
+    // identity; fulfillment requires the same address and same generation).
     std::optional<BaseEndpoint> current;
     if (authority_view_) {
         current = authority_view_(record.player_id);
@@ -63,13 +65,14 @@ OrderFulfillment::Result OrderFulfillment::fulfill(std::uint64_t order_id,
     if (!opened_) {
         return {false, false, true, "not opened"};
     }
-    // 凭据幂等：命中即短路（通知重复/回执丢失/重投不二次发奖）。
+    // Credential idempotency: a hit short-circuits (duplicate notification / lost ack / resend
+    // never awards twice).
     const auto it = credentials_.find(order_id);
     if (it != credentials_.end()) {
         if (applied_.count(order_id) != 0) {
             return {true, true, false, ""};
         }
-        // 本进程内记账但 apply 未落账（此前抛异常）：补放一次。
+        // Recorded in this process but apply did not land (an earlier exception): apply once more.
         if (!apply_) {
             return {false, false, true, "no reward executor"};
         }
@@ -81,7 +84,8 @@ OrderFulfillment::Result OrderFulfillment::fulfill(std::uint64_t order_id,
         }
         return {true, true, false, ""};
     }
-    // 原子提交：先 append 凭据（write-ahead），后 apply（崩溃窗由 open 回放补）。
+    // Atomic commit: first append the credential (write-ahead), then apply (the crash window is
+    // made up by replay at open).
     if (!apply_) {
         return {false, false, true, "no reward executor"};
     }
@@ -92,14 +96,14 @@ OrderFulfillment::Result OrderFulfillment::fulfill(std::uint64_t order_id,
     credential.fulfilled_ms = now_ms;
     credential.payload = record.payload;
     if (!append_line(render_line(credential))) {
-        return {false, false, true, "credential write failed"};  // 不冒充发货
+        return {false, false, true, "credential write failed"};  // do not claim fulfillment
     }
     credentials_.emplace(order_id, credential);
     try {
         apply_(record);
         applied_.insert(order_id);
     } catch (...) {
-        return {false, false, true, "apply failed"};  // 凭据保留，重投补放
+        return {false, false, true, "apply failed"};  // credential kept, resend applies once more
     }
     return {true, false, false, ""};
 }
@@ -120,7 +124,8 @@ std::size_t OrderFulfillment::replay_apply_failures() const {
 }
 
 OrderRecord OrderFulfillment::to_record(const CredentialRecord& credential) {
-    // 凭据账自带最小重放载荷：受理序/受理时刻在 OrderStore 账，此处不伪造。
+    // The credential ledger carries the minimum replay payload: the receive sequence/received time
+    // live in the OrderStore ledger, not forged here.
     OrderRecord record;
     record.order_id = credential.order_id;
     record.player_id = credential.player_id;
@@ -139,7 +144,7 @@ std::string OrderFulfillment::render_line(const CredentialRecord& credential) co
     line += '|';
     line += std::to_string(credential.fulfilled_ms);
     line += '|';
-    line += credential.payload;  // accept 已保证无 '|'/'\n'
+    line += credential.payload;  // accept has already guaranteed no '|'/'\n'
     return line;
 }
 
@@ -154,7 +159,7 @@ bool OrderFulfillment::append_line(const std::string& line) {
     out_ << line << '\n';
     out_.flush();
     if (!out_.good()) {
-        out_.close();  // 下拍 append 重开自愈
+        out_.close();  // next-tick append reopens and self-heals
         return false;
     }
     return true;
@@ -173,7 +178,7 @@ bool OrderFulfillment::replay(RewardApply& apply) {
         if (line.empty()) {
             continue;
         }
-        // 切 5 字段（恰 4 个分隔符；payload 为余量）。
+        // Split into 5 fields (exactly 4 separators; payload holds the remainder).
         std::vector<std::string> fields;
         fields.reserve(5);
         std::size_t begin = 0;
@@ -201,15 +206,17 @@ bool OrderFulfillment::replay(RewardApply& apply) {
         }
         const auto [it, inserted] = credentials_.try_emplace(credential.order_id, credential);
         if (!inserted) {
-            continue;  // 同单后行忽略：凭据唯一（首记成立）
+            continue;  // later lines for the same order ignored: credential is unique (first one
+                       // stands)
         }
-        // 重放 apply：补崩溃窗（已记账未落账）。apply 可重入（幂等锚 = 凭据）。
+        // Replay apply: make up the crash window (recorded but not landed). apply is reentrant
+        // (idempotency anchor = credential).
         if (apply) {
             try {
                 apply(to_record(credential));
                 applied_.insert(credential.order_id);
             } catch (...) {
-                ++replay_apply_failures_;  // 凭据仍在：下次 fulfill 命中补放
+                ++replay_apply_failures_;  // credential still present: the next fulfill hit applies it
             }
         }
     }

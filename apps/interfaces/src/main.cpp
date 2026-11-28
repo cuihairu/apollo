@@ -24,28 +24,29 @@ apollo::core::log::Logger& glog() {
     return *apollo::core::log::global_log_manager().createLogger("interfaces");
 }
 
-// 信号路径只翻标志（logger 面带锁、pump 不可重入——stop 归主线程收尾）
+// The signal path only flips a flag (the logger face carries locks and the
+// pump is not reentrant — stopping is done by the main thread at the end)
 std::atomic<bool> g_running{true};
 
 void signalHandler(int signal) {
-    // 信号上下文保持直写 console（同 gateway main 纪律）
+    // Signal context keeps writing directly to console (same discipline as gateway main)
     std::cout << "\nReceived signal " << signal << ", shutting down..." << std::endl;
     g_running = false;
 }
 
 struct InterfacesConfig {
     std::string host = "0.0.0.0";
-    std::uint16_t port = 8080;     // 明文 HTTP 端口
-    std::uint16_t httpsPort = 0;   // 0 = 不开 HTTPS 监听
+    std::uint16_t port = 8080;     // Plaintext HTTP port
+    std::uint16_t httpsPort = 0;   // 0 = no HTTPS listener
     std::string tlsCertPath;
     std::string tlsKeyPath;
-    std::string wsPath = "/ws";    // 专用升级路由
+    std::string wsPath = "/ws";    // Dedicated upgrade route
     std::size_t maxConnections = 0;
-    std::uint32_t requestTimeoutMs = 0;   // 0 = 不限；>0 = 请求超时 408
-    std::size_t callbackCap = 1024;       // 回调链顶格拒收线
-    std::size_t callbackMaxPump = 64;     // 回调链单拍消费上限
-    std::uint32_t callbackExpireMs = 0;   // 0 = 不过期；>0 = 滞留超期丢弃
-    std::string callbackSecret;           // 空 = 验签 gate 拒绝回调
+    std::uint32_t requestTimeoutMs = 0;   // 0 = unlimited; >0 = request timeout 408
+    std::size_t callbackCap = 1024;       // Callback chain capacity limit (reject at ceiling)
+    std::size_t callbackMaxPump = 64;     // Callback drain budget per tick
+    std::uint32_t callbackExpireMs = 0;   // 0 = never expires; >0 = dropped when stranded past it
+    std::string callbackSecret;           // Empty = the signature-verification gate rejects callbacks
 };
 
 InterfacesConfig loadConfig(int argc, char* argv[]) {
@@ -98,8 +99,9 @@ InterfacesConfig loadConfig(int argc, char* argv[]) {
     return config;
 }
 
-// 演示路由（健康检查 + 回显；ws 侧专用升级路由走 echo 生命周期，不进
-// HTTP handler——todo L45 路由隔离验收）。
+// Demo routes (health check + echo; the ws-side dedicated upgrade route
+// goes through the echo lifecycle, not into HTTP handlers — todo L45 route
+// isolation acceptance).
 void install_demo_routes(HttpIngressServer& server, const std::string& ws_path) {
     server.setHttpRoute("/health", [](const HttpRequest&) {
         HttpResponse response;
@@ -109,14 +111,16 @@ void install_demo_routes(HttpIngressServer& server, const std::string& ws_path) 
     });
     server.setHttpRoute("/echo", [](const HttpRequest& request) {
         HttpResponse response;
-        response.body = request.body;  // POST 体原样回显（预算 1 MiB 内）
+        response.body = request.body;  // Echo the POST body as-is (within the 1 MiB budget)
         return response;
     });
     server.setWsRoute(ws_path);
 }
 
-// 平台回调路由（todo L62）：验签 gate 在快照入链前执行。签名绑定
-// raw_request 逐字节原始帧；校验失败/缺声明体长 = 401/403 且不进入链。
+// Platform callback route (todo L62): the verification gate runs before the
+// snapshot enters the chain. The signature binds the raw_request byte-identical
+// original frame; on verification failure or missing declared body length =
+// 401/403 and it never enters the chain.
 void install_callback_route(HttpIngressServer& server, CallbackChain& chain,
                             const CallbackVerifier& verifier) {
     server.setHttpRoute("/callbacks", [&chain, &verifier](const HttpRequest& request) {
@@ -141,7 +145,8 @@ void install_callback_route(HttpIngressServer& server, CallbackChain& chain,
     });
 }
 
-// 日志接线（ADR-013 L1+L2）：console 人读 + 本地结构化文件真相源并行。
+// Logging wiring (ADR-013 L1+L2): human-readable console + local structured
+// file as source of truth, in parallel.
 apollo::core::log::LoggerPtr initLogging() {
     auto& logs = apollo::core::log::global_log_manager();
     apollo::core::log::LogManagerConfig config;
@@ -154,7 +159,8 @@ apollo::core::log::LoggerPtr initLogging() {
     return logs.createLogger("interfaces");
 }
 
-// 观测面（日志即受理链的 M1 骨架证据；L50 换成有界受理链）。
+// Observability face (logging is the M1 skeleton evidence for the acceptance
+// chain; L50 swaps in a bounded acceptance chain).
 struct DemoObserver final : IHttpIngressObserver {
     void onHttpHandled(ConnectionID id, const HttpRequest& request, int status) override {
         glog().info("http " + request.method + " " + request.path
@@ -203,7 +209,9 @@ int main(int argc, char* argv[]) {
 
     DemoObserver observer;
 
-    // 并行监听 = 独立实例 + 互斥号段（号段步进与 gateway 入口 fan-in 同口径）。
+    // Parallel listening = independent instances + mutually exclusive ID
+    // ranges (the ID stride follows the same contract as the gateway entry
+    // fan-in).
     constexpr std::uint64_t kIdStride = std::uint64_t{1} << 40;
 
     try {
@@ -214,8 +222,10 @@ int main(int argc, char* argv[]) {
         http_config.connectionIdBase = 0;
         http_config.requestTimeout = std::chrono::milliseconds(config.requestTimeoutMs);
 
-        // 平台回调受理链（有界单写者）：入口泵入队 + 202/429 回执，drain 在
-        // 主循环单写者上消费（业务执行与入口泵同宿主但不同步进——见 pump 循环）。
+        // Platform callback acceptance chain (bounded single-writer): the
+        // ingress pump enqueues + replies 202/429; drain consumes on the main
+        // loop single writer (business execution is on the same host as the
+        // ingress pump but a separate stride — see the pump loop).
         CallbackChainConfig chain_config;
         chain_config.cap = config.callbackCap;
         chain_config.high_watermark =
@@ -232,7 +242,8 @@ int main(int argc, char* argv[]) {
         https_config.connectionIdBase = kIdStride;
         https_config.requestTimeout = std::chrono::milliseconds(config.requestTimeoutMs);
 #if !defined(_WIN32)
-        // TLS 上下文本体 POSIX only（windows 头面仅前向声明，指针型可存）
+        // TLS upper/lower context body is POSIX only (the Windows header face
+        // is forward declarations only, which is fine for pointer storage)
         std::unique_ptr<apollo::net::tls::TlsServerContext> tls_context;
 #endif
         if (config.httpsPort != 0) {
@@ -250,7 +261,8 @@ int main(int argc, char* argv[]) {
             }
             https_config.tls = tls_context.get();
 #else
-            // TLS 底座不进本批：不降级为明文监听（端口声明即 TLS 面）
+            // The TLS base is not in this batch: do not fall back to a
+            // plaintext listener (a declared port is the TLS face)
             throw std::runtime_error(
                 "--https-port needs the tls base (posix only)");
 #endif
@@ -284,9 +296,12 @@ int main(int argc, char* argv[]) {
             if (https_server) {
                 https_server->pump();
             }
-            // 回调链单写者消费（与入口泵同线程 = 顺序两相：入队相位完成于
-            // pump()，业务相位在此；业务慢只推迟本拍余量，入口受理面不堵）。
-            // 演示 executor = 观测日志（真实业务接线 = P3 词汇落地后的挂账面）。
+            // Callback chain single-writer consumption (same thread as the
+            // ingress pump = two sequential phases: the enqueue phase completes
+            // in pump(), the business phase here; slow business only defers the
+            // remainder of this tick, the ingress acceptance face never blocks).
+            // Demo executor = observability logging (real business wiring =
+            // the pending-work account once P3 vocabulary lands).
             const auto drained =
                 callback_chain.drain([&](const CallbackRequest& callback) {
                     logger->info("callback id=" + std::to_string(callback.id) + " "

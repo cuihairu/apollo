@@ -1,33 +1,48 @@
 /**
  * @file main.cpp
- * @brief apollo-gen —— 契约生成器（sdks/contract → sdks/cpp/generated）。
+ * @brief apollo-gen — contract generator (sdks/contract → sdks/cpp/generated).
  *
- * 产物（v2 批：+ 反射后端三产物，sdk-contract §10.3/§10.6 v3、§11 分域）：
- *   apollo_contract.h     —— C++ 头：AttrId/MsgId 枚举、sync 位常量、Attr/Msg/Entity
- *                            元数据 constexpr 表（Msg 含 domain/binding）、schema_hash
- *   apollo_contract.json  —— JSON 全量投影（Unity/Cocos 后续批的输入；nlohmann ordered）
- *   contract.lua          —— 服务端 Lua 契约表（attr 表/消息路由/写白名单——语义的
- *                            Lua 形态，require 即用；scripting-lua §3.4 装载/热更载体）
- *   semantic.json         —— 客户端语义小件（§11.6：client 域消息/predict 表/
- *                            attr id→name/错误码——按域过滤投影 §11.3 ③）
- *   contract_route.json   —— C++ 帧路由清单（§10.6 附节：msg id→name/dir/domain/
- *                            binding/handler——id 分发、上行白名单、域过滤共用，
- *                            两解码案共享、契约零分叉）
+ * Outputs (v2 batch: + three reflection-backend artifacts, sdk-contract
+ * §10.3/§10.6 v3, §11 domain split):
+ *   apollo_contract.h     — C++ header: AttrId/MsgId enums, sync bit constants,
+ *                           Attr/Msg/Entity metadata constexpr tables (Msg
+ *                           carries domain/binding), schema_hash
+ *   apollo_contract.json  — full JSON projection (input for the later
+ *                           Unity/Cocos batches; nlohmann ordered)
+ *   contract.lua          — server Lua contract table (attr table/message
+ *                           routing/write whitelist — the semantic data in
+ *                           Lua form, require-and-go; scripting-lua §3.4
+ *                           load/hot-swap carrier)
+ *   semantic.json         — client semantic_small piece (§11.6: client-domain
+ *                           messages/predict table/attr id→name/error codes —
+ *                           domain-filtered projection §11.3 ③)
+ *   contract_route.json   — C++ frame route list (§10.6 appendix: msg
+ *                           id→name/dir/domain/binding/handler — shared by id
+ *                           dispatch, uplink whitelist and domain filtering,
+ *                           shared by both decoding paths, one contract with
+ *                           no fork)
  *
- * hash 携带面（§11.3 ②/§11.6）：服务端产物（.h/.json/contract.lua/route/全量
- *   proto）带 schema_hash + client_hash + internal_hash；客户端包成员
- *   （semantic.json/client proto）只带 client_hash——internal-only 变更后
- *   客户端包字节逐文件不变（dist/client/<client_hash>/ 目录不变性）。
+ * Hash carrying face (§11.3 ②/§11.6): server artifacts (.h/.json/contract.lua/
+ * route/full proto) carry schema_hash + client_hash + internal_hash; client
+ * package members (semantic.json/client proto) carry only client_hash — after
+ * an internal-only change, client package bytes stay unchanged file by file
+ * (dist/client/<client_hash>/ directory immutability).
  *
- * 实现口径（xml-generation §4）：无自建 AST——IR（Contract）即核心资产，各产物皆
- * 「读 IR → 渲染文本」薄 writer；contract.lua 是 IR 的 Lua 表字面量 dump（数据非代码）。
- * Lua handler 名约定 = 消息名（reflect 绑定的业务消息才有 handler；框架族 native
- * 由 C++ 内建处理不经 Lua）。
+ * Implementation contract (xml-generation §4): no hand-built AST — the IR
+ * (Contract) is the core asset, and every artifact is a thin "read IR →
+ * render text" writer; contract.lua is a Lua table-literal dump of the IR
+ * (data, not code).
+ * Lua handler name convention = message name (handlers only exist for
+ * reflect-bound business messages; the native framework family is handled
+ * by built-in C++ and never goes through Lua).
  *
- * 确定性纪律（diff 稳定测试的前提）：无时间戳、无随机序——元素按 id/name/code
- * 升序，属性顺序固定，生成器版本字符串显式写进文件头与 hash。
+ * Determinism discipline (the prerequisite for diff-stability tests): no
+ * timestamps, no random ordering — elements ascend by id/name/code, attribute
+ * order is fixed, and the generator version string is written explicitly into
+ * both the file header and the hash.
  *
- * 退出码：0 成功；1 契约校验失败（聚合打印全部 issue）；2 参数/产物比对失败。
+ * Exit codes: 0 success; 1 contract validation failure (all issues printed
+ * in aggregate); 2 argument/artifact comparison failure.
  */
 
 #include "apollo/contract/contract_hash.hpp"
@@ -56,7 +71,7 @@ namespace {
 
 constexpr char kGeneratorVersion[] = "apollo-gen 0.2.0";
 
-// ------------------------------------------------------------ 文本工具
+// ------------------------------------------------------------ text tools
 
 std::string cEscape(const std::string& s) {
     std::string out;
@@ -105,7 +120,7 @@ std::string joinTokens(const std::vector<std::string>& toks) {
     return s;
 }
 
-// -------------------------------------------------------- C++ 头产物
+// -------------------------------------------------------- C++ header output
 
 std::string renderHeader(const Contract& c, const std::string& hash,
                          const std::string& clientHash, const std::string& internalHash) {
@@ -117,19 +132,23 @@ std::string renderHeader(const Contract& c, const std::string& hash,
     os << "namespace apollo::contract::gen {\n\n";
     os << "inline constexpr uint16_t kContractVersion = " << c.version << ";\n";
     os << "inline constexpr const char* kSchemaHash = \"" << hash << "\";\n";
-    os << "// 双域 hash（sdk-contract §11.3 ②）：握手发 kClientHash（客户端包指纹，\n";
-    os << "// internal-only 变更不推动它——握手稳定、客户端包不重发）；kInternalHash\n";
-    os << "// 服务端部署期同批断言；全量身份（含 version）仍是 kSchemaHash。\n";
+    os << "// Dual-domain hash (sdk-contract §11.3 ②): the handshake sends\n";
+    os << "// kClientHash (the client package fingerprint — internal-only changes do\n";
+    os << "// not move it: the handshake stays stable and client packages are not\n";
+    os << "// re-sent); kInternalHash is asserted server-side within the same\n";
+    os << "// deployment batch; full identity (including version) remains\n";
+    os << "// kSchemaHash.\n";
     os << "inline constexpr const char* kClientHash = \"" << clientHash << "\";\n";
     os << "inline constexpr const char* kInternalHash = \"" << internalHash << "\";\n";
     os << "inline constexpr const char* kGeneratorVersion = \"" << kGeneratorVersion
        << "\";\n\n";
 
-    os << "// 同步可见域 8 位掩码（docs/05 §6.3）。SYNC_DB(0x04) 是存储语义，\n";
-    os << "// 留在服务端私有 storage.xml —— 契约层拒绝该位（docs/36 决策 #5）。\n";
+    os << "// 8-bit sync-visibility-domain mask (docs/05 §6.3). SYNC_DB(0x04) is\n";
+    os << "// storage semantics kept in the server-private storage.xml — the\n";
+    os << "// contract layer rejects that bit (docs/36 decision #5).\n";
     os << "inline constexpr uint8_t kSyncAppr      = 0x01;\n";
     os << "inline constexpr uint8_t kSyncProp      = 0x02;\n";
-    os << "inline constexpr uint8_t kSyncDbBanned  = 0x04;  // 契约禁用位\n";
+    os << "inline constexpr uint8_t kSyncDbBanned  = 0x04;  // contract-banned bit\n";
     os << "inline constexpr uint8_t kSyncSelf      = 0x08;\n";
     os << "inline constexpr uint8_t kSyncTeam      = 0x10;\n";
     os << "inline constexpr uint8_t kSyncGuild     = 0x20;\n";
@@ -142,10 +161,12 @@ std::string renderHeader(const Contract& c, const std::string& hash,
 
     os << "enum class MsgDir : uint8_t { C2S = 0, S2C, P2P };\n\n";
 
-    os << "// 内外分域（sdk-contract §11.3）：client 1-899 / internal 900+（分段校验在生成器）。\n";
+    os << "// Internal/external domain split (sdk-contract §11.3): client 1-899 /\n";
+    os << "// internal 900+ (range validation lives in the generator).\n";
     os << "enum class MsgDomain : uint8_t { Client = 0, Internal };\n\n";
-    os << "// 绑定路线（§10.6 v3）：native=框架固定消息族（内建强类型守热路径）；\n";
-    os << "// reflect=业务消息（bin 反射 + contract.lua 路由 → Lua handler）。\n";
+    os << "// Binding routes (§10.6 v3): native = framework-fixed message family\n";
+    os << "// (built-in strong typing guards the hot path); reflect = business\n";
+    os << "// messages (bin reflection + contract.lua routing → Lua handler).\n";
     os << "enum class MsgBinding : uint8_t { Native = 0, Reflect };\n\n";
 
     os << "enum class AttrId : uint16_t {\n";
@@ -160,8 +181,8 @@ std::string renderHeader(const Contract& c, const std::string& hash,
     os << "    AttrId id;\n    const char* name;\n    WireType type;\n    uint8_t sync;\n";
     os << "    const char* channel;\n    const char* predict;\n    const char* defaultValue;\n";
     os << "    const char* desc;\n";
-    os << "    uint16_t sliceCount;   ///< >0 = slice 容器 base（attribute-sync §2.2）\n";
-    os << "    const char* sliceType;  ///< slot 元素类型名（非容器 = \"\"）\n};\n";
+    os << "    uint16_t sliceCount;   ///< >0 = slice container base (attribute-sync §2.2)\n";
+    os << "    const char* sliceType;  ///< slot element type name (non-container = \"\")\n};\n";
     os << "inline constexpr AttrMeta kAttrs[] = {\n";
     for (const auto& a : c.attrs) {
         os << "    {AttrId::" << a.name << ", \"" << a.name << "\", " << wtLiteral(a.type)
@@ -206,8 +227,10 @@ std::string renderHeader(const Contract& c, const std::string& hash,
     os << "};\n";
     os << "inline constexpr size_t kMsgCount = sizeof(kMsgs) / sizeof(kMsgs[0]);\n\n";
 
-    os << "// 继承在生成期拍平（§16.7.2）：ancestors 根在前；attrs = 本体声明 ∪\n";
-    os << "// 祖先链并集（G-6 展开批，按 attr id 升序无重复——子重声明在解析层拒绝）。\n";
+    os << "// Inheritance is flattened at generation time (§16.7.2): ancestors are\n";
+    os << "// root-first; attrs = own declarations ∪ the ancestor-chain union (G-6\n";
+    os << "// expansion batch, ascending by attr id with no duplicates — a child\n";
+    os << "// re-declaration is rejected at the parse layer).\n";
     os << "struct EntityMeta {\n";
     os << "    const char* name;\n    const char* parent;\n";
     os << "    const char* const* ancestors;\n    size_t ancestorCount;\n";
@@ -264,7 +287,7 @@ std::string renderHeader(const Contract& c, const std::string& hash,
     return os.str();
 }
 
-// -------------------------------------------------------- JSON 产物
+// -------------------------------------------------------- JSON output
 
 std::string renderJson(const Contract& c, const std::string& hash, const std::string& clientHash,
                        const std::string& internalHash) {
@@ -332,8 +355,10 @@ std::string renderJson(const Contract& c, const std::string& hash, const std::st
         for (const auto& a : e.ancestors) ancestors.push_back(a);
         ordered_json ownAttrs = ordered_json::array();
         for (const auto& a : e.ownAttrs) ownAttrs.push_back(a);
-        // 展开面（含祖先链并集，按 id 升序）——服务端全量投影；客户端面按
-        // §11.3 ③ 域过滤不携带实体表（实体归 internal 域 bundle）。
+        // Expanded face (including the ancestor-chain union, ascending by id)
+        // — the server full projection; the client face carries no entity
+        // table under §11.3 ③ domain filtering (entities belong to the
+        // internal-domain bundle).
         ordered_json attrs = ordered_json::array();
         for (const auto id : e.flattenedAttrs) {
             auto it = attrNameById.find(id);
@@ -358,7 +383,7 @@ std::string renderJson(const Contract& c, const std::string& hash, const std::st
     return j.dump(2) + "\n";
 }
 
-// -------------------------------------------------------- Lua 契约表产物
+// -------------------------------------------------------- Lua contract table output
 
 std::string luaEscape(const std::string& s) {
     std::string out;
@@ -371,7 +396,7 @@ std::string luaEscape(const std::string& s) {
             case '\t': out += "\\t"; break;
             default:
                 if (static_cast<unsigned char>(c) < 0x20) {
-                    // Lua 5.4 \xXX 转义恰吃两位十六进制
+                    // the Lua 5.4 \xXX escape eats exactly two hex digits
                     std::ostringstream os;
                     os << "\\x" << std::hex << std::setw(2) << std::setfill('0')
                        << static_cast<int>(static_cast<unsigned char>(c));
@@ -393,26 +418,32 @@ void luaStringArray(std::ostringstream& os, const std::vector<std::string>& toks
     os << "}";
 }
 
-/// Lua 契约表（contract.lua）：IR 的 Lua 表字面量 dump——数据非代码，require 即用
-/// （sdk-contract §10.3 v3 / §10.6 v3；scripting-lua §3.4 装载与热更载体）。
-/// handler 名约定 = 消息名（仅 reflect 业务消息有 Lua handler）。
+/// Lua contract table (contract.lua): a Lua table-literal dump of the IR —
+/// data, not code, require-and-go
+/// (sdk-contract §10.3 v3 / §10.6 v3; scripting-lua §3.4 load/hot-swap carrier).
+/// Handler name convention = message name (only reflect business messages have
+/// a Lua handler).
 std::string renderContractLua(const Contract& c, const std::string& hash,
                               const std::string& clientHash, const std::string& internalHash) {
     std::ostringstream os;
     os << "-- Generated by " << kGeneratorVersion << " from sdks/contract — DO NOT EDIT.\n";
     os << "-- schema_hash: " << hash << "\n";
-    os << "-- 契约表（sdk-contract §10.6 v3 / scripting-lua §3.4）：数据非代码，require 即用。\n";
-    os << "-- 装载与热更走 scripting-lua §3.2 换表协议；装载期一致性闸（bin 消息集 ↔\n";
-    os << "-- 本表路由逐条对齐、白名单存在性）在服务端启动侧执行。\n\n";
+    os << "-- Contract table (sdk-contract §10.6 v3 / scripting-lua §3.4): data, not\n";
+    os << "-- code, require-and-go.\n";
+    os << "-- Loading and hot-swap follow the scripting-lua §3.2 table-swap protocol;\n";
+    os << "-- load-time consistency gates (bin message set ↔ this table's routes,\n";
+    os << "-- entry by entry, and whitelist existence) run on the server startup side.\n\n";
     os << "local M = {}\n\n";
     os << "M.version = " << c.version << "\n";
     os << "M.schema_hash = \"" << hash << "\"\n";
-    os << "-- 双域 hash（§11.3 ②）：握手比对 client_hash；internal_hash 供服务端\n";
-    os << "-- 部署期同批断言（装载期闸消费，见 M.msgs 注释）。\n";
+    os << "-- Dual-domain hash (§11.3 ②): the handshake compares client_hash;\n";
+    os << "-- internal_hash is for the server's same-deployment-batch assertion\n";
+    os << "-- (consumed by the load-time gate; see the M.msgs comment).\n";
     os << "M.client_hash = \"" << clientHash << "\"\n";
     os << "M.internal_hash = \"" << internalHash << "\"\n\n";
 
-    os << "-- 属性表（id → 元数据；sync 为 token 数组，掩码语义在服务端收集侧）\n";
+    os << "-- Attribute table (id → metadata; sync is a token array, mask semantics\n";
+    os << "-- live on the server collection side)\n";
     os << "M.attrs = {\n";
     for (const auto& a : c.attrs) {
         os << "  [" << a.id << "] = { name = \"" << luaEscape(a.name) << "\", type = \""
@@ -431,9 +462,10 @@ std::string renderContractLua(const Contract& c, const std::string& hash,
     }
     os << "}\n\n";
 
-    os << "-- 消息路由（id → 元数据）。handler 仅 reflect 业务消息有（约定 = 消息名，\n";
-    os << "-- Lua 模块头注释 handles: 声明与之对齐，缺失即启动红）；\n";
-    os << "-- native 框架族由 C++ 内建处理，不经 Lua。\n";
+    os << "-- Message routing (id → metadata). Only reflect business messages have\n";
+    os << "-- a handler (convention = message name; the Lua module header's handles:\n";
+    os << "-- declaration must match, and a missing one is a startup failure);\n";
+    os << "-- the native framework family is handled by built-in C++, not via Lua.\n";
     os << "M.msgs = {\n";
     for (const auto& m : c.msgs) {
         os << "  [" << m.id << "] = { name = \"" << luaEscape(m.name) << "\", dir = \""
@@ -452,9 +484,11 @@ std::string renderContractLua(const Contract& c, const std::string& hash,
     }
     os << "}\n\n";
 
-    os << "-- 路由平表（§3.4 装载面：id → handler 名，load_contract 必备表）。\n";
-    os << "-- 与 M.msgs 的 reflect 条目一一对应（handler 约定 = 消息名）；装载期\n";
-    os << "-- 一致性闸逐条对齐（bin 有而 Lua 无 handler 即拒换）。\n";
+    os << "-- Flat route table (§3.4 load face: id → handler name, required by\n";
+    os << "-- load_contract).\n";
+    os << "-- One-to-one with the reflect entries in M.msgs (handler convention =\n";
+    os << "-- message name); the load-time gate checks entry by entry (swap refused\n";
+    os << "-- if bin has a message with no Lua handler).\n";
     os << "M.routes = {\n";
     for (const auto& m : c.msgs) {
         if (m.binding != MsgBinding::Reflect) continue;
@@ -462,8 +496,8 @@ std::string renderContractLua(const Contract& c, const std::string& hash,
     }
     os << "}\n\n";
 
-    os << "-- 实体表（name → 元数据；G-6 生成期展开：attrs = 本体 ∪ 祖先链并集，\n";
-    os << "-- 按 attr id 升序）。\n";
+    os << "-- Entity table (name → metadata; G-6 generation-time expansion:\n";
+    os << "-- attrs = own declarations ∪ ancestor-chain union, ascending by attr id).\n";
     os << "M.entities = {\n";
     for (const auto& e : c.entities) {
         os << "  [\"" << luaEscape(e.name) << "\"] = { parent = \""
@@ -478,9 +512,11 @@ std::string renderContractLua(const Contract& c, const std::string& hash,
     }
     os << "}\n\n";
 
-    os << "-- 脚本写白名单（sdk-contract §5：predict 含 client_predicted 的属性。\n";
-    os << "-- §3.4 数据化形态：attr id 数组（整数）——直接喂 run_attr_hook_window；\n";
-    os << "-- 名字经 M.attrs 反查，机制不变；运行时再与服务端配置交集）\n";
+    os << "-- Script write whitelist (sdk-contract §5: attributes whose predict\n";
+    os << "-- contains client_predicted).\n";
+    os << "-- §3.4 data form: an array of attr ids (integers) — fed directly to\n";
+    os << "-- run_attr_hook_window; names are reverse-looked-up through M.attrs, the\n";
+    os << "-- mechanism is unchanged; at runtime intersect with server config).\n";
     os << "M.write_whitelist = {";
     bool firstWl = true;
     for (const auto& a : c.attrs) {
@@ -493,7 +529,7 @@ std::string renderContractLua(const Contract& c, const std::string& hash,
     }
     os << "}\n\n";
 
-    os << "-- 错误码（code → 元数据）\n";
+    os << "-- Error codes (code → metadata)\n";
     os << "M.errors = {\n";
     for (const auto& e : c.errors) {
         os << "  [" << e.code << "] = { name = \"" << luaEscape(e.name) << "\", desc = \""
@@ -504,11 +540,15 @@ std::string renderContractLua(const Contract& c, const std::string& hash,
     return os.str();
 }
 
-/// 客户端语义小件（semantic.json，§11.6）：predict 表 / attr id→name / 错误码 +
-/// client 域消息清单（§11.3 ③ 按域过滤投影——internal 域不进客户端产物面）。
-/// 携带面纪律：客户端包成员只携带 client_hash 与生成器标识——不带全量
-/// schema_hash、不带手工 contract_version（两者都会被 internal-only 变更推动，
-/// 破坏 dist/client/<client_hash>/ 目录内文件字节不变性；§11.6 manifest 同口径）。
+/// Client semantic_small piece (semantic.json, §11.6): predict table /
+/// attr id→name / error codes + the client-domain message list (§11.3 ③
+/// domain-filtered projection — the internal domain stays out of the client
+/// artifact face).
+/// Carrying-face discipline: client package members carry only client_hash
+/// and the generator identity — not the full schema_hash, not a hand-written
+/// contract_version (both would be moved by internal-only changes, breaking
+/// the byte immutability of files under dist/client/<client_hash>/; §11.6
+/// manifest uses the same contract).
 std::string renderSemanticJson(const Contract& c, const std::string& clientHash) {
     ordered_json j;
     j["generator"] = kGeneratorVersion;
@@ -552,10 +592,13 @@ std::string renderSemanticJson(const Contract& c, const std::string& clientHash)
     return j.dump(2) + "\n";
 }
 
-/// C++ 帧路由清单（contract_route.json，§10.6 附节）：msg id → name/dir/channel/
-/// domain/binding/handler。全量（含 internal 域——域过滤是路由层查询，清单本身
-/// 服务端私有全量）；上行白名单 = routes 中 dir==C2S 且 domain==client。
-/// 两解码案（C++ 反射桥 / Lua 侧解）共用本清单——契约零分叉的产物面落点。
+/// C++ frame route list (contract_route.json, §10.6 appendix): msg id →
+/// name/dir/channel/domain/binding/handler. Full set (including the internal
+/// domain — domain filtering is a routing-layer query; the list itself is
+/// server-private and complete); uplink whitelist = routes with dir==C2S and
+/// domain==client.
+/// Shared by both decoding paths (C++ reflection bridge / Lua-side decode) —
+/// the artifact-face landing spot where the contract has no fork.
 std::string renderContractRoute(const Contract& c, const std::string& hash,
                                 const std::string& clientHash, const std::string& internalHash) {
     ordered_json j;
@@ -582,11 +625,14 @@ std::string renderContractRoute(const Contract& c, const std::string& hash,
     return j.dump(2) + "\n";
 }
 
-// -------------------------------------------------------- proto 产物
+// -------------------------------------------------------- proto output
 
-/// WireType → proto 类型（sdk-contract §10.2.2 映射表）。
-/// int32/int64 走 sint（zigzag 消符号跳变）；alias 已在解析层展开为底层基元——
-/// 零特判（万分比恒非负仍走 sint64 是编码税，换 AttrDelta 单一 sint64 值桶）。
+/// WireType → proto type (sdk-contract §10.2.2 mapping table).
+/// int32/int64 use sint (zigzag removes sign-transition spikes); aliases are
+/// expanded to their underlying primitives at the parse layer — no special
+/// cases (a basis-point count is always non-negative yet still goes through
+/// sint64, an encoding tax traded for the single sint64 value bucket of
+/// AttrDelta).
 const char* protoTypeName(WireType t) {
     switch (t) {
         case WireType::Bool: return "bool";
@@ -606,25 +652,31 @@ bool protoIsRepeated(WireType t) {
     return t == WireType::StringList || t == WireType::Int64List;
 }
 
-/// .proto golden（protoc 的源；descriptor.bin 由 CI 单点 protoc 定型——
-/// 「proto 是 golden 不是构建期即时生成」，开发者环境零 protoc 依赖）。
-/// 两种投影同一渲染器（§11.3 ③）：全量（服务端 bin 源）与 client 域（客户端
-/// bin 源）——一个契约源两种产物面，单一事实源不破。携带面分档：全量带
-/// schema_hash + internal_hash（服务端锚点），client 投影只带 client_hash
-/// （客户端包成员纪律：internal-only 变更后本文件字节不变——bin 不重发）。
+/// .proto golden (the protoc source; descriptor.bin is pinned by a single CI
+/// protoc run — "proto is golden, not generated at build time", so developer
+/// environments have zero protoc dependency).
+/// Both projections share one renderer (§11.3 ③): full (server bin source)
+/// and client-domain (client bin source) — one contract source, two artifact
+/// faces, single source of truth intact. Carrying-face tiers: full carries
+/// schema_hash + internal_hash (server anchors), the client projection
+/// carries only client_hash (client package member discipline: this file's
+/// bytes stay unchanged after internal-only changes — no bin re-send).
 std::string renderProto(const Contract& c, const std::string& hash, const std::string& clientHash,
                         const std::string& internalHash, bool clientOnly) {
     std::ostringstream os;
     os << "// Generated by " << kGeneratorVersion << " from sdks/contract — DO NOT EDIT.\n";
     if (clientOnly) {
         os << "// client_hash: " << clientHash << "\n";
-        os << "// client 域投影（sdk-contract §11.3 ③）：internal 域消息不进客户端产物面。\n";
+        os << "// client-domain projection (sdk-contract §11.3 ③): internal-domain\n";
+        os << "// messages stay out of the client artifact face.\n";
     } else {
         os << "// schema_hash: " << hash << "\n";
         os << "// internal_hash: " << internalHash << "\n";
     }
-    os << "// 字段号 19000-19999 为 protobuf 内部保留段——契约 msg id 分段（client 1-899 /\n";
-    os << "// internal 900+）与之无交集，禁用。proto3 缺省零字节 = 字段级 optional。\n";
+    os << "// Field numbers 19000-19999 are protobuf's internal reserved range —\n";
+    os << "// contract msg id ranges (client 1-899 / internal 900+) do not\n";
+    os << "// intersect it, so it is banned. proto3's default zero bytes = field-\n";
+    os << "// level optional.\n";
     os << "syntax = \"proto3\";\n\n";
     os << "package apollo;\n\n";
 
@@ -633,9 +685,11 @@ std::string renderProto(const Contract& c, const std::string& hash, const std::s
         if (!clientOnly || m.domain == MsgDomain::Client) { anyMsg = true; break; }
     }
     if (anyMsg) {
-        os << "// 消息 id（与 .h/.json/contract.lua/contract_route 同值；MSG_ID_NONE=0 为\n";
-        os << "// proto3 枚举首值必须为零的占位；枚举值用 MSG_ 前缀——protobuf 枚举值是\n";
-        os << "// 包级兄弟作用域，裸用消息名会与 message 定义冲突）。\n";
+        os << "// Message ids (same values as .h/.json/contract.lua/contract_route;\n";
+        os << "// MSG_ID_NONE=0 is a placeholder because the first proto3 enum value\n";
+        os << "// must be zero; enum values use the MSG_ prefix — protobuf enums are\n";
+        os << "// package-level siblings, so a bare message name would collide with\n";
+        os << "// the message definition).\n";
         os << "enum MsgId {\n";
         os << "  MSG_ID_NONE = 0;\n";
         for (const auto& m : c.msgs) {
@@ -668,7 +722,7 @@ std::string renderProto(const Contract& c, const std::string& hash, const std::s
     return os.str();
 }
 
-// ------------------------------------------------------------ 文件 IO
+// ------------------------------------------------------------ file IO
 
 bool writeFile(const fs::path& p, const std::string& content) {
     std::error_code ec;
@@ -687,7 +741,8 @@ std::string readFile(const fs::path& p) {
     return ss.str();
 }
 
-/// 与既有产物逐字节比对；不一致则给出首个分歧位置（CI 闸二）
+/// Byte-by-byte comparison against the committed artifacts; on mismatch,
+/// report the first divergence position (CI gate 2)
 int checkAgainst(const fs::path& dir, const std::string& header, const std::string& json,
                  const std::string& lua, const std::string& semantic, const std::string& route,
                  const std::string& protoFull, const std::string& protoClient) {

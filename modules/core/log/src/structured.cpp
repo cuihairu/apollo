@@ -1,6 +1,7 @@
 /**
  * @file structured.cpp
- * @brief 结构化行格式化与进程级日志上下文（logging.md §5.1 P3 批）
+ * @brief Structured line formatting and process-wide log context
+ * (logging.md §5.1 P3 batch)
  */
 
 #include "apollo/core/log/structured.h"
@@ -20,8 +21,9 @@ std::mutex g_process_mutex;
 std::string g_process;
 std::atomic<std::uint64_t> g_tick{0};
 
-// 值安全字符集：[A-Za-z0-9_.:/@+-]。其外一律需引号（含空白、=、"、\、
-// 控制符与多字节 UTF-8 —— UTF-8 进引号内原样保留）。
+// Safe value character set: [A-Za-z0-9_.:/@+-]. Anything else requires
+// quoting (including whitespace, =, ", \, control characters and multibyte
+// UTF-8 — UTF-8 bytes are preserved verbatim inside quotes).
 bool isSafeValueChar(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
            c == '_' || c == '.' || c == ':' || c == '/' || c == '@' || c == '+' || c == '-';
@@ -29,7 +31,7 @@ bool isSafeValueChar(char c) {
 
 bool needsQuote(const std::string& value) {
     if (value.empty()) {
-        return false;  // 空值紧跟 key=，不加引号
+        return false;  // empty value follows key= directly, unquoted
     }
     for (char c : value) {
         if (!isSafeValueChar(c)) {
@@ -52,7 +54,9 @@ std::string escapeQuoted(const std::string& value) {
             case '\t': out += "\\t"; break;
             default:
                 if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
-                    out.push_back('?');  // 其余控制符降级占位，行式 tail 不被截断
+                    out.push_back('?');  // other control chars degrade to a
+                                         // placeholder so line-based tail is
+                                         // not truncated
                 } else {
                     out.push_back(c);
                 }
@@ -69,7 +73,9 @@ std::string formatValue(const std::string& value) {
     return escapeQuoted(value);
 }
 
-// 键清洗：[A-Za-z0-9_.] 之外替为 '_'，空键为 '_'（键集稳定是外采索引契约）。
+// Key sanitizing: replace anything outside [A-Za-z0-9_.] with '_', and use
+// '_' for an empty key (a stable key set is the external-ingestion indexing
+// contract).
 std::string sanitizeKey(const std::string& key) {
     if (key.empty()) {
         return "_";
@@ -88,7 +94,7 @@ std::string sanitizeKey(const std::string& key) {
 } // namespace
 
 //==============================================================================
-// LogContext 实现
+// LogContext implementation
 //==============================================================================
 
 void LogContext::set_process(std::string proc) {
@@ -110,7 +116,7 @@ std::uint64_t LogContext::tick() noexcept {
 }
 
 //==============================================================================
-// 结构化行格式化
+// Structured line formatting
 //==============================================================================
 
 std::string to_structured_line(const LogRecord& record) {

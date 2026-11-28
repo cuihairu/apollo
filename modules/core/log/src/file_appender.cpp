@@ -1,6 +1,6 @@
 /**
  * @file file_appender.cpp
- * @brief 文件日志追加器实现
+ * @brief File log appender implementation
  */
 
 #include "apollo/core/log/file_appender.h"
@@ -20,21 +20,23 @@ namespace log {
 namespace fs = std::filesystem;
 
 //==============================================================================
-// FileAppender 实现
+// FileAppender implementation
 //==============================================================================
 
 FileAppender::FileAppender(const FileAppenderConfig& config)
     : config_(config)
 {
-    // 确保目录存在
+    // Ensure the directory exists
     ensureDirectoryExists(config_.directory);
 
-    // 启动续接：扫描既有轮转文件取 max 序号 +1——同日重启不再从 0 复写
-    // append 模式下的同序号旧文件（新旧日志交错缺陷，2026-10-07 实跑实证）
+    // Startup resume: scan existing rotated files and take max sequence + 1 —
+    // a same-day restart no longer overwrites old files of the same sequence
+    // in append mode (new/old log interleaving defect, confirmed by a live run
+    // on 2026-10-07)
     currentDate_ = getCurrentDate();
     currentFileIndex_ = nextFileIndexForDate(currentDate_);
 
-    // 生成初始文件路径并打开
+    // Generate the initial file path and open it
     std::string filePath = generateFilePath(currentDate_, currentFileIndex_);
     openFile(filePath);
 }
@@ -42,7 +44,7 @@ FileAppender::FileAppender(const FileAppenderConfig& config)
 FileAppender::FileAppender(const std::string& filePath)
     : FileAppender()
 {
-    // 从文件路径解析配置
+    // Parse configuration from the file path
     fs::path path(filePath);
     config_.directory = path.parent_path().string();
     if (config_.directory.empty()) {
@@ -62,12 +64,12 @@ FileAppender::~FileAppender() {
 void FileAppender::append(const LogRecord& record) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // 检查级别
+    // Check level
     if (!isEnabled(record.getLevel())) {
         return;
     }
 
-    // 检查是否需要分割
+    // Check whether rotation is needed
     if (checkRotation(record)) {
         doRotation();
     }
@@ -76,7 +78,8 @@ void FileAppender::append(const LogRecord& record) {
         return;
     }
 
-    // 格式化并写入（structuredOutput：结构化行走 §5.1 外采契约，规则见 structured.h）
+    // Format and write (structuredOutput: structured lines follow the §5.1
+    // external-ingestion contract; rules in structured.h)
     std::string message = config_.structuredOutput ? to_structured_line(record) : format(record);
     fileStream_ << message << std::endl;
     currentFileSize_ += message.length() + 1; // +1 for newline
@@ -104,7 +107,8 @@ void FileAppender::setConfig(const FileAppenderConfig& config) {
     config_ = config;
     ensureDirectoryExists(config_.directory);
     if (wasOpen) {
-        // 与构造同口径：换配置重开也续接序号，不覆写既有文件
+        // Same terms as the constructor: reopening with new config also
+        // resumes the sequence, never overwriting existing files
         currentDate_ = getCurrentDate();
         currentFileIndex_ = nextFileIndexForDate(currentDate_);
         openFile(generateFilePath(currentDate_, currentFileIndex_));
@@ -125,7 +129,7 @@ bool FileAppender::openFile(const std::string& filePath) {
         return false;
     }
 
-    // 获取当前文件大小
+    // Get the current file size
     fileStream_.seekp(0, std::ios::end);
     currentFileSize_ = static_cast<size_t>(fileStream_.tellp());
 
@@ -143,7 +147,7 @@ bool FileAppender::checkRotation(const LogRecord& record) {
         return true;
     }
 
-    // 检查日期分割
+    // Check date-based rotation
     if (config_.rotationMode == LogRotationMode::ByDate ||
         config_.rotationMode == LogRotationMode::ByBoth) {
 
@@ -156,7 +160,7 @@ bool FileAppender::checkRotation(const LogRecord& record) {
         }
     }
 
-    // 检查大小分割
+    // Check size-based rotation
     if (config_.rotationMode == LogRotationMode::BySize ||
         config_.rotationMode == LogRotationMode::ByBoth) {
 
@@ -170,28 +174,28 @@ bool FileAppender::checkRotation(const LogRecord& record) {
 }
 
 void FileAppender::doRotation() {
-    // 关闭当前文件
+    // Close the current file
     closeFile();
 
-    // 更新日期和序号
+    // Update date and sequence index
     std::string newDate = (config_.dateDivide == LogDateDivide::Monthly)
         ? getCurrentMonth()
         : getCurrentDate();
 
     if (newDate != currentDate_) {
-        // 日期变更，重置序号
+        // Date changed: reset the sequence index
         currentDate_ = newDate;
         currentFileIndex_ = 0;
     } else {
-        // 同一天，序号递增
+        // Same day: increment the sequence index
         currentFileIndex_++;
     }
 
-    // 打开新文件
+    // Open the new file
     std::string newFilePath = generateFilePath(currentDate_, currentFileIndex_);
     openFile(newFilePath);
 
-    // 清理过期文件
+    // Clean up expired files
     cleanupOldFiles();
 }
 
@@ -205,7 +209,7 @@ std::string FileAppender::generateFilePath(const std::string& date, size_t index
 
     oss << config_.baseName;
 
-    // 添加日期后缀
+    // Append the date suffix
     if (config_.rotationMode == LogRotationMode::ByDate ||
         config_.rotationMode == LogRotationMode::ByBoth) {
         if (!date.empty()) {
@@ -213,13 +217,13 @@ std::string FileAppender::generateFilePath(const std::string& date, size_t index
         }
     }
 
-    // 添加序号后缀
+    // Append the sequence suffix
     if (config_.rotationMode == LogRotationMode::BySize ||
         (config_.rotationMode == LogRotationMode::ByBoth && index > 0)) {
         oss << "_" << index;
     }
 
-    // 添加扩展名
+    // Append the extension
     if (!config_.extension.empty()) {
         oss << "." << config_.extension;
     }
@@ -274,7 +278,7 @@ void FileAppender::cleanupOldFiles() {
         return;
     }
 
-    // 删除最旧的文件
+    // Delete the oldest files
     size_t toDelete = files.size() - config_.maxFiles;
     for (size_t i = 0; i < toDelete; ++i) {
         try {
@@ -290,10 +294,10 @@ std::vector<std::string> FileAppender::getLogFiles() const {
     std::vector<std::string> result;
 
     try {
-        // 构建文件名模式
+        // Build the filename pattern
         std::string pattern = config_.baseName + "_";
 
-        // 遍历目录
+        // Walk the directory
         for (const auto& entry : fs::directory_iterator(config_.directory)) {
             if (!entry.is_regular_file()) {
                 continue;
@@ -301,12 +305,12 @@ std::vector<std::string> FileAppender::getLogFiles() const {
 
             std::string fileName = entry.path().filename().string();
 
-            // 检查是否匹配日志文件模式
+            // Check whether the name matches the log file pattern
             if (fileName.find(pattern) != 0) {
                 continue;
             }
 
-            // 检查扩展名
+            // Check the extension
             if (!config_.extension.empty()) {
                 std::string ext = "." + config_.extension;
                 if (fileName.size() < ext.size() ||
@@ -318,7 +322,7 @@ std::vector<std::string> FileAppender::getLogFiles() const {
             result.push_back(entry.path().string());
         }
 
-        // 按修改时间排序（旧的在前）
+        // Sort by modification time (oldest first)
         std::sort(result.begin(), result.end(), [](const std::string& a, const std::string& b) {
             return fs::last_write_time(a) < fs::last_write_time(b);
         });
@@ -333,7 +337,8 @@ std::vector<std::string> FileAppender::getLogFiles() const {
 size_t FileAppender::nextFileIndexForDate(const std::string& date) const {
     size_t maxIndex = 0;
     bool found = false;
-    // ByDate/ByBoth 文件名含日期段（parseFileInfo 可解）；BySize 仅裸序号
+    // ByDate/ByBoth filenames carry a date segment (parseable by
+    // parseFileInfo); BySize carries a bare sequence number only
     const bool dateInName = (config_.rotationMode == LogRotationMode::ByDate ||
                              config_.rotationMode == LogRotationMode::ByBoth);
     const std::string pattern = config_.baseName + "_";
@@ -384,7 +389,7 @@ size_t FileAppender::nextFileIndexForDate(const std::string& date) const {
 }
 
 bool FileAppender::parseFileInfo(const std::string& fileName, std::string& date, size_t& index) const {
-    // 构建正则表达式: basename_YYYYMMDD_index.ext 或 basename_YYYYMMDD.ext
+    // Build regexes: basename_YYYYMMDD_index.ext or basename_YYYYMMDD.ext
     std::string pattern = config_.baseName + "_";
     if (fileName.find(pattern) != 0) {
         return false;
@@ -392,7 +397,7 @@ bool FileAppender::parseFileInfo(const std::string& fileName, std::string& date,
 
     std::string rest = fileName.substr(pattern.size());
 
-    // 移除扩展名
+    // Strip the extension
     if (!config_.extension.empty()) {
         std::string ext = "." + config_.extension;
         if (rest.size() < ext.size()) {
@@ -404,9 +409,9 @@ bool FileAppender::parseFileInfo(const std::string& fileName, std::string& date,
         rest = rest.substr(0, rest.size() - ext.size());
     }
 
-    // 尝试解析日期和序号
+    // Try to parse date and sequence index
     std::regex dateIndexRegex(R"((\d{8})(?:_(\d+))?)");
-    std::regex monthIndexRegex(R"((\d{6})(?:_(\d+))?)"); // 月度分割
+    std::regex monthIndexRegex(R"((\d{6})(?:_(\d+))?)"); // monthly rotation
 
     std::smatch match;
     if (config_.dateDivide == LogDateDivide::Monthly &&

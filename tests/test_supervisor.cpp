@@ -1,7 +1,9 @@
-// Machined 监督面 roster 花名册解析 + 监督事件 zone 透传单测（P3-1 §6
-// 死亡行窗口处置批——roster zone 列落地）。直编源惯例同 player_directory_
-// tests；Windows 下 supervisor.cpp 是空转桩（POSIX only 口径），测试端
-// 同步空转跳过（平台口径见 apps/machined/src/supervisor.hpp 头注）。
+// Unit tests for Machined supervisor-side roster parsing and zone passthrough
+// on supervisor events (P3-1 §6 death-line window batch - roster zone column
+// landed). Directly compiled sources follow the player_directory_tests
+// convention; on Windows supervisor.cpp is a no-op stub (POSIX only), so the
+// tests skip in the same way (platform contract: header note in
+// apps/machined/src/supervisor.hpp).
 #include "supervisor.hpp"
 
 #include <cstdio>
@@ -44,7 +46,7 @@ bool test_supervisor_death_carries_zone() { return true; }
 
 #else
 
-// 临时 roster 文件（测试私有目录，进程退出自灭）
+// Temporary roster file (private test directory, removed on process exit)
 std::string write_temp_roster(const std::string& content) {
     const std::string path = "/tmp/apollo_supervisor_roster_test_" +
                              std::to_string(static_cast<long>(::getpid())) + ".txt";
@@ -57,7 +59,7 @@ std::string write_temp_roster(const std::string& content) {
     return path;
 }
 
-// ---- roster zone 列：三列/四列格式 + 纯数字判据 ----
+// ---- roster zone column: three/four-field format + numeric-only rule ----
 bool test_roster_zone_column() {
     std::cout << "Running: test_roster_zone_column..." << std::endl;
 
@@ -92,7 +94,8 @@ bool test_roster_zone_column() {
     return true;
 }
 
-// ---- 两列/三列旧格式兼容：第三字段非纯数字原样归命令（命令面可含 '|'）----
+// ---- Backward compatibility for two/three-field legacy format: a non-numeric
+// third field stays part of the command (the command side may contain '|') ----
 bool test_roster_backcompat() {
     std::cout << "Running: test_roster_backcompat..." << std::endl;
 
@@ -125,7 +128,8 @@ bool test_roster_backcompat() {
     return true;
 }
 
-// ---- 监督事件 zone 透传：真 fork 子进程死亡 → Died 事件携带 roster zone ----
+// ---- Supervisor event zone passthrough: real forked child death -> the Died
+// event carries the roster zone ----
 bool test_supervisor_death_carries_zone() {
     std::cout << "Running: test_supervisor_death_carries_zone..." << std::endl;
 
@@ -153,10 +157,10 @@ bool test_supervisor_death_carries_zone() {
                 "Born 事件携带 component+zone");
     TEST_ASSERT(supervisor.alive_count() == 1, "子进程存活");
 
-    // 收割：sleep 0.2 到点退出 → Died 事件带 roster zone 列
+    // Reaping: sleep 0.2 exits on time -> Died event carries the roster zone
     events.clear();
     bool died_seen = false;
-    for (int i = 0; i < 500 && !died_seen; ++i) {  // 上限 5s 防挂
+    for (int i = 0; i < 500 && !died_seen; ++i) {  // 5s cap to avoid hanging
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         const auto now = t0 + static_cast<std::uint64_t>(i + 1) * 10;
         events.clear();

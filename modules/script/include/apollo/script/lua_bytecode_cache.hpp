@@ -1,22 +1,27 @@
 #pragma once
 
-// Lua 字节码缓存面（scripting-lua §3.5）：构建期预编译产物 + manifest
-// 三元组（源 hash / bytecode hash / 版本格式签名字符串）校验的只读装载路径。
+// Lua bytecode cache surface (scripting-lua §3.5): a read-only load path backed by
+// build-time precompiled artifacts validated against a manifest triple (source hash /
+// bytecode hash / version format signature string).
 //
-// 分工：构建管线（lua_precompile 工具）产 `<name>.luac` + manifest；运行期
-// （ScriptRuntime）按 manifest 校验后走 luaL_loadbufferx 的 "b" 分支。
-// 运行期只读不写——失效规则（Lua 版本变 / 源变 / 装载器逻辑变）全部在
-// 构建期重跑管线处理，运行期三重校验任一不过即回退源码编译（mode "t"）。
+// Division of labor: the build pipeline (the lua_precompile tool) produces
+// `<name>.luac` + manifest; at runtime (ScriptRuntime) validation against the manifest
+// gates the "b" branch of luaL_loadbufferx. The runtime side is read-only, never
+// writes — invalidation rules (Lua version change / source change / loader logic
+// change) are all handled by rerunning the pipeline at build time, and at runtime any
+// of the three validations failing falls back to compiling from source (mode "t").
 //
-// 红线不变（§2）：`load` 对运行期字符串仍拒 bytecode（sandbox_load mode
-// "t"）；本路径只服务自家构建产物，不经 `load`。
+// Hard line unchanged (§2): `load` still refuses bytecode for runtime strings
+// (sandbox_load mode "t"); this path only serves artifacts built by this project and
+// never goes through `load`.
 //
-// manifest 格式（行式，TAB 分隔；'#' 注释行）：
+// Manifest format (line-based, TAB separated; '#' marks a comment line):
 //   <name>\t<src_hash:016x>\t<bc_hash:016x>\t<format_sig>
-// name = chunk 名（文件 stem，与装载方传入的 chunk 名一致）；format_sig =
-// 字节码格式签名（LUA_VERSION_RELEASE_NUM + 四个尺寸字段，见
-// bytecode_format_signature——版本头判据的等价形态：不依赖字节码头部布局，
-// 工具与运行期从同一宏集取同值）。
+// name = chunk name (file stem, matching the chunk name passed by the loader);
+// format_sig = bytecode format signature (LUA_VERSION_RELEASE_NUM + four size fields,
+// see bytecode_format_signature — an equivalent form of the version-header criterion:
+// it does not depend on bytecode header layout, and tool and runtime take the same
+// values from the same macro set).
 
 #include <cstddef>
 #include <cstdint>
@@ -25,13 +30,16 @@
 
 namespace apollo::script {
 
-// 缓存开关 env（空/未设 = 关，装载面恒走源码编译；非空 = 缓存目录）。
+// Cache toggle env var (empty/unset = off, the load surface always compiles from
+// source; non-empty = cache directory).
 inline constexpr const char* kBytecodeCacheEnv = "APOLLO_LUA_BYTECODE_CACHE";
 
-// 字节码格式签名（工具与运行期同宏同值；跨 Lua 小版本必不同）。
+// Bytecode format signature (same macros, same values in tool and runtime; must
+// differ across minor Lua versions).
 std::string bytecode_format_signature();
 
-// FNV-1a 64（篡改/损坏检测用，非加密口径——自家构建产物防撞库足够）。
+// FNV-1a 64 (for tamper/corruption detection, not a cryptographic contract —
+// collision resistance sufficient for our own build artifacts).
 std::uint64_t fnv1a64(const std::uint8_t* data, std::size_t size);
 
 struct ManifestEntry {
@@ -41,10 +49,11 @@ struct ManifestEntry {
     std::string format_sig;
 };
 
-// 行解析（格式不符/字段缺失/hex 非法 = false）。
+// Line parse (format mismatch / missing field / invalid hex = false).
 bool parse_manifest_line(const std::string& line, ManifestEntry& out);
 
-// manifest 全读（文件缺失 = 空清单——调用方按未命中处理；坏行跳过）。
+// Read the whole manifest (missing file = empty manifest — callers treat as a miss;
+// bad lines are skipped).
 std::vector<ManifestEntry> load_manifest(const std::string& path);
 
 std::string to_hex(std::uint64_t v);

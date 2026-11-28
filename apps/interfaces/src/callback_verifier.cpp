@@ -60,8 +60,10 @@ std::optional<std::size_t> exact_size(std::string_view value) {
             return std::nullopt;
         }
         const std::size_t digit = static_cast<std::size_t>(c - '0');
-        // 溢出防护：位数超体长表示域直接判 malformed。不防回绕会产生
-        // 小于原值的结果，声明体长与实收体的比对可被超长声明绕过。
+        // Overflow guard: a value beyond the body-length representation
+        // domain is malformed. Without the guard, wraparound yields a result
+        // smaller than the original, letting an overlong declaration bypass
+        // the declared-vs-received body-length comparison.
         if (result > (limit - digit) / 10) {
             return std::nullopt;
         }
@@ -71,8 +73,10 @@ std::optional<std::size_t> exact_size(std::string_view value) {
 }
 
 bool constant_time_equal(std::string_view a, std::string_view b) {
-    // OpenSSL CRYPTO_memcmp 口径：长度先比（digest 定长 64，不泄密），
-    // 再全量异或累积、不早退——std::equal 会随首字节差异改变比较时长。
+    // Follows the OpenSSL CRYPTO_memcmp contract: compare lengths first
+    // (the digest is a fixed 64 characters, no secret leak), then accumulate
+    // a full XOR without early exit — std::equal varies compare time with
+    // the position of the first differing byte.
     bool equal = a.size() == b.size();
     unsigned char mismatch = 0;
     const std::size_t span = a.size() < b.size() ? a.size() : b.size();

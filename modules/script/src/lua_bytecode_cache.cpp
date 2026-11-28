@@ -1,5 +1,6 @@
-// Lua 字节码缓存面实现（scripting-lua §3.5）——manifest 三元组编解码 +
-// 格式签名（工具 lua_precompile 与运行期 ScriptRuntime 共用）。
+// Lua bytecode cache implementation (scripting-lua §3.5) - manifest triple
+// encode/decode + format signature (shared by the lua_precompile tool and the
+// runtime ScriptRuntime).
 
 #include "apollo/script/lua_bytecode_cache.hpp"
 
@@ -39,9 +40,10 @@ bool parse_hex(const std::string& s, std::uint64_t& out) {
 }  // namespace
 
 std::string bytecode_format_signature() {
-    // 版本 + 类型尺寸集 = 字节码格式的全部决定项（官方 format 字节恒 0；
-    // 端序随构建面一致——工具与运行期同链同 vcpkg lua）。TAB 禁入（manifest
-    // 分隔符）。
+    // Version + type sizes = the complete set of determinants of the bytecode
+    // format (the official format byte is always 0; endianness follows the
+    // build surface - tool and runtime share the same toolchain and vcpkg lua).
+    // TAB is forbidden (manifest delimiter).
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%u/%u/%u/%u/%u",
                   static_cast<unsigned>(LUA_VERSION_RELEASE_NUM),
@@ -86,8 +88,9 @@ bool parse_manifest_line(const std::string& line, ManifestEntry& out) {
     if (!parse_hex(f[1], e.source_hash) || !parse_hex(f[2], e.bytecode_hash)) {
         return false;
     }
-    // format_sig：非空、无 TAB（分隔符冲突禁入）；内容合法性由比对裁决
-    // （不匹配 = 未命中回退，无解析风险）。
+    // format_sig: non-empty and TAB-free (delimiter conflict is forbidden);
+    // content validity is decided by comparison (a mismatch means a cache miss
+    // with fallback, so there is no parsing risk).
     if (f[3].empty()) {
         return false;
     }
@@ -100,7 +103,7 @@ std::vector<ManifestEntry> load_manifest(const std::string& path) {
     std::vector<ManifestEntry> entries;
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        return entries;  // 缺失 = 空清单（未命中面）
+        return entries;  // missing = empty manifest (cache-miss path)
     }
     std::string line;
     while (std::getline(in, line)) {
@@ -111,7 +114,8 @@ std::vector<ManifestEntry> load_manifest(const std::string& path) {
         if (parse_manifest_line(line, e)) {
             entries.push_back(std::move(e));
         }
-        // 坏行跳过（构建期产物，运行期不因单行坏损整体拒载）
+        // Skip bad lines (build-time artifact; one bad line must not make the
+        // runtime reject the whole manifest).
     }
     return entries;
 }

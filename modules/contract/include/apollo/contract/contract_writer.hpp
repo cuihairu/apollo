@@ -1,10 +1,13 @@
 /**
  * @file contract_writer.hpp
- * @brief 契约规范化序列化（canonical XML）——支撑「解析往返」与「diff 稳定」。
+ * @brief Canonical contract serialization (canonical XML) -- underpins "parse
+ * round-trip" and "diff stability".
  *
- * 规范形态：紧凑一行一属性；可选属性为空即省略；sync/predict 为 xs:list（空白分隔）；
- * 元素按 id（或 name/code）升序。往返测试断言 parse(write(parse(x))) == parse(x)，
- * 且 write 是不动点：write(parse(write(c))) == write(c)。
+ * Canonical form: compact, one attribute per line; empty optional attributes are
+ * omitted entirely; sync/predict are xs:list (whitespace separated); elements are
+ * ordered ascending by id (or name/code). The round-trip test asserts
+ * parse(write(parse(x))) == parse(x), and write is a fixed point:
+ * write(parse(write(c))) == write(c).
  */
 
 #pragma once
@@ -15,22 +18,25 @@
 
 namespace apollo::contract {
 
-/// 序列化为规范 attrs.xml / messages.xml / entities.xml / errors.xml 全文。
-/// 只使用模型数据（与输入格式无关），输出恒定。
+/// Serialize to the canonical attrs.xml / messages.xml / entities.xml / errors.xml full text.
+/// Uses only model data (independent of the input formatting); the output is constant.
 std::string writeAttrsXml(const Contract& c);
 std::string writeMessagesXml(const Contract& c);
 std::string writeEntitiesXml(const Contract& c);
 std::string writeErrorsXml(const Contract& c);
 
-/// schema_hash 的输入串：四个规范文件全文 + version 行拼接（顺序固定）。
+/// The input string for schema_hash: the four canonical file texts plus the version line, concatenated (fixed order).
 std::string canonicalBundle(const Contract& c);
 
-/// 双域 hash 的输入串（sdk-contract §11.3 ②）：输入按域过滤——client bundle =
-/// client 域消息 + attrs + errors（客户端产物面语义，与 semantic.json/客户端 bin
-/// 的内容一一对应）；internal bundle = internal 域消息 + entities（服务端私有面）。
-/// 手工 version 不进域 bundle（version 随任何变更走，若入 bundle 则 internal-only
-/// 变更也推动 client_hash，破坏「握手稳定/客户端包字节不变」不变量）；全量身份
-/// （含 version）仍由 canonicalBundle 锚定。
+/// The input string for the dual-domain hash (sdk-contract §11.3 ②): the input is
+/// filtered by domain -- the client bundle = client-domain messages + attrs + errors
+/// (the semantic surface of client deliverables, in one-to-one correspondence with
+/// semantic.json / the client bin); the internal bundle = internal-domain messages +
+/// entities (the server-private surface).
+/// The manual version never enters a domain bundle (version moves with any change;
+/// if it went into a bundle, an internal-only change would also push client_hash,
+/// breaking the "stable handshake / byte-identical client package" invariant); the
+/// full identity (including version) is still anchored by canonicalBundle.
 std::string canonicalDomainBundle(const Contract& c, MsgDomain domain);
 
 }  // namespace apollo::contract

@@ -1,18 +1,18 @@
 /**
  * @file min_heap.h
- * @brief 最小堆模板实现
+ * @brief Min-heap template implementation
  *
- * 最小堆是一种二叉堆数据结构，支持：
- * - O(1) 获取最小元素
- * - O(log n) 插入元素
- * - O(log n) 删除最小元素
- * - O(log n) 更新元素（ decrease-key）
+ * A min-heap is a binary heap data structure that supports:
+ * - O(1) retrieval of the minimum element
+ * - O(log n) element insertion
+ * - O(log n) removal of the minimum element
+ * - O(log n) element update (decrease-key)
  *
- * 适用场景：
- * - 定时任务调度
- * - 优先级队列
- * - Dijkstra 最短路径算法
- * - 技能释放优先级管理
+ * Typical use cases:
+ * - Timed task scheduling
+ * - Priority queues
+ * - Dijkstra's shortest-path algorithm
+ * - Skill-cast priority management
  */
 
 #pragma once
@@ -28,20 +28,20 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// 最小堆实现
+// Min-heap implementation
 //==============================================================================
 
 /**
- * @brief 最小堆模板
+ * @brief Min-heap template
  *
- * @tparam T 元素类型
- * @tparam Compare 比较器（默认为 std::less，即最小堆）
+ * @tparam T Element type
+ * @tparam Compare Comparator (defaults to std::less, i.e. a min-heap)
  *
- * 特性：
- * - 支持自定义比较器（可配置为最大堆）
- * - 支持元素更新（通过索引）
- * - 支持删除任意元素
- * - 异常安全保证
+ * Features:
+ * - Custom comparator support (can be configured as a max-heap)
+ * - Element update by index
+ * - Removal of arbitrary elements
+ * - Exception-safety guarantees
  */
 template <
     typename T,
@@ -58,13 +58,13 @@ public:
     using allocator_type = Allocator;
 
     //==========================================================================
-    // 构造函数
+    // Constructors
     //==========================================================================
 
     MinHeap() = default;
 
     /**
-     * @brief 构造函数（指定初始容量）
+     * @brief Constructor (with initial capacity)
      */
     explicit MinHeap(size_type capacity, const Allocator& alloc = Allocator())
         : data_(alloc) {
@@ -72,7 +72,7 @@ public:
     }
 
     /**
-     * @brief 构造函数（指定比较器）
+     * @brief Constructor (with comparator)
      */
     explicit MinHeap(const Compare& comp, const Allocator& alloc = Allocator())
         : data_(alloc)
@@ -80,7 +80,7 @@ public:
     }
 
     /**
-     * @brief 范围构造函数
+     * @brief Range constructor
      */
     template<typename InputIt>
     MinHeap(InputIt first, InputIt last, const Allocator& alloc = Allocator())
@@ -89,7 +89,7 @@ public:
     }
 
     /**
-     * @brief 初始化列表构造
+     * @brief Initializer-list constructor
      */
     MinHeap(std::initializer_list<T> init, const Allocator& alloc = Allocator())
         : data_(init, alloc) {
@@ -97,51 +97,51 @@ public:
     }
 
     //==========================================================================
-    // 容量操作
+    // Capacity operations
     //==========================================================================
 
     /**
-     * @brief 检查是否为空
+     * @brief Check whether the heap is empty
      */
     bool empty() const noexcept {
         return data_.empty();
     }
 
     /**
-     * @brief 获取元素数量
+     * @brief Get the element count
      */
     size_type size() const noexcept {
         return data_.size();
     }
 
     /**
-     * @brief 获取容量
+     * @brief Get the capacity
      */
     size_type capacity() const noexcept {
         return data_.capacity();
     }
 
     /**
-     * @brief 预留空间
+     * @brief Reserve space
      */
     void reserve(size_type newCapacity) {
         data_.reserve(newCapacity);
     }
 
     /**
-     * @brief 收缩容量
+     * @brief Shrink the capacity
      */
     void shrink_to_fit() {
         data_.shrink_to_fit();
     }
 
     //==========================================================================
-    // 元素访问
+    // Element access
     //==========================================================================
 
     /**
-     * @brief 获取最小元素（堆顶）
-     * @throw std::out_of_range 如果堆为空
+     * @brief Get the minimum element (heap top)
+     * @throw std::out_of_range If the heap is empty
      */
     const_reference peek() const {
         if (empty()) {
@@ -151,8 +151,8 @@ public:
     }
 
     /**
-     * @brief 获取最小元素（堆顶），不抛出版本
-     * @return 指向堆顶的指针，如果为空返回 nullptr
+     * @brief Get the minimum element (heap top), non-throwing variant
+     * @return Pointer to the heap top, or nullptr if the heap is empty
      */
     const T* try_peek() const noexcept {
         if (empty()) {
@@ -162,14 +162,14 @@ public:
     }
 
     //==========================================================================
-    // 修改操作
+    // Modification operations
     //==========================================================================
 
     /**
-     * @brief 插入元素
-     * @param value 要插入的值
+     * @brief Insert an element
+     * @param value Value to insert
      *
-     * 时间复杂度：O(log n)
+     * Time complexity: O(log n)
      */
     void push(const T& value) {
         data_.push_back(value);
@@ -177,7 +177,7 @@ public:
     }
 
     /**
-     * @brief 插入元素（移动语义）
+     * @brief Insert an element (move semantics)
      */
     void push(T&& value) {
         data_.push_back(std::move(value));
@@ -185,7 +185,7 @@ public:
     }
 
     /**
-     * @brief 原位构造元素
+     * @brief Construct an element in place
      */
     template<typename... Args>
     void emplace(Args&&... args) {
@@ -194,10 +194,10 @@ public:
     }
 
     /**
-     * @brief 弹出最小元素
-     * @throw std::out_of_range 如果堆为空
+     * @brief Pop the minimum element
+     * @throw std::out_of_range If the heap is empty
      *
-     * 时间复杂度：O(log n)
+     * Time complexity: O(log n)
      */
     T pop() {
         if (empty()) {
@@ -220,8 +220,8 @@ public:
     }
 
     /**
-     * @brief 尝试弹出最小元素（不抛出版本）
-     * @return 如果成功返回弹出的值，否则返回默认构造的 T
+     * @brief Try to pop the minimum element (non-throwing variant)
+     * @return The popped value on success, otherwise a default-constructed T
      */
     T try_pop() noexcept {
         if (empty()) {
@@ -244,9 +244,9 @@ public:
     }
 
     /**
-     * @brief 替换堆顶元素
+     * @brief Replace the heap-top element
      *
-     * 相比 pop + push，此操作只需要一次 sift_down
+     * Compared with pop + push, this needs only a single sift_down
      */
     T replace(const T& value) {
         if (empty()) {
@@ -273,31 +273,31 @@ public:
     }
 
     /**
-     * @brief 清空堆
+     * @brief Clear the heap
      */
     void clear() noexcept {
         data_.clear();
     }
 
     //==========================================================================
-    // 堆操作
+    // Heap operations
     //==========================================================================
 
     /**
-     * @brief 将现有数组调整为堆
+     * @brief Turn the existing array into a heap
      */
     void heapify() {
-        // 从最后一个非叶子节点开始，向下调整
+        // Start from the last non-leaf node and sift down
         for (size_type i = (data_.size() / 2); i > 0; --i) {
             sift_down(i - 1);
         }
     }
 
     /**
-     * @brief 更新指定索引的元素值
+     * @brief Update the element at the given index
      *
-     * 当元素的键值减少时，向上调整
-     * 当元素的键值增加时，向下调整
+     * If the element's key decreases, sift up
+     * If the element's key increases, sift down
      */
     void update(size_type index, const T& newValue) {
         if (index >= data_.size()) {
@@ -315,19 +315,19 @@ public:
     }
 
     /**
-     * @brief 删除指定索引的元素
+     * @brief Remove the element at the given index
      */
     void erase(size_type index) {
         if (index >= data_.size()) {
             throw std::out_of_range("MinHeap::erase() - index out of range");
         }
 
-        // 将最后一个元素移到要删除的位置
+        // Move the last element into the position being removed
         if (index != data_.size() - 1) {
             data_[index] = std::move(data_.back());
             data_.pop_back();
 
-            // 决定向上还是向下调整
+            // Decide whether to sift up or sift down
             size_type parent = (index - 1) / 2;
             if (index > 0 && comp_(data_[index], data_[parent])) {
                 sift_up(index);
@@ -340,19 +340,19 @@ public:
     }
 
     //==========================================================================
-    // 迭代器支持
+    // Iterator support
     //==========================================================================
 
     /**
-     * @brief 获取底层数据的迭代器
-     * 注意：修改容器会使迭代器失效
+     * @brief Get an iterator over the underlying data
+     * Note: modifying the container invalidates iterators
      */
     const T* data() const noexcept {
         return data_.data();
     }
 
     //==========================================================================
-    // 比较器访问
+    // Comparator access
     //==========================================================================
 
     const Compare& get_compare() const noexcept {
@@ -361,16 +361,16 @@ public:
 
     void set_compare(const Compare& comp) noexcept {
         comp_ = comp;
-        heapify();  // 比较器改变后需要重建堆
+        heapify();  // The heap must be rebuilt after the comparator changes
     }
 
 private:
     //==========================================================================
-    // 内部辅助函数
+    // Internal helpers
     //==========================================================================
 
     /**
-     * @brief 向上调整（ sift-up / swim）
+     * @brief Sift up (sift-up / swim)
      */
     void sift_up(size_type index) {
         while (index > 0) {
@@ -380,7 +380,7 @@ private:
                 break;
             }
 
-            // 交换父子节点
+            // Swap the parent and child nodes
             using std::swap;
             swap(data_[index], data_[parent]);
             index = parent;
@@ -388,7 +388,7 @@ private:
     }
 
     /**
-     * @brief 向下调整（ sift-down / sink）
+     * @brief Sift down (sift-down / sink)
      */
     void sift_down(size_type index) {
         const size_type size = data_.size();
@@ -398,7 +398,7 @@ private:
             size_type right = 2 * index + 2;
             size_type smallest = index;
 
-            // 找到父节点和两个子节点中的最小值
+            // Find the smallest among the parent node and its two children
             if (left < size && comp_(data_[left], data_[smallest])) {
                 smallest = left;
             }
@@ -408,10 +408,10 @@ private:
             }
 
             if (smallest == index) {
-                break;  // 堆性质满足
+                break;  // Heap property satisfied
             }
 
-            // 交换
+            // Swap
             using std::swap;
             swap(data_[index], data_[smallest]);
             index = smallest;
@@ -423,29 +423,29 @@ private:
 };
 
 //==============================================================================
-// 专用别名
+// Convenience aliases
 //==============================================================================
 
 /**
- * @brief 最大堆（使用 std::greater）
+ * @brief Max-heap (using std::greater)
  */
 template<typename T, typename Allocator = std::allocator<T>>
 using MaxHeap = MinHeap<T, std::greater<T>, Allocator>;
 
 //==============================================================================
-// 基于索引的最小堆（支持高效删除）
+// Index-based min-heap (supports efficient removal)
 //==============================================================================
 
 /**
- * @brief 可索引最小堆
+ * @brief Indexable min-heap
  *
- * 与普通最小堆的区别：
- * - 每个元素维护一个索引，用于快速查找和删除
- * - 支持通过外部 ID 直接删除元素
+ * Differences from a plain min-heap:
+ * - Each element keeps an index for fast lookup and removal
+ * - Elements can be removed directly by external ID
  *
- * 适用场景：
- * - 定时器管理（需要通过 timer_id 删除）
- * - 任务调度（需要通过 task_id 取消）
+ * Typical use cases:
+ * - Timer management (removal via timer_id)
+ * - Task scheduling (cancellation via task_id)
  */
 template <
     typename T,
@@ -459,12 +459,12 @@ public:
     using size_type = size_t;
 
     /**
-     * @brief 堆节点（包含值和外部索引）
+     * @brief Heap node (holds the value and the external ID)
      */
     struct Node {
         T value;
         IdType id;
-        size_type heapIndex;  // 在堆数组中的位置
+        size_type heapIndex;  // Position within the heap array
 
         Node() = default;
         Node(const T& v, IdType i) : value(v), id(i), heapIndex(0) {}
@@ -474,27 +474,27 @@ public:
     IndexedHeap() = default;
 
     /**
-     * @brief 检查是否为空
+     * @brief Check whether the heap is empty
      */
     bool empty() const noexcept {
         return heap_.empty();
     }
 
     /**
-     * @brief 获取元素数量
+     * @brief Get the element count
      */
     size_type size() const noexcept {
         return heap_.size();
     }
 
     /**
-     * @brief 插入元素
-     * @param id 外部 ID（用于后续删除）
-     * @param value 值
+     * @brief Insert an element
+     * @param id External ID (used for later removal)
+     * @param value Value
      */
     void push(IdType id, const T& value) {
         if (idToIndex_.find(id) != idToIndex_.end()) {
-            return;  // ID 已存在
+            return;  // ID already exists
         }
 
         size_type index = heap_.size();
@@ -519,7 +519,7 @@ public:
     }
 
     /**
-     * @brief 弹出最小元素
+     * @brief Pop the minimum element
      */
     std::pair<IdType, T> pop() {
         if (empty()) {
@@ -542,8 +542,8 @@ public:
     }
 
     /**
-     * @brief 通过 ID 删除元素
-     * @return 是否成功删除
+     * @brief Remove an element by ID
+     * @return Whether the removal succeeded
      */
     bool erase(IdType id) {
         auto it = idToIndex_.find(id);
@@ -557,7 +557,7 @@ public:
     }
 
     /**
-     * @brief 通过 ID 更新元素值
+     * @brief Update an element value by ID
      */
     bool update(IdType id, const T& newValue) {
         auto it = idToIndex_.find(id);
@@ -579,14 +579,14 @@ public:
     }
 
     /**
-     * @brief 检查 ID 是否存在
+     * @brief Check whether an ID exists
      */
     bool contains(IdType id) const {
         return idToIndex_.find(id) != idToIndex_.end();
     }
 
     /**
-     * @brief 获取堆顶元素
+     * @brief Get the heap-top element
      */
     const T& peek() const {
         if (empty()) {
@@ -596,7 +596,7 @@ public:
     }
 
     /**
-     * @brief 清空
+     * @brief Clear
      */
     void clear() {
         heap_.clear();
@@ -660,7 +660,7 @@ private:
         idToIndex_[heap_[index].id] = index;
         heap_.pop_back();
 
-        // 决定向上还是向下调整
+        // Decide whether to sift up or sift down
         size_type parent = (index > 0) ? (index - 1) / 2 : 0;
         if (index > 0 && comp_(heap_[index].value, heap_[parent].value)) {
             sift_up(index);

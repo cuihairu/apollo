@@ -11,61 +11,61 @@ namespace core {
 namespace log {
 
 /**
- * @brief 日志追加器抽象接口
+ * @brief Abstract interface for log appenders
  *
- * 定义日志输出的目标（文件、控制台、网络等）
+ * Defines log output targets (file, console, network, etc.)
  */
 class IAppender {
 public:
     virtual ~IAppender() = default;
 
     /**
-     * @brief 追加日志记录
+     * @brief Append a log record
      */
     virtual void append(const LogRecord& record) = 0;
 
     /**
-     * @brief 刷新缓冲区
+     * @brief Flush the buffer
      */
     virtual void flush() = 0;
 
     /**
-     * @brief 设置日志级别过滤器
+     * @brief Set the log level filter
      */
     virtual void setLevel(LogLevel level) {
         level_ = level;
     }
 
     /**
-     * @brief 获取日志级别
+     * @brief Get the log level
      */
     virtual LogLevel getLevel() const {
         return level_;
     }
 
     /**
-     * @brief 设置格式模式
+     * @brief Set the format pattern
      */
     virtual void setPattern(const std::string& pattern) {
         pattern_ = pattern;
     }
 
     /**
-     * @brief 获取格式模式
+     * @brief Get the format pattern
      */
     virtual const std::string& getPattern() const {
         return pattern_;
     }
 
     /**
-     * @brief 检查是否启用指定级别
+     * @brief Check whether the given level is enabled
      */
     bool isEnabled(LogLevel level) const {
         return (static_cast<uint32_t>(level) & static_cast<uint32_t>(level_)) != 0;
     }
 
     /**
-     * @brief 格式化日志记录
+     * @brief Format a log record
      */
     std::string format(const LogRecord& record) const {
         return record.format(pattern_);
@@ -77,12 +77,12 @@ protected:
 };
 
 /**
- * @brief 追加器智能指针类型
+ * @brief Smart pointer type for an appender
  */
 using IAppenderPtr = std::shared_ptr<IAppender>;
 
 /**
- * @brief 追加器列表类型
+ * @brief Appender list type
  */
 using AppenderList = std::vector<IAppenderPtr>;
 

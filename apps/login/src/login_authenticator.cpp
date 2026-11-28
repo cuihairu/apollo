@@ -17,7 +17,7 @@ using apollo::utils::PasswordHash;
 namespace login {
 
 //==============================================================================
-// Authenticator 实现
+// Authenticator implementation
 //==============================================================================
 
 Authenticator::Authenticator(const LoginConfig& config)
@@ -28,7 +28,7 @@ Authenticator::Authenticator(const LoginConfig& config)
 }
 
 void Authenticator::initTestUsers() {
-    // 创建测试用户
+    // Create test users
     UserInfo user1;
     user1.playerId = 1001;
     user1.username = "player1";
@@ -52,13 +52,13 @@ bool Authenticator::authenticate(const std::string& username, const std::string&
                                   PlayerID& outPlayerId, std::string& errorMessage) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // 检查是否被锁定
+    // Check whether locked out
     if (isLockedOut(username)) {
         errorMessage = "Account locked due to too many failed attempts";
         return false;
     }
 
-    // 查找用户
+    // Look up the user
     auto it = users_.find(username);
     if (it == users_.end()) {
         errorMessage = "Invalid username or password";
@@ -66,14 +66,14 @@ bool Authenticator::authenticate(const std::string& username, const std::string&
         return false;
     }
 
-    // 验证密码
+    // Verify the password
     if (!PasswordHash::verify(password, it->second.passwordHash)) {
         errorMessage = "Invalid username or password";
         recordAttempt(username, false);
         return false;
     }
 
-    // 登录成功
+    // Login succeeded
     outPlayerId = it->second.playerId;
     it->second.lastLoginMs = getCurrentTimeMs();
     recordAttempt(username, true);
@@ -93,7 +93,7 @@ bool Authenticator::isLockedOut(const std::string& username) {
         if (now < attempt.lockoutUntilMs) {
             return true;
         }
-        // 锁定已过期，重置
+        // Lockout expired, reset
         loginAttempts_.erase(it);
     }
 
@@ -105,12 +105,12 @@ void Authenticator::recordAttempt(const std::string& username, bool success) {
     int64_t now = getCurrentTimeMs();
 
     if (success) {
-        // 成功登录，清除记录
+        // Successful login, clear the record
         if (it != loginAttempts_.end()) {
             loginAttempts_.erase(it);
         }
     } else {
-        // 失败登录
+        // Failed login
         if (it == loginAttempts_.end()) {
             LoginAttempt attempt;
             attempt.attempts = 1;

@@ -4,12 +4,14 @@
 
 namespace apollo::game::battle {
 
-// 骨架期判定常量：combat_roll 过线阈值与伤害基数（玩法数值随玩法批调，
-// 语义不变——判定只依赖 (world_seed, tick, CombatRoll) 子流，约束④）
+// Skeleton-phase adjudication constants: the combat_roll pass threshold and
+// damage base (gameplay numbers get tuned by the gameplay batch; semantics
+// unchanged — adjudication depends only on the (world_seed, tick, CombatRoll)
+// substream, constraint 4)
 namespace {
 constexpr double kCombatRollThreshold = 0.5;
 constexpr std::int32_t kHitDamageBase = 10;
-constexpr float kTickDelta = 0.1f; // 10Hz 口径（clock-and-time §3）
+constexpr float kTickDelta = 0.1f; // 10Hz contract (clock-and-time §3)
 } // namespace
 
 BattleRuntime::BattleRuntime(std::uint64_t battle_id, std::uint64_t world_seed,
@@ -47,19 +49,21 @@ bool BattleRuntime::tick(std::uint32_t tick_index,
     if (phase_ != BattlePhase::Battling) {
         return false;
     }
-    // 复算重演口径：tick 严格递增（含 tick 0 不可重放），跳拍/回退即失配
-    // （battle-determinism §3 逐 tick 对照前提；丢帧追赶由上层场景 tick
-    // 负责，不在判定域内补拍）
+    // Recomputation-replay contract: ticks strictly increase (tick 0 cannot be
+    // replayed either); a skipped or reverted tick mismatches (the premise
+    // of battle-determinism §3's per-tick comparison; frame-loss catch-up is
+    // the upper-layer scene tick's responsibility, not patched in here)
     if (static_cast<std::int64_t>(tick_index) <= last_tick_) {
         return false;
     }
     last_tick_ = tick_index;
 
-    // —— 模拟段（约束③：不要求次序）——
+    // —— Simulation stage (constraint 3: no ordering required) ——
     system_.update(kTickDelta);
 
-    // —— 判定段（约束①：同步；约束④：子流派生）——
-    // 输入先按 (player_id, opcode) 排序：同 tick 输入集的到达次序不影响结果。
+    // —— Adjudication stage (constraint 1: synchronous; constraint 4: substream derivation) ——
+    // Inputs are sorted by (player_id, opcode) first: the arrival order of a
+    // same-tick input set must not affect the result.
     auto ordered = inputs;
     std::sort(ordered.begin(), ordered.end(),
               [](const BattleInput& a, const BattleInput& b) {
@@ -68,10 +72,11 @@ bool BattleRuntime::tick(std::uint32_t tick_index,
               });
     for (const auto& in : ordered) {
         if (in.tick != tick_index) {
-            continue; // 意图错拍：留待其所属 tick（不进本 tick 判定域）
+            continue; // input intended for another tick: left for its own tick
+                      // (outside this tick's adjudication domain)
         }
         if (in.opcode != 1) {
-            continue; // 骨架期仅攻击语义
+            continue; // only attack semantics in the skeleton phase
         }
         auto rng = substream(tick_index, apollo::base::StreamId::CombatRoll);
         const double roll = rng.next_double();
@@ -108,8 +113,10 @@ void BattleRuntime::record_event(std::uint32_t tick, std::uint64_t entity_id,
 }
 
 void BattleRuntime::fold_tick_events() {
-    // 结算段（约束③）：本 tick 事件按规范序（entity_id/kind/value）排序后
-    // 一次性折叠进链——同 tick 事件全集的 hash 与产生次序无关。
+    // Settlement stage (constraint 3): this tick's events are sorted into
+    // canonical order (entity_id/kind/value) then folded into the chain in one
+    // pass — the hash of the whole same-tick event set is independent of
+    // generation order.
     std::sort(pending_.begin(), pending_.end(), battle_event_canonical_less);
     for (const auto& e : pending_) {
         hash_chain_ = hash_chain_step(hash_chain_, e);
@@ -119,8 +126,9 @@ void BattleRuntime::fold_tick_events() {
 }
 
 void BattleRuntime::settle_rewards() {
-    // Rewarding 段（约束③同型纪律）：按 player_id 全序落账；奖励值=该玩家
-    // 命中伤害合计（骨架口径，玩法数值随玩法批）。
+    // Rewarding stage (same discipline as constraint 3): accounted in full
+    // player_id order; reward value = that player's total hit damage (skeleton
+    // contract, gameplay numbers follow the gameplay batch).
     auto ordered = players_;
     std::sort(ordered.begin(), ordered.end());
     const std::uint32_t settle_tick =

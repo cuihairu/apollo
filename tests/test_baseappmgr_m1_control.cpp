@@ -1,13 +1,19 @@
-// OnlineDirectory M1 控制面 × login/gateway 客户端面 e2e 测试（P4-4 批④：
-// OnlineDirectoryM1ControlTests）。
+// OnlineDirectory M1 control face × login/gateway client face e2e tests
+// (P4-4 batch 4: OnlineDirectoryM1ControlTests).
 //
-// 缝工厂两侧真实现直编 + **真 OnlineDirectory 分派面**（比批③ 假 handler 更强：
-// dispatchRequest 直通 = 会话语义零分叉，目录裁决/路由解析全真）：
-//   1. control_e2e：双拨入方 fan-out（login + gateway 同面各自握手入表）
-//      — AssignWorld 经 login 客户端落真目录、ResolveRoute 经 gateway
-//      客户端全字段回填、Ping/未知型两翼；
-//   2. control_unreachable：对端无监听 = 同步立即空返回 → 调用方降级缝。
-// Windows 下 link TCP 底座不进本批，用例本体空转。
+// Seam factory with real implementations wired on both sides plus a **real
+// OnlineDirectory dispatch face** (stronger than batch 3's fake handler:
+// dispatchRequest passes straight through = zero divergence in session
+// semantics, with genuine directory adjudication and route resolution):
+//   1. control_e2e: dual dialer fan-out (login + gateway each handshake into
+//      the table on the same face)
+//      — AssignWorld lands in the real directory via the login client,
+//      ResolveRoute backfills all fields via the gateway client, plus the
+//      Ping / unknown-type wings;
+//   2. control_unreachable: peer not listening = synchronous immediate empty
+//      return → the caller's degraded seam.
+// On Windows the link TCP base is out of scope for this batch; the case body
+// idles.
 
 #include "gateway/m1_route_client.hpp"
 #include "login/m1_base_client.hpp"
@@ -50,7 +56,8 @@ namespace {
 
 namespace protocol = apollo::protocol;
 
-// 占一个临时端口再放手（unreachable 用例的死端口探针）。
+// Occupy an ephemeral port then release it (dead-port probe for the
+// unreachable case).
 std::uint16_t pick_dead_port() {
     apollo::net::link::TcpListener probe;
     if (!probe.start("127.0.0.1", 0)) {
@@ -59,8 +66,10 @@ std::uint16_t pick_dead_port() {
     return probe.port();
 }
 
-// 握手收敛双向异步（client 先见 kUp，server 晚一拍）——等值轮而非单断言
-// （macos-ci-yield-polls：每拍 sleep ≥2ms，裸自旋必 flake）。
+// Handshake convergence is asynchronous in both directions (client sees kUp
+// first, server one tick later) — poll for equality rather than a single
+// assertion (macos-ci-yield-polls: sleep ≥2ms per tick; a bare spin always
+// flakes).
 bool wait_peer_up(login::M1BaseClient& client) {
     for (int i = 0; i < 500 && !client.peerUp(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -79,13 +88,14 @@ bool wait_peer_up(gateway::M1RouteClient& client) {
 
 bool test_control_e2e() {
 #if !defined(_WIN32)
-    // 真 OnlineDirectory（不 start，纯内存目录面——online_directory_tests 同例）；
-    // handler 直通 dispatchRequest，受理语义与 nng REP 路径零分叉。
+    // Real OnlineDirectory (no start, purely in-memory directory face — same
+    // as online_directory_tests); the handler passes straight to
+    // dispatchRequest, with acceptance semantics identical to the nng REP path.
     online_directory::OnlineDirectory mgr(0);
 
     online_directory::M1ControlServerConfig serverConfig;
     serverConfig.host = "127.0.0.1";
-    serverConfig.port = 0;  // 内核分配，listenPort() 读回
+    serverConfig.port = 0;  // kernel-assigned, read back via listenPort()
     serverConfig.route_json = APOLLO_BASEAPPMGR_CONTRACT_ROUTE_JSON;
     auto server = online_directory::makeM1ControlServer(
         serverConfig, [&mgr](const std::uint8_t* frame, std::size_t size) {
@@ -95,7 +105,8 @@ bool test_control_e2e() {
     TEST_ASSERT(server->listenPort() != 0, "ephemeral port observed");
     TEST_ASSERT(server->peerCount() == 0, "no peers before dial");
 
-    // 拨入方一：login（AssignWorld 落点裁决链，批④ peer_name="login"）。
+    // Dialer one: login (AssignWorld placement-adjudication chain, batch 4,
+    // peer_name="login").
     login::M1BaseClientConfig loginConfig;
     loginConfig.host = "127.0.0.1";
     loginConfig.port = server->listenPort();
@@ -105,8 +116,9 @@ bool test_control_e2e() {
     TEST_ASSERT(loginClient != nullptr, "login baseappmgr client starts");
     TEST_ASSERT(wait_peer_up(*loginClient), "login client dials control face");
 
-    // 拨入方二：gateway（ResolveRoute 路由解析链）——单被动端点双拨入方
-    // fan-out（按自报名入表，peerCount 读回 2）。
+    // Dialer two: gateway (ResolveRoute route-resolution chain) — two dialers
+    // fan out on a single passive endpoint (table keyed by self-reported name,
+    // peerCount reads back 2).
     gateway::M1RouteClientConfig gwConfig;
     gwConfig.host = "127.0.0.1";
     gwConfig.port = server->listenPort();
@@ -119,10 +131,15 @@ bool test_control_e2e() {
     }
     TEST_ASSERT(server->peerCount() == 2, "face observes both dialed peers");
 
-    // AssignWorld 经 login 客户端 → 真 OnlineDirectory 落点裁决（真目录写入）。
-    // L116 分型域（cell/模拟代次）随落点成行；L117 版本域分立——拓扑版本
-    // 与路由版本异值成行（2 ≠ 71），证明分域不折叠；L118 归属域（资料写权
-    // 代次）与模拟域异值成行（88 ≠ 55）——归属代次不随模拟域接线代写。
+    // AssignWorld via the login client → real OnlineDirectory placement
+    // adjudication (genuine directory write).
+    // L116 typed domains (cell/simulation epoch) are recorded with the
+    // placement; L117 version domains stay separate — topology version and
+    // route version are recorded with distinct values (2 ≠ 71), proving the
+    // domains are not collapsed; L118 ownership domain (data write
+    // generation) and simulation domain are recorded with distinct values
+    // (88 ≠ 55) — the ownership generation is not written through the
+    // simulation-domain wiring.
     protocol::PlayerAssignWorldRequest assign;
     assign.playerId = 42;
     assign.worldId = 7;
@@ -134,9 +151,9 @@ bool test_control_e2e() {
     assign.cellId = 21;
     assign.simulationEpoch = 88;
     assign.writeGen = 55;
-    assign.cellHost = "10.0.0.9";   // L122 网关直连端点发现面：归属 cell M1 端点
+    assign.cellHost = "10.0.0.9";   // L122 gateway-direct endpoint discovery face: owning cell M1 endpoint
     assign.cellPort = 9200;
-    assign.baseHost = "10.0.0.7";   // D12 逐 Base 结算选路：归属 Base M1 端点
+    assign.baseHost = "10.0.0.7";   // D12 per-Base settlement routing: owning Base M1 endpoint
     assign.basePort = 9501;
     const auto assignResp = loginClient->call(
         protocol::MessageCodec::encode(assign, 9), std::chrono::milliseconds(500));
@@ -156,9 +173,10 @@ bool test_control_e2e() {
         TEST_ASSERT(parsed.routeVersion == 2, "assign routeVersion echoed");
     }
 
-    // gateway 侧绑定直写目录（wire bind 面 ≠ baseappmgr 分派——nng 时代同位），
-    // ResolveRoute 才有完整 binding+assignment 可解析。session_version = 绑定
-    // 代次随绑定面入册（L116）。
+    // The gateway-side binding writes directly to the directory (wire bind
+    // face ≠ baseappmgr dispatch — co-located in the nng era), so ResolveRoute
+    // has a complete binding + assignment to resolve. session_version = the
+    // binding generation registered with the binding face (L116).
     apollo::game::base::SessionBinding binding;
     binding.session_id = 9;
     binding.gateway_id = 1;
@@ -166,7 +184,8 @@ bool test_control_e2e() {
     binding.session_version = 4;
     TEST_ASSERT(mgr.bindSession(42, binding), "session bound in directory");
 
-    // ResolveRoute 经 gateway 客户端 → 全字段回填（真解析非假 echo）。
+    // ResolveRoute via the gateway client → all fields backfilled (genuine
+    // resolution, not a fake echo).
     protocol::PlayerResolveRouteRequest resolve;
     resolve.playerId = 42;
     resolve.sessionId = 9;
@@ -207,7 +226,8 @@ bool test_control_e2e() {
                     "resolve binding fields verbatim");
     }
 
-    // 未登记玩家：真目录查无 → success=false（真裁决语义，非传输缺席）。
+    // Unregistered player: real directory lookup misses → success=false (real
+    // adjudication semantics, not transport absence).
     resolve.playerId = 77;
     resolve.sessionId = 0;
     const auto missResp = gwClient->call(
@@ -222,7 +242,7 @@ bool test_control_e2e() {
         TEST_ASSERT(!parsed.success, "miss resolve rejected by directory");
     }
 
-    // Ping 两翼：受理面存活观测。
+    // Ping wings: observing that the accepting face is alive.
     protocol::Ping ping;
     ping.timestamp = 1234;
     const auto pongResp = loginClient->call(
@@ -235,7 +255,8 @@ bool test_control_e2e() {
                     "ping gets pong frame");
     }
 
-    // 未知型：Unknown message type 错误包回程（分派 default 翼）。
+    // Unknown type: the "Unknown message type" error envelope returns (the
+    // dispatch default wing).
     protocol::PlayerActivateRequest unknown;
     unknown.playerId = 1;
     const auto errResp = loginClient->call(
@@ -264,11 +285,15 @@ bool test_control_e2e() {
 #endif
 }
 
-// 913/915/918 分型域 codec 往返（L116 首切片 + L117 版本域分立 + L118 归属
-// 域）：新字段全量回带、版本域异值不折叠 + 旧端残帧缺字段解码缺省 0（未声明
-// 口径，不炸解析；路由版本等旧域原值保留）。
+// 913/915/918 typed-domain codec round-trip (L116 first slice + L117 version
+// domain separation + L118 ownership domain): new fields all return,
+// version domains with different values are not collapsed, and legacy
+// truncated frames with missing fields decode to default 0 (undeclared
+// contract, so parsing does not blow up; old domains such as route version
+// keep their original values).
 bool test_player_record_wire_roundtrip() {
-    { // 915 assign：拓扑/路由版本异值分域 + cell/模拟代次随落点 + 归属域
+    { // 915 assign: topology/route versions split by domain with distinct
+      // values + cell/simulation epoch with placement + ownership domain
         protocol::PlayerAssignWorldRequest assign;
         assign.playerId = 42;
         assign.worldId = 7;
@@ -311,7 +336,7 @@ bool test_player_record_wire_roundtrip() {
                         legacyDecoded.baseHost.empty() && legacyDecoded.basePort == 0,
                     "legacy assign keeps route domain, defaults new domains zero");
     }
-    { // 913 bind：会话绑定代次
+    { // 913 bind: session binding generation
         protocol::PlayerBindSessionRequest bind;
         bind.playerId = 42;
         bind.sessionId = 9;
@@ -332,7 +357,8 @@ bool test_player_record_wire_roundtrip() {
         TEST_ASSERT(legacyDecoded.sessionVersion == 0,
                     "legacy bind defaults version zero");
     }
-    { // 918 resolve：四版本域异值同帧回带 + 归属域 + 旧端残帧缺省
+    { // 918 resolve: four version domains with distinct values returned in the
+      // same frame + ownership domain + legacy truncated frame defaults
         protocol::PlayerResolveRouteResponse response;
         response.success = true;
         response.playerId = 42;
@@ -400,7 +426,8 @@ bool test_control_unreachable() {
     TEST_ASSERT(gwClient != nullptr, "client starts (dial fails in background)");
     TEST_ASSERT(!gwClient->peerUp(), "no peer on dead port");
 
-    // 对端缺席：call_async 非 kUp 即败 → 空返回（不在面内等满超时）。
+    // Peer absent: call_async fails unless kUp → empty return (does not wait
+    // out the full timeout inside the face).
     protocol::PlayerResolveRouteRequest resolve;
     resolve.playerId = 1;
     const auto resp = gwClient->call(protocol::MessageCodec::encode(resolve, 3),
@@ -415,15 +442,18 @@ bool test_control_unreachable() {
 #endif
 }
 
-// audit M3：受理异常转错误响应——坏帧（截断体解码抛出 / 垃圾 magic 头解析
-// 抛出）不得穿出 M1 泵线程（穿出即 std::terminate 杀宿主进程）。走 mgr.
-// start() 生产装配路径（受理 lambda 兜底翼同 player_store M1 面），错误包
-// 回程后 PING 照常（泵线程存活证明：修复前第一发即进程死，用例到不了
-// PING 断言）。
+// audit M3: acceptance exceptions turn into error responses — bad frames
+// (truncated body raising in decode / garbage magic raising in header parse)
+// must not escape the M1 pump thread (escaping means std::terminate kills the
+// host process). Uses the production assembly path of mgr.start() (the
+// acceptance lambda backstop wing matches the player_store M1 face); after the
+// error envelope returns, PING works as usual (proof the pump thread is alive:
+// before the fix the first send killed the process, and the case never reached
+// the PING assertion).
 bool test_control_corrupt_frame_error_response() {
 #if !defined(_WIN32)
     online_directory::OnlineDirectory mgr(0);
-    mgr.set_m1_face(0, APOLLO_BASEAPPMGR_CONTRACT_ROUTE_JSON);  // 内核分配
+    mgr.set_m1_face(0, APOLLO_BASEAPPMGR_CONTRACT_ROUTE_JSON);  // kernel-assigned
     mgr.start();
     TEST_ASSERT(mgr.listenPort() != 0, "m1 face listens");
 
@@ -436,7 +466,8 @@ bool test_control_corrupt_frame_error_response() {
     TEST_ASSERT(loginClient != nullptr, "client starts");
     TEST_ASSERT(wait_peer_up(*loginClient), "client dials face");
 
-    // 坏帧一：截断体（915 头部完整、体只余 2 字节）→ decodeBody 抛
+    // Bad frame one: truncated body (915 header intact, only 2 bytes of body
+    // left) → decodeBody raises
     const auto good = protocol::MessageCodec::encode(protocol::PlayerAssignWorldRequest{}, 9);
     const std::vector<std::uint8_t> truncated(
         good.begin(), good.begin() + sizeof(protocol::MessageHeader) + 2);
@@ -456,7 +487,7 @@ bool test_control_corrupt_frame_error_response() {
                     "rejection text verbatim");
     }
 
-    // 坏帧二：垃圾 magic → parseHeader 抛（同兜底翼）
+    // Bad frame two: garbage magic → parseHeader raises (same backstop wing)
     const std::vector<std::uint8_t> garbage(64, 0xAB);
     const auto bad2 = loginClient->call(garbage, std::chrono::milliseconds(500));
     TEST_ASSERT(bad2.has_value(), "garbage frame still answered");
@@ -467,7 +498,7 @@ bool test_control_corrupt_frame_error_response() {
                     "garbage frame gets error envelope");
     }
 
-    // 面存活：后续 PING 照常受理
+    // Face alive: subsequent PING accepted as usual
     protocol::Ping ping;
     ping.timestamp = 1;
     const auto pong = loginClient->call(protocol::MessageCodec::encode(ping, 9),
@@ -491,11 +522,16 @@ bool test_control_corrupt_frame_error_response() {
 
 } // namespace
 
-// 旧会话迟到输入拒（L120，D07 §3.2）：OnlineDirectory::bindSession 同
-// session 线内低代次重绑拒——真目录直呼（control_e2e 同例）。断言：
-//   ① 首绑 v4 受理 ② 同线重绑 v5 受理 ③ 迟到 v4 拒（绑定不回卷）
-//   ④ 跨 session 新线 v1 受理（网关重启 bindGeneration 归 1 形态——新登录
-//     不误杀）⑤ 旧端未声明 v0 照收（wire 缺字段解码缺省口径）。
+// Stale-session late input rejected (L120, D07 §3.2): within the same
+// session thread, OnlineDirectory::bindSession rejects rebinding at a lower
+// generation — direct call into the real directory (same pattern as
+// control_e2e). Assertions:
+//   (1) first bind v4 accepted; (2) same-thread rebind v5 accepted;
+//   (3) late v4 rejected (the binding does not rewind);
+//   (4) new thread across sessions with v1 accepted (the gateway-restart
+//     bindGeneration-resets-to-1 shape — fresh logins are not mistakenly
+//     killed); (5) legacy undeclared v0 still accepted (the wire
+//     missing-field-decodes-to-default contract).
 bool test_stale_session_bind_rejected() {
 #if !defined(_WIN32)
     online_directory::OnlineDirectory mgr(0);

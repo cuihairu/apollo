@@ -1,13 +1,15 @@
 /**
  * @file test_rng_substream.cpp
- * @brief RNG 子流派生测试（battle-determinism §4 约束④：随机数）
+ * @brief RNG substream derivation tests (battle-determinism §4 constraint 4: random numbers)
  *
- * 断言口径（docs/zh/design/battle-determinism.md §4）：
- *  - 同 (world_seed, tick, stream_id) 三元组派生同一序列——任意机器、
- *    任意调用次序下可重放（无全局状态、无续流游标）；
- *  - stream_id 分域隔离——一个系统抽几次不影响别系统序列；
- *  - 任意 tick 独立可重放；
- *  - next_double 为 [0,1) 上 24 位精度均匀分布（跨平台位精确）。
+ * Assertion contract (docs/zh/design/battle-determinism.md §4):
+ *  - the same (world_seed, tick, stream_id) triple derives the same sequence — replayable on
+ *    any machine under any call order (no global state, no continued-stream cursor);
+ *  - stream_id domain isolation — how many times a system draws never perturbs another system's
+ *    sequence;
+ *  - any tick is independently replayable;
+ *  - next_double is uniformly distributed over [0,1) with 24-bit precision (bit-exact across
+ *    platforms).
  */
 
 #include "apollo/base/rng.hpp"
@@ -22,7 +24,7 @@ using apollo::base::StreamId;
 using apollo::base::derive_substream;
 using apollo::base::splitmix64;
 
-// 测试辅助宏
+// test-helper macro
 #define TEST_ASSERT(cond, msg) \
     do { \
         if (!(cond)) { \
@@ -31,7 +33,7 @@ using apollo::base::splitmix64;
         } \
     } while (0)
 
-// 抽 K 个 [0,1) 值
+// draws K [0,1) values
 static std::vector<double> draw_doubles(std::uint64_t seed, std::uint64_t tick,
                                         StreamId stream, int k) {
     Pcg32 rng = derive_substream(seed, tick, stream);
@@ -42,7 +44,7 @@ static std::vector<double> draw_doubles(std::uint64_t seed, std::uint64_t tick,
 }
 
 /**
- * @brief 约束④-1：同三元组派生同一序列（重放可重派生）
+ * @brief constraint 4-1: the same triple derives the same sequence (replay re-derivable)
  */
 bool test_same_tuple_same_sequence() {
     std::cout << "Running: test_same_tuple_same_sequence..." << std::endl;
@@ -51,7 +53,8 @@ bool test_same_tuple_same_sequence() {
     const auto b = draw_doubles(0xC0FFEE, 42, StreamId::CombatRoll, 16);
     TEST_ASSERT(a == b, "same (seed,tick,stream) must yield identical sequence");
 
-    // 逐值相等（operator== 覆盖不到的空序列边界另测）
+    // element-wise equality (the empty-sequence edge case not covered by operator== is tested
+    // separately)
     TEST_ASSERT(!a.empty(), "sequence not empty");
     bool all_equal = true;
     for (std::size_t i = 0; i < a.size(); ++i) {
@@ -64,7 +67,7 @@ bool test_same_tuple_same_sequence() {
 }
 
 /**
- * @brief 约束④-2：stream_id 分域隔离（combat/drop/ai/proc 互不影响）
+ * @brief constraint 4-2: stream_id domain isolation (combat/drop/ai/proc do not interfere)
  */
 bool test_stream_domain_isolation() {
     std::cout << "Running: test_stream_domain_isolation..." << std::endl;
@@ -79,7 +82,7 @@ bool test_stream_domain_isolation() {
     TEST_ASSERT(combat != proc, "combat_roll stream differs from proc stream");
     TEST_ASSERT(drop != ai, "drop stream differs from ai_decision stream");
 
-    // 抽 combat 不改变 drop 序列（分域不耦合）
+    // drawing combat does not change the drop sequence (domains are not coupled)
     (void)draw_doubles(7, 1, StreamId::CombatRoll, 5);
     const auto drop_after = draw_doubles(7, 1, StreamId::Drop, 12);
     TEST_ASSERT(drop == drop_after, "drawing other streams never perturbs a domain");
@@ -89,21 +92,22 @@ bool test_stream_domain_isolation() {
 }
 
 /**
- * @brief 约束④-3：无游标——调用次序变化不产生漂移
+ * @brief constraint 4-3: no cursor — a changed call order produces no drift
  *
- * 交错派生 (tick1, tick2, tick1, tick2) 与顺序派生 (tick1×2, tick2×2)
- * 得到同一批序列——派生是纯函数，不按调用次数续流。
+ * Interleaved derivation (tick1, tick2, tick1, tick2) and sequential derivation
+ * (tick1×2, tick2×2) yield the same batch of sequences — derivation is a pure function
+ * and does not continue a stream per call count.
  */
 bool test_call_order_independence() {
     std::cout << "Running: test_call_order_independence..." << std::endl;
 
-    // 顺序：tick 1 派生两次、tick 2 派生两次
+    // sequential: tick 1 derived twice, tick 2 derived twice
     const auto seq1_first = draw_doubles(99, 1, StreamId::CombatRoll, 8);
     const auto seq1_second = draw_doubles(99, 1, StreamId::CombatRoll, 8);
     (void)draw_doubles(99, 2, StreamId::CombatRoll, 8);
     (void)draw_doubles(99, 2, StreamId::CombatRoll, 8);
 
-    // 交错：tick 2 插入中间再回到 tick 1
+    // interleaved: tick 2 spliced in the middle, back to tick 1
     (void)draw_doubles(99, 2, StreamId::CombatRoll, 8);
     const auto seq1_interleaved = draw_doubles(99, 1, StreamId::CombatRoll, 8);
     (void)draw_doubles(99, 2, StreamId::CombatRoll, 8);
@@ -118,13 +122,14 @@ bool test_call_order_independence() {
 }
 
 /**
- * @brief 约束④-4：任意 tick 独立重放（相邻 tick 序列互不串扰）
+ * @brief constraint 4-4: any tick independently replays (adjacent-tick sequences do not
+ * cross-contaminate)
  */
 bool test_tick_independence() {
     std::cout << "Running: test_tick_independence..." << std::endl;
 
     const auto t5_before = draw_doubles(1234, 5, StreamId::Drop, 10);
-    // 大量使用 tick 6/7 的子流
+    // heavy use of the tick 6/7 substreams
     for (int i = 0; i < 64; ++i) {
         (void)draw_doubles(1234, 6, StreamId::Drop, 10);
         (void)draw_doubles(1234, 7, StreamId::AiDecision, 10);
@@ -132,7 +137,7 @@ bool test_tick_independence() {
     const auto t5_after = draw_doubles(1234, 5, StreamId::Drop, 10);
     TEST_ASSERT(t5_before == t5_after, "tick 5 replay unaffected by later-tick usage");
 
-    // 相邻 tick 序列本身不同（非退化）
+    // the adjacent-tick sequences themselves differ (non-degenerate)
     const auto t6 = draw_doubles(1234, 6, StreamId::Drop, 10);
     TEST_ASSERT(t5_before != t6, "adjacent ticks yield distinct sequences");
 
@@ -141,7 +146,8 @@ bool test_tick_independence() {
 }
 
 /**
- * @brief 分布口径：[0,1) 均匀、24 位精度（跨平台位精确的算术口径）
+ * @brief distribution contract: [0,1) uniform, 24-bit precision (the arithmetic contract of
+ * bit-exactness across platforms)
  */
 bool test_distribution_contract() {
     std::cout << "Running: test_distribution_contract..." << std::endl;
@@ -152,14 +158,14 @@ bool test_distribution_contract() {
     for (int i = 0; i < 4096; ++i) {
         const double v = rng.next_double();
         if (!(v >= 0.0 && v < 1.0)) in_range = false;
-        // 24 位精度：v * 2^24 必为整数（低位 8 位已右移丢弃）
+        // 24-bit precision: v * 2^24 is always an integer (the low 8 bits are shifted away)
         const double scaled = v * 16777216.0;
         if (std::floor(scaled) != scaled) quarter_bits = false;
     }
     TEST_ASSERT(in_range, "next_double within [0,1)");
     TEST_ASSERT(quarter_bits, "next_double is exactly 24-bit precision");
 
-    // next_uint32 非退化：两不同 initstate 的前 8 值不同
+    // next_uint32 non-degenerate: the first 8 values of two distinct initstates differ
     Pcg32 a, b;
     a.seed(1, 1);
     b.seed(2, 1);
@@ -174,7 +180,8 @@ bool test_distribution_contract() {
 }
 
 /**
- * @brief splitmix64 扩散性 smoke：相邻键输出互异且高位翻转
+ * @brief splitmix64 diffusion smoke: outputs of adjacent keys are mutually distinct and high
+ * bits flip
  */
 bool test_splitmix64_diffusion() {
     std::cout << "Running: test_splitmix64_diffusion..." << std::endl;
@@ -185,7 +192,7 @@ bool test_splitmix64_diffusion() {
     for (std::uint64_t i = 1; i < 256; ++i) {
         const std::uint64_t cur = splitmix64(i);
         if (cur == prev) all_distinct = false;
-        // 高 32 位应有显著翻转（雪崩 smoke）
+        // the high 32 bits should flip substantially (avalanche smoke)
         if ((cur >> 32) != (prev >> 32)) high_bits_flip = true;
         prev = cur;
     }

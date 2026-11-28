@@ -1,21 +1,23 @@
-// rest_client 真实现 + 出站目标白名单测试（RestCurlTests，net-abstraction
-// §5.10 出站裁决批）。
+// rest_client real implementation + outbound-destination whitelist tests
+// (RestCurlTests, net-abstraction §5.10 outbound-decision batch).
 //
-// 覆盖：
-//   1. 白名单匹配面（纯逻辑，Windows 同跑）：精确主机（端口/userinfo 剥
-//      离、大小写归一）/ 前导点后缀（仅子域，apex 不中、前缀相似不误中）/
-//      IPv4 CIDR 网段（同段中、跨段不中、域名不入网段条目）；
-//   2. 缺省拒绝面：未配置 = 全拒（§5.10「目标必须可枚举」），拒绝不发起
-//      拨号（时界可证）、statusCode=-1 + error 标记；
-//   3. 环回真请求：GET 200 + body 逐位 + 响应头解析 + 请求行/UA 到达面；
-//   4. POST 体往返（echo 服务端）+ Content-Type/Length 到达面；
-//   5. 重定向守卫：同白名单跳转放行（CURLOPT_PREREQFUNCTION 前置面），
-//      跨白名单跳转即断（不产生 200 响应）；
-//   6. 连接拒绝：类型化 error 不悬挂（时界）；
-//   7. async future 面。
+// Coverage:
+//   1. whitelist matching surface (pure logic, also runs on Windows): exact host (port/userinfo
+//      stripped, case normalized) / leading-dot suffix (subdomains only, apex not matched,
+//      similar prefix not falsely matched) / IPv4 CIDR ranges (in-segment hit, cross-segment miss,
+//      domain never matches a CIDR entry);
+//   2. default-deny surface: unconfigured = deny-all (§5.10 "destinations must be enumerable"),
+//      the denial never dials (time-bounded provable), statusCode=-1 + error flag;
+//   3. loopback real request: GET 200 + body byte-identical + response-header parsing +
+//      request-line/UA arrival surface;
+//   4. POST body roundtrip (echo server) + Content-Type/Length arrival surface;
+//   5. redirect guard: same-whitelist redirect followed (CURLOPT_PREREQFUNCTION pre-surface),
+//      cross-whitelist redirect cut immediately (no 200 response produced);
+//   6. connection refusal: typed error not left hanging (time-bound);
+//   7. async future surface.
 //
-// 服务端走 link TCP 底座（TcpListener/TcpTransport，POSIX only——
-// Windows 只跑纯白名单逻辑用例，同 metricspush_tests 口径）。
+// The server side rides the link TCP base (TcpListener/TcpTransport, POSIX only —
+// Windows runs only the pure-whitelist-logic cases, same terms as metricspush_tests).
 
 #include "apollo/net/http/rest_client.h"
 
@@ -49,7 +51,7 @@ using apollo::net::http::HttpResponse;
 using apollo::net::http::RestTemplate;
 using apollo::net::http::RestTemplateBuilder;
 
-// ---- 白名单匹配面（纯逻辑，无 IO，Windows 同跑）----
+// ---- whitelist matching surface (pure logic, no IO, also runs on Windows) ----
 
 bool test_whitelist_matching() {
     auto rest = RestTemplateBuilder()
@@ -87,7 +89,7 @@ bool test_whitelist_matching() {
 }
 
 bool test_whitelist_default_deny() {
-    RestTemplate rest;  // 未配置 = 全拒（§5.10 SSRF 面）
+    RestTemplate rest;  // unconfigured = deny-all (§5.10 SSRF surface)
     const auto begin = std::chrono::steady_clock::now();
     const HttpResponse resp = rest.get("http://127.0.0.1:1/");
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -102,12 +104,13 @@ bool test_whitelist_default_deny() {
     return true;
 }
 
-// ---- 环回真请求（POSIX）----
+// ---- loopback real requests (POSIX) ----
 
 #if !defined(_WIN32)
 
-// 极小 HTTP 服务端：逐连接取 responses 队首应答（空则复读末条）；echo
-// 模式回显收到的请求体。请求原文留证（last_request）。
+// Tiny HTTP server: per connection, takes the front response of the queue (repeats the last when
+// empty); in echo mode echoes the received request body. The raw request is preserved as
+// evidence (last_request).
 struct HttpServer {
     apollo::net::link::TcpListener listener;
     std::thread worker;
@@ -164,7 +167,8 @@ struct HttpServer {
                 std::lock_guard<std::mutex> lock(requests_mutex);
                 requests.push_back(request);
             }
-            // 应答选择：echo 模式回显请求体；否则取队列首条（空则不回）
+            // Response selection: in echo mode echo the request body; otherwise take the front of
+            // the queue (no reply when empty).
             std::string out;
             bool have = false;
             if (echo) {
@@ -199,7 +203,7 @@ struct HttpServer {
                 const std::size_t split = request.find("\r\n\r\n");
                 if (split != std::string::npos &&
                     request.size() - (split + 4) >= content_length(request)) {
-                    break;  // 头 + 全体收齐
+                    break;  // headers + entire body received
                 }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -318,10 +322,11 @@ bool test_real_post_echo() {
 }
 
 bool test_redirect_guard() {
-    // 同白名单跳转放行：/old → 302 Location 同 host /new → 200
+    // Same-whitelist redirect followed: /old → 302 Location same host /new → 200
     {
         HttpServer server;
-        // 先起 listener 拿端口，再拼跳转 URL，再进服务循环
+        // Start the listener first to get the port, assemble the redirect URL, then enter the
+        // serve loop.
         TEST_ASSERT(server.listener.start("127.0.0.1", 0), "listener bound");
         const std::string target = server.base_url() + "/new";
         server.responses = {
@@ -336,7 +341,8 @@ bool test_redirect_guard() {
         TEST_ASSERT(resp.body == "moved", "redirect landed body");
         server.stop();
     }
-    // 跨白名单跳转即断：目标 203.0.113.9（TEST-NET-3）不在表内
+    // Cross-whitelist redirect cut immediately: target 203.0.113.9 (TEST-NET-3) is off the
+    // table
     {
         HttpServer server;
         TEST_ASSERT(server.listener.start("127.0.0.1", 0), "listener bound");
@@ -355,7 +361,8 @@ bool test_redirect_guard() {
 }
 
 bool test_refused_typed_error() {
-    // 听口即拆：拨号期无人受理（ECONNREFUSED）→ 类型化 error 不悬挂
+    // Listener torn down at once: nothing accepts the dial (ECONNREFUSED) → typed error, not
+    // left hanging
     std::uint16_t port = 0;
     {
         apollo::net::link::TcpListener placeholder;

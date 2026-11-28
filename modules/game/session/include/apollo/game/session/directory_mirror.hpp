@@ -1,36 +1,42 @@
 #pragma once
 
-// 在线目录跨进程镜像（G-1 收尾批增量②；session-and-online-directory §5/§7/§8
-// 的 G-1 平面骨架）。
+// Cross-process mirror of the online directory (G-1 closeout batch increment ②; the G-1 plane
+// skeleton for session-and-online-directory §5/§7/§8).
 //
-// 设计口径（§7 进程间共享模型）：目录 = baseappmgr 域进程内存权威态，跨进程
-// 可见性 = 「owner 广播 delta，消费者本地镜像 + seq 续传」——本文件给该
-// 模型的协议与两侧行为件，传输字节面注入（send 函数 / on_datagram 收包），
-// 不含 socket（UDP datagram 机制归 net/discovery，app 层接线）。
+// Design contract (§7 cross-process shared model): directory = in-process authoritative memory of
+// the baseappmgr domain process; cross-process visibility = "the owner broadcasts deltas, consumers
+// mirror locally + seq continuation" -- this file provides that model's protocol and the two sides'
+// behavior pieces, with the transport byte surface injected (send function / on_datagram
+// reception), containing no socket (UDP datagram mechanics belong to net/discovery, wired at the
+// app layer).
 //
-//   - DirectoryPublisher  owner 侧：PlayerDirectory::Event → 增量 wire
-//     （seq 单调）+ 全量快照（分片 SnapshotReply，周期对账/失配 healing）；
-//   - DirectoryMirror     消费侧：只读投影（最终一致，秒级）——seq 连续
-//     应用 / 重复丢 / 断档 stale + 快照请求钩子 / SnapshotReply 分片重组
-//     重置；查询面 find/online_ids/size。
+//   - DirectoryPublisher, owner side: PlayerDirectory::Event -> incremental wire (monotonic seq) +
+//     full snapshots (chunked SnapshotReply, periodic reconciliation/mismatch healing);
+//   - DirectoryMirror, consumer side: read-only projection (eventual consistency, second-level) --
+//     apply on contiguous seq / drop duplicates / stale + snapshot-request hook on gaps /
+//     SnapshotReply chunk reassembly reset; query surface find/online_ids/size.
 //
-// 一致性声明（§5）：镜像 = 投影，裁决与权威读只在 manager——读旧镜像的
-// 最坏后果 = 一次失败调用 + re-resolve，不破坏单写者。
+// Consistency statement (§5): the mirror = projection; arbitration and authoritative reads only on
+// the manager -- reading a stale mirror costs at worst one failed call + re-resolve, it does not
+// break the single writer.
 //
-// wire 格式（"APD2" 家族，与 G-1 发现面 "APD1" 32B 定长报文分立——目录
-// delta/快照载荷超 32B，单包变长、定长字段逐字段小端编解码不 memcpy 结构
-// 体；gateway_addr 不上 wire——镜像是定位面不是连接面）：
-//   公共头 8B：magic u32 | version u16 | kind u8 | reserved u8
-//   Delta（kind 1）：seq u32 | event_kind u8 | reason u32 | 玩家条目 69B
-//   SnapshotRequest（kind 2）：公共头即全包（8B——请求无载荷，应答走广播）
-//   SnapshotReply（kind 3）：snapshot_id u32 | total_parts u16 | part_index
-//     u16 | baseline_seq u32 | entry_count u16 | entry[entry_count]×69B
-//   条目 69B：player_id u64 | anchor_epoch u64 | session_id u64 |
+// Wire format ("APD2" family, separate from the G-1 discovery surface "APD1" 32B fixed packets --
+// directory delta/snapshot payloads exceed 32B, so a variable-length packet with fixed fields
+// per-field little-endian encoded rather than memcpy of the struct body; gateway_addr is not on
+// the wire -- the mirror is a locator surface, not a connection surface):
+//   Common header 8B: magic u32 | version u16 | kind u8 | reserved u8
+//   Delta (kind 1): seq u32 | event_kind u8 | reason u32 | player entry 69B
+//   SnapshotRequest (kind 2): common header is the whole packet (8B -- requests carry no payload,
+//   the reply goes out by broadcast)
+//   SnapshotReply (kind 3): snapshot_id u32 | total_parts u16 | part_index u16 | baseline_seq u32 |
+//     entry_count u16 | entry[entry_count] x 69B
+//   Entry 69B: player_id u64 | anchor_epoch u64 | session_id u64 |
 //     gateway_id u32 | zone_id u32 | state u8 | world_id u32 | map_id u64 |
 //     instance_id u64 | space_id u64 | route_version u64
 //
-// 并发纪律：Publisher/Mirror 全部方法调用方单线程驱动（与 discovery 库同
-// 源）；不起内部线程、不依赖钟——节奏由调用方注入。
+// Concurrency discipline: all Publisher/Mirror methods are driven single-threaded by the caller
+// (same source as the discovery library); no internal threads, no clock dependency -- the pace is
+// injected by the caller.
 
 #include "apollo/game/session/player_directory.hpp"
 #include "apollo/game/base/world_assignment.hpp"
@@ -44,7 +50,7 @@
 
 namespace apollo::game::session {
 
-// ---- wire 常量 ----
+// ---- wire constants ----
 
 inline constexpr std::uint32_t kDirectoryWireMagic = 0x41504432u;  // "APD2"
 inline constexpr std::uint16_t kDirectoryWireVersion = 1;
@@ -57,14 +63,14 @@ enum class DirectoryWireKind : std::uint8_t {
     SnapshotReply = 3,
 };
 
-// 镜像条目 = MirrorEntry（定义在 player_directory.hpp——跨进程投影面公共
-// 货币，目录镜像与全量重报两平面共用）
+// Mirror entry = MirrorEntry (defined in player_directory.hpp -- common currency of the
+// cross-process projection surface, shared by the directory mirror and full-report planes)
 
-// ---- 编解码（返回 false = 载荷非法/越界，调用方整包丢）----
+// ---- encode/decode (returns false = illegal/out-of-bounds payload, caller drops the packet) ----
 
-// Delta 条目区（event_kind + reason + 69B 条目字段；供 Delta 与测试复用）
+// Delta entry region (event_kind + reason + 69B entry fields; shared by Delta and tests)
 struct DirectoryDeltaBody {
-    std::uint32_t seq = 0;  // owner 单调序（镜像续传判据）
+    std::uint32_t seq = 0;  // owner monotonic seq (mirror continuation criterion)
     PlayerDirectory::Event::Kind event_kind = PlayerDirectory::Event::Kind::SessionUp;
     std::uint32_t reason = 0;
     MirrorEntry entry{};
@@ -82,7 +88,7 @@ struct DirectoryDeltaBody {
 struct DirectorySnapshotPart {
     std::uint32_t snapshot_id = 0;
     std::uint16_t total_parts = 1;
-    std::uint16_t part_index = 0;  // 从 0 起
+    std::uint16_t part_index = 0;  // starting from 0
     std::uint32_t baseline_seq = 0;
     std::vector<MirrorEntry> entries;
 };
@@ -92,26 +98,29 @@ struct DirectorySnapshotPart {
 [[nodiscard]] bool decode_snapshot_part(const std::uint8_t* data, std::size_t len,
                                         DirectorySnapshotPart& out);
 
-// 单 part 条目上限（~9KB datagram，UDP 用户态安全余量内）
+// Max entries per part (~9KB datagram, safe margin within the UDP userspace budget)
 inline constexpr std::size_t kMaxSnapshotPartEntries = 128;
 
-// ---- DirectoryPublisher：owner 侧发布件 ----
+// ---- DirectoryPublisher: owner-side publishing piece ----
 
 class DirectoryPublisher {
 public:
-    // 发包口注入（app 层接 UDP sendto；测试注入捕获桩）。false = 发送失败
-    // （发布件不重试——UDP 丢失由快照周期 healing，§2 事件丢不兜底）
+    // Send port injection (app layer hooks up UDP sendto; tests inject a capture stub). false =
+    // send failure (the publishing piece does not retry -- UDP loss is healed by the snapshot
+    // cycle; §2 event loss is not backstopped)
     using SendFn = std::function<bool(const std::uint8_t* data, std::size_t len)>;
 
     explicit DirectoryPublisher(SendFn send);
 
-    // 目录事件入口（app 层从 PlayerDirectory::EventSink 链入）：seq 自增 +
-    // Delta 编码发包。player_id 0 事件拒发（目录无零号玩家条目）。
+    // Directory event entry (app layer hooks up from PlayerDirectory::EventSink): seq increment +
+    // Delta encode and send. player_id 0 events refuse to send (no zero player entries exist in the
+    // directory).
     void publish(const PlayerDirectory::Event& event);
 
-    // 全量快照发布：条目分片（每片 ≤ kMaxSnapshotPartEntries）连发，新
-    // snapshot_id + baseline_seq = 当前 seq（镜像重组后以快照为权威态续传）。
-    // 返回发送分片数（目录空表 = 1 片空快照，同样发布）。
+    // Full snapshot publish: chunked entries (each <= kMaxSnapshotPartEntries), consecutive parts,
+    // new snapshot_id + baseline_seq = current seq (after mirror reassembly the snapshot is
+    // authoritative for continuation). Returns the number of parts sent (an empty directory =
+    // 1 empty snapshot part, likewise published).
     std::size_t publish_snapshot(const std::vector<MirrorEntry>& authoritative);
 
     [[nodiscard]] std::uint32_t seq() const noexcept {
@@ -120,39 +129,40 @@ public:
 
 private:
     SendFn send_;
-    std::uint32_t seq_ = 0;      // Delta 单调序（镜像续传判据）
+    std::uint32_t seq_ = 0;      // Delta monotonic seq (mirror continuation criterion)
     std::uint32_t next_snapshot_id_ = 1;
 };
 
-// ---- DirectoryMirror：消费侧只读投影 ----
+// ---- DirectoryMirror: consumer-side read-only projection ----
 
 class DirectoryMirror {
 public:
-    // 断档请求钩子（app 层接 SnapshotRequest 发包；库内每次进入 stale 态
-    // 触发一次——重复断档不重复请求，快照到货即复位）
+    // Gap request hook (app layer hooks up SnapshotRequest sending; fired once on each entry to
+    // the stale state -- repeated gaps do not re-request, a snapshot arrival resets it)
     using SnapshotRequester = std::function<void()>;
 
-    // 收包口：解码分发（Delta / SnapshotReply；SnapshotRequest 到消费侧
-    // 无意义，静默丢）。非法/截断包整包丢。
+    // Receive port: decode + dispatch (Delta / SnapshotReply; SnapshotRequest is meaningless on
+    // the consumer side, silently dropped). Illegal/truncated packets are dropped whole.
     void on_datagram(const std::uint8_t* data, std::size_t len);
 
-    // Delta 应用（on_datagram 内部路径；测试/进程内直驱复用）
+    // Delta apply (internal path of on_datagram; directly drivable for tests/in-process reuse)
     void apply_delta(const DirectoryDeltaBody& body);
 
-    // SnapshotReply 分片应用（同上）
+    // SnapshotReply chunk apply (same)
     void apply_snapshot_part(const DirectorySnapshotPart& part);
 
     void set_snapshot_requester(SnapshotRequester requester);
 
-    // ---- 查询面（§5 只读投影）----
+    // ---- query surface (§5 read-only projection) ----
 
     const MirrorEntry* find(std::uint64_t player_id) const;
     std::vector<std::uint64_t> online_ids() const;
     [[nodiscard]] std::size_t size() const noexcept {
         return entries_.size();
     }
-    // 断档缺照状态：true = seq 断档等快照（投影不可信面，消费方自守——
-    // 路由失败走 re-resolve，§5 一致性声明）
+    // Gap missing-snapshot state: true = seq gap awaiting a snapshot (the projection cannot be
+    // trusted, the consumer guards itself -- routing failure goes re-resolve, §5 consistency
+    // statement)
     [[nodiscard]] bool stale() const noexcept {
         return stale_;
     }
@@ -164,12 +174,13 @@ private:
     void enter_stale();
 
     std::unordered_map<std::uint64_t, MirrorEntry> entries_;
-    std::uint32_t last_seq_ = 0;      // 已应用最大 Delta seq
-    bool has_seq_ = false;            // 尚未收到任何 Delta
-    bool stale_ = false;              // 断档缺照（等快照重置）
-    bool request_inflight_ = false;   // 本轮断档已发请求（到货复位）
+    std::uint32_t last_seq_ = 0;      // max applied Delta seq
+    bool has_seq_ = false;            // no Delta received yet
+    bool stale_ = false;              // gap missing snapshot (awaiting snapshot reset)
+    bool request_inflight_ = false;   // request sent this gap round (reset on arrival)
     SnapshotRequester requester_;
-    // 快照重组态（跨包：分片严格按 part_index 升序收，乱序/换 id 即重启）
+    // snapshot reassembly state (across packets: parts arrive strictly ascending by part_index,
+    // a reorder or id change restarts)
     std::uint32_t assembling_snapshot_id_ = 0;
     std::uint16_t assembled_parts_ = 0;
     std::uint16_t next_part_index_ = 0;

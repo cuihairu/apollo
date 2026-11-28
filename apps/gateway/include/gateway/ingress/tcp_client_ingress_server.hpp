@@ -9,21 +9,30 @@
 
 namespace gateway {
 
-// M1 客户端真入口（net-abstraction §5.6「同一套语义、同一个层」：客户端路径
-// 与进程间路径共用 link 帧格式，只差传输与拓扑）。线形 = link Frame
-// （16B 头 + 载荷 + CRC 尾），载荷 = MessageHeader+body 整包
-// （ClientPacketDispatcher 现行解析面不感知分帧）。control 帧是
-// InterServerLink 专用（frame.hpp）——客户端发出即契约外消息，断连不静默。
+// M1 client ingress (net-abstraction section 5.6, "the same set of semantics,
+// the same layer": the client path and the inter-process path share the link
+// frame format, differing only in transport and topology). Wire format = link
+// Frame (16B header + payload + CRC trailer), payload = the full
+// MessageHeader+body packet (the ClientPacketDispatcher's current parsing face
+// is unaware of framing). control frames are InterServerLink-specific
+// (frame.hpp) -- a client sending one is an out-of-contract message, which
+// disconnects rather than failing silently.
 //
-// 线程模型：零内部线程，宿主 pump() 驱动（accept/收帧/发帧全在泵线程）；
-// send/close 任意线程可调，经投递队列在泵线程落 socket；observer 回调全部
-// 在泵线程（事件先攒后发，防遍历连接表期间重入）。
+// Threading model: zero internal threads, driven by the host pump() (accept,
+// frame receive and frame send all run on the pump thread); send/close may be
+// called from any thread and land on the socket via the delivery queue on the
+// pump thread; all observer callbacks run on the pump thread (events are
+// queued and emitted afterwards, preventing reentrancy while walking the
+// connection table).
 //
-// Windows：link TCP 底座不进 M1 批（POSIX only）——本工厂 Windows 下退回
-// null 桩（同签名编译期分叉，装配面无 #if）。
+// Windows: the link TCP base is out of the M1 batch (POSIX only) -- this
+// factory falls back to a null stub on Windows (same signature, compile-time
+// fork, no #if on the assembly surface).
 //
-// connectionIdBase：连接号空间的基址（号 = base + 1 起）。多监听并装
-// （TCP/WS/WSS 扇入）时各子入口分占互不重叠的号段——上层按号路由 send/close。
+// connectionIdBase: the base of the connection-id space (ids start at
+// base + 1). With multiple listeners co-installed (TCP/WS/WSS fan-in) each
+// sub-ingress occupies a mutually disjoint id range -- the upper layer routes
+// send/close by id.
 std::unique_ptr<ClientIngressServer> makeTcpClientIngressServer(
     std::string host, std::uint16_t port, std::size_t maxConnections = 0,
     std::uint64_t connectionIdBase = 0);

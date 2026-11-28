@@ -6,7 +6,7 @@ namespace apollo {
 namespace protocol {
 
 //==============================================================================
-// 字符串编码辅助
+// String encoding helpers
 //==============================================================================
 
 std::vector<uint8_t> MessageCodec::encodeBody(const LoginRequest& msg) {
@@ -54,7 +54,7 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, LoginResponse& m
 }
 
 //==============================================================================
-// Gateway 消息
+// Gateway messages
 //==============================================================================
 
 std::vector<uint8_t> MessageCodec::encodeBody(const GatewayAssignRequest& msg) {
@@ -118,7 +118,7 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, GatewayClientDis
 }
 
 //==============================================================================
-// WorldApp 消息
+// WorldApp messages
 //==============================================================================
 
 std::vector<uint8_t> MessageCodec::encodeBody(const CellCreateEntity& msg) {
@@ -197,7 +197,7 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, CellEntityMove& 
 }
 
 //==============================================================================
-// 战斗消息
+// Combat messages
 //==============================================================================
 
 std::vector<uint8_t> MessageCodec::encodeBody(const CombatSkillCast& msg) {
@@ -245,7 +245,7 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, CombatDamage& ms
 }
 
 //==============================================================================
-// 聊天消息
+// Chat messages
 //==============================================================================
 
 std::vector<uint8_t> MessageCodec::encodeBody(const ChatMessage& msg) {
@@ -270,7 +270,7 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, ChatMessage& msg
 }
 
 //==============================================================================
-// 系统消息
+// System messages
 //==============================================================================
 
 std::vector<uint8_t> MessageCodec::encodeBody(const Ping& msg) {
@@ -311,7 +311,7 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, ErrorMessage& ms
 }
 
 //==============================================================================
-// 数据库消息
+// Database messages
 //==============================================================================
 
 std::vector<uint8_t> MessageCodec::encodeBody(const DbLoadRequest& msg) {
@@ -413,7 +413,7 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, DbQueryResponse&
 }
 
 //==============================================================================
-// 玩家生命周期与落点消息
+// Player lifecycle and placement messages
 //==============================================================================
 
 std::vector<uint8_t> MessageCodec::encodeBody(const PlayerActivateRequest& msg) {
@@ -517,10 +517,12 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, PlayerAssignWorl
     msg.cellId = j.value("cellId", uint64_t(0));
     msg.simulationEpoch = j.value("simulationEpoch", uint64_t(0));
     msg.writeGen = j.value("writeGen", uint64_t(0));
-    // legacy 残帧（旧端缺键）缺省 0/空 不炸解析（端点域 L122）
+    // legacy residual frame (old peer missing keys): default 0/empty so parsing never
+    // explodes (endpoint domain L122)
     msg.cellHost = j.value("cellHost", std::string());
     msg.cellPort = j.value("cellPort", uint32_t(0));
-    // legacy 残帧（旧端缺键）缺省 0/空 不炸解析（归属 Base 端点域 D12）
+    // legacy residual frame (old peer missing keys): default 0/empty so parsing never
+    // explodes (owning Base endpoint domain D12)
     msg.baseHost = j.value("baseHost", std::string());
     msg.basePort = j.value("basePort", uint32_t(0));
 }
@@ -601,17 +603,20 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, PlayerResolveRou
     msg.simulationEpoch = j.value("simulationEpoch", uint64_t(0));
     msg.sessionVersion = j.value("sessionVersion", uint64_t(0));
     msg.writeGen = j.value("writeGen", uint64_t(0));
-    // legacy 残帧（旧端缺键）缺省 0/空 不炸解析（端点域 L122）
+    // legacy residual frame (old peer missing keys): default 0/empty so parsing never
+    // explodes (endpoint domain L122)
     msg.cellHost = j.value("cellHost", std::string());
     msg.cellPort = j.value("cellPort", uint32_t(0));
-    // legacy 残帧（旧端缺键）缺省 0/空 不炸解析（归属 Base 端点域 D12）
+    // legacy residual frame (old peer missing keys): default 0/empty so parsing never
+    // explodes (owning Base endpoint domain D12)
     msg.baseHost = j.value("baseHost", std::string());
     msg.basePort = j.value("basePort", uint32_t(0));
     msg.errorMessage = j.value("errorMessage", "");
 }
 
 //==============================================================================
-// 队伍与小队副本（P2 真实链路；二进制 body，同 CELL/COMBAT 约定）
+// Party and squad instance (P2 real chain; binary body, same convention as
+// CELL/COMBAT)
 //==============================================================================
 
 std::vector<uint8_t> MessageCodec::encodeBody(const PartyCreateRequest& /*msg*/) {
@@ -719,7 +724,8 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, SquadResult& msg
 }
 
 std::vector<uint8_t> MessageCodec::encodeBody(const SquadState& msg) {
-    // 尾变长段（存活怪列表）：u32 计数 + n×8B，同契约 Int64List 线形
+    // Trailing variable-length segment (living-monster list): u32 count + n*8B,
+    // same wire shape as the contracted Int64List
     std::vector<uint8_t> result(sizeof(EntityID) * 4 + sizeof(int32_t) * 2 +
                                  sizeof(uint32_t) + msg.monsters.size() * sizeof(EntityID));
     size_t offset = 0;

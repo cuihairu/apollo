@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-# Apollo gateway 斜坡 bot（tools/bots）：真协议栈客户端——TCP/WS 同线形
-# （ws binary 载荷 = link Frame），逐 bot：
-#   connect → PING 建会话 → GATEWAY_ASSIGN_REQUEST 线缆准入（票据换绑定）
-#   → CELL_ENTITY_MOVE 移动脚本（圆周巡走）+ PING 心跳 RTT 采样
-#   → 掉线退避重连（保留窗内携旧会话号首包 = resume 路径，PONG 回头同号即恢复成）。
-# 斜坡三件套（KBEngine defaultAddBots 口径）：--count 总量 / --ramp-tick-time
-# 每拍秒数 / --ramp-tick-count 每拍增量，直到 count 满员。
-# stdlib-only（仓内 client_demo 惯例）；退出码 0 = 全部达成（登录成功 + 有
-# 移动/心跳流量），非 0 = 有 bot 未达成（CI 冒烟可直接断言）。
+# Apollo gateway ramp bots (tools/bots): real protocol-stack clients -- TCP/WS share one wire format
+# (ws binary payload = link Frame), per bot:
+#   connect -> PING establishes session -> GATEWAY_ASSIGN_REQUEST wire admission (ticket for binding)
+#   -> CELL_ENTITY_MOVE movement script (circular patrol) + PING heartbeat RTT sampling
+#   -> disconnect backoff reconnect (first packet carries old session id within retention window = resume path; PONG with same id means recovered).
+# Ramp triple (KBEngine defaultAddBots terms): --count total / --ramp-tick-time
+# seconds per tick / --ramp-tick-count increment per tick, until count is full.
+# stdlib-only (repo client_demo convention); exit code 0 = all achieved (login success + has
+# move/heartbeat traffic), non-zero = some bot not achieved (CI smoke can assert directly).
 #
-# 协议取证面（modules/protocol + net/link）：
+# Protocol evidence surface (modules/protocol + net/link):
 #   link Frame: header 16B = magic u16 LE 0x5041 'AP' / ver u8=1 / flags u8 /
-#               seq u32 LE / len u32 LE / 2B 保留 / crc32c(header[0:14]) u16 LE；
-#               payload + crc32c(payload) u32 LE。
+#               seq u32 LE / len u32 LE / 2B reserved / crc32c(header[0:14]) u16 LE;
+#               payload + crc32c(payload) u32 LE.
 #   MessageHeader: 28B pack(1) LE = magic u32 0x42575452 / ver u16=1 / type u16 /
-#               length u32(body) / sequence u64 / sessionId u64。
-#   Ping/Pong body: u64 时间戳。CellEntityMove body: u64 entityId + 12B oldPos
-#               + 12B newPos。GatewayAssignRequest body: JSON。
+#               length u32(body) / sequence u64 / sessionId u64.
+#   Ping/Pong body: u64 timestamp. CellEntityMove body: u64 entityId + 12B oldPos
+#               + 12B newPos. GatewayAssignRequest body: JSON.
 
 import argparse
 import json
@@ -80,8 +80,8 @@ def encode_frame(seq: int, flags: int, payload: bytes) -> bytes:
 
 
 class FrameParser:
-    """流式拆 link Frame（对齐 net/link FrameParser 语义：坏头重同步、
-    尾校验不过 = fatal）。"""
+    """Stream-split link Frames (aligned with net/link FrameParser semantics: resync on bad header,
+    trailing checksum mismatch = fatal)."""
 
     def __init__(self):
         self.buf = b""
@@ -94,7 +94,7 @@ class FrameParser:
                 break
             magic = self.buf[0] | (self.buf[1] << 8)
             if magic != MAGIC_FRAME:
-                self.buf = self.buf[1:]  # 坏头重同步
+                self.buf = self.buf[1:]  # resync on bad header
                 continue
             length = int.from_bytes(self.buf[8:12], "little")
             if length > 1024 * 1024:
@@ -125,8 +125,8 @@ def move_packet(seq, session_id, entity_id, old, new):
 
 
 def create_entity_packet(seq, session_id, entity_id, space_id, x, y, z):
-    # CellCreateEntity body：u64 entityId + u8 entityType(1=PLAYER) + u32
-    # spaceId + 3×f32 position（codec.cpp 顺序 memcpy，无对齐填充）。
+    # CellCreateEntity body: u64 entityId + u8 entityType(1=PLAYER) + u32
+    # spaceId + 3xf32 position (codec.cpp memcpy in order, no alignment padding).
     body = struct.pack("<QBI", entity_id, 1, space_id) + struct.pack("<3f", x, y, z)
     return msg_header(0x0030, body, seq, session_id) + body
 
@@ -217,13 +217,13 @@ class Bot:
         while not self.stop_flag and time.monotonic() < deadline:
             try:
                 self._session(deadline)
-                backoff = self.args.backoff_ms / 1000.0  # 成功在册即复位
+                backoff = self.args.backoff_ms / 1000.0  # reset after successful registration
             except Exception as exc:  # noqa: BLE001
                 with STATS.lock:
                     STATS.errors.append(f"bot{self.index}: {type(exc).__name__}: {exc}")
             if self.stop_flag or time.monotonic() >= deadline:
                 break
-            # 退避重连（有界指数 + 抖动）
+            # backoff reconnect (bounded exponential + jitter)
             with STATS.lock:
                 STATS.reconnects += 1
             time.sleep(backoff * (1 + random.random() * 0.3))
@@ -268,7 +268,7 @@ class Bot:
         sock = self._connect()
         parser = FrameParser()
         try:
-            # ① PING 建会话；重连首包携旧会话号 = 恢复尝试（gateway 保留窗）。
+            # 1. PING establishes session; reconnect first packet carries old session id = resume attempt (gateway retention window).
             resume = self.session_id != 0
             self._send(sock, ping_packet(0, self.session_id, int(time.time() * 1000)))
             pong = self._wait_type(sock, parser, T_PONG, 5.0)
@@ -281,12 +281,12 @@ class Bot:
                         STATS.resumes_ok += 1
                     print(f"[bot{self.index}] resumed session {sid}")
                 else:
-                    # 窗过/号死 → 全新会话 = 完整重登路径
+                    # window elapsed / id dead -> fresh session = full re-login path
                     print(f"[bot{self.index}] resume fell back to fresh session {sid}")
             self.session_id = sid
             self.msg_seq = 1
 
-            # ② 线缆准入：票据换会话绑定（未认证会话发移动会被 gateway 拒）。
+            # 2. Wire admission: ticket for session binding (unauthenticated session sending moves is rejected by gateway).
             self._send(sock, assign_packet(0, sid, self.player_id, self.ticket))
             reply = self._wait_type(sock, parser, T_GATEWAY_ASSIGN_RESPONSE, 5.0)
             if reply is None:
@@ -303,8 +303,8 @@ class Bot:
             self.online = True
             print(f"[bot{self.index}] logged in session {sid} player {self.player_id}")
 
-            # ②′ 入场：建玩家实体（e2e 同序——cell 收到 create 才有 AOI/移动
-            # 权威态；落点 = 各 bot 圆周起点，space 取 --space）。
+            # 2b. Entry: create player entity (e2e same order -- cell receives create before AOI/move
+            # authoritative state; spawn point = each bot's circle start, space from --space).
             x0 = self.args.radius * math.cos(self.index * 0.7)
             z0 = self.args.radius * math.sin(self.index * 0.7)
             self._send(sock, create_entity_packet(0, sid, self.entity_id,
@@ -314,7 +314,7 @@ class Bot:
             with STATS.lock:
                 STATS.moves += 1
 
-            # ③ 移动 + 心跳循环（圆周巡走；PING 计 RTT）。
+            # 3. Move + heartbeat loop (circular patrol; PING measures RTT).
             radius = self.args.radius
             angle0 = self.index * 0.7
             last_move = 0.0
@@ -336,7 +336,7 @@ class Bot:
                     self._send(sock, ping_packet(0, sid, ts))
                     with STATS.lock:
                         STATS.pings += 1
-                # 收面：PONG 计 RTT；其余帧计数（下行含 world 回带/广播）。
+                # Receive face: PONG records RTT; other frames counted (downlink includes world replies/broadcasts).
                 try:
                     for payload in self._recv_messages(sock, parser):
                         if len(payload) < MSG_HEADER.size:
@@ -352,7 +352,7 @@ class Bot:
                                 STATS.pongs += 1
                                 STATS.rtts.append(max(0.0, time.time() * 1000 - sent))
                 except socket.timeout:
-                    continue  # 收面空闲（无下行拍）不是错误——继续发面
+                    continue  # receive face idle (no downlink tick) is not an error -- keep sending
                 except ConnectionError:
                     raise
         finally:
@@ -377,7 +377,7 @@ def main():
     ap.add_argument("--port", type=int, default=9002)
     ap.add_argument("--transport", choices=["tcp", "ws"], default="tcp")
     ap.add_argument("--ws-path", default="/game")
-    # 斜坡三件套（defaultAddBots 口径）：count 总量 / 每 tick-time 秒加 tick-count 个
+    # Ramp triple (defaultAddBots terms): count total / every tick-time seconds add tick-count
     ap.add_argument("--count", type=int, default=8, help="total bots (totalCount)")
     ap.add_argument("--ramp-tick-time", type=float, default=1.0,
                     help="seconds per ramp tick (tickTime)")

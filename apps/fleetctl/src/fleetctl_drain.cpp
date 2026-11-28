@@ -15,10 +15,11 @@ struct DrainCapture {
     std::map<std::uint64_t, Reply> replies;
 };
 
-std::atomic<std::uint64_t> next_drain_id{1};  // 0 保留（对端静默面）
+std::atomic<std::uint64_t> next_drain_id{1};  // 0 reserved (peer silence face)
 
-// 排空 wire 面（按对端组件选契约对：gateway=954/955，world=956/957；回执
-// 字段同构——6 字段，active 计数量纲随对端为连接数/副本数）
+// Drain wire face (contract pair selected by peer component:
+// gateway=954/955, world=956/957; reply fields isomorphic — 6 fields, the
+// active count's unit follows the peer: connections or replicas)
 struct DrainWire {
     std::uint16_t request_id;
     std::uint16_t reply_id;
@@ -31,7 +32,8 @@ DrainWire drain_wire_for(const std::string& peer) {
     return {id_of(MsgId::gateway_drain_request), id_of(MsgId::gateway_drain_reply)};
 }
 
-// 请求单发 + 回执等待（一问一答；ControlDial 自带泵线程，本函数只等）
+// Single request send + reply wait (one question one answer; ControlDial has
+// its own pump thread, this function only waits)
 bool drain_call(ControlDial& dial, DrainCapture& capture, const DrainWire& wire,
                 std::int32_t op, std::uint64_t deadline_s, DrainCapture::Reply& out) {
     const auto request_id = next_drain_id.fetch_add(1, std::memory_order_relaxed);
@@ -60,12 +62,15 @@ bool drain_call(ControlDial& dial, DrainCapture& capture, const DrainWire& wire,
 }
 } // namespace
 
-// 排空编排（session-and-online-directory §2）：begin 关闸停新（gateway 关
-// 监听停新连接 / world 闭排空闸停分新副本），既有面服务至自然退出
-//（--deadline 0）或明确期限（期限到强停——结果显形在 drained 回执 detail）。
-// 编排面轮询 status 到 drained 终态；进程替换归 ops 面后续步骤（服务不
-// 自退，排空态可观测）。--peer world 拨 World M1 面（956/957），缺省
-// gateway（954/955）。
+// Drain orchestration (session-and-online-directory §2): begin closes the
+// gate to newcomers (gateway stops listening for new connections / world
+// shuts the drain gate against new replica assignment), while the existing
+// face serves until natural exit (--deadline 0) or an explicit deadline (at
+// the deadline, force-stop — the outcome is visible in the drained reply's
+// detail). The orchestration face polls status to the drained final state;
+// process replacement belongs to later ops-face steps (the service does not
+// exit on its own; the draining state stays observable). --peer world dials
+// the World M1 face (956/957); the default is gateway (954/955).
 int runDrain(const Options& opt) {
     if (opt.targets.empty()) {
         std::cerr << "fleetctl: drain requires --target H:P" << std::endl;
@@ -128,7 +133,8 @@ int runDrain(const Options& opt) {
     std::cout << "DRAIN_BEGIN target=" << label << " state=" << r.state
               << " active=" << r.active << std::endl;
 
-    // 轮询 status 到 drained（2）终态；--timeout 面内不出终态 = 超时退出
+    // Poll status to the drained (2) final state; no final state within the
+    // --timeout window = time out
     const auto deadline = Clock::now() + std::chrono::seconds(opt.rollout_timeout_s);
     while (Clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));

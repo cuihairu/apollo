@@ -1,21 +1,22 @@
-// ScriptRuntime §8 异步底座测试（scripting-lua.md §8.2 分层 / §8.3 三纪律 +
-// §7.2 协程清单——登记表即清单数据源）。
+// ScriptRuntime §8 async foundation tests (scripting-lua.md §8.2 layering /
+// §8.3 three disciplines + §7.2 coroutine registry — the registration table
+// is the registry's data source).
 //
-// 覆盖：
-//   - apollo.async.call 往返（受理 → yield → complete_async 入队 → drain
-//     边界 resume——交接物是消息不是 future）
-//   - 实参类型化快照（bool/int/double/string/nil）
-//   - 未知服务快速失败 / 主线程（非协程）调用拒绝
-//   - 超时终止（超时先到 → 错误 resume）+ 迟到完成与重复完成丢弃计数
-//   - 服务侧失败终止（fail_async）
-//   - 协作式取消（pending 下一 drain 以取消错误终止；不触模块熔断）
-//   - re-validate 失效（validator 拒 → 错误终止，不注入僵尸结果）
-//   - 协程清单（status/reason/pending/origin/born/age/timeout/超龄 leaked）
-//   - coroutine.create/wrap 登记（脚本自建协程入清单 + 终态懒清扫）
-//   - 指令预算跨 yield 管辖（协程内死循环可打断）
-//   - 熔断隔离期 call_coroutine 短路 / 真实执行错误归因熔断
-//   - 跨线程 complete_async（完成队列线程安全）
-//   - 顺序两次 await（重挂起记账：reason/pending 迁移）
+// Coverage:
+//   - apollo.async.call round trip (accept → yield → complete_async enqueue
+//     → resume at the drain boundary — the handoff item is a message, not a future)
+//   - Typed snapshot of arguments (bool/int/double/string/nil)
+//   - Fast failure for unknown services / refusal of calls from the main thread (non-coroutine)
+//   - Timeout termination (timeout wins → error resume) + late and duplicate completions dropped and counted
+//   - Service-side failure termination (fail_async)
+//   - Cooperative cancellation (pending calls terminate with a cancellation error on the next drain; no breaker trip)
+//   - Re-validation invalidation (validator rejects → error termination, no zombie result injected)
+//   - Coroutine registry (status/reason/pending/origin/born/age/timeout/overage leaked)
+//   - coroutine.create/wrap registration (script-created coroutines enter the registry + lazy sweep of terminal states)
+//   - Instruction budget governs across yield (infinite loops in coroutines can be interrupted)
+//   - call_coroutine short-circuited during breaker quarantine / real execution errors attributed to the breaker
+//   - complete_async from another thread (completion queue is thread-safe)
+//   - Two sequential awaits (re-suspension accounting: reason/pending migration)
 
 #include <chrono>
 #include <cstdint>
@@ -40,7 +41,7 @@ ScriptConfig async_config() {
 
 }  // namespace
 
-// ── 往返与投递语义 ────────────────────────────────────────
+// ── Round trip and delivery semantics ───────────────────
 
 TEST(ScriptAsync, CallRoundTrip) {
     ScriptRuntime rt(async_config());
@@ -55,7 +56,7 @@ return {
 }
 )"));
     EXPECT_TRUE(rt.call_coroutine("m", "go"));
-    EXPECT_EQ(rt.get_global_string("done"), "");  // 未完成
+    EXPECT_EQ(rt.get_global_string("done"), "");  // not yet completed
     auto snap = rt.coroutine_snapshot();
     ASSERT_EQ(snap.size(), 1u);
     EXPECT_EQ(snap[0].status, "suspended");
@@ -63,7 +64,7 @@ return {
     EXPECT_EQ(snap[0].pending_request, rid);
     EXPECT_EQ(snap[0].origin, "m:go");
     rt.complete_async(rid, LuaValue::of_string("ok"));
-    EXPECT_EQ(rt.get_global_string("done"), "");  // drain 前不投递（消息非 future）
+    EXPECT_EQ(rt.get_global_string("done"), "");  // no delivery before drain (message, not future)
     rt.drain_async();
     EXPECT_EQ(rt.get_global_string("done"), "ok");
     EXPECT_TRUE(rt.coroutine_snapshot().empty());
@@ -101,7 +102,7 @@ return {
     go = function() caught = select(2, pcall(apollo.async.call, "ghost")) end,
 }
 )"));
-    EXPECT_TRUE(rt.call_coroutine("m", "go"));  // pcall 吞掉 → 协程正常跑完
+    EXPECT_TRUE(rt.call_coroutine("m", "go"));  // pcall swallows it → coroutine runs to completion
     EXPECT_NE(rt.get_global_string("caught").find("async service not registered"),
               std::string::npos);
     EXPECT_EQ(rt.stats().async_requests, 0u);
@@ -117,7 +118,7 @@ TEST(ScriptAsync, CallOutsideCoroutineRejected) {
     EXPECT_EQ(rt.stats().async_requests, 0u);
 }
 
-// ── 超时 / 失败 / 取消 / 失效（§8.3 三纪律） ───────────────
+// ── Timeout / failure / cancellation / invalidation (§8.3 three disciplines) ──
 
 TEST(ScriptAsync, TimeoutResumesWithError) {
     ScriptRuntime rt(async_config());
@@ -154,10 +155,10 @@ return {
 )"));
     EXPECT_TRUE(rt.call_coroutine("m", "go"));
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    rt.drain_async();  // 超时先到 → 错误 resume
-    rt.complete_async(rid, LuaValue::of_int(1));  // 迟到结果
+    rt.drain_async();  // timeout wins → error resume
+    rt.complete_async(rid, LuaValue::of_int(1));  // late result
     rt.drain_async();
-    EXPECT_EQ(rt.stats().async_late, 1u);  // 丢弃 + 计数
+    EXPECT_EQ(rt.stats().async_late, 1u);  // dropped + counted
     EXPECT_TRUE(rt.coroutine_snapshot().empty());
 }
 
@@ -171,7 +172,7 @@ return { go = function() apollo.async.call("svc") end }
 )"));
     EXPECT_TRUE(rt.call_coroutine("m", "go"));
     rt.complete_async(rid, LuaValue::of_int(1));
-    rt.complete_async(rid, LuaValue::of_int(2));  // 重复完成
+    rt.complete_async(rid, LuaValue::of_int(2));  // duplicate completion
     rt.drain_async();
     EXPECT_EQ(rt.stats().async_completed, 1u);
     EXPECT_EQ(rt.stats().async_late, 1u);
@@ -219,7 +220,7 @@ return {
     EXPECT_TRUE(rt.call_coroutine("m", "go1"));
     EXPECT_TRUE(rt.call_coroutine("m", "go2"));
     rt.cancel_pending("shutdown");
-    EXPECT_EQ(rt.coroutine_snapshot().size(), 2u);  // 取消在 drain 生效（协作式）
+    EXPECT_EQ(rt.coroutine_snapshot().size(), 2u);  // cancellation takes effect at drain (cooperative)
     rt.drain_async();
     EXPECT_NE(rt.get_global_string("caught1").find("cancelled: shutdown"),
               std::string::npos);
@@ -243,8 +244,10 @@ return {
     EXPECT_TRUE(rt.call_coroutine("m", "go"));
     rt.cancel_pending("shutdown");
     rt.drain_async();
-    // 注入错误（超时/取消/失效）是宿主发起的运营终态——fault 照发但不计
-    // 模块熔断（否则停机取消把全部业务模块打进隔离）。
+    // Injected errors (timeout/cancellation/invalidation) are host-initiated
+    // operational terminal states — the fault is still emitted but does not
+    // count toward module breaker trips (otherwise shutdown cancellation
+    // would quarantine every business module).
     EXPECT_EQ(rt.stats().fault_runtime, 1u);
     EXPECT_FALSE(rt.is_quarantined("m"));
     EXPECT_EQ(rt.stats().async_cancelled, 1u);
@@ -257,7 +260,7 @@ TEST(ScriptAsync, RevalidateFailTerminatesWithoutInjection) {
     rt.register_async_service(
         "svc", [&](std::uint64_t r, const std::vector<LuaValue>&) { rid = r; });
     rt.set_async_validator(
-        [](const LuaCoroutineInfo&) { return false; });  // 场景已失效
+        [](const LuaCoroutineInfo&) { return false; });  // scenario already invalid
     ASSERT_TRUE(rt.swap_module({"m", 1, {}}, R"(
 return {
     go = function()
@@ -269,12 +272,12 @@ return {
     EXPECT_TRUE(rt.call_coroutine("m", "go"));
     rt.complete_async(rid, LuaValue::of_int(1));
     rt.drain_async();
-    EXPECT_FALSE(rt.get_global_bool("resumed"));  // 未注入僵尸结果
+    EXPECT_FALSE(rt.get_global_bool("resumed"));  // no zombie result injected
     EXPECT_EQ(rt.stats().async_invalid, 1u);
     EXPECT_TRUE(rt.coroutine_snapshot().empty());
 }
 
-// ── §7.2 协程清单 ────────────────────────────────────────
+// ── §7.2 coroutine registry ─────────────────────────────
 
 TEST(ScriptAsync, SnapshotFieldsAndAging) {
     ScriptRuntime rt(async_config());
@@ -303,7 +306,7 @@ TEST(ScriptAsync, LeakFlagOnOverage) {
     rt.set_tick(1);
     rt.register_async_service("svc",
                               [](std::uint64_t, const std::vector<LuaValue>&) {},
-                              /*timeout_ms=*/0);  // 不限时：只受超龄检测
+                              /*timeout_ms=*/0);  // no timeout: only overage detection applies
     ASSERT_TRUE(rt.swap_module({"m", 1, {}}, R"(
 return { go = function() apollo.async.call("svc") end }
 )"));
@@ -311,7 +314,7 @@ return { go = function() apollo.async.call("svc") end }
     rt.set_tick(5);
     auto snap = rt.coroutine_snapshot();
     ASSERT_EQ(snap.size(), 1u);
-    EXPECT_TRUE(snap[0].leaked);  // 超龄（泄漏检测）
+    EXPECT_TRUE(snap[0].leaked);  // over age (leak detection)
 }
 
 TEST(ScriptAsync, ScriptCreatedCoroutineTracked) {
@@ -325,7 +328,7 @@ yielded = select(2, coroutine.resume(co))
     EXPECT_TRUE(rt.call_string("t2", R"(
 finished = coroutine.resume(co)  -- 跑完
 )"));
-    // 懒清扫：快照点除名终态
+    // Lazy sweep: terminal states removed at the snapshot point
     EXPECT_TRUE(rt.coroutine_snapshot().empty());
 }
 
@@ -341,8 +344,8 @@ snap_reason = "pending"
     EXPECT_EQ(snap[0].status, "suspended");
     EXPECT_EQ(snap[0].origin, "coroutine.wrap");
     rt.call_string("t2", "second = w(10)");
-    EXPECT_TRUE(rt.coroutine_snapshot().empty());  // 跑完即懒清扫
-    // wrap 错误抛给调用者（pcall 捕获面）
+    EXPECT_TRUE(rt.coroutine_snapshot().empty());  // lazily swept on completion
+    // wrap errors propagate to the caller (caught by pcall)
     EXPECT_TRUE(rt.call_string("t3", R"(
 w2 = coroutine.wrap(function() error("boom") end)
 ok, err = pcall(w2)
@@ -351,7 +354,7 @@ ok, err = pcall(w2)
     EXPECT_NE(rt.get_global_string("err").find("boom"), std::string::npos);
 }
 
-// ── 预算 / 熔断 / 线程安全 ───────────────────────────────
+// ── Budget / breaker / thread safety ────────────────────
 
 TEST(ScriptAsync, InstructionBudgetCoversCoroutine) {
     ScriptConfig cfg = async_config();
@@ -360,7 +363,7 @@ TEST(ScriptAsync, InstructionBudgetCoversCoroutine) {
     ASSERT_TRUE(rt.swap_module({"m", 1, {}}, R"(
 return { go = function() for i = 1, 100000 do end end }
 )"));
-    EXPECT_FALSE(rt.call_coroutine("m", "go"));  // 死循环协程可打断
+    EXPECT_FALSE(rt.call_coroutine("m", "go"));  // infinite-loop coroutine can be interrupted
     EXPECT_EQ(rt.stats().fault_budget, 1u);
     EXPECT_TRUE(rt.coroutine_snapshot().empty());
 }
@@ -371,10 +374,10 @@ TEST(ScriptAsync, QuarantinedModuleShortCircuitsSpawn) {
 return { boom = function() error("x") end, go = function() end }
 )"));
     for (int i = 0; i < 3; ++i) {
-        EXPECT_FALSE(rt.call_module("m", "boom"));  // 滑窗 3 次 → 隔离
+        EXPECT_FALSE(rt.call_module("m", "boom"));  // 3 hits in the sliding window → quarantine
     }
     EXPECT_TRUE(rt.is_quarantined("m"));
-    EXPECT_FALSE(rt.call_coroutine("m", "go"));  // 隔离期短路（不进 Lua）
+    EXPECT_FALSE(rt.call_coroutine("m", "go"));  // short-circuited during quarantine (never enters Lua)
     EXPECT_GE(rt.stats().circuit_rejects, 1u);
 }
 
@@ -396,7 +399,7 @@ return {
         rt.complete_async(rid, LuaValue::of_int(1));
         rt.drain_async();
     }
-    EXPECT_TRUE(rt.is_quarantined("m"));  // 执行错误归因熔断
+    EXPECT_TRUE(rt.is_quarantined("m"));  // execution error attributed to the breaker
     EXPECT_EQ(rt.stats().fault_runtime, 3u);
     EXPECT_TRUE(rt.coroutine_snapshot().empty());
 }
@@ -416,7 +419,7 @@ return { go = function() done = apollo.async.call("svc") end }
     EXPECT_EQ(rt.get_global_string("done"), "7");
 }
 
-// ── 重挂起记账 ───────────────────────────────────────────
+// ── Re-suspension accounting ───────────────────────────
 
 TEST(ScriptAsync, SequentialAwaitsUpdateRegistry) {
     ScriptRuntime rt(async_config());
@@ -441,7 +444,7 @@ return {
     rt.complete_async(rid1, LuaValue::of_string("1"));
     rt.drain_async();
     auto s2 = rt.coroutine_snapshot();
-    ASSERT_EQ(s2.size(), 1u);  // 第二次 await 重挂起
+    ASSERT_EQ(s2.size(), 1u);  // second await re-suspends
     EXPECT_EQ(s2[0].suspend_reason, "await b");
     EXPECT_EQ(s2[0].pending_request, rid2);
     EXPECT_EQ(rt.get_global_string("done"), "");

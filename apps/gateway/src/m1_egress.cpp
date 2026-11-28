@@ -3,14 +3,19 @@
 
 #if !defined(_WIN32)
 
-// Gateway M1 出口真实现（M1 上层接线批 · 2b-iii）：InterServerLink active
-// 端点 + legacy 世界帧 → 契约 wire 翻译 + pending 应答关联。机制零内部线程
-// ——链路收发/翻译/关联回收全在宿主 pump 一拍内推进；forwardIntent 仅供
-// 泵线程外的调用面入互斥投递箱（受理线程与心跳线程都可达）。
+// Gateway M1 egress, real implementation (M1 upper-layer wiring batch · 2b-iii):
+// InterServerLink active endpoint + legacy world frame → contract wire
+// translation + pending ack correlation. The mechanism has zero internal threads
+// — link send/receive, translation and correlation reclamation all advance
+// within a single host pump beat; forwardIntent is only for the off-pump
+// caller face to enqueue into the mutex-protected inbox (reachable from both
+// the admission thread and the heartbeat thread).
 //
-// 翻译纪律（与 cell 接收端 build_legacy_intent 镜像互逆）：契约 924-928
-// 字段序 = 契约表序，头部两字段恒为 request_id（应答关联键，自 1 起配——
-// 0 = legacy 无应答哨兵）+ session_id（源会话透传）。
+// Translation discipline (mutually inverse with the cell receive-side
+// build_legacy_intent): contract 924-928 field order = contract table order;
+// the two header fields are always request_id (ack correlation key, assigned
+// starting at 1 — 0 = legacy no-ack sentinel) + session_id (source session
+// passed through).
 
 #include "apollo/core/log/log_manager.h"
 #include "apollo/net/link/link_manager.hpp"
@@ -53,20 +58,22 @@ constexpr std::uint16_t id_of(MsgId id) {
     return static_cast<std::uint16_t>(id);
 }
 
-// World 意图应答码：2001 = 「simulation not hosted」（路由型拒绝——无可用
-// cell 承接）。与 apps/world/include/world_app/acceptance_queue.hpp
-// kIntentAckInternal 对齐；2101 背压不作路由失效（非路由因）。
+// World intent ack codes: 2001 = "simulation not hosted" (routing-type rejection
+// — no available cell to take it). Aligned with
+// apps/world/include/world_app/acceptance_queue.hpp kIntentAckInternal;
+// 2101 backpressure does not count as route invalidation (non-routing cause).
 constexpr std::int32_t kWorldNotHostedAck = 2001;
 
-// 库面日志出口：cat=gateway_m1_egress（§5.1 cat= 检索键）
+// Library-face log outlet: cat=gateway_m1_egress (§5.1 cat= retrieval key)
 apollo::core::log::Logger& m1log() {
     return *apollo::core::log::global_log_manager().createLogger("gateway_m1_egress");
 }
 
-// 头部采样器（logging.md §5.1：入口进程裁决一次，下游不重采）。装配
-// 优先级：configure 期 -DAPOLLO_TRACE_SAMPLE_RATE=<N>（生产配置常量，
-// 编译期定死压过 env）> APOLLO_TRACE_SAMPLE_RATE env（dev 覆写）>
-// 缺省 1/10⁴ 常量
+// Head sampler (logging.md §5.1: the ingress process rules once, downstream
+// does not re-sample). Assembly priority: configure-time
+// -DAPOLLO_TRACE_SAMPLE_RATE=<N> (production config constant, pinned at
+// compile time over env) > APOLLO_TRACE_SAMPLE_RATE env (dev override) >
+// default 1/10⁴ constant
 trace::HeadSampler& head_sampler() {
 #if defined(APOLLO_TRACE_SAMPLE_RATE_CONST)
     static trace::HeadSampler sampler{APOLLO_TRACE_SAMPLE_RATE_CONST};
@@ -76,7 +83,7 @@ trace::HeadSampler& head_sampler() {
     return sampler;
 }
 
-// legacy 消息型 → 契约意图 id（白名单；0 = 不在 M1 前递面）。
+// legacy message type → contract intent id (whitelist; 0 = not on the M1 forwarding face).
 std::uint16_t contract_id_for(apollo::protocol::MessageType type) {
     using MT = apollo::protocol::MessageType;
     switch (type) {
@@ -85,8 +92,9 @@ std::uint16_t contract_id_for(apollo::protocol::MessageType type) {
         case MT::CELL_ENTITY_MOVE: return id_of(MsgId::cell_entity_move);
         case MT::CELL_CROSS_BORDER: return id_of(MsgId::cell_cross_border);
         case MT::COMBAT_SKILL_CAST: return id_of(MsgId::cell_skill_cast);
-        // 队伍与小队副本族（P2 真实链路）：sessionId 由头部透传（协议帧头
-        // session_id 即源会话，受理面入箱前已带）。
+        // Party and squad-instance family (P2 real link): sessionId is passed
+        // through via the header (the protocol frame header session_id is the
+        // source session, present before the admission face boxes the frame).
         case MT::PARTY_CREATE_REQUEST: return id_of(MsgId::party_create_intent);
         case MT::PARTY_JOIN_REQUEST: return id_of(MsgId::party_join_intent);
         case MT::SQUAD_LAUNCH: return id_of(MsgId::squad_launch_intent);
@@ -97,12 +105,15 @@ std::uint16_t contract_id_for(apollo::protocol::MessageType type) {
     }
 }
 
-// 投递箱项：受理线程入箱的原始世界帧（翻译延至泵拍，链路单写者）。
-// enqueued_ms = 入箱时刻（gateway span 计时起点——受理→发出全程）。
-// space_id/cell_id = 路由提示（多 cell 批；0 = 未带）——受理面快照，入箱
-// 即定格（路由事实以入箱时刻为准，不随泵拍晚到改写）。
-// cell_host/cell_port = 归属 cell 的 M1 直连端点（L122；空/0 = 未带——出口
-// 走 World 前递回退面），同定格纪律。
+// Inbox item: the raw world frame boxed by the admission thread (translation
+// deferred to the pump beat; the link has a single writer).
+// enqueued_ms = enqueue time (gateway span timing origin — admission → send).
+// space_id/cell_id = routing hints (multi-cell batch; 0 = absent) — an
+// admission-face snapshot, frozen at enqueue (routing facts are as of enqueue
+// time and are not rewritten by later pump beats).
+// cell_host/cell_port = M1 direct endpoint of the owning cell (L122; empty/0 =
+// absent — egress uses the World forwarding fallback face), same freeze
+// discipline.
 struct InboxItem {
     std::uint64_t session_id;
     std::uint16_t contract_id;
@@ -118,8 +129,10 @@ class M1EgressImpl final : public M1Egress {
 public:
     explicit M1EgressImpl(M1EgressConfig config)
         : config_(std::move(config))
-        // 请求号基址含网关身份域（多网关：两网关各从 1 起会在 World 请求关联键
-        // 互撞——ack 按单键寻路无歧义需跨网关唯一；单网关基址 1 兼容）。
+        // The request-number base embeds a gateway identity domain (multi-gateway:
+        // two gateways each starting from 1 would collide on World request
+        // correlation keys — acks route by a single key, so uniqueness across
+        // gateways is required; single-gateway base 1 stays compatible).
         , next_request_id_(gateway_id_base(config_.gateway_id)) {}
 
     bool start() override {
@@ -129,12 +142,14 @@ public:
         route_table_ = std::make_unique<link::RouteTable>();
         if (!load_route_table(*route_table_)) {
             route_table_.reset();
-            return false;  // 装配错误显形（空路径/坏 JSON = 出口降级，不 throw）
+            return false;  // surface assembly errors (empty path/bad JSON = degraded egress, no throw)
         }
 
         link::LinkManagerConfig mc;
-        // 对端 cell 装配的端点名（握手身份 = 本网关进程唯一 self_name——多网关
-        // 同面共存 peer 键区分，gateway_self_name 单网关缺省同旧值）。
+        // Endpoint name for the peer cell assembly (handshake identity = this
+        // gateway process's unique self_name — distinguishes the peer key when
+        // multiple gateways share the face; gateway_self_name keeps the old
+        // default for single-gateway setups).
         mc.self_name = gateway_self_name(config_.gateway_id);
         mc.route_version = link::route_version_from_hash(route_table_->schema_hash());
         mc.compat_route_versions = link::compat_route_versions_from_env();
@@ -151,13 +166,17 @@ public:
             return false;
         }
 
-        // 链路对象随 add_endpoint 即存在且跨重连稳定——handler/表/白名单
-        // 装配一次，重连不复装。
+        // The link object exists as soon as add_endpoint runs and stays stable
+        // across reconnects — handlers/table/whitelist are installed once and
+        // not reinstalled on reconnect.
         install_dispatching(*manager_->link(ep.name));
 
-        // 已发但未确认的请求结果不明，不能跨 World 进程代次自动重放。
-        // 旧代 reliable 由链路清除；pending 保留到超时，供观测与业务恢复。
-        // 尚未发送的帧留在有界 inbox，握手成功后按原受理顺序投递。
+        // Sent-but-unacknowledged requests have unknown outcomes and must not be
+        // auto-replayed across World process generations. The link clears old
+        // generations' reliable traffic; pending entries are kept until timeout
+        // for observability and business recovery. Not-yet-sent frames stay in
+        // the bounded inbox and are delivered in original admission order after
+        // the handshake succeeds.
         started_.store(true, std::memory_order_release);
         return true;
     }
@@ -176,9 +195,9 @@ public:
             std::lock_guard<std::mutex> lock(inbox_mutex_);
             inbox_.clear();
         }
-        retry_queue_.clear();  // 停机不落重试（原请求已无 pending 账面，请求方按超时收敛）
+        retry_queue_.clear();  // no retries on shutdown (original requests no longer have pending accounting; callers converge by timeout)
         route_health_.clear();
-        manager_.reset();  // 链路随管理器析构拆线
+        manager_.reset();  // the link is torn down with the manager's destruction
         route_table_.reset();
     }
 
@@ -187,10 +206,12 @@ public:
             return;
         }
         manager_->pump(now_ms);
-        // 逐项就绪门（L122 多端点）：意图各自等各自的目标链（World 前递链
-        // 或归属 cell 直连链）——就绪的当拍发出，未就绪的留箱/留队重排，
-        // 不因单条链路未起而堵死其余端点的投递。
-        process_due_retries(now_ms);  // 旧意图先走（近似保序）
+        // Per-item readiness gate (L122 multi-endpoint): each intent waits on
+        // its own target link (the World forwarding link or the owning cell's
+        // direct link) — ready ones are sent in the current beat, unready ones
+        // stay boxed/queued for reordering, and one link not being up never
+        // blocks delivery for the other endpoints.
+        process_due_retries(now_ms);  // older intents go first (approximate order preservation)
         drain_inbox(now_ms);
         sweep_timeouts(now_ms);
     }
@@ -203,8 +224,10 @@ public:
         if (!started_.load(std::memory_order_acquire)) {
             return false;
         }
-        // 仅在调用线程验帧头（五族白名单筛选；残帧/非意图族即刻落地），
-        // 帧体翻译留泵拍——parseHeader 纯读，跨线程安全。
+        // Validate the frame header only on the calling thread (five-family
+        // whitelist filter; truncated frames/non-intent families drop
+        // immediately); body translation waits for the pump beat — parseHeader is
+        // pure read and thread-safe.
         if (legacy_frame.size() < sizeof(apollo::protocol::MessageHeader)) {
             ++unforwardable_;
             return false;
@@ -219,7 +242,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(inbox_mutex_);
             if (inbox_.size() >= config_.inbox_cap) {
-                ++unforwardable_;  // 箱满落地：legacy 链路死观察面同型
+                ++unforwardable_;  // drop when the box is full: same as the legacy dead-link observation face
                 return false;
             }
             inbox_.push_back(InboxItem{session_id, contract_id, legacy_frame,
@@ -283,19 +306,23 @@ public:
     }
 
 private:
-    // 发送结果（L122 多端点就绪门）：kSent 已交链路；kRequeue 目标链未就绪
-    //（拨号/退避窗）——留箱/留队等下一拍，不落地不丢；kDrop 不可恢复（翻译
-    // 失败/背压/端点未装配）落地计数。
+    // Send outcomes (L122 per-endpoint readiness gate): kSent handed to the link;
+    // kRequeue target link not ready (dialing/backoff window) — boxed/queued for
+    // the next beat, neither dropped nor lost; kDrop unrecoverable (translation
+    // failure/backpressure/endpoint not assembled), counted as dropped.
     enum class SendOutcome { kSent, kRequeue, kDrop };
 
     link::InterServerLink* gateway_link() {
         return manager_ ? manager_->link("world") : nullptr;
     }
 
-    // 目标链路（L122 网关→cell 直连）：带归属 cell 端点 = 直连该 cell 的 M1
-    // 面（首见即建 active 端点，端点名按 host:port 定名——地址换则链换名，
-    // 重连不换名，链路对象跨重连稳定）；未带端点 = World 前递链（既有回退
-    // 面，端点未声明/旧端未上报时）。装配一次（同 world 端点纪律）。
+    // Target link (L122 gateway→cell direct): with an owning-cell endpoint =
+    // the M1 face that connects directly to that cell (an active endpoint is
+    // created on first sight, named by host:port — a changed address gives a
+    // changed link name; reconnects keep the name, and the link object is stable
+    // across reconnects); without an endpoint = the World forwarding link (the
+    // existing fallback face when no endpoint is declared or an old one was not
+    // reported). Installed once (same discipline as the world endpoint).
     link::InterServerLink* target_link(const InboxItem& item) {
         if (manager_ == nullptr) {
             return nullptr;
@@ -312,7 +339,7 @@ private:
             ep.port = item.cell_port;
             ep.role = link::EndpointRole::kActive;
             if (!manager_->add_endpoint(ep)) {
-                ++dropped_;  // 装配失败（同名已存/坏配置）= 静默面
+                ++dropped_;  // assembly failure (same name already exists/bad config) = silent face
                 return nullptr;
             }
             install_dispatching(*manager_->link(name));
@@ -341,15 +368,18 @@ private:
     void install_dispatching(link::InterServerLink& link) {
         auto& dispatcher = link.dispatcher();
         dispatcher.set_route_table(route_table_.get());
-        dispatcher.allow_domain("internal");  // 929 应答 / 939 下行族入闸（同域）
+        dispatcher.allow_domain("internal");  // Gate the 929 ack / 939 downstream family in (same domain)
         dispatcher.set_handler(id_of(MsgId::cell_intent_ack),
                                [this](std::uint16_t, const std::uint8_t* data,
                                       std::size_t size) {
                                    handle_ack(data, size);
                                });
-        // 客户端帧下行（P2 真实下行）：939 携客户端 wire 全帧回网关，
-        // 按 session_id 投递；gateway_id 非零且不匹配本网关时落地不投
-        //（多网关防串投——本批单网关恒 0，字段面为多网关批留）。
+        // Client frame downstream (P2 real downstream): 939 carries the client's
+        // full wire frame back to the gateway and is delivered by session_id;
+        // when gateway_id is non-zero and does not match this gateway, the frame
+        // is dropped undelivered (cross-delivery guard for multi-gateway —
+        // always 0 in this single-gateway batch; the field face is reserved for
+        // a multi-gateway batch).
         dispatcher.set_handler(id_of(MsgId::client_deliver),
                                [this](std::uint16_t, const std::uint8_t* data,
                                       std::size_t size) {
@@ -369,11 +399,13 @@ private:
         auto payload = fields[2].bytes;
         if (session_id == 0 || payload.empty() || payload.size() <
                 sizeof(apollo::protocol::MessageHeader)) {
-            ++undeliverable_;  // 残帧/空投递落地
+            ++undeliverable_;  // drop truncated/empty deliveries
             return;
         }
-        // 身份校验：本网关身份已配（非 0）且回带不匹配 = 串投，落地不投；
-        // 身份未配（0，单网关批缺省）或回带 0（World 不指定）均放行。
+        // Identity check: this gateway's identity configured (non-zero) and a
+        // mismatched echo = cross-delivery, dropped undelivered; identity not
+        // configured (0, default for this single-gateway batch) or an echoed 0
+        // (World did not specify) both pass.
         if (config_.gateway_id != 0 && gateway_id != 0 &&
             gateway_id != config_.gateway_id) {
             ++undeliverable_;
@@ -389,11 +421,15 @@ private:
         }
     }
 
-    // 透明重试到期拍（L122 末批）：延迟窗给 World/cell 就绪机会；到期项走与
-    // 新意图同一翻译/发送路径（新 request_id、新 pending 账面）。目标链未
-    // 就绪（拨号/退避窗）= 原样留队等下一拍；发不出去（背压/拆线）= 终局
-    // 落地（dropped 计数，translate_and_send 内）。到期项先整体摘出再处理
-    //（处理中留队回填不能与迭代同拍——push_back 扩容会使未完成迭代器失效）。
+    // Transparent retry due beat (final L122 batch): the delay window gives
+    // World/cell a chance to become ready; due items go through the same
+    // translation/send path as new intents (new request_id, new pending
+    // accounting). Target link not ready (dialing/backoff window) = left in the
+    // queue unchanged for the next beat; cannot send (backpressure/teardown) =
+    // final drop (dropped count, inside translate_and_send). Due items are
+    // extracted wholesale before processing (in-process requeue refill cannot
+    // share a beat with iteration — push_back reallocation would invalidate
+    // outstanding iterators).
     void process_due_retries(std::uint64_t now_ms) {
         std::vector<RetryItem> due;
         std::vector<RetryItem> deferred;
@@ -401,7 +437,7 @@ private:
             if (now_ms >= entry.retry_at_ms) {
                 due.push_back(std::move(entry));
             } else {
-                deferred.push_back(std::move(entry));  // 未到期（乱序到期时间）
+                deferred.push_back(std::move(entry));  // not yet due (due times out of order)
             }
         }
         retry_queue_ = std::move(deferred);
@@ -411,7 +447,7 @@ private:
             try {
                 if (translate_and_send(item, now_ms, /*is_retry=*/true)
                     == SendOutcome::kRequeue) {
-                    // 目标链未就绪：留队，下一拍原样重试（不落地不续时窗）
+                    // target link not ready: left queued, retried unchanged next beat (no drop, no window extension)
                     requeue.push_back(RetryItem{now_ms, std::move(item)});
                 }
             } catch (const std::exception&) {
@@ -434,12 +470,14 @@ private:
         }
         std::vector<InboxItem> requeue;
         for (auto& item : items) {
-            // 泵线程推进帧体翻译：受理面只过帧头筛选，客户端残帧的 body 解码
-            // 会抛（长度校验）——落地计数不扩散，不终止宿主泵线程。
+            // The pump thread advances body translation: the admission face only
+            // filters headers; decoding the body of a truncated client frame
+            // throws (length check) — the drop count does not propagate and does
+            // not terminate the host pump thread.
             try {
                 if (translate_and_send(item, now_ms)
                     == SendOutcome::kRequeue) {
-                    // 目标链未就绪（L122 逐项就绪门）：留箱等下一拍
+                    // target link not ready (L122 per-item readiness gate): left boxed for the next beat
                     requeue.push_back(std::move(item));
                 }
             } catch (const std::exception&) {
@@ -449,35 +487,41 @@ private:
             }
         }
         if (!requeue.empty()) {
-            // 未就绪项回填箱首（保受理序：本轮未发出的项仍排在后续入箱项前）
+            // Unready items are refilled at the box head (preserving admission
+            // order: items not sent this round still precede later enqueued items)
             std::lock_guard<std::mutex> lock(inbox_mutex_);
             inbox_.insert(inbox_.begin(), std::make_move_iterator(requeue.begin()),
                            std::make_move_iterator(requeue.end()));
         }
     }
 
-    // legacy 帧 → 契约字段（序 = 契约表序，WorldApp 侧 build_legacy_intent 镜像
-    // 互逆）；帧体非法抛（drain_inbox 捕获落地）——受理面已过帧头筛选，此处兜底。
-    // is_retry = 透明重试发送（新 pending 条目标记 retried，不再续试）。
-    // 返回 SendOutcome（见枚举注）：kSent / kRequeue（目标链未就绪，留箱）/
-    // kDrop（不可恢复，落地计数）。
+    // legacy frame → contract fields (order = contract table order, mutually
+    // inverse with the WorldApp-side build_legacy_intent); an invalid body throws
+    // (caught and dropped by drain_inbox) — the admission face already filtered
+    // the header, so this is the backstop.
+    // is_retry = transparent retry send (new pending entry flagged retried, no
+    // further attempts).
+    // Returns SendOutcome (see enum note): kSent / kRequeue (target link not
+    // ready, boxed) / kDrop (unrecoverable, counted as dropped).
     SendOutcome translate_and_send(const InboxItem& item, std::uint64_t now_ms,
                                    bool is_retry = false) {
         auto& frame = item.frame;
         if (frame.size() < sizeof(apollo::protocol::MessageHeader)) {
-            ++unforwardable_;  // 残帧：body 切片越界，泵拍侧再验一次（不占关联键）
+            ++unforwardable_;  // truncated frame: body slice out of bounds, rechecked on the pump side (no correlation key consumed)
             return SendOutcome::kDrop;
         }
-        // 目标链就绪门前置（L122 逐项就绪门）：链未就绪时先判后建载荷——
-        // request_id 关联键只为真发送的帧配发（未就绪留箱/留队的帧不占键，
-        // 补投时按当拍序号重新配发，键序与到达序一致）。
+        // Target-link readiness gate first (L122 per-item readiness gate): check
+        // readiness before building the payload — request_id correlation keys
+        // are assigned only to frames actually sent (boxed/queued unready frames
+        // consume no key; on re-delivery keys are reassigned by current-beat
+        // sequence so key order matches arrival order).
         auto* link = target_link(item);
         if (link == nullptr) {
-            ++dropped_;  // 端点未装配（同名已存/坏配置）= 静默面
+            ++dropped_;  // endpoint not assembled (same name already exists/bad config) = silent face
             return SendOutcome::kDrop;
         }
         if (link->state() != link::LinkState::kUp) {
-            return SendOutcome::kRequeue;  // 拨号/退避窗：留箱等下一拍
+            return SendOutcome::kRequeue;  // dialing/backoff window: boxed for the next beat
         }
         const auto request_id = next_request_id_++;
 
@@ -546,10 +590,11 @@ private:
                 fields[10].real = msg.targetPos.z;
                 break;
             }
-            // 队伍与小队副本族（P2 真实链路）：字段序 = 契约表序，头部两字段
-            // （request_id/session_id）出 switch 统一填。
+            // Party and squad-instance family (P2 real link): field order =
+            // contract table order; the two header fields (request_id/session_id)
+            // are filled uniformly after the switch.
             case id_of(MsgId::party_create_intent): {
-                fields.resize(2);  // 空 body：仅头部
+                fields.resize(2);  // empty body: header only
                 break;
             }
             case id_of(MsgId::party_join_intent): {
@@ -594,21 +639,23 @@ private:
                 return SendOutcome::kDrop;
         }
 
-        // 头部两字段：request_id（应答关联键）+ session_id（源会话透传）
+        // Two header fields: request_id (ack correlation key) + session_id (source session passed through)
         fields[0].integer = static_cast<std::int64_t>(request_id);
         fields[1].integer = static_cast<std::int64_t>(item.session_id);
 
         std::vector<std::uint8_t> payload;
         if (!wire::encode_payload(item.contract_id, fields, payload)) {
-            ++unforwardable_;  // 帧体翻译失败（decodeBody 不抛但字节面可能错位）
+            ++unforwardable_;  // body translation failure (decodeBody does not throw but the byte face may be misaligned)
             return SendOutcome::kDrop;
         }
 
-        // trace 子集（P3-3 语义层批）：意图恒走 932 internal_envelope——
-        // trace 字段恒带（ids 恒传播，未采样不发射 span 行）；头采样在本
-        // 进程（链根）裁决，下游按旗标传播不再重采。发端 span id 恒生成
-        // 进信封 parent 位——WorldApp span 以此挂链（gateway span 记录仅采样
-        // 命中时发射）。
+        // Trace subset (P3-3 semantic-layer batch): intents always ride 932
+        // internal_envelope — trace fields always present (ids always propagate,
+        // unsampled spans emit no line); head sampling is decided in this
+        // process (chain root), downstream propagates by flag without
+        // re-sampling. The sender's span id is always generated into the
+        // envelope parent slot — the WorldApp span hangs off it (gateway span
+        // records are emitted only on sampling hits).
         trace::HeadSampler& sampler = head_sampler();
         trace::EnvelopeFields env;
         env.message_type = trace::EnvelopeKind::EntityMethodCall;
@@ -619,33 +666,42 @@ private:
         env.trace.parent_span_id = trace::generate_span_id();
         env.trace.sampled = sampler.should_sample();
         env.payload = wire::append_envelope(item.contract_id, payload);
-        // 路由提示（多 cell 批）：受理面快照的当前 cell/空间入信封——World 管理端
-        // 据空间归属把模拟输入路由到当前 cell，不逐条经目录或 World 管理端代理。
-        // 0 = 未带（单 cell 批/未解析路由），World 按首就绪回退。
+        // Routing hints (multi-cell batch): the admission-face snapshot of the
+        // current cell/space goes into the envelope — the World management face
+        // routes simulation input to the current cell by space ownership, without
+        // going through the directory or a World manager proxy per item.
+        // 0 = absent (single-cell batch/unresolved route), World falls back to
+        // first-ready.
         env.cell_id = item.cell_id;
         env.space_id = item.space_id;
 
         std::vector<std::uint8_t> packed;
         if (!trace::pack_envelope(env, packed)) {
-            ++unforwardable_;  // 信封装配失败 = 契约面失配（正常不发生）
+            ++unforwardable_;  // envelope assembly failure = contract-face mismatch (should not happen normally)
             return SendOutcome::kDrop;
         }
 
-        // Reliable：意图不可丢；链路断连期间入队，重连恰一次补投。
-        //（InterServerLink::send 自封 u16 id 信封——传裸载荷，勿再包一层）
+        // Reliable: intents are not lossy; queued while the link is down,
+        // delivered exactly once on reconnect.
+        // (InterServerLink::send wraps its own u16-id envelope — pass the raw
+        // payload, do not wrap another layer.)
         const auto code = link->send(id_of(MsgId::internal_envelope), packed.data(),
                                      packed.size(), link::SendClass::kReliable);
         if (code != link::SendCode::kAccepted) {
-            ++dropped_;  // 背压/拒收：legacy 链路死观察面同型，落地不重试
+            ++dropped_;  // backpressure/rejection: same as the legacy dead-link observation face, dropped without retry
             return SendOutcome::kDrop;
         }
         if (!item.cell_host.empty() && item.cell_port != 0) {
-            ++direct_cell_;  // L122 直连归属 cell 发出（观测面）
+            ++direct_cell_;  // sent over the L122 direct link to the owning cell (observation face)
         }
-        // 首发条目保留原帧（2001 透明重试的载荷源）；重试条目不再续试，帧不
-        // 复留（pending 生命周期由 ack 超时清扫封顶，帧容量随箱顶格同界）。
-        // 路由身份随条目定格（D08 #4 限次键），发送同时刷新会话路由账：提示
-        // 与既有账不同 = 宿主已重解析换路 → 预算重置；同路照常累计。
+        // First-send entries keep the original frame (payload source for the 2001
+        // transparent retry); retry entries are not retried again and do not keep
+        // the frame (pending lifetime is capped by the ack-timeout sweep, frame
+        // capacity is bounded along with the inbox cap).
+        // The route identity freezes with the entry (D08 #4 limit key), and the
+        // send also refreshes the session route accounting: a hint differing from
+        // the existing account = the host re-resolved the route → budget reset;
+        // same route keeps accumulating.
         auto& health = route_health_[item.session_id];
         if (health.space_id != item.space_id || health.cell_id != item.cell_id ||
             health.cell_host != item.cell_host ||
@@ -667,14 +723,15 @@ private:
         }
         ++sent_;
 
-        // gateway span（根；受理→发出，成对视图——落地意图无 cell 对侧
-        // 段，慢链路定位只看已前递面）
+        // gateway span (root; admission → send, paired view — dropped intents
+        // have no cell-side segment, so slow-link localization looks only at
+        // the forwarded face)
         if (env.trace.sampled) {
             trace::SpanRecord span;
             span.name = "gateway_intent_forward";
             span.ctx = env.trace;
-            span.ctx.parent_span_id = trace::SpanId{};  // 根
-            span.span_id = env.trace.parent_span_id;    // 发端 id 即本 span
+            span.ctx.parent_span_id = trace::SpanId{};  // root
+            span.span_id = env.trace.parent_span_id;    // sender id is this span
             span.start_ms = item.enqueued_ms;
             span.end_ms = trace::now_ms();
             trace::emit_span(span);
@@ -692,14 +749,16 @@ private:
         const auto code = static_cast<std::int32_t>(fields[1].integer);
         auto it = pending_.find(request_id);
         if (it == pending_.end()) {
-            // 超时清扫后迟到的应答 / 未知关联键——无挂账可消，观察面记 debug
+            // late ack after the timeout sweep / unknown correlation key — no
+            // outstanding account to settle, logged at debug on the observation face
             m1log().debug("WorldApp intent ack without pending entry: request_id="
                           + std::to_string(request_id));
             return;
         }
         if (code == 0) {
-            // 路由证明可用（D08 #4）：清该会话限次账（迟到应答落在新路由上
-            // 不清旧账——身份不符保留计数）。
+            // Route proven usable (D08 #4): clear the session's limit accounting
+            // (a late ack landing on a new route does not clear the old
+            // accounting — identity mismatch keeps the count).
             const auto health_it = route_health_.find(it->second.session_id);
             if (health_it != route_health_.end() &&
                 health_it->second.space_id == it->second.space_id &&
@@ -718,16 +777,19 @@ private:
         m1log().warning("WorldApp intent rejected by remote: request_id="
                         + std::to_string(request_id) + " code="
                         + std::to_string(code));
-        // 路由型拒绝（2001 = World「simulation not hosted」，契约对齐
-        // acceptance_queue.hpp kIntentAckInternal）：会话路由缓存作废，
-        // 下一意图经 ensureRouteSnapshot 重解析——迟到的旧 cell/空间提示
-        // 不因缓存残留反复命中。背压（2101）/其余非 0 不作废（非路由因）。
+        // Routing-type rejection (2001 = World "simulation not hosted", aligned
+        // with acceptance_queue.hpp kIntentAckInternal): invalidate the session
+        // route cache so the next intent re-resolves via ensureRouteSnapshot —
+        // stale late cell/space hints cannot keep hitting due to cache residue.
+        // Backpressure (2101)/other non-zero codes do not invalidate (non-routing causes).
         if (code == kWorldNotHostedAck && on_route_invalidate_) {
             on_route_invalidate_(session_id);
         }
-        // 会话级重定向限次（D08 #4）：同一路由身份上的连续 2001 计数（含重
-        // 试应答——重试本身也是重定向）；达上限后不再透明重试，但每次 2001
-        // 照常作废缓存（宿主回退查目录重解析）。0 = 不限次（旧语义）。
+        // Session-level redirect limit (D08 #4): consecutive 2001 count on the
+        // same route identity (including retry acks — a retry is itself a
+        // redirect); once the cap is reached no more transparent retries, but
+        // every 2001 still invalidates the cache as usual (the host falls back
+        // to the directory for re-resolution). 0 = unlimited (legacy semantics).
         bool retry_allowed = false;
         if (code == kWorldNotHostedAck) {
             auto& health = route_health_[session_id];
@@ -735,8 +797,9 @@ private:
                 health.cell_id != it->second.cell_id ||
                 health.cell_host != it->second.cell_host ||
                 health.cell_port != it->second.cell_port) {
-                // 账面身份与本条不符（账被换路重置/回收后重建）——按本条
-                // 路由重建账面后计数。
+                // Account identity does not match this item (the account was
+                // reset on a route change or rebuilt after reclamation) —
+                // rebuild the account from this item's route before counting.
                 health = RouteHealth{it->second.space_id, it->second.cell_id,
                                      it->second.cell_host, it->second.cell_port,
                                      0, trace::now_ms()};
@@ -756,12 +819,15 @@ private:
                 }
             }
         }
-        // 被拒意图透明重试一次（L122 末批 · 用户拍板「网关内透明重试一
-        // 次」）：2001 为路由型拒绝（暂无可服务 cell，多为瞬时——cell 注
-        // 册/重注册窗口），网关在链路内延迟重发同一条意图一次，不重写协
-        // 议、无客户端可见同步面（请求方按既有超时收敛）。已重试过 / 重试
-        // 关闭 / 会话限次命中 / 重试队列顶格 = 终局失败（failed_ 已计，不
-        // 再续试）。
+        // Transparent retry of a rejected intent once (final L122 batch ·
+        // user ruled "one transparent retry inside the gateway"): 2001 is a
+        // routing-type rejection (no cell currently able to serve, usually
+        // transient — cell registration/re-registration window); the gateway
+        // delays and re-sends the same intent once within the link, without
+        // rewriting the protocol or exposing a client-visible synchronous face
+        // (the requester converges by its existing timeout). Already retried /
+        // retry disabled / session limit hit / retry queue full = final failure
+        // (failed_ already counted, no further attempts).
         if (code == kWorldNotHostedAck && retry_allowed) {
             if (retry_queue_.size() < config_.inbox_cap) {
                 retry_queue_.push_back(
@@ -787,12 +853,17 @@ private:
                 ++it;
             }
         }
-        // 限次账回收（D08 #4）：会话消亡无通知面，出口侧以闲置窗界定账面
-        // 规模——idle 超 4×ack_timeout 清除（换路/成功应答本就重置，回收
-        // 陈旧账只影响长闲置后的一次预算，属可接受退化）。age 饱和下探
-        //（last_ms 取自应答处理时刻 trace::now_ms()，同一 pump 拍内晚于入参
-        // now——无符号直减回绕成巨值，把刚触账的活账误判陈旧回收，ASan 慢拍
-        // 下高发：限次预算被静默清零，重定向循环不收敛）。
+        // Limit-account reclamation (D08 #4): session death has no notification
+        // face, so the egress side bounds account size with an idle window —
+        // cleared when idle over 4×ack_timeout (route change/successful ack
+        // already resets, so reclaiming stale accounts only costs one budget
+        // after long idleness; an acceptable degradation). age is saturated
+        // against underflow (last_ms comes from trace::now_ms() at ack handling
+        // time, which within the same pump beat can be later than the now
+        // argument — unsigned subtraction would wrap to a huge value and
+        // misjudge a freshly touched live account as stale for reclamation;
+        // common under slow ASan beats: the limit budget is silently zeroed and
+        // the redirect loop never converges).
         const std::uint64_t health_idle_ms = 4 * config_.ack_timeout_ms;
         for (auto it = route_health_.begin(); it != route_health_.end();) {
             const auto age = it->second.last_ms > now_ms
@@ -809,19 +880,21 @@ private:
     struct Pending {
         std::uint64_t session_id;
         std::uint64_t sent_at_ms;
-        InboxItem item;   // 首发载荷（2001 透明重试源；重试条目为空帧 + retried）
-        bool retried;     // 已重试过（不再续试）
-        // 路由身份定格（D08 #4 限次键，与受理入箱同纪律）：本条发送所用
-        // 的路由提示四元组——2001 计数按此归属会话的路由账（提示变化 =
-        // 宿主已重解析换路 = 预算重置）。
+        InboxItem item;   // first-send payload (source for 2001 transparent retry; retry entries carry an empty frame + retried)
+        bool retried;     // already retried (no further attempts)
+        // Route identity frozen (D08 #4 limit key, same discipline as admission
+        // enqueue): the routing-hint quadruple used for this send — 2001 counts
+        // go into the session's route account by this identity (hint change =
+        // the host re-resolved the route = budget reset).
         std::uint64_t space_id = 0;
         std::uint64_t cell_id = 0;
         std::string cell_host;
         std::uint16_t cell_port = 0;
     };
 
-    // 透明重试到期项（L122 末批）：retry_at_ms = 到期拍（延迟窗），item = 原帧
-    // + 路由提示（入箱时刻定格）。
+    // Transparent retry due item (final L122 batch): retry_at_ms = due beat
+    // (delay window); item = original frame + routing hints (frozen at enqueue
+    // time).
     struct RetryItem {
         std::uint64_t retry_at_ms;
         InboxItem item;
@@ -831,17 +904,20 @@ private:
     std::unique_ptr<link::RouteTable> route_table_;
     std::unique_ptr<link::LinkManager> manager_;
 
-    std::mutex inbox_mutex_;               // forwardIntent（受理/心跳线程）↔ 泵拍
+    std::mutex inbox_mutex_;               // forwardIntent (admission/heartbeat threads) ↔ pump beat
     std::vector<InboxItem> inbox_;
 
-    std::vector<RetryItem> retry_queue_;   // 透明重试到期队列（泵线程独占，同 pending_）
-    std::unordered_map<std::uint64_t, Pending> pending_;  // 泵线程独占
-    std::uint64_t next_request_id_ = 1;    // 网关身份域基址（ctor 按 gateway_id 设）；0 = legacy 无应答哨兵，不配发
+    std::vector<RetryItem> retry_queue_;   // transparent retry due queue (pump-thread exclusive, like pending_)
+    std::unordered_map<std::uint64_t, Pending> pending_;  // pump-thread exclusive
+    std::uint64_t next_request_id_ = 1;    // gateway identity-domain base (set by ctor from gateway_id); 0 = legacy no-ack sentinel, never assigned
 
-    // D08 #4 重定向限次账（泵线程独占，同 pending_）：会话在「同一路由身份」
-    // （space/cell/直连端点四元组，受理定格）上的连续 2001 计数。宿主重解析
-    // 换路（提示变化）或 code 0 证明路由可用 → 账面重置；会话消亡无通知面
-    // ——idle 超 4×ack_timeout 的陈旧账在 sweep_timeouts 回收（界内重入续账）。
+    // D08 #4 redirect limit accounting (pump-thread exclusive, like pending_):
+    // consecutive 2001 count for a session on the same route identity (the
+    // space/cell/direct-endpoint quadruple, frozen at admission). Host
+    // re-resolution to a new route (hint change) or code 0 proving the route
+    // usable → account reset; session death has no notification face — stale
+    // accounts idle over 4×ack_timeout are reclaimed in sweep_timeouts (bounded
+    // re-entry resumes accounting).
     struct RouteHealth {
         std::uint64_t space_id = 0;
         std::uint64_t cell_id = 0;
@@ -852,8 +928,8 @@ private:
     };
     std::unordered_map<std::uint64_t, RouteHealth> route_health_;
 
-    ClientDeliverFn client_deliver_;       // 泵线程回调（939 下行出口）
-    RouteInvalidateFn on_route_invalidate_;  // 泵线程回调（2001 路由失效出口）
+    ClientDeliverFn client_deliver_;       // pump-thread callback (939 downstream outlet)
+    RouteInvalidateFn on_route_invalidate_;  // pump-thread callback (2001 route-invalidation outlet)
 
     std::atomic<bool> started_{false};
     std::atomic<std::uint64_t> sent_{0};
@@ -863,8 +939,8 @@ private:
     std::atomic<std::uint64_t> unforwardable_{0};
     std::atomic<std::uint64_t> dropped_{0};
     std::atomic<std::uint64_t> retried_{0};
-    std::atomic<std::uint64_t> redirect_limit_hits_{0};  // D08 #4 限次命中（不再重试）
-    std::atomic<std::uint64_t> direct_cell_{0};  // L122 直连归属 cell 发出
+    std::atomic<std::uint64_t> redirect_limit_hits_{0};  // D08 #4 limit hit (no more retries)
+    std::atomic<std::uint64_t> direct_cell_{0};  // sent over the L122 direct link to the owning cell
     std::atomic<std::uint64_t> deliver_count_{0};
     std::atomic<std::uint64_t> undeliverable_{0};
 };
@@ -878,8 +954,9 @@ std::unique_ptr<M1Egress> makeM1Egress(M1EgressConfig config) {
 #else // _WIN32
 
 std::unique_ptr<M1Egress> makeM1Egress(M1EgressConfig /*config*/) {
-    // link TCP 底座不进 M1 批（POSIX only）——Windows 退空件（forwardIntent
-    // 恒 false，world 前递落地），调用面无 #if。
+    // The link TCP base stays out of the M1 batch (POSIX only) — Windows gets
+    // an empty shell (forwardIntent always false, world forwarding dropped),
+    // no #if in the calling face.
     return std::make_unique<M1Egress>();
 }
 

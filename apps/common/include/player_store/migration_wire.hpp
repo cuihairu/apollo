@@ -1,11 +1,13 @@
 #pragma once
 
-// 玩家迁移 wire 面（P0-2 路 2 第一步，backup-revive §9.2 五步 ①②③ zone
-// 侧受理）：契约 933-938 六条的编解码。id 钉生成器 MsgId（offload_wire
-// 纪律——不手写第二份协议号）；全帧 = MessageCodec 头 + 小端 body（读端
-// 严格定长截取：越界即拒、尾部余字节即拒）。M1 base 受理 handler 按帧型
-// 分流（933/935/937 → PlayerStore 迁移面；其余 dispatchRequest 直通）。
-// header-only 直编习语（app 域件，不进 game_session 模块）。
+// Player migration wire face (P0-2 route 2, step 1; backup-revive §9.2 five-step ①②③
+// accepted on the zone side): codecs for the six contracts 933-938. IDs are pinned to the
+// generator's MsgId (offload_wire discipline — never hand-write a second copy of the protocol
+// numbers); a full frame = MessageCodec header + little-endian body (the read side uses strict
+// fixed-length slicing: out-of-range is rejected, as are trailing bytes). The M1 base acceptance
+// handler demultiplexes by frame type (933/935/937 → the PlayerStore migration face; everything
+// else passes straight through to dispatchRequest).
+// Header-only direct-compile idiom (an app-domain file, not part of the game_session module).
 
 #include "apollo/protocol/codec.hpp"
 #include "apollo_contract.h"
@@ -16,8 +18,8 @@
 
 namespace player_store {
 
-namespace protocol = apollo::protocol;  // 自足：任何包含顺序可用（重复
-                                        // 声明同名别名合法）
+namespace protocol = apollo::protocol;  // Self-contained: works with any include order (redeclaring
+                                        // the same alias is legal)
 
 namespace migration {
 
@@ -30,19 +32,19 @@ static_assert(static_cast<std::uint16_t>(apollo::contract::gen::MsgId::player_ha
 static_assert(static_cast<std::uint16_t>(apollo::contract::gen::MsgId::player_migrate_request) == 942);
 static_assert(static_cast<std::uint16_t>(apollo::contract::gen::MsgId::player_migrate_reply) == 943);
 
-// ---- 载荷结构（字段序 = 契约 933-938 字段序）----
+// ---- Payload structures (field order = contract 933-938 field order) ----
 
 struct FreezeRequest {
     static constexpr std::uint16_t TYPE = 933;
     std::uint64_t player_id = 0;
-    std::uint64_t request_id = 0;   // 编排关联键（manager 单调分配）
+    std::uint64_t request_id = 0;   // Orchestration correlation key (monotonically assigned by the manager)
 };
 
 struct FreezeReply {
     static constexpr std::uint16_t TYPE = 934;
     std::uint64_t player_id = 0;
     std::uint64_t request_id = 0;
-    bool accepted = false;          // 1=停写生效（Transferring + journal 段已排）
+    bool accepted = false;          // 1 = writes stopped (Transferring + journal segment queued)
     std::string error_message;
 };
 
@@ -56,10 +58,10 @@ struct SnapshotReply {
     static constexpr std::uint16_t TYPE = 936;
     std::uint64_t player_id = 0;
     std::uint64_t request_id = 0;
-    bool success = false;           // 1=快照就绪（旧的先 flush 再发）
+    bool success = false;           // 1 = snapshot ready (the old side flushes before sending)
     std::string error_message;
-    std::string profile_json;       // 玩家档案 JSON（ADR-007 原样携带）
-    std::uint64_t session_id = 0;   // 锚点会话号（0 = 无会话）
+    std::string profile_json;       // Player profile JSON (carried verbatim per ADR-007)
+    std::uint64_t session_id = 0;   // Anchor session id (0 = no session)
     std::uint32_t gateway_id = 0;
     std::uint32_t home_zone_id = 0;
 };
@@ -68,10 +70,10 @@ struct HandoffRequest {
     static constexpr std::uint16_t TYPE = 937;
     std::uint64_t player_id = 0;
     std::uint64_t request_id = 0;
-    std::uint64_t new_epoch = 0;    // manager 目录 advance 分配
-    std::uint64_t session_id = 0;   // resume 双锚
+    std::uint64_t new_epoch = 0;    // Assigned by the manager's directory advance
+    std::uint64_t session_id = 0;   // Dual anchor for resume
     std::uint32_t gateway_id = 0;
-    std::string source_host;        // 源 zone（空 = 快照已由编排面预落）
+    std::string source_host;        // Source zone (empty = the snapshot was pre-staged by the orchestration face)
     std::uint32_t source_port = 0;
 };
 
@@ -79,14 +81,14 @@ struct HandoffReply {
     static constexpr std::uint16_t TYPE = 938;
     std::uint64_t player_id = 0;
     std::uint64_t request_id = 0;
-    bool accepted = false;          // 1=接权（新 epoch 生效，此后不可撤销）
+    bool accepted = false;          // 1 = authority handed over (new epoch in effect; irrevocable thereafter)
     std::string error_message;
 };
 
-// 编排族（ops/fleetctl → manager → 933/937 执行面；五步①③④串行）
+// Orchestration family (ops/fleetctl → manager → the 933/937 execution faces; five-step ①③④ runs in series)
 struct MigrateRequest {
     static constexpr std::uint16_t TYPE = 942;
-    std::uint64_t request_id = 0;   // 编排关联键（调用方分配）
+    std::uint64_t request_id = 0;   // Orchestration correlation key (assigned by the caller)
     std::uint64_t player_id = 0;
     std::string source_host;
     std::uint32_t source_port = 0;
@@ -99,26 +101,26 @@ struct MigrateReply {
     static constexpr std::uint16_t TYPE = 943;
     std::uint64_t request_id = 0;
     std::uint64_t player_id = 0;
-    bool ok = false;                // 1=五步①③④全成（此后不可撤销）
-    std::uint64_t new_epoch = 0;    // ③ 交割值（= 旧 epoch+1）
+    bool ok = false;                // 1 = all of five-step ①③④ succeeded (irrevocable thereafter)
+    std::uint64_t new_epoch = 0;    // Value handed over at step ③ (= old epoch + 1)
     std::string error_message;
     std::int64_t freeze_ms = 0;
     std::int64_t handoff_ms = 0;
     std::int64_t total_ms = 0;
 };
 
-// 迁移快照（936 载荷的进程内形态；zone 侧三面共用——②读出/②'暂存/
-// ③接权。成功时 error_message 空）
+// Migration snapshot (in-process form of the 936 payload; shared by the three zone-side faces —
+// ② read-out / ②' staging / ③ authority handover. error_message is empty on success)
 struct SnapshotData {
     bool success = false;
     std::string error_message;
-    std::string profile_json;       // 玩家档案 JSON（ADR-007 原样）
+    std::string profile_json;       // Player profile JSON (verbatim per ADR-007)
     std::uint64_t session_id = 0;
     std::uint32_t gateway_id = 0;
     std::uint32_t home_zone_id = 0;
 };
 
-// ---- 写端（小端；put 族 offload_wire 同型）----
+// ---- Write side (little-endian; put family mirrors offload_wire) ----
 
 inline void put_u16(std::vector<std::uint8_t>& b, std::uint16_t v) {
     for (int i = 0; i < 2; ++i) {
@@ -229,8 +231,8 @@ inline std::vector<std::uint8_t> encodeBody(const MigrateReply& m) {
     return b;
 }
 
-// 全帧拼装（MessageCodec 头 + body；sequence 不参与 rpc 关联——corr 在
-// linkrpc 层，置 0）
+// Full-frame assembly (MessageCodec header + body; sequence plays no part in RPC
+// correlation — correlation lives in the linkrpc layer, so it is set to 0)
 template <typename T>
 std::vector<std::uint8_t> encodeFrame(const T& msg, protocol::SessionID session_id = 0) {
     auto body = encodeBody(msg);
@@ -249,7 +251,8 @@ std::vector<std::uint8_t> encodeFrame(const T& msg, protocol::SessionID session_
     return frame;
 }
 
-// ---- 读端（严格定长截取：越界即拒；尾部余字节由 done() 拒）----
+// ---- Read side (strict fixed-length slicing: out-of-range is rejected; trailing bytes are
+// rejected by done()) ----
 
 class BodyReader {
 public:
@@ -362,8 +365,8 @@ inline bool decodeBody(BodyReader& r, MigrateReply& m) {
            && r.u64(timing) && (m.total_ms = static_cast<std::int64_t>(timing), true);
 }
 
-// 全帧解析（type 必须恰为 T::TYPE；帧长必须与 header.length 一致；
-// parseHeader 抛错面（截断/魔数）在此收为 false）。
+// Full-frame parsing (type must be exactly T::TYPE; frame length must match header.length;
+// parseHeader's throwing faces — truncation/bad magic — are normalized to false here).
 template <typename T>
 bool decodeFrame(const std::vector<std::uint8_t>& frame, T& out,
                  protocol::SessionID& session_id) {

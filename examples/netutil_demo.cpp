@@ -1,6 +1,6 @@
 /**
  * @file netutil_demo.cpp
- * @brief 网络工具使用示例
+ * @brief Network utilities usage example
  */
 
 #include <iostream>
@@ -13,34 +13,34 @@
 using namespace apollo::net;
 
 //==============================================================================
-// 示例1：IPv4 地址操作
+// Example 1: IPv4 address operations
 //==============================================================================
 
 void example1_IPAddress() {
     std::cout << "\n=== Example 1: IPv4 Address ===" << std::endl;
 
-    // 创建地址
+    // Create an address
     IPv4Address addr1("192.168.1.100", 8080);
     std::cout << "Address: " << addr1.toString() << std::endl;
     std::cout << "IP: " << addr1.ipToString() << ", Port: " << addr1.port() << std::endl;
     std::cout << "Is localhost: " << (addr1.isLocalhost() ? "yes" : "no") << std::endl;
     std::cout << "Is multicast: " << (addr1.isMulticast() ? "yes" : "no") << std::endl;
 
-    // 从字符串解析
+    // Parse from a string
     IPv4Address addr2 = IPv4Address::parse("127.0.0.1:3306");
     std::cout << "Parsed: " << addr2.toString() << std::endl;
 
-    // 预定义地址
+    // Predefined addresses
     std::cout << "Any address: " << IPv4Address::any().toString() << std::endl;
     std::cout << "Loopback: " << IPv4Address::loopback().toString() << std::endl;
 
-    // 转换为 sockaddr_in
+    // Convert to sockaddr_in
     auto sockaddr = addr1.toSockAddr();
     std::cout << "sockaddr_in port: " << ntohs(sockaddr.sin_port) << std::endl;
 }
 
 //==============================================================================
-// 示例2：端口范围
+// Example 2: port range
 //==============================================================================
 
 void example2_PortRange() {
@@ -60,7 +60,7 @@ void example2_PortRange() {
 }
 
 //==============================================================================
-// 示例3：URL 解析
+// Example 3: URL parsing
 //==============================================================================
 
 void example3_UrlParser() {
@@ -87,7 +87,7 @@ void example3_UrlParser() {
 }
 
 //==============================================================================
-// 示例4：DNS 解析
+// Example 4: DNS resolution
 //==============================================================================
 
 void example4_DnsResolver() {
@@ -108,7 +108,7 @@ void example4_DnsResolver() {
             for (const auto& addr : addresses) {
                 std::cout << "    " << addr.ipToString() << std::endl;
 
-                // 反向查询
+                // Reverse lookup
                 std::string reverse = DnsResolver::reverseLookup(addr.ipHost());
                 if (!reverse.empty()) {
                     std::cout << "      -> " << reverse << std::endl;
@@ -121,7 +121,7 @@ void example4_DnsResolver() {
 }
 
 //==============================================================================
-// 示例5：端口检查
+// Example 5: port check
 //==============================================================================
 
 void example5_PortCheck() {
@@ -135,7 +135,7 @@ void example5_PortCheck() {
                   << (available ? "available" : "in use") << std::endl;
     }
 
-    // 查找可用端口
+    // Find an available port
     uint16_t availablePort = findAvailablePort(5000, 5100);
     if (availablePort > 0) {
         std::cout << "\nFound available port: " << availablePort << std::endl;
@@ -143,7 +143,7 @@ void example5_PortCheck() {
 }
 
 //==============================================================================
-// 示例6：网络统计
+// Example 6: network statistics
 //==============================================================================
 
 void example6_NetworkStats() {
@@ -151,7 +151,7 @@ void example6_NetworkStats() {
 
     NetworkStats stats;
 
-    // 模拟一些活动
+    // Simulate some activity
     stats.addSent(1024);
     stats.addSent(2048);
     stats.addReceived(512);
@@ -163,7 +163,7 @@ void example6_NetworkStats() {
 }
 
 //==============================================================================
-// 示例7：主机名
+// Example 7: hostname
 //==============================================================================
 
 void example7_Hostname() {
@@ -172,7 +172,7 @@ void example7_Hostname() {
     std::string hostname = getHostname();
     std::cout << "Hostname: " << hostname << std::endl;
 
-    // 解析本机 IP
+    // Resolve the local machine IP
     std::vector<IPv4Address> localAddrs = IPv4Address::getLocalAddresses();
     std::cout << "Local addresses:" << std::endl;
     for (const auto& addr : localAddrs) {
@@ -181,7 +181,7 @@ void example7_Hostname() {
 }
 
 //==============================================================================
-// 主程序
+// Main program
 //==============================================================================
 
 int main() {

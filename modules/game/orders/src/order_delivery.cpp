@@ -15,14 +15,15 @@ OrderDelivery::TickStats OrderDelivery::tick(std::int64_t now_ms) {
     TickStats stats;
     for (const OrderRecord& record : store_.pending()) {
         if (stats.processed >= config_.max_attempts_per_tick) {
-            break;  // 预算用尽：余单留待办，下拍按受理序继续
+            break;  // budget exhausted: remaining orders stay pending, next tick continues in
+                    // acceptance order
         }
         const auto rit = retry_.find(record.order_id);
         if (rit != retry_.end() && now_ms < rit->second.next_due_ms) {
-            continue;  // 退避未到期
+            continue;  // backoff not yet due
         }
         ++stats.processed;
-        ++resolver_calls_;  // 每次尝试必解析：不缓存 Base 身份的直接证据
+        ++resolver_calls_;  // resolve on every attempt: direct evidence that the Base identity is not cached
         std::optional<BaseEndpoint> base;
         if (resolver_) {
             base = resolver_(record.player_id);
@@ -37,7 +38,7 @@ OrderDelivery::TickStats OrderDelivery::tick(std::int64_t now_ms) {
             try {
                 completed = channel_(record, *base);
             } catch (...) {
-                completed = false;  // 通道异常按未完成计，链不断
+                completed = false;  // channel exception counts as not completed, the chain stays intact
             }
         }
         if (!completed) {
@@ -45,8 +46,9 @@ OrderDelivery::TickStats OrderDelivery::tick(std::int64_t now_ms) {
             ++stats.deferred;
             continue;
         }
-        // 业务已确认；持久置墓碑失败则不冒充完成——留在待办下拍重投
-        // （executor 将收到重复投递，判重归 L64 订单事务域，此处不谎报）。
+        // The business side has confirmed; if persisting the tombstone fails, do not claim completion --
+        // remain pending for a next-tick resend (the executor will receive a duplicate delivery,
+        // dedup belongs to the L64 order transaction domain, this layer does not lie about it).
         if (store_.mark_delivered(record.order_id, base->generation, now_ms)) {
             retry_.erase(record.order_id);
             ++stats.delivered;
@@ -59,7 +61,7 @@ OrderDelivery::TickStats OrderDelivery::tick(std::int64_t now_ms) {
 }
 
 std::uint64_t OrderDelivery::backoff_for(std::uint64_t failed_attempts) const {
-    // 逐倍增长（封顶即止，防移位溢出）。
+    // Doubling growth (stop at the cap, guarding against shift overflow).
     std::uint64_t value = config_.initial_backoff_ms;
     for (std::uint64_t i = 1; i < failed_attempts && value < config_.max_backoff_ms;
          ++i) {

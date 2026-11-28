@@ -1,8 +1,10 @@
-// 更新连续性验收：真实 World 与控制链、Gateway 出口和真实客户端 TCP。
-// Lua 用例验证健康模块替换期间副本继续运行及原连接/会话续用；认证仅使用
-// Gateway 原型入口，不覆盖生产 Login 或跨 Gateway 恢复。
-// C++ 用例验证排空、内部连接重建、有界未发送队列及新副本分配恢复；不声称
-// 旧 Instance 跨进程保留。断言依据为协议回执与客户端实收帧。
+// Update-continuity acceptance: a real World plus control link, Gateway egress, and real client TCP.
+// The Lua case verifies that instances keep running during a healthy-module swap and that the
+// original connection/session continues to be used; authentication uses only the Gateway
+// prototype entry point and does not cover production Login or cross-Gateway recovery.
+// The C++ case verifies drain, internal link reestablishment, a bounded unsent queue, and
+// recovery of new instance allocation; it does not claim the old Instance survives across
+// processes. Assertions rely on protocol replies and frames actually received by the client.
 #include "world_app/world_app.hpp"
 #include "world_app/m1_link_server.hpp"
 #include "cell_host.hpp"
@@ -65,7 +67,7 @@ constexpr std::uint16_t kRolloutReplyId = id_of(MsgId::module_rollout_reply);
 constexpr std::uint16_t kDrainRequestId = id_of(MsgId::world_drain_request);
 constexpr std::uint16_t kDrainReplyId = id_of(MsgId::world_drain_reply);
 const char* kRouteJson = APOLLO_TEST_ROUTE_JSON;
-// 健康模块（观察窗零 fault）：onTick 空转 + smoke 真。
+// Healthy module (zero faults in the observation window): onTick spin + smoke true.
 const char* kModuleGood =
     "return { onTick = function() end, smoke = function() return true end }";
 
@@ -86,7 +88,7 @@ struct TemporaryDirectory {
     }
 };
 
-// 收到的客户端帧（会话号 + 协议类型 + 原始 body），下行断言事实源。
+// Client frames received (session id + protocol type + raw body), the source of truth for downlink assertions.
 struct DeliveredFrame {
     std::uint64_t session_id;
     std::uint16_t type;
@@ -115,7 +117,7 @@ private:
     std::vector<DeliveredFrame> frames_;
 };
 
-// pump_until：泵 egress 一拍 + 轮询谓词（tag 只为超时定位）。
+// pump_until: pump the egress one beat + poll the predicate (tag is only for timeout attribution).
 template <typename Pred>
 void pump_until(gateway::M1Egress& egress, Pred&& done, int timeout_ms,
                 const char* tag) {
@@ -132,7 +134,7 @@ void pump_until(gateway::M1Egress& egress, Pred&& done, int timeout_ms,
     egress.pump(now_ms());
 }
 
-// 取指定会话指定 op 的最近一条 SQUAD_RESULT code（未见过 = -1）。
+// Take the latest SQUAD_RESULT code for the given session and op (never seen = -1).
 std::int32_t last_squad_result_code(ClientFace& clients, std::uint64_t session_id,
                                     std::int32_t op) {
     std::int32_t code = -1;
@@ -148,13 +150,13 @@ std::int32_t last_squad_result_code(ClientFace& clients, std::uint64_t session_i
 
 protocol::CellCreateEntity make_player_spawn(std::uint64_t player_id) {
     protocol::CellCreateEntity msg;
-    msg.entityId = player_id;  // P0-2：player 身份 = 创建请求实体号
+    msg.entityId = player_id;  // P0-2: player identity = entity id of the create request
     msg.entityType = protocol::EntityType::PLAYER;
-    msg.spaceId = 0;  // 默认 scene
+    msg.spaceId = 0;  // default scene
     return msg;
 }
 
-// 会话建图 + 建队 + 入队 + 开副本（队长 = roster 首位）；返回 party_id。
+// Create session entities + create party + join + launch instance (leader = first in roster); returns party_id.
 std::uint64_t spawn_and_launch(
     gateway::M1Egress& egress, ClientFace& clients,
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& roster) {
@@ -204,7 +206,7 @@ std::uint64_t spawn_and_launch(
     return created.partyId;
 }
 
-// 副本推进到 Running（roster 三连号全员 enter + 队长 start），返回怪表。
+// Advance the instance to Running (all three consecutive-id roster members enter + leader starts); returns the monster list.
 std::vector<std::uint64_t> start_and_collect_monsters(gateway::M1Egress& egress,
                                                       ClientFace& clients,
                                                       std::uint64_t party_id,
@@ -245,7 +247,7 @@ std::vector<std::uint64_t> start_and_collect_monsters(gateway::M1Egress& egress,
         .monsters;
 }
 
-// 击杀一怪并等 SQUAD_KILL code 0 回执。
+// Kill one monster and wait for the SQUAD_KILL code 0 reply.
 void kill_monster(gateway::M1Egress& egress, ClientFace& clients,
                   std::uint64_t party_id, std::uint64_t leader_session,
                   std::uint64_t monster_id) {
@@ -274,7 +276,7 @@ void kill_monster(gateway::M1Egress& egress, ClientFace& clients,
                5000, "kill-ack");
 }
 
-// ---------- ops 端（fleetctl 投影）：952/953 模块投递 + 956/957 排空 ----------
+// ---------- ops side (fleetctl projection): 952/953 module rollout + 956/957 drain ----------
 
 struct RolloutReply {
     bool ok = false;
@@ -378,8 +380,8 @@ struct OpsEnd {
 
     bool up() { return manager->link("world")->state() == link::LinkState::kUp; }
 
-    // 952 裸帧上行（8 字段序：request_id/op/name/version/deps/source/
-    // observe_ticks/fault_threshold）。
+    // 952 raw uplink frame (8-field order: request_id/op/name/version/deps/source/
+    // observe_ticks/fault_threshold).
     bool send_rollout(std::uint64_t request_id, std::int32_t op,
                       const std::string& name, std::uint64_t version,
                       const std::string& source, std::uint64_t observe_ticks,
@@ -419,8 +421,9 @@ struct OpsEnd {
     }
 };
 
-// 953 等（意图链与控制链双泵：952 受理回执走 ops 控制链，egress 泵不能少——
-// egress 重拨/心跳与 ops 派发各吃各的拍）。
+// 953 wait (pump both intent link and control link: the 952 acceptance reply travels the
+// ops control link, so the egress pump is still required — egress redial/heartbeat and ops
+// dispatch each consume their own beats).
 bool wait_rollout_reply(gateway::M1Egress& egress, OpsEnd& ops,
                         std::uint64_t request_id, RolloutReply& out,
                         int timeout_ms = 5000) {
@@ -442,7 +445,7 @@ bool wait_rollout_reply(gateway::M1Egress& egress, OpsEnd& ops,
     return false;
 }
 
-// 956 单发 + 957 等（request_id 关联；服务端 gameLoop 自泵，本线程泵客户端）。
+// 956 one-shot send + 957 wait (correlated by request_id; the server-side gameLoop pumps itself, this thread pumps the client).
 bool drain_roundtrip(OpsEnd& ops, std::uint64_t request_id, std::int32_t op,
                      std::int64_t deadline_s, DrainReply& out, int timeout_ms = 5000) {
     if (!ops.send_drain(request_id, op, deadline_s)) {
@@ -465,7 +468,7 @@ bool drain_roundtrip(OpsEnd& ops, std::uint64_t request_id, std::int32_t op,
     return false;
 }
 
-// 轮询 status 到 drained（2）终态。
+// Poll status until the drained (2) terminal state.
 bool poll_drained(OpsEnd& ops, std::uint64_t request_id, DrainReply& out,
                   int timeout_ms = 8000) {
     const auto deadline = std::chrono::steady_clock::now() +
@@ -482,7 +485,7 @@ bool poll_drained(OpsEnd& ops, std::uint64_t request_id, DrainReply& out,
     return false;
 }
 
-// 轮询 rollout status 到期望相位（ModuleRollout 原值）。
+// Poll rollout status until the desired phase (raw ModuleRollout value).
 bool poll_rollout_state(OpsEnd& ops, std::int32_t want_state,
                         std::uint64_t want_version, RolloutReply& out,
                         int timeout_ms = 10000) {
@@ -515,8 +518,9 @@ bool poll_rollout_state(OpsEnd& ops, std::int32_t want_state,
     return false;
 }
 
-// 服务端壳：WorldApp（port 0 = 内核分配；替换路径给固定口重听）。档案宿主
-// 已迁 base（L19）——seed 形参保留调用面兼容，语义空置。
+// Server shell: WorldApp (port 0 = kernel-assigned; the replacement path re-listens on a fixed
+// port). The archive host has moved to base (L19) — the seed parameter is kept for call-site
+// compatibility and has no semantics.
 struct WorldEnd {
     TemporaryDirectory files;
     WorldAppConfig config;
@@ -531,7 +535,7 @@ struct WorldEnd {
         config.m1RouteJson = kRouteJson;
         config.m1AuthorityEpoch = epoch;
         config.tickRateMs = 20;
-        (void)seed;  // 档案宿主迁 base（L19）——种子面已随宿主移除
+        (void)seed;  // archive host moved to base (L19) — the seed surface was removed with the host
         try {
             world = std::make_unique<WorldApp>(config);
             world->start();
@@ -570,7 +574,7 @@ struct WorldEnd {
     }
 };
 
-// 拨装：ops 拨 WorldApp M1 端点并等链路 up。
+// Dial setup: ops dials the WorldApp M1 endpoint and waits for the link to come up.
 bool dial_ops(WorldEnd& server, OpsEnd& ops) {
     if (!ops.start(server.world->m1Link().listenPort())) {
         return false;
@@ -586,7 +590,7 @@ bool dial_ops(WorldEnd& server, OpsEnd& ops) {
     return true;
 }
 
-// ---------- Lua 更新：出口和副本协议链路 ----------
+// ---------- Lua update: egress and instance protocol link ----------
 
 bool test_update_continuity_lua_module() {
     std::cout << "Running: test_update_continuity_lua_module..." << std::endl;
@@ -611,7 +615,7 @@ bool test_update_continuity_lua_module() {
     OpsEnd ops;
     TEST_ASSERT(dial_ops(server, ops), "ops dialed");
 
-    // A 队开启副本到 Running，建立活动副本基线。
+    // Party A launches an instance to Running, establishing the active-instance baseline.
     auto* squads = server.squads();
     TEST_ASSERT(squads != nullptr, "squad service hosted");
     const auto party_a = spawn_and_launch(*egress, clients,
@@ -620,23 +624,23 @@ bool test_update_continuity_lua_module() {
     TEST_ASSERT(monsters.size() == 3, "host goal wave spawned");
     TEST_ASSERT(egress->worldConnected(), "M1 link up at baseline");
 
-    // prepare：预备沙盒（不激活）——副本存活不受触碰
+    // prepare: staging sandbox (inactive) — instance liveness is left untouched
     RolloutReply r;
     TEST_ASSERT(ops.send_rollout(11, 1, "greet", 7, kModuleGood, 50, 0),
                 "prepare sent");
     TEST_ASSERT(wait_rollout_reply(*egress, ops, 11, r), "prepare reply arrived");
     TEST_ASSERT(r.ok && r.state == 2, "prepare accepted kCanaryPending");
 
-    // commit：观察窗开启 + 模块激活——副本跨热替换存活（活动副本连续）
+    // commit: observation window opens + module activates — the instance survives the hot swap (active instance is continuous)
     TEST_ASSERT(ops.send_rollout(12, 2, "greet", 7, "", 0, 0), "commit sent");
     TEST_ASSERT(wait_rollout_reply(*egress, ops, 12, r), "commit reply arrived");
     TEST_ASSERT(r.ok && r.state == 3 && r.version == 7,
                 "commit accepted kObserving v7");
 
-    // 观察窗内击杀一怪（副本照常推进——连续不是只活着，还要能打）
+    // Kill one monster during the observation window (the instance keeps progressing — continuity means more than staying alive, it must still be playable)
     kill_monster(*egress, clients, party_a, 9001, monsters.front());
 
-    // 观察窗内新队伍受理（服务持续接入：B 队 9004/300 单人建队+开副本）
+    // Accept a new party during the observation window (service keeps accepting: party B 9004/300 forms and launches solo)
     const auto party_b = spawn_and_launch(*egress, clients, {{9004, 300}});
     pump_until(*egress,
                [&] {
@@ -646,7 +650,7 @@ bool test_update_continuity_lua_module() {
                },
                5000, "launch-b-mid-window");
 
-    // A 队余怪清完 → 结算 → Destroyed 回执到全员（副本完整走完生命周期）
+    // Clear party A's remaining monsters → settle → Destroyed reply reaches everyone (the instance runs its full lifecycle)
     for (std::size_t i = 1; i < monsters.size(); ++i) {
         kill_monster(*egress, clients, party_a, 9001, monsters[i]);
     }
@@ -666,11 +670,11 @@ bool test_update_continuity_lua_module() {
                },
                5000, "destroyed-broadcast");
 
-    // 观察窗自驱到 kPromoted（健康窗零 fault——热替换收敛）
+    // Self-drive the observation window to kPromoted (zero faults in the healthy window — the hot swap converges)
     RolloutReply st;
     TEST_ASSERT(poll_rollout_state(ops, 6, 7, st), "rollout promoted v7");
 
-    // 原会话免重登续用：会话 9001 不重进图直接再建队（会话→玩家绑定未动）
+    // Original session reused without re-login: session 9001 forms a party again without re-entering the map (session→player binding unchanged)
     TEST_ASSERT(egress->forwardIntent(
                     9001, protocol::MessageCodec::encode(protocol::PartyCreateRequest{},
                                                          9001)),
@@ -694,7 +698,7 @@ bool test_update_continuity_lua_module() {
                5000, "party-recreate-same-session");
     TEST_ASSERT(recreated.code == 0, "same session served without re-login");
 
-    // 更新后链路仍可用；本用例未建立真实客户端 TCP，不能证明客户端连接连续。
+    // The link is still usable after the update; this case establishes no real client TCP, so it cannot prove client-connection continuity.
     TEST_ASSERT(egress->worldConnected(), "M1 link up after rollout");
 
     g_drain_replies = nullptr;
@@ -705,7 +709,7 @@ bool test_update_continuity_lua_module() {
     return true;
 }
 
-// ---------- process_replace：C++ 更新路径（排空 + 进程替换） ----------
+// ---------- process_replace: C++ update path (drain + process replacement) ----------
 
 bool test_update_continuity_process_replace() {
     std::cout << "Running: test_update_continuity_process_replace..." << std::endl;
@@ -731,7 +735,7 @@ bool test_update_continuity_process_replace() {
     OpsEnd ops1;
     TEST_ASSERT(dial_ops(server, ops1), "ops #1 dialed");
 
-    // C 队（9001/300）开副本挂起（Create 相位悬挂——永不自然结算）
+    // Party C (9001/300) launches an instance and hangs (stuck at the Create phase — never settles naturally)
     const auto party_c = spawn_and_launch(*egress, clients, {{9001, 300}});
     pump_until(*egress,
                [&] {
@@ -742,7 +746,7 @@ bool test_update_continuity_process_replace() {
                5000, "launch-c-ok");
     auto* squads = server.squads();
 
-    // 排空（期限 1s）：副本按设计收线——强停不是连续，是显形销毁
+    // Drain (1s deadline): the instance wraps up by design — a forced stop is not continuity but explicit destruction
     DrainReply r;
     TEST_ASSERT(drain_roundtrip(ops1, 101, 1, 1, r), "begin reply arrived");
     TEST_ASSERT(r.ok && r.state == 1, "draining begun");
@@ -750,7 +754,7 @@ bool test_update_continuity_process_replace() {
     TEST_ASSERT(r.detail.find("force-aborted") != std::string::npos,
                 "deadline force-stop detail");
 
-    // 进程替换：WorldApp #1 退场（控制链先拆，意图链留 egress 持续重拨）
+    // Process replacement: WorldApp #1 exits (the control link is torn down first, the intent link leaves egress redialing continuously)
     g_drain_replies = nullptr;
     g_rollout_replies = nullptr;
     server.stop();
@@ -758,7 +762,7 @@ bool test_update_continuity_process_replace() {
     egress->pump(now_ms());
     TEST_ASSERT(!egress->worldConnected(), "M1 link down after replacement gap");
 
-    // 替换窗内未发送意图入箱。此处为注入会话，不证明真实登录恢复。
+    // Unsent intents are queued during the replacement window. This uses an injected session, so it does not prove real login recovery.
     TEST_ASSERT(egress->forwardIntent(
                     9101, protocol::MessageCodec::encode(make_player_spawn(200), 9101)),
                 "spawn intent queued while world down");
@@ -768,14 +772,14 @@ bool test_update_continuity_process_replace() {
                 "party create intent queued while world down");
     TEST_ASSERT(!egress->worldConnected(), "still down at queue time");
 
-    // World #2 同口重听（进程替换语义：全状态随 #1 消亡，档案落盘仍在；
-    // 代次显式换代 = 真进程各自自铸的模拟——同进程 e2e 共享自铸值，须注入）
+    // World #2 re-listens on the same port (process-replacement semantics: all state dies with #1, but persisted archive data remains;
+    // explicitly bumping the epoch = simulation of each real process minting its own — same-process e2e shares the self-minted value, so it must be injected)
     TEST_ASSERT(server.start(53, port, false, 0xA17E0002),
                 "world #2 restarted on same port");
     TEST_ASSERT(server.world->m1Link().listenPort() == port, "same M1 port re-listen");
 
-    // egress 自拨回连；仅尚未发送的排队意图在新代次投递。
-    // 已发但结果不明的请求不能自动重放。
+    // egress redials to reconnect; only queued intents that were never sent are delivered in the new epoch.
+    // Requests already sent with an unknown result must not be replayed automatically.
     pump_until(*egress, [&] { return egress->worldConnected(); }, 8000,
                "egress-redial");
     protocol::PartyResult created{};
@@ -794,7 +798,7 @@ bool test_update_continuity_process_replace() {
                8000, "queued-party-create-reply");
     TEST_ASSERT(created.partyId != 0, "queued intent flushed and served");
 
-    // 排空态不跨进程：新 World serving（恢复 = 替换的另一证据）
+    // Drain state does not span processes: the new World is serving (recovery = further evidence of replacement)
     g_drain_replies = &drain_replies;
     OpsEnd ops2;
     TEST_ASSERT(dial_ops(server, ops2), "ops #2 dialed");
@@ -803,7 +807,7 @@ bool test_update_continuity_process_replace() {
     TEST_ASSERT(s.ok && s.state == 0, "fresh process is serving again");
     TEST_ASSERT(s.detail == "serving", "serving detail on fresh process");
 
-    // 持续接入恢复：新副本分配照常（D 队 launch code 0）
+    // Continuous-acceptance recovery: new instance allocation works as usual (party D launch code 0)
     protocol::SquadLaunch launch_d;
     launch_d.partyId = created.partyId;
     TEST_ASSERT(egress->forwardIntent(
@@ -826,7 +830,7 @@ bool test_update_continuity_process_replace() {
 }
 
 #if !defined(_WIN32)
-// 独立客户端 socket；断线直接失败，不执行自动重连或再次认证。
+// Standalone client socket; a disconnect fails directly, with no automatic reconnect or re-authentication.
 class TcpClient {
 public:
     ~TcpClient() { if (fd_ >= 0) ::close(fd_); }
@@ -918,7 +922,7 @@ bool test_lua_update_over_existing_client_tcp() {
         std::this_thread::sleep_for(5ms);
     }
     TEST_ASSERT(session != 0, "real socket registered");
-    // 本用例只初始化一次 Gateway 原型认证；不声称已验证 Login 凭证恢复。
+    // This case initializes the Gateway prototype authentication only once; it does not claim to have verified Login credential recovery.
     TEST_ASSERT(gateway.authenticateSession(session, 100, "test-ticket"),
                 "initial gateway authentication");
     client.send(make_player_spawn(100), session);
@@ -968,7 +972,7 @@ bool test_lua_update_over_existing_client_tcp() {
     TEST_ASSERT(ops.send_rollout(304, 2, "greet", 8, "", 0, 0), "replacement commit sent");
     TEST_ASSERT(wait_reply(304), "replacement committed");
 
-    // 更新期间新 TCP 连接可接入；旧 socket 不重连、不重新认证继续完成副本。
+    // New TCP connections can join during the update; the old socket completes the instance without reconnecting or re-authenticating.
     TcpClient newcomer;
     newcomer.connect(gateway.listenPort());
     protocol::Ping ping;

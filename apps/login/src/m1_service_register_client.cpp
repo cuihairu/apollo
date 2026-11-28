@@ -1,11 +1,11 @@
 #include "login/m1_service_register_client.hpp"
 
-// 服务注册拨号客户端真实现（L123 拨号次切片）：LinkManager active 端点拨
-// login 服务注册受理面 + 契约 wire 964/965。机制零内部线程——泵由宿主
-// （tick 钩子 / 主循环拍）驱动，964 发送与 965 记账都发生在宿主泵上下文内
-// （cell_register_client 同型，镜像它的锁面纪律：mutex 只守账面快照与
-// ready 字段，不跨 manager_->pump() 持锁——965 handler 在 pump 内同步
-// 回调，重入取锁即死锁）。
+// Service-register dialing client, real implementation (L123 dialing next slice): LinkManager active endpoint dials
+// the login service-register intake face + contract wire 964/965. The mechanism has zero internal threads -- the pump is driven by the host
+// (tick hook / main-loop tick); both 964 sending and 965 bookkeeping happen inside the host pump context
+// (same shape as cell_register_client, mirroring its lock-face discipline: the mutex guards only the booked-state snapshot and
+// the ready field, and is not held across manager_->pump() -- the 965 handler is called synchronously inside pump,
+// so re-entering the lock would deadlock).
 
 #include "apollo/core/log/log_manager.h"
 #include "apollo/net/link/link_manager.hpp"
@@ -34,14 +34,14 @@ using apollo::contract::gen::MsgId;
 constexpr std::uint16_t id_of(MsgId id) { return static_cast<std::uint16_t>(id); }
 constexpr std::uint16_t kRegisterRequestId = id_of(MsgId::service_register_request);
 constexpr std::uint16_t kRegisterReplyId = id_of(MsgId::service_register_reply);
-constexpr char kLoginEndpoint[] = "login";  // 对端组件名（login M1 端点 self_name）
+constexpr char kLoginEndpoint[] = "login";  // Peer component name (login M1 endpoint self_name)
 
 class M1ServiceRegisterClientImpl final : public M1ServiceRegisterClient {
 public:
     explicit M1ServiceRegisterClientImpl(M1ServiceRegisterClientConfig config)
         : config_(std::move(config)) {
         if (config_.incarnation == 0) {
-            config_.incarnation = steady_now_ms();  // 自铸（单调，重启必增）
+            config_.incarnation = steady_now_ms();  // Self-minted (monotonic; always increases on restart)
         }
         if (config_.self_name.empty()) {
             config_.self_name = "svc-" + std::to_string(config_.service_kind) +
@@ -51,9 +51,9 @@ public:
 
     bool start() override {
         if (manager_) {
-            return true;  // 已在运行（幂等）
+            return true;  // Already running (idempotent)
         }
-        // 入口校验显形（配置缺位/路由表不可读 = 拒起，不带隐式回退）
+        // Entry validation surfaces explicitly (missing config/unreadable route table = refuse to start, no implicit fallback)
         if (config_.login_host.empty() || config_.login_port == 0
             || config_.logical_id == 0 || config_.route_json.empty()) {
             return false;
@@ -65,7 +65,7 @@ public:
         }
 
         link::LinkManagerConfig mc;
-        mc.self_name = config_.self_name;  // peer 自报名（回执按名寻路）
+        mc.self_name = config_.self_name;  // peer self-reported name (replies route by name)
         mc.route_version = link::route_version_from_hash(route_table_->schema_hash());
         mc.compat_route_versions = link::compat_route_versions_from_env();
         manager_ = std::make_unique<link::LinkManager>(mc);
@@ -80,8 +80,8 @@ public:
             route_table_.reset();
             return false;
         }
-        // active 端点链路对象随 add_endpoint 即在且重连复用同链——分发面一次
-        // 装配即可。
+        // The active-endpoint link object exists as soon as add_endpoint is called and is reused across reconnects -- the dispatcher face is
+        // assembled once.
         auto& dispatcher = manager_->link(kLoginEndpoint)->dispatcher();
         dispatcher.set_route_table(route_table_.get());
         dispatcher.allow_domain("internal");
@@ -97,18 +97,18 @@ public:
         route_table_.reset();
         up_seen_ = false;
         std::lock_guard<std::mutex> lock(state_mutex_);
-        state_ = M1ServiceRegisterState{};  // 宿主意图停机：账面随新生命周期重置
+        state_ = M1ServiceRegisterState{};  // Host-intended shutdown: booked state resets with the new lifecycle
     }
 
     void pump(std::uint64_t now_ms) override {
         if (!manager_) {
             return;
         }
-        manager_->pump(now_ms);  // 965 记账在 handle_reply 内自取锁
+        manager_->pump(now_ms);  // 965 bookkeeping takes the lock itself inside handle_reply
         const bool up = link_up();
-        // kUp 跃迁（首连/断链重连）即发 964；up 期间周期心跳（heartbeat_ms
-        // 间隔）重发——幂等刷新 login 侧 last-heard，兼作 965 回执丢失的
-        // 重试（重发裁决在受理面幂等，不重试风暴）。
+        // On kUp transition (first connect / reconnect after a break) send 964 immediately; while up, resend periodically (heartbeat_ms
+        // interval) -- this idempotently refreshes login's last-heard and doubles as retry for lost 965 replies
+        // (re-sent verdicts are idempotent on the intake face, so no retry storm).
         if (up && !up_seen_) {
             up_seen_ = true;
             send_register(now_ms);
@@ -151,10 +151,10 @@ private:
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             ready = ready_;
-            request_id = ++next_request_id_;  // 1 起——0 是保留语义
+            request_id = ++next_request_id_;  // starts at 1 -- 0 is reserved semantics
         }
-        // 964 八字段：request_id / kind / logical_id / incarnation / host /
-        // port / compat / ready（受理面同序解）。
+        // 964 eight fields: request_id / kind / logical_id / incarnation / host /
+        // port / compat / ready (the intake face decodes in the same order).
         std::vector<wire::FieldValue> fields(8);
         fields[0].integer = static_cast<std::int64_t>(request_id);
         fields[1].integer = config_.service_kind;
@@ -181,7 +181,7 @@ private:
         std::vector<wire::FieldValue> fields;
         if (!wire::decode_payload(kRegisterReplyId, data, size, fields)
             || fields.size() != 6) {
-            return;  // 残帧不记账（受理面拒收计数在对面）
+            return;  // Truncated frames are not booked (rejection counting happens on the intake side)
         }
         M1ServiceRegisterState update;
         update.sent = true;
@@ -195,13 +195,13 @@ private:
         std::uint64_t replies;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            attempts = state_.attempts;  // 发送/回执计数是累计账——快照整体
-            replies = state_.replies + 1;  // 替换不回零（同 attempts 面）
+            attempts = state_.attempts;  // Sent/reply counters are cumulative accounting -- the snapshot is
+            replies = state_.replies + 1;  // replaced as a whole without resetting to zero (same as the attempts face)
             state_ = update;
             state_.attempts = attempts;
             state_.replies = replies;
         }
-        // 裁决原样显形（宿主/运维读日志不翻表）——不重裁不停机自裁。
+        // Verdicts surface as-is (host/ops read logs without flipping through tables) -- no re-judging, no self-halting.
         apollo::core::log::global_log_manager()
             .createLogger("service_register")
             ->info(std::string(update.accepted ? "service register accepted"
@@ -245,7 +245,7 @@ private:
     mutable std::mutex state_mutex_;
     M1ServiceRegisterState state_;
     bool ready_ = true;
-    std::uint64_t next_request_id_ = 0;  // 泵上下文单写者（发送全在 pump 内）
+    std::uint64_t next_request_id_ = 0;  // Single writer in the pump context (all sends happen inside pump)
 };
 
 } // namespace
@@ -259,8 +259,8 @@ std::unique_ptr<M1ServiceRegisterClient> makeM1ServiceRegisterClient(
 
 std::unique_ptr<M1ServiceRegisterClient> makeM1ServiceRegisterClient(
     M1ServiceRegisterClientConfig /*config*/) {
-    // link TCP 底座不进本批（POSIX only）：Windows 退 null 桩（start false
-    // = 不注册，宿主装配面无 #if）。
+    // The link TCP substrate is not in this batch (POSIX only): Windows falls back to a null stub (start false
+    // = does not register; host assembly face has no #if).
     class NullServiceRegisterClient final : public M1ServiceRegisterClient {
     public:
         bool start() override { return false; }

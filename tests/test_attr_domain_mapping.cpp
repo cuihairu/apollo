@@ -1,6 +1,6 @@
-// Contract sync-mask → AttrDomain mapping tests (attribute-sync §2.2, FW1016D 已代决).
-// Pins: 镜像常量 == 生成物 canonical 位定义；最宽可见性胜出的完整真值表；
-// 契约表实际 sync 值 → 域（sdk-contract.md §10.2.4 工作样例）；表应用 helper。
+// Contract sync-mask → AttrDomain mapping tests (attribute-sync §2.2, FW1016D already decided on the user's behalf).
+// Pins: the mirror constants == the generated canonical bit definitions; the full truth table for widest-visibility-wins;
+// the contract table's actual sync values → domains (sdk-contract.md §10.2.4 worked example); the table-apply helper.
 #include <cstdint>
 #include <cstring>
 #include <cstddef>
@@ -16,10 +16,11 @@
 using namespace apollo::game::attrsync;
 namespace gen = apollo::contract::gen;
 
-// ── 镜像常量钉住（canonical = sdks/cpp/generated/apollo_contract.h:21-28）────
+// ── Mirror constants pinned (canonical = sdks/cpp/generated/apollo_contract.h:21-28) ────
 //
-// attrsync 不引契约依赖边（契约面数据经宿主注入，机制层保持零契约耦合），
-// 位定义本地镜像；镜像与生成物漂移在此处编译期失败。
+// attrsync does not pull in the contract dependency edge (contract data is injected by the host; the
+// mechanism layer stays zero-coupled to contracts), so the bit definitions are mirrored locally; if the
+// mirror drifts from the generated file this fails at compile time.
 
 static_assert(kSyncMaskAppr == gen::kSyncAppr);
 static_assert(kSyncMaskProp == gen::kSyncProp);
@@ -31,8 +32,8 @@ static_assert(kSyncMaskImmediate == gen::kSyncImmediate);
 
 namespace {
 
-// 按可见性总序取最高优先级位：WORLD > APPR/PROP > GUILD > TEAM > SELF。
-// IMMEDIATE/DB 位不参与域映射，仅它们时等价空掩码。
+// Take the highest-priority bit by the visibility total order: WORLD > APPR/PROP > GUILD > TEAM > SELF.
+// The IMMEDIATE/DB bits do not take part in domain mapping; a mask holding only them is equivalent to empty.
 constexpr std::uint8_t top_bit(std::uint8_t mask) {
     if (mask & kSyncMaskWorld) return kSyncMaskWorld;
     if (mask & (kSyncMaskAppr | kSyncMaskProp)) return kSyncMaskProp;
@@ -44,7 +45,7 @@ constexpr std::uint8_t top_bit(std::uint8_t mask) {
 
 }  // namespace
 
-// ── 单比特 ──────────────────────────────────────────────────────
+// ── single bit ───────────────────────────────────────────────────
 
 TEST(AttrDomainMapping, SingleFlagMaps) {
     EXPECT_EQ(domain_from_sync_mask(kSyncMaskSelf), AttrDomain::kSelf);
@@ -60,25 +61,25 @@ TEST(AttrDomainMapping, EmptyMaskDefaultsPublic) {
 }
 
 TEST(AttrDomainMapping, TimingAndStorageBitsIgnored) {
-    // IMMEDIATE 是时序位（同拍下发），不进域映射
+    // IMMEDIATE is a timing bit (sent within the same tick), it does not enter domain mapping
     EXPECT_EQ(domain_from_sync_mask(kSyncMaskImmediate), AttrDomain::kPublic);
     EXPECT_EQ(domain_from_sync_mask(kSyncMaskAppr | kSyncMaskImmediate), AttrDomain::kPublic);
-    // DB 位属 storage.xml（契约禁用位），即便出现也不贡献域
+    // the DB bit belongs to storage.xml (a contract-banned bit); even if present it contributes no domain
     EXPECT_EQ(domain_from_sync_mask(gen::kSyncDbBanned), AttrDomain::kPublic);
     EXPECT_EQ(domain_from_sync_mask(kSyncMaskSelf | gen::kSyncDbBanned), AttrDomain::kSelf);
 }
 
-// ── 多比特：最宽可见性胜出 ──────────────────────────────────────
+// ── multi-bit: widest visibility wins ────────────────────────────
 
 TEST(AttrDomainMapping, WidestVisibilityWins) {
-    // level = PROP TEAM WORLD（attrs.xml id=300）→ kWorld（保留全服路由意图）
+    // level = PROP TEAM WORLD (attrs.xml id=300) → kWorld (the whole-server routing intent is preserved)
     EXPECT_EQ(domain_from_sync_mask(kSyncMaskProp | kSyncMaskTeam | kSyncMaskWorld),
               AttrDomain::kWorld);
-    // SELF|TEAM → kTeam（队伍宽于自身）
+    // SELF|TEAM → kTeam (a team is wider than oneself)
     EXPECT_EQ(domain_from_sync_mask(kSyncMaskSelf | kSyncMaskTeam), AttrDomain::kTeam);
-    // TEAM|GUILD → kGuild（公会宽于队伍）
+    // TEAM|GUILD → kGuild (a guild is wider than a team)
     EXPECT_EQ(domain_from_sync_mask(kSyncMaskTeam | kSyncMaskGuild), AttrDomain::kGuild);
-    // PROP|SELF / APPR|SELF → kPublic（公开位宽于自身位）
+    // PROP|SELF / APPR|SELF → kPublic (the public bit is wider than the self bit)
     EXPECT_EQ(domain_from_sync_mask(kSyncMaskProp | kSyncMaskSelf), AttrDomain::kPublic);
     EXPECT_EQ(domain_from_sync_mask(kSyncMaskAppr | kSyncMaskSelf), AttrDomain::kPublic);
     // GUILD|WORLD → kWorld
@@ -86,8 +87,9 @@ TEST(AttrDomainMapping, WidestVisibilityWins) {
 }
 
 TEST(AttrDomainMapping, DomainIsDeterminedByHighestPriorityBit) {
-    // 结构性性质（非规则复述）：多比特掩码的域 == 其中最高优先级比特的域。
-    // 若规则退化为「按位计数」或「末位胜出」，此穷举会红。
+    // Structural property (not a restatement of the rule): a multi-bit mask's domain == the domain of
+    // its highest-priority bit. If the rule degenerated to "count bits" or "last bit wins", this
+    // exhaustive loop would go red.
     for (int m = 0; m < 256; ++m) {
         const std::uint8_t mask = static_cast<std::uint8_t>(m);
         EXPECT_EQ(domain_from_sync_mask(mask), domain_from_sync_mask(top_bit(mask)))
@@ -103,11 +105,11 @@ TEST(AttrDomainMapping, GroupScopedPredicate) {
     EXPECT_FALSE(is_group_scoped(AttrDomain::kWorld));
 }
 
-// ── 契约表实际 sync 值 → 域（sdk-contract.md §10.2.4 工作样例）──────────
+// ── contract table's actual sync values → domain (sdk-contract.md §10.2.4 worked example) ──
 
 TEST(AttrDomainMapping, ContractTableMatchesDocWorkedExample) {
     // hp=PROP, level=PROP TEAM WORLD, gold=SELF
-    // → viewer=self {hp,level,gold}, 队友 {hp,level}, 路人 {hp,level}
+    // → viewer=self {hp,level,gold}, teammates {hp,level}, bystanders {hp,level}
     auto sync_of = [](const char* name) -> std::uint8_t {
         for (const auto& meta : gen::kAttrs) {
             if (std::strcmp(meta.name, name) == 0) return meta.sync;
@@ -124,21 +126,21 @@ TEST(AttrDomainMapping, ContractTableMatchesDocWorkedExample) {
     ASSERT_NE(sync_of("gold"), 0xFF);
     EXPECT_EQ(domain_from_sync_mask(sync_of("gold")), AttrDomain::kSelf);
 
-    // weapon_appearance = APPR IMMEDIATE → 外观恒 AOI 可见
+    // weapon_appearance = APPR IMMEDIATE → appearance is always AOI-visible
     ASSERT_NE(sync_of("weapon_appearance"), 0xFF);
     EXPECT_EQ(domain_from_sync_mask(sync_of("weapon_appearance")), AttrDomain::kPublic);
 
-    // online = WORLD → 全服
+    // online = WORLD → the whole server
     ASSERT_NE(sync_of("online"), 0xFF);
     EXPECT_EQ(domain_from_sync_mask(sync_of("online")), AttrDomain::kWorld);
 
-    // 表内不出现禁用的 DB 位
+    // the banned DB bit never appears in the table
     for (const auto& meta : gen::kAttrs) {
         EXPECT_EQ(meta.sync & gen::kSyncDbBanned, 0) << meta.name;
     }
 }
 
-// ── 表应用 helper ──────────────────────────────────────────────
+// ── table-apply helper ───────────────────────────────────────────
 
 TEST(AttrDomainMapping, ApplyContractDomains) {
     EntityAttrs attrs(1);
@@ -162,7 +164,7 @@ TEST(AttrDomainMapping, ApplyContractDomainsSliceInheritsBase) {
     EntityAttrs attrs(7);
     attrs.declare_slice(600, 4);
     const ContractAttrEntry entries[] = {
-        {600, kSyncMaskSelf},  // 声明仅写 base；slot 域继承 base（entity_attrs.hpp:68-75）
+        {600, kSyncMaskSelf},  // the declaration writes only the base; slot domains inherit the base (entity_attrs.hpp:68-75)
     };
     apply_contract_domains(attrs, entries, 1);
 

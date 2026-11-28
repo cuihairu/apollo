@@ -10,16 +10,16 @@ namespace apollo {
 namespace net {
 
 /**
- * @brief 监听器事件回调
+ * @brief Listener event callbacks
  */
 struct ListenerCallbacks {
-    std::function<void(ConnectionPtr)> onAccept;          ///< 接受新连接
-    std::function<void(uint64_t, const char*)> onDisconnect;  ///< 连接断开
-    std::function<void(int32_t, const char*)> onError;   ///< 发生错误
+    std::function<void(ConnectionPtr)> onAccept;          ///< a new connection was accepted
+    std::function<void(uint64_t, const char*)> onDisconnect;  ///< a connection dropped
+    std::function<void(int32_t, const char*)> onError;   ///< an error occurred
 
     ListenerCallbacks() = default;
 
-    // 便捷构造函数
+    // Convenience constructor
     static ListenerCallbacks create(
         std::function<void(ConnectionPtr)> acceptCb = nullptr,
         std::function<void(uint64_t, const char*)> disconnectCb = nullptr,
@@ -34,113 +34,113 @@ struct ListenerCallbacks {
 };
 
 /**
- * @brief 抽象监听器接口
+ * @brief Abstract listener interface
  *
- * 负责监听指定端口，接受传入的连接
+ * Listens on a given port and accepts incoming connections
  */
 class Listener {
 public:
     virtual ~Listener() = default;
 
     /**
-     * @brief 启动监听
-     * @param ip 监听IP地址，空字符串表示 INADDR_ANY
-     * @param port 监听端口
-     * @return 是否成功
+     * @brief Start listening
+     * @param ip IP address to listen on; empty string means INADDR_ANY
+     * @param port port to listen on
+     * @return success or not
      */
     virtual bool start(const std::string& ip, uint16_t port) = 0;
 
     /**
-     * @brief 停止监听
-     * @return 是否成功
+     * @brief Stop listening
+     * @return success or not
      */
     virtual bool stop() = 0;
 
     /**
-     * @brief 检查是否正在监听
+     * @brief Check whether listening is active
      */
     virtual bool isRunning() const = 0;
 
     /**
-     * @brief 获取监听地址
+     * @brief Get the listen address
      */
     virtual const std::string& getListenAddress() const = 0;
 
     /**
-     * @brief 获取监听端口
+     * @brief Get the listen port
      */
     virtual uint16_t getListenPort() const = 0;
 
     /**
-     * @brief 获取当前连接数
+     * @brief Get the current connection count
      */
     virtual uint32_t getConnectionCount() const = 0;
 
     /**
-     * @brief 获取最大连接数
+     * @brief Get the maximum connection count
      */
     virtual uint32_t getMaxConnections() const = 0;
 
     /**
-     * @brief 设置最大连接数
+     * @brief Set the maximum connection count
      */
     virtual void setMaxConnections(uint32_t maxConn) = 0;
 
     /**
-     * @brief 设置会话工厂
+     * @brief Set the session factory
      */
     virtual void setSessionFactory(SessionFactoryPtr factory) = 0;
 
     /**
-     * @brief 设置数据包解析器
+     * @brief Set the packet parser
      */
     virtual void setPacketParser(PacketParserPtr parser) = 0;
 
     /**
-     * @brief 设置事件回调
+     * @brief Set the event callbacks
      */
     virtual void setCallbacks(const ListenerCallbacks& callbacks) = 0;
 
     /**
-     * @brief 断开指定连接
-     * @param connectionId 连接ID
-     * @param reason 断开原因
-     * @return 是否成功
+     * @brief Disconnect a specific connection
+     * @param connectionId connection ID
+     * @param reason disconnect reason
+     * @return success or not
      */
     virtual bool disconnectConnection(uint64_t connectionId, const char* reason = nullptr) = 0;
 
     /**
-     * @brief 断开所有连接
-     * @param reason 断开原因
-     * @return 断开的连接数
+     * @brief Disconnect all connections
+     * @param reason disconnect reason
+     * @return the number of connections disconnected
      */
     virtual uint32_t disconnectAll(const char* reason = nullptr) = 0;
 
     /**
-     * @brief 获取连接
-     * @param connectionId 连接ID
-     * @return 连接指针，不存在返回 nullptr
+     * @brief Get a connection
+     * @param connectionId connection ID
+     * @return the connection pointer, or nullptr if absent
      */
     virtual ConnectionPtr getConnection(uint64_t connectionId) const = 0;
 
     /**
-     * @brief 启用/禁用 Nagle 算法
+     * @brief Enable/disable the Nagle algorithm
      */
     virtual void setNoDelay(bool enable) = 0;
 
     /**
-     * @brief 设置接收缓冲区大小
+     * @brief Set the receive buffer size
      */
     virtual void setRecvBufferSize(int32_t size) = 0;
 
     /**
-     * @brief 设置发送缓冲区大小
+     * @brief Set the send buffer size
      */
     virtual void setSendBufferSize(int32_t size) = 0;
 };
 
 /**
- * @brief 监听器智能指针类型
+ * @brief Listener smart-pointer type
  */
 using ListenerPtr = std::shared_ptr<Listener>;
 

@@ -56,8 +56,10 @@ bool WorldHost::is_running() const {
     return running_;
 }
 
-// 固定步长驱动：以真实流逝时间累计，按步长推进；连跑上限 kCatchUpMaxSteps 步，
-// 积压仍超则跳拍（丢弃整步、累计 dropped_ticks_、告警）。tick 号从 1 开始（0 为无效哨兵）。
+// Fixed-step driver: accumulate real elapsed time and advance by steps; run at most
+// kCatchUpMaxSteps steps consecutively, and skip beats if the backlog still exceeds
+// the limit (discard whole steps, accumulate dropped_ticks_, and warn). Tick numbers
+// start at 1 (0 is the invalid sentinel).
 void WorldHost::tick() {
     if (!running_ || now_fn_ == nullptr) {
         return;
@@ -65,7 +67,8 @@ void WorldHost::tick() {
 
     const auto now = now_fn_();
     if (!tick_started_) {
-        // 首帧：只记录起点，不推进（clock-and-time §3：首个完整 tick 计 1）
+        // First frame: record the origin only, no advancement (clock-and-time §3: the
+        // first complete tick counts as 1)
         tick_started_ = true;
         last_tick_time_ = now;
         accumulated_seconds_ = 0.0;
@@ -77,7 +80,8 @@ void WorldHost::tick() {
     accumulated_seconds_ += elapsed;
 
     const double step_seconds = 1.0 / static_cast<double>(tick_rate_hz_);
-    // 1ulp 容差：避免时钟抖动在步长边界上造成 1ulp 级偏差（double 表示 0.1s 步长不精确）
+    // 1ulp tolerance: keep clock jitter from producing 1ulp-level deviation at step
+    // boundaries (the 0.1s step is not exactly representable as a double)
     constexpr double kEpsilon = 1e-9;
 
     std::size_t run_steps = 0;
@@ -88,15 +92,19 @@ void WorldHost::tick() {
     }
 
     if (accumulated_seconds_ + kEpsilon >= step_seconds) {
-        // 积压超过有界追赶上限：跳拍。丢弃多出的整步，保留不足一步的余量。
-        // +kEpsilon：修正 double 整步除法在 1ulp 级的截断下偏（真商恰为整数时 trunc 可能少 1）
+        // Backlog beyond the bounded catch-up limit: skip beats. Discard the surplus
+        // whole steps, keeping whatever remainder is less than one step.
+        // +kEpsilon: corrects the 1ulp-level downward truncation of the double whole-step
+        // division (trunc may land 1 short when the true quotient is exactly integral)
         const std::uint64_t dropped = static_cast<std::uint64_t>(
                                            (accumulated_seconds_ - step_seconds + kEpsilon) /
                                            step_seconds) +
                                       1;
         accumulated_seconds_ = std::fmod(accumulated_seconds_, step_seconds);
-        // fmod 余数语义上必 < step，但 double 表示下可能紧贴 step 下沿（差 < 1ulp）：
-        // 此时视为零余量，避免下一次无流逝调用被容差误判为满一步（「幽灵步」）。
+        // The fmod remainder must semantically be < step, but in double representation
+        // it may sit just below step (within <1ulp): treat that as a zero remainder to
+        // avoid the next no-elapsed-time call being misjudged as a full step by the
+        // tolerance (a "ghost step").
         if (step_seconds - accumulated_seconds_ < kEpsilon) {
             accumulated_seconds_ = 0.0;
         }

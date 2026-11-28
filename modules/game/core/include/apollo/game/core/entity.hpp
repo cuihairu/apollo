@@ -27,11 +27,14 @@ private:
     uint64_t id_;
 };
 
-// 玩家 ID 强分型（P0-2，object-model O-1/O-4）：
-// 与 EntityId 同构但互不隐式转换——杜绝「把实体 ID 当玩家 ID 传」一类
-// 编译器不可见的错误（world_app.cpp 历史缺陷：find_by_player(entity_id)）。
-// 语义口径：PlayerId 标识长期玩家对象（Avatar 域）；EntityId 标识
-// 场景内实体（Scene/Avatar 域）。跨域传参必须显式转换。
+// Strong typing for player IDs (P0-2, object-model O-1/O-4):
+// structurally identical to EntityId but with no implicit conversion between
+// them — eliminating the class of compiler-invisible mistakes where an entity
+// ID is passed as a player ID (historical defect in world_app.cpp:
+// find_by_player(entity_id)). Semantic contract: PlayerId identifies a
+// long-lived player object (Avatar domain); EntityId identifies an entity
+// within a scene (Scene/Avatar domain). Cross-domain parameters require an
+// explicit conversion.
 class PlayerId {
 public:
     constexpr PlayerId() : id_(0) {}
@@ -51,7 +54,8 @@ private:
     uint64_t id_;
 };
 
-// PlayerId 作 unordered_map 键（如 WorldSessionManager::player_index_）所需的哈希
+// Hash required to use PlayerId as an unordered_map key
+// (e.g. WorldSessionManager::player_index_)
 struct PlayerIdHash {
     std::size_t operator()(const PlayerId& id) const noexcept {
         return std::hash<uint64_t>{}(id.value());
@@ -107,8 +111,9 @@ public:
     void add_component(ComponentPtr component);
     void remove_component(const std::string& component_type);
 
-    // 声明只有头内定义（模板实例化点在调用方——此前仅声明无定义，
-    // 任何 get_component<T> 调用链接即断）
+    // Header-only definition is intentional (template instantiation happens at
+    // the call site — previously this was declared without a definition, and
+    // any get_component<T> call failed to link)
     template <typename T>
     std::shared_ptr<T> get_component() const {
         static_assert(std::is_base_of_v<IEntityComponent, T>,
@@ -129,7 +134,8 @@ private:
 
 } // namespace apollo::game::core
 
-// std::hash 特化（与类型族同处；标准容器可直接以 PlayerId 作键）
+// std::hash specialization (kept with the type family; standard containers can
+// use PlayerId as a key directly)
 namespace std {
 template <>
 struct hash<apollo::game::core::PlayerId> {

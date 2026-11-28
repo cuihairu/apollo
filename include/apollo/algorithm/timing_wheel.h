@@ -1,20 +1,22 @@
 /**
  * @file timing_wheel.h
- * @brief 分层时间轮实现 (Timing Wheel)
+ * @brief Hierarchical timing wheel implementation
  *
- * 时间轮是一种高效的定时器数据结构，特别适合管理大量超时事件。
- * 相比传统优先队列，时间轮的插入和删除操作都是 O(1) 时间复杂度。
+ * The timing wheel is an efficient timer data structure, especially well
+ * suited for managing large numbers of timeout events. Compared with a
+ * traditional priority queue, insertion and deletion on a timing wheel are
+ * both O(1).
  *
- * 适用场景：
- * - 技能冷却管理
- * - Buff/Debuff 效果管理
- * - 网络连接超时
- * - 大量短时间定时器
+ * Typical use cases:
+ * - Skill cooldown management
+ * - Buff/Debuff effect management
+ * - Network connection timeouts
+ * - Large numbers of short-lived timers
  *
- * 参考：
+ * References:
  * - "Hashed and Hierarchical Timing Wheels" by Varghese and Lauck
- * - Linux Kernel 的定时器实现
- * - Kubernetes 的 heap 实现借鉴
+ * - The Linux kernel's timer implementation
+ * - Lessons drawn from Kubernetes' heap-based implementation
  */
 
 #pragma once
@@ -33,57 +35,57 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// 时间轮配置
+// Timing wheel configuration
 //==============================================================================
 
 /**
- * @brief 时间轮配置
+ * @brief Timing wheel configuration
  */
 struct TimingWheelConfig {
-    int64_t tickMs = 10;           // 时间轮滴答间隔（毫秒）
-    size_t wheelSize = 512;         // 时间轮槽数量
-    size_t maxWheels = 5;           // 最大分层层数
-    bool enableStats = true;        // 启用统计
+    int64_t tickMs = 10;           // timing wheel tick interval (milliseconds)
+    size_t wheelSize = 512;         // number of slots per wheel
+    size_t maxWheels = 5;           // maximum number of hierarchy levels
+    bool enableStats = true;        // enable statistics
 };
 
 //==============================================================================
-// 定时任务接口
+// Timer task interface
 //==============================================================================
 
 /**
- * @brief 定时任务接口
+ * @brief Timer task interface
  */
 class ITimerTask {
 public:
     virtual ~ITimerTask() = default;
 
     /**
-     * @brief 执行任务
+     * @brief Run the task
      */
     virtual void run() = 0;
 
     /**
-     * @brief 获取过期时间（毫秒）
+     * @brief Get the expiry time (milliseconds)
      */
     virtual int64_t getExpiryMs() const = 0;
 
     /**
-     * @brief 任务是否已取消
+     * @brief Whether the task has been cancelled
      */
     virtual bool isCancelled() const = 0;
 
     /**
-     * @brief 取消任务
+     * @brief Cancel the task
      */
     virtual void cancel() = 0;
 };
 
 //==============================================================================
-// 通用定时任务实现
+// Generic timer task implementation
 //==============================================================================
 
 /**
- * @brief 通用定时任务
+ * @brief Generic timer task
  */
 class TimerTask : public ITimerTask {
 public:
@@ -119,104 +121,104 @@ public:
 };
 
 //==============================================================================
-// 时间槽
+// Timer slot
 //==============================================================================
 
 /**
- * @brief 时间槽（存储同一时间点到期的任务）
+ * @brief Timer slot (holds tasks expiring at the same time point)
  */
 using TimerSlot = std::list<std::shared_ptr<ITimerTask>>;
 
 //==============================================================================
-// 分层时间轮实现
+// Hierarchical timing wheel implementation
 //==============================================================================
 
 /**
- * @brief 分层时间轮
+ * @brief Hierarchical timing wheel
  *
- * 时间轮结构：
- * - 每层有固定数量的槽
- * - 低层的槽满了会溢出到高层
- * - 指针移动时将高层任务降级到低层
+ * Wheel structure:
+ * - Each level has a fixed number of slots
+ * - When a lower level's slots fill up, tasks overflow to higher levels
+ * - As the pointer moves, higher-level tasks are demoted to lower levels
  *
- * 时间复杂度：
- * - 插入：O(1)
- * - 删除：O(1)（需要持有任务引用）
- * - 推进：O(1) 平均
+ * Time complexity:
+ * - Insertion: O(1)
+ * - Deletion: O(1) (requires holding a reference to the task)
+ * - Advancing: O(1) amortized
  */
 class TimingWheel {
 public:
     /**
-     * @brief 构造函数
-     * @param config 时间轮配置
+     * @brief Constructor
+     * @param config timing wheel configuration
      */
     explicit TimingWheel(const TimingWheelConfig& config = TimingWheelConfig{});
 
     ~TimingWheel() = default;
 
     /**
-     * @brief 添加定时任务
-     * @param delayMs 延迟时间（毫秒）
-     * @param task 任务
-     * @return 任务 ID（用于取消）
+     * @brief Add a timer task
+     * @param delayMs delay (milliseconds)
+     * @param task the task
+     * @return task ID (used for cancellation)
      */
     uint64_t add(int64_t delayMs, std::shared_ptr<ITimerTask> task);
 
     /**
-     * @brief 添加回调任务
-     * @param delayMs 延迟时间（毫秒）
-     * @param callback 回调函数
-     * @return 任务 ID
+     * @brief Add a callback task
+     * @param delayMs delay (milliseconds)
+     * @param callback callback function
+     * @return task ID
      */
     uint64_t add(int64_t delayMs, std::function<void()> callback);
 
     /**
-     * @brief 取消任务
-     * @param taskId 任务 ID
-     * @return 是否成功
+     * @brief Cancel a task
+     * @param taskId task ID
+     * @return whether it succeeded
      */
     bool cancel(uint64_t taskId);
 
     /**
-     * @brief 推进时间（通常由定时器线程调用）
-     * @param currentMs 当前时间（毫秒）
-     * @return 到期任务列表
+     * @brief Advance time (usually called by the timer thread)
+     * @param currentMs current time (milliseconds)
+     * @return list of expired tasks
      */
     std::vector<std::shared_ptr<ITimerTask>> tick(int64_t currentMs);
 
     /**
-     * @brief 获取下一个到期时间
-     * @return 毫秒时间戳，0 表示没有任务
+     * @brief Get the next expiry time
+     * @return millisecond timestamp; 0 means no tasks
      */
     int64_t getNextExpiry() const;
 
     /**
-     * @brief 获取任务数量
+     * @brief Get the task count
      */
     size_t size() const { return taskCount_.load(std::memory_order_relaxed); }
 
     /**
-     * @brief 是否为空
+     * @brief Whether it is empty
      */
     bool empty() const { return size() == 0; }
 
     /**
-     * @brief 统计信息
+     * @brief Statistics
      */
     struct Stats {
         size_t totalTasks = 0;
         size_t activeTasks = 0;
         size_t expiredTasks = 0;
         size_t cancelledTasks = 0;
-        size_t cascadeCount = 0;       // 层级下降次数
-        size_t currentWheelSize = 0;   // 当前使用的最大层级
+        size_t cascadeCount = 0;       // number of level demotions
+        size_t currentWheelSize = 0;   // highest level currently in use
     };
 
     Stats getStats() const;
 
 private:
     /**
-     * @brief 单层时间轮
+     * @brief A single wheel level
      */
     class Wheel {
     public:
@@ -250,12 +252,12 @@ private:
     private:
         std::vector<TimerSlot> slots_;
         size_t size_;
-        int64_t intervalMs_;  // 每个槽代表的时间跨度
+        int64_t intervalMs_;  // time span represented by each slot
         size_t currentSlot_;
     };
 
     /**
-     * @brief 任务元数据（用于跟踪和取消）
+     * @brief Task metadata (for tracking and cancellation)
      */
     struct TaskMeta {
         uint64_t id;
@@ -285,20 +287,20 @@ private:
 };
 
 //==============================================================================
-// 内联实现
+// Inline implementations
 //==============================================================================
 
 inline TimingWheel::TimingWheel(const TimingWheelConfig& config)
     : config_(config) {
 
-    // 创建分层时间轮
-    // 第 i 层的时间跨度 = tickMs * wheelSize ^ i
+    // Build the hierarchical wheels.
+    // Level i's time span = tickMs * wheelSize ^ i
     int64_t intervalMs = config_.tickMs;
     for (size_t i = 0; i < config_.maxWheels; ++i) {
         wheels_.push_back(std::make_unique<Wheel>(config_.wheelSize, intervalMs));
         intervalMs *= config_.wheelSize;
 
-        // 防止溢出
+        // Overflow guard
         if (intervalMs < 0) {
             break;
         }
@@ -319,16 +321,16 @@ inline uint64_t TimingWheel::add(int64_t delayMs, std::shared_ptr<ITimerTask> ta
 
     size_t wheelIndex = calculateWheel(delayMs);
     if (wheelIndex >= wheels_.size()) {
-        // 延迟时间太长，放到最大的轮中
+        // Delay too long: place it in the largest wheel
         wheelIndex = wheels_.size() - 1;
     }
 
     size_t slotIndex = calculateSlot(wheelIndex, delayMs);
 
-    // 添加到对应槽
+    // Add to the target slot
     wheels_[wheelIndex]->getSlot(slotIndex).push_back(task);
 
-    // 记录元数据
+    // Record metadata
     TaskMeta meta;
     meta.id = taskId;
     meta.task = task;
@@ -351,7 +353,7 @@ inline uint64_t TimingWheel::add(int64_t delayMs, std::shared_ptr<ITimerTask> ta
 }
 
 //==============================================================================
-// 辅助函数
+// Helper functions
 //==============================================================================
 
 namespace {
@@ -393,23 +395,23 @@ inline bool TimingWheel::cancel(uint64_t taskId) {
 inline std::vector<std::shared_ptr<ITimerTask>> TimingWheel::tick(int64_t currentMs) {
     std::vector<std::shared_ptr<ITimerTask>> expiredTasks;
 
-    // 计算经过的 tick 数
+    // Compute the number of elapsed ticks
     int64_t elapsedTicks = (currentMs - lastTickMs_) / config_.tickMs;
     if (elapsedTicks <= 0) {
         return expiredTasks;
     }
 
-    // 执行相应次数的 tick
+    // Tick the corresponding number of times
     for (int64_t i = 0; i < elapsedTicks && !wheels_.empty(); ++i) {
-        // 推进第一层
+        // Advance the first level
         wheels_[0]->advance();
 
-        // 当第一层转完一圈时，处理层级下降
+        // When the first level completes a full revolution, handle level demotion
         if (wheels_[0]->currentSlot() == 0) {
             cascadeTasks(0);
         }
 
-        // 收集到期任务
+        // Collect expired tasks
         TimerSlot& slot = wheels_[0]->getSlot(wheels_[0]->currentSlot());
 
         for (auto it = slot.begin(); it != slot.end(); ) {
@@ -424,8 +426,8 @@ inline std::vector<std::shared_ptr<ITimerTask>> TimingWheel::tick(int64_t curren
                 }
             }
 
-            // 清理元数据
-            // 注意：这里需要更复杂的查找逻辑
+            // Clean up metadata
+            // Note: a more elaborate lookup scheme is needed here
             ++it;
         }
 
@@ -438,14 +440,14 @@ inline std::vector<std::shared_ptr<ITimerTask>> TimingWheel::tick(int64_t curren
 }
 
 inline int64_t TimingWheel::getNextExpiry() const {
-    // 简化实现：返回第一个非空槽的时间
+    // Simplified implementation: return the time of the first non-empty slot
     std::lock_guard lock(tasksMutex_);
 
     if (taskCount_.load(std::memory_order_relaxed) == 0) {
         return 0;
     }
 
-    // 检查第一层
+    // Scan the first level
     for (size_t i = 0; i < wheels_[0]->size(); ++i) {
         size_t slotIdx = (wheels_[0]->currentSlot() + i) % wheels_[0]->size();
         if (!wheels_[0]->getSlot(slotIdx).empty()) {
@@ -469,18 +471,18 @@ inline void TimingWheel::cascadeTasks(size_t wheelIndex) {
     size_t nextWheelIndex = wheelIndex + 1;
     wheels_[nextWheelIndex]->advance();
 
-    // 当下一层也转完时，继续级联
+    // When the next level also completes a revolution, keep cascading
     if (wheels_[nextWheelIndex]->currentSlot() == 0) {
         cascadeTasks(nextWheelIndex);
     }
 
-    // 将下一层当前槽的任务移到当前层
+    // Move the next level's current-slot tasks down into the current level
     TimerSlot& sourceSlot = wheels_[nextWheelIndex]->getSlot(
         wheels_[nextWheelIndex]->currentSlot());
 
     for (auto& task : sourceSlot) {
         if (!task->isCancelled()) {
-            // 重新计算该任务应该放在当前层的哪个槽
+            // Recompute which slot of the current level this task belongs in
             int64_t remainingMs = task->getExpiryMs() - lastTickMs_;
             size_t targetSlot = (remainingMs / wheels_[wheelIndex]->intervalMs())
                                 % wheels_[wheelIndex]->size();
@@ -510,7 +512,7 @@ inline size_t TimingWheel::calculateWheel(int64_t delayMs) const {
 }
 
 inline size_t TimingWheel::calculateSlot(size_t wheelIndex, int64_t delayMs) const {
-    // 计算在该层的槽索引
+    // Compute the slot index within this level
     int64_t baseInterval = config_.tickMs;
     for (size_t i = 0; i < wheelIndex; ++i) {
         baseInterval *= config_.wheelSize;

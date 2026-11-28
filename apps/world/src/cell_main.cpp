@@ -33,8 +33,10 @@ namespace world_app {
 
 namespace {
 
-// 执行端独立入口的停机钩子与信号处理（world 共用二进制的 manager 壳各自
-// 持有自己的 g_stop_request——cellapp 二进制不编 WorldApp，此面独立）。
+// Shutdown hook and signal handling for the executor's standalone entry point
+// (the manager shells of the shared world binary each hold their own
+// g_stop_request — the cellapp binary does not compile WorldApp, so this surface
+// is independent).
 std::function<void()> g_stop_request;
 
 void signal_handler(int signal) {
@@ -45,13 +47,15 @@ void signal_handler(int signal) {
     }
 }
 
-// 编队面参数（cellServer 独立入口就地解析，避免把私有辅助暴露给共享库层）。
+// Fleet-surface arguments (parsed locally in the cellServer standalone entry to avoid
+// exposing a private helper to the shared library layer).
 bool is_fleet_arg(const std::string& arg) {
     return arg == "--machined-host" || arg == "--machined-port" ||
            arg == "--component-id" || arg == "--zone-id";
 }
 
-// 逗号分隔依赖名 → 列表（952 编排请求；空段跳过，全空 = 无依赖）。
+// Comma-separated dependency names → list (952 orchestration requests; empty
+// segments are skipped, all empty = no dependencies).
 std::vector<std::string> split_dep_list(const std::string& text) {
     std::vector<std::string> out;
     std::string token;
@@ -72,7 +76,7 @@ std::vector<std::string> split_dep_list(const std::string& text) {
     return out;
 }
 
-// 错误行拼合（953 detail 多行面）。
+// Join error lines (953 detail multi-line surface).
 std::string join_lines(const std::vector<std::string>& lines) {
     std::string out;
     for (const auto& l : lines) {
@@ -85,18 +89,21 @@ std::string join_lines(const std::vector<std::string>& lines) {
     return out;
 }
 
-// 执行端出口适配（IM1Egress → M1LinkServer；与 WorldApp 内嵌适配同型；
-// 链路未装配 = 尽力面落地）
+// Executor egress adapter (IM1Egress → M1LinkServer; same shape as the WorldApp
+// embedded adapter; link not wired up = best-effort surface fallback)
 struct CellLinkEgress final : public IM1Egress {
     M1LinkServer* link = nullptr;
     CellRegisterClient* register_client = nullptr;
 
     void sendClientDeliver(std::uint64_t session_id, std::uint32_t gateway_id,
                            const std::vector<std::uint8_t>& payload) override {
-        // L122 直连回程：网关直连本进程 M1 面（"gateway" 入站链）已连即直发
-        // ——939 下行不再经 World 转发 gateway。注册回程（World 中继）为回退
-        //（网关未直连 / 归属 cell 端点未声明）。单网关批：网关侧 request_id
-        // 单调不跨路径碰撞，直连/中继两路的 929/939 均落同网关 egress。
+        // L122 direct return path: if the gateway's direct M1 link to this process
+        // (the "gateway" inbound link) is connected, send directly — 939 downlink
+        // no longer goes through World to reach the gateway. The registration return
+        // path (World relay) is the backstop (gateway not directly connected /
+        // owning cell endpoint not declared). Single-gateway batch: the gateway-side
+        // request_id is monotonic and cannot collide across paths; 929/939 on both
+        // the direct and relay paths land on the same gateway egress.
         if (link != nullptr && link->gatewayConnected()) {
             link->sendClientDeliver(session_id, gateway_id, payload);
             return;
@@ -111,8 +118,10 @@ struct CellLinkEgress final : public IM1Egress {
     }
     void sendIntentAck(std::uint64_t request_id, std::int32_t code,
                        const std::string& message) override {
-        // L122 直连回程：同 sendClientDeliver——网关直连链已连即直发 ack；
-        // 注册回程（World 中继）为回退（网关未直连 / 未声明端点）。
+        // L122 direct return path: same as sendClientDeliver — send the ack directly
+        // when the gateway's direct link is connected; the registration return path
+        // (World relay) is the backstop (gateway not directly connected / endpoint
+        // not declared).
         if (link != nullptr && link->gatewayConnected()) {
             link->sendIntentAck(request_id, code, message);
             return;
@@ -133,9 +142,10 @@ struct CellLinkEgress final : public IM1Egress {
     }
 };
 
-// 从 argv 提取 WorldAppConfig（执行端只取 cell 相关字段；未知项显式拒绝，
-// 与 world 共用入口同口径——本执行端为独立进程，不复用 manager 的
-// loadConfig 静态面）。
+// Extract WorldAppConfig from argv (the executor only takes cell-related fields;
+// unknown entries are explicitly rejected, matching the shared world entry's terms
+// — this executor is a separate process and does not reuse the manager's static
+// loadConfig surface).
 WorldAppConfig load_cell_config(int argc, char* argv[], const char* prog) {
     WorldAppConfig config;
     config.role = "cell";
@@ -233,9 +243,10 @@ WorldAppConfig load_cell_config(int argc, char* argv[], const char* prog) {
             config.m1AuthorityEpoch =
                 std::strtoull(argv[++i], nullptr, 10);
         } else if (arg == "--role" || arg.rfind("--role=", 0) == 0) {
-            // 执行端只接受 cell：cellServer 独立入口缺省即 cell。值校验在本
-            // 面显式完成（此前传 --role=worker 会静默按 cell 启动，违反入口
-            // 显形口径）；manager 不属于执行端，显式拒绝。
+            // The executor only accepts cell: the cellServer standalone entry
+            // defaults to cell. Value validation is done explicitly here (previously
+            // passing --role=worker silently started as cell, violating the entry's
+            // visibility contract); manager is not an executor role and is rejected.
             std::string role_value = "cell";
             if (arg == "--role") {
                 if (i + 1 >= argc) {
@@ -285,20 +296,26 @@ WorldAppConfig load_cell_config(int argc, char* argv[], const char* prog) {
             std::exit(2);
         }
     }
-    // 启动凭据经环境注入（L109 认证凭据面声明通道）：cell 自证凭据源与
-    // World 侧同源——APOLLO_REGISTER_TOKEN，不进命令行 /proc cmdline（详见
-    // main.cpp 同注）。部署方须把该环境变量设进 World 与 cell 共享的进程
-    // 环境（machined fork+execvp 或同源启动脚本透传），World 侧不代注入。
+    // Startup credential injected via the environment (L109 credential-surface
+    // declaration channel): the cell's self-asserted credential comes from the same
+    // source as World's — APOLLO_REGISTER_TOKEN — and never enters the command line
+    // or /proc cmdline (see the same note in main.cpp). The deployer must set this
+    // variable in the process environment shared by World and cell (machined
+    // fork+execvp or pass-through from a common launch script); World does not
+    // inject it on their behalf.
     if (const char* token = std::getenv("APOLLO_REGISTER_TOKEN")) {
         config.registerToken = token;
     }
-    // 进程化身代次（L132 结算 ID 盐 + 960 注册代次同源单铸）：装载即铸，
-    // 重启必增（steady_clock 单调）；注册面与结算 ID 域共用同一值。
+    // Process incarnation epoch (L132 settlement-id salt + 960 registration epoch
+    // minted from one source): minted at load, strictly increasing on restart
+    // (steady_clock is monotonic); the registration surface and the settlement-id
+    // domain share the same value.
     config.startEpochMs = steady_now_ms();
     return config;
 }
 
-// 编队选项（执行端独立入口的本地解析拷贝；与 world 共用管理入口同口径）。
+// Fleet options (locally parsed copy for the executor's standalone entry; same
+// terms as the world shared management entry).
 struct FleetOptions {
     std::string machined_host = "127.0.0.1";
     std::uint16_t machined_port = 0;
@@ -332,8 +349,8 @@ int run_cell_entry_body(int argc, char* argv[],
     auto config = load_cell_config(argc, argv, prog);
     const auto fleet = load_fleet_options(argc, argv);
 
-    // 信号与停机面在本函数内装配：cellServer 独立入口停机语义（signal_handler
-    // → g_stop_request → cell.stop）。
+    // Signal and shutdown surfaces are wired up inside this function: cellServer
+    // standalone entry shutdown semantics (signal_handler → g_stop_request → cell.stop).
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
@@ -353,9 +370,10 @@ int run_cell_entry_body(int argc, char* argv[],
         CellLinkEgress egress;
         cell.set_egress(&egress);
 
-        // §3.2 故障观测面（诊断/测试）：ScriptRuntime 冷路径 fault 事件
-        // 落日志（模块名/类型/消息/宿主 tick），供运维定位与回归观测。
-        // 不改变任何行为，只读旁路。
+        // §3.2 fault observation surface (diagnostics/testing): ScriptRuntime
+        // cold-path fault events go to the log (module name / kind / message / host
+        // tick) for operations triage and regression observation. This is a
+        // read-only side path and changes no behavior.
         cell.set_fault_sink([&logger](const apollo::script::ScriptFaultEvent& e) {
             logger->warning(
                 "script fault: module=" + e.chunk
@@ -365,10 +383,12 @@ int run_cell_entry_body(int argc, char* argv[],
         });
 
         std::unique_ptr<CellRegisterClient> register_client;
-        // cell M1 接收端（passive 端点；pre_tick 泵引用它在位——先声明后装配）
+        // cell M1 receiving end (passive endpoint; the pre_tick pump references it —
+        // declared before wiring)
         std::unique_ptr<M1LinkServer> link;
-        // Dashboard 数据聚合器（DASH-1 阶段2）：pre_tick 内核线程采集、
-        // dashboard HTTP 泵读——两向经 collector 内部锁交换。
+        // Dashboard data aggregator (DASH-1 phase 2): collected by the pre_tick kernel
+        // thread, read by the dashboard HTTP pump — both directions exchange through
+        // the collector's internal lock.
         DashboardProcessInfo dash_info;
         dash_info.role = "cell";
         dash_info.started_ms = steady_now_ms();
@@ -376,8 +396,9 @@ int run_cell_entry_body(int argc, char* argv[],
             dash_info.fleet_dir = fleet_dir;
         }
         auto dashboard_data = std::make_shared<DashboardDataCollector>(dash_info);
-        // 管理命令状态（切片2 World→cell 转发；cell 宿主独占——监听器在
-        // 注册泵上下文同步回调，与 cell pre_tick 同线程单写者）。
+        // Management command state (slice 2 World→cell forwarding; owned by the cell
+        // host — listeners call back synchronously in the registration pump context,
+        // single writer on the same thread as cell pre_tick).
         std::unique_ptr<apollo::script::ModuleRollout> cell_module_rollout;
         std::string cell_last_rollout_name;
         std::unordered_map<std::uint64_t, std::unordered_set<std::uint64_t>>
@@ -428,9 +449,10 @@ int run_cell_entry_body(int argc, char* argv[],
              &cell_module_rollout, &cell_last_rollout_name, &cell_drain_state,
              &cell_drain_deadline_ms, &cell_drain_detail](
                 double) {
-                // eval 收账（切片2）：Scene::tick 的固定调试点已执行在途 eval，
-                // 取回传结果经注册连接反向发回 World（World 按 eval_id 关联原
-                // fleetctl peer 回传 945）。
+                // eval settlement (slice 2): in-flight evals have run at the fixed
+                // debug point of Scene::tick; retrieve their results and send them
+                // back to World over the registration connection (World correlates
+                // by eval_id and returns 945 to the original fleetctl peer).
                 if (register_client) {
                     for (auto it = cell_scene_pending_evals.begin();
                          it != cell_scene_pending_evals.end();) {
@@ -455,9 +477,11 @@ int run_cell_entry_body(int argc, char* argv[],
                         }
                     }
                 }
-                // module rollout 观察窗推进（切片2 管理命令转发）：在装模块
-                // onTick（fault 归因源）+ 观察窗/推广/回滚队列。WorldApp 内嵌
-                // 内核 driveModuleRollout 同型——独立 cell 宿主自驱。
+                // Advance the module rollout observation window (slice 2 management
+                // command forwarding): onTick for the installed module (the fault
+                // attribution source) plus the observation window / promotion /
+                // rollback queues. Same shape as the WorldApp embedded kernel's
+                // driveModuleRollout — the standalone cell host drives it itself.
                 if (cell_module_rollout) {
                     auto* script = cell.script_runtime();
                     if (script) {
@@ -479,7 +503,8 @@ int run_cell_entry_body(int argc, char* argv[],
                         }
                     }
                 }
-                // drain 推进（切片2）：排空期 active 归零落 drained。
+                // Advance drain (slice 2): when active instances reach zero during
+                // draining, transition to drained.
                 if (cell_drain_state == 1) {
                     auto* squads = cell.squadInstanceService();
                     if (squads != nullptr && squads->active_count() == 0) {
@@ -487,8 +512,10 @@ int run_cell_entry_body(int argc, char* argv[],
                         cell_drain_detail = "drained: all instances settled";
                     } else if (squads != nullptr && cell_drain_deadline_ms != 0
                                && steady_now_ms() >= cell_drain_deadline_ms) {
-                        // 期限到未清强停（与 WorldApp 内嵌内核 driveWorldDrain
-                        // 同语义）：快照遍历 abort/dismiss 同步释放绑定。
+                        // Deadline reached with instances still active: force-stop
+                        // (same semantics as the WorldApp embedded driveWorldDrain)
+                        // — iterate the snapshot and abort/dismiss to release bindings
+                        // synchronously.
                         std::size_t force_stopped = 0;
                         for (const auto& binding : squads->activeBindings()) {
                             if (squads->abort(binding.party_id)
@@ -505,9 +532,12 @@ int run_cell_entry_body(int argc, char* argv[],
                         }
                     }
                 }
-                // 远端销毁回执（L134 两 cell 回收确认批）：内核线程在撤销
-                // 重试腾空成功（remove_space 真销毁 scene）后入队——tick 边界
-                // 取走逐条经注册连接发 969 给 World（World 记账即确认面）。
+                // Remote destruction receipts (L134 two-cell reclaim confirmation
+                // batch): queued by the kernel thread after revocation retries
+                // succeed and the space is emptied (remove_space truly destroys the
+                // scene) — taken at the tick boundary and sent one by one to World
+                // as 969 over the registration connection (World's ledger is the
+                // confirmation surface).
                 if (register_client) {
                     for (const auto& space_id : cell.takeCompletedReclaims()) {
                         register_client->sendSpaceReclaim(space_id);
@@ -533,14 +563,14 @@ int run_cell_entry_body(int argc, char* argv[],
             rc.world_host = config.registerHost;
             rc.world_port = config.registerPort;
             rc.cell_id = config.cellId;
-            rc.start_epoch = config.startEpochMs;  // L132：与结算 ID 盐同源
+            rc.start_epoch = config.startEpochMs;  // L132: same source as the settlement-id salt
             rc.advertise_host = config.host;
             rc.advertise_port = link->listenPort();
             rc.route_json = config.m1RouteJson;
             rc.authority_epoch = config.m1AuthorityEpoch;
             rc.link_grace_ms = config.linkGraceMs;
             rc.credential = config.registerToken;
-            rc.capabilities = config.declaredCapabilities;  // L134：声明能力位
+            rc.capabilities = config.declaredCapabilities;  // L134: declared capability bits
             register_client = makeCellRegisterClient(std::move(rc));
             register_client->setSpaceAssignListener(
                 [&cell, &config, &logger](const SpaceAssignRecord& rec) {
@@ -577,16 +607,18 @@ int run_cell_entry_body(int argc, char* argv[],
                 logger->info("re-admitted by world: kernel resumed");
             });
 
-            // 管理命令受理（切片2 World→cell 转发）：World 端经注册连接反向
-            // 发送 944/952/956，cell 宿主在此处理并回执 945/953/957（经本
-            // 连接反向发回 World，World 再按 eval_id/request_id 关联原
-            // fleetctl/admin peer 回传）。监听器在注册泵上下文同步回调，
-            // 与 cell pre_tick 同线程单写者。
+            // Management command acceptance (slice 2 World→cell forwarding): World
+            // sends 944/952/956 back over the registration connection; the cell host
+            // handles them here and replies with 945/953/957 (back to World over the
+            // same connection, which then correlates by eval_id/request_id and returns
+            // to the original fleetctl/admin peer). Listeners call back synchronously
+            // in the registration pump context, single writer on the same thread as
+            // cell pre_tick.
             register_client->set_debug_eval_listener(
                 [&cell, &register_client, &logger,
                  &cell_scene_pending_evals](const CellDebugEvalRequest& req) {
                     if (req.eval_id == 0) {
-                        return;  // 0 保留
+                        return;  // 0 is reserved
                     }
                     auto* scene = cell.find_scene(
                         req.scene_id != 0 ? req.scene_id : cell.default_scene_id());
@@ -776,9 +808,11 @@ int run_cell_entry_body(int argc, char* argv[],
                                     cell_drain_state = 1;
                                     logger->info("cell drain begun");
                                 }
-                                // 重复 begin 幂等，期限只紧不松（与 WorldApp
-                                // 内嵌 driveWorldDrain 同语义）：新期限更早
-                                // 才收紧，0 = 不限时不清已有期限。
+                                // Repeated begin is idempotent and the deadline only
+                                // tightens, never loosens (same semantics as the
+                                // WorldApp embedded driveWorldDrain): a new deadline
+                                // tightens only if earlier; 0 = no timeout and does
+                                // not clear an existing deadline.
                                 if (req.deadline_s > 0) {
                                     const auto deadline =
                                         steady_now_ms()
@@ -804,16 +838,19 @@ int run_cell_entry_body(int argc, char* argv[],
                     }
                 });
 
-            // 意图族受理（切片2 World→cell 意图转发）：World 把 gateway 的
-            // 932 原始 envelope 经注册连接反向发送，cell 在此解包投递
-            // CellApp（入队；tick 边界执行）。延时应答经 CellLinkEgress 的
-            // register_client 回程（World 再 gateway_link() 转发 gateway）。
+            // Intent-family acceptance (slice 2 World→cell intent forwarding): World
+            // sends the gateway's raw 932 envelope back over the registration
+            // connection; cell unpacks and delivers it to CellApp here (queued;
+            // executed at the tick boundary). Deferred replies go back through
+            // CellLinkEgress's register_client (World then forwards to the gateway
+            // via gateway_link()).
             egress.register_client = register_client.get();
             register_client->set_intent_listener(
                 [&cell](const std::vector<std::uint8_t>& payload) {
                     IntentEnvelope intent;
                     if (!decodeEnvelopeIntent(payload, intent)) {
-                        return;  // 残帧/非意图族 = 尽力面丢弃（World 已拒收计）
+                        return;  // truncated frame / non-intent family = dropped on the
+                                 // best-effort surface (World already counts the rejection)
                     }
                     cell.onIntent(std::move(intent));
                 });
@@ -840,8 +877,9 @@ int run_cell_entry_body(int argc, char* argv[],
                          + " as cell-" + std::to_string(config.cellId));
         }
 
-        // 内部状态 Dashboard（DASH-1）：配置了 --dashboard-port 即装配嵌入
-        // HTTP 状态页。数据源经 dashboard_data 聚合器（pre_tick 采集）。
+        // Internal status dashboard (DASH-1): configuring --dashboard-port wires up
+        // the embedded HTTP status page. Data comes from the dashboard_data aggregator
+        // (collected in pre_tick).
         std::unique_ptr<DashboardResponder> dashboard;
         if (config.dashboardPort != 0) {
             DashboardConfig dc;
@@ -871,8 +909,9 @@ int run_cell_entry_body(int argc, char* argv[],
                 "registration disabled");
         }
         std::unique_ptr<apollo::net::discovery::FleetMember> cell_fleet_member;
-        // 传输底座须与 FleetMember 同级存活（FleetMember 持引用——块内局部
-        // 出域即析构，tick 打悬空 transport = segfault）
+        // The transport base must live as long as FleetMember (FleetMember holds a
+        // reference — a block-local would be destroyed on scope exit and a tick on a
+        // dangling transport = segfault)
         apollo::net::discovery::UdpBeaconTransport cell_transport;
         if (fleet.machined_port != 0 && fleet.component_id != 0) {
             if (cell_transport.open()) {
@@ -930,7 +969,7 @@ int run_cell_entry_body(int argc, char* argv[],
 }
 
 int run_cell_entry(int argc, char* argv[]) {
-    // 执行端独立日志接线（ADR-013）：identity=cell，文件面 cell
+    // Executor standalone log wiring (ADR-013): identity=cell, file surface cell
     auto& logs = apollo::core::log::global_log_manager();
     apollo::core::log::LogManagerConfig log_config;
     log_config.processIdentity = "cell";

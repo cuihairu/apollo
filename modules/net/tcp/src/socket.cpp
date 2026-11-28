@@ -50,7 +50,8 @@ Socket& Socket::operator=(Socket&& other) noexcept {
 bool Socket::CreateTCP() {
     sockfd_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 #if !defined(_WIN32) && !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
-    // 旧平台无 MSG_NOSIGNAL：套接字级关断 SIGPIPE（audit C3 统一防断管策略）
+    // Legacy platforms without MSG_NOSIGNAL: disable SIGPIPE at the socket
+    // level (audit C3 unified broken-pipe defense)
     if (sockfd_ != INVALID_SOCKET) {
         int on = 1;
         ::setsockopt(sockfd_, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
@@ -126,8 +127,9 @@ NetError Socket::Send(const void* data, size_t len, size_t& sent) {
 #ifdef _WIN32
     int ret = send(sockfd_, static_cast<const char*>(data), static_cast<int>(len), 0);
 #else
-    // MSG_NOSIGNAL：对端关闭后的写返 EPIPE 而非 SIGPIPE 杀宿主进程
-    //（audit C3 统一防断管策略，http/websocket/link 同款）
+    // MSG_NOSIGNAL: a write after the peer closes returns EPIPE rather than
+    // SIGPIPE killing the host process (audit C3 unified broken-pipe
+    // defense, same as http/websocket/link)
 #if defined(MSG_NOSIGNAL)
     ssize_t ret = send(sockfd_, data, len, MSG_NOSIGNAL);
 #else
@@ -201,7 +203,7 @@ bool Socket::ReceiveAll(void* buffer, size_t len) {
             return false;
         }
         if (err == NetError::WOULDBLOCK) {
-            // 等待数据
+            // wait for data
             continue;
         }
         totalReceived += received;

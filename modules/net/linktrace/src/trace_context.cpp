@@ -55,8 +55,9 @@ bool from_hex(std::string_view hex, std::uint8_t* out, std::size_t size) {
 }
 
 std::string to_traceparent(const TraceContext& ctx) {
-    // 空 trace 序列化为零 trace-id（W3C 禁零——消费面先查 has_trace；
-    // 本函数只对有效上下文有意义，此处不构造拒绝路径）
+    // An empty trace serializes as a zero trace-id (W3C forbids zero — the
+    // consumer side checks has_trace first; this function is only meaningful
+    // for a valid context, and no rejection path is built here)
     std::string trace_hex = to_hex(ctx.trace_id.data(), ctx.trace_id.size());
     std::string span_hex = to_hex(ctx.parent_span_id.data(), ctx.parent_span_id.size());
     std::string out;
@@ -71,8 +72,10 @@ std::string to_traceparent(const TraceContext& ctx) {
 }
 
 bool from_traceparent(std::string_view tp, TraceContext& out) {
-    // version-00 严格面：非 00 版本（含未来扩展尾段）即拒——本仓信封
-    // 传播不走 traceparent 串，串面只服务测试/日志互操作
+    // version-00 strict face: any non-00 version (including future-extension
+    // tail segments) is rejected — envelope propagation in this repo does not
+    // go through the traceparent string; the string face serves only
+    // test/log interoperability
     if (tp.size() != 55) return false;  // 3+1+32+1+16+1+2
     if (tp[0] != '0' || tp[1] != '0' || tp[2] != '-' || tp[35] != '-' || tp[52] != '-') {
         return false;
@@ -85,8 +88,8 @@ bool from_traceparent(std::string_view tp, TraceContext& out) {
     SpanId span{};
     if (!from_hex(tp.substr(3, 32), trace.data(), trace.size())) return false;
     if (!from_hex(tp.substr(36, 16), span.data(), span.size())) return false;
-    if (all_zero(trace.data(), trace.size())) return false;   // W3C 禁零 trace-id
-    if (all_zero(span.data(), span.size())) return false;     // W3C 禁零 parent-id
+    if (all_zero(trace.data(), trace.size())) return false;   // W3C forbids a zero trace-id
+    if (all_zero(span.data(), span.size())) return false;     // W3C forbids a zero parent-id
 
     int flag_hi = tp[53] - '0';
     int flag_lo = tp[54] - '0';

@@ -1,6 +1,6 @@
 ﻿/**
  * @file test_channel.cpp
- * @brief Channel 鍏ㄩ潰娴嬭瘯 (杈圭晫鏉′欢 + 鑳屽帇 + 鍏变韩鍐呭瓨瀹夊叏)
+ * @brief Channel comprehensive tests (boundary conditions + backpressure + shared memory safety)
  */
 
 #include "apollo/ipc/channel.h"
@@ -17,7 +17,7 @@
 using namespace apollo::ipc;
 
 //==============================================================================
-// 娴嬭瘯杈呭姪
+// Test helpers
 //==============================================================================
 
 namespace test {
@@ -81,7 +81,7 @@ static Stats g_stats;
 } // namespace test
 
 //==============================================================================
-// 鑳屽帇绠＄悊鍣ㄦ祴璇?
+// Backpressure manager tests
 //==============================================================================
 
 TEST_CASE(backpressure_init) {
@@ -114,14 +114,14 @@ TEST_CASE(backpressure_watermark_transitions) {
 
     BackpressureManager bpm(config);
 
-    // 鍗囧埌楂樻按浣?
+    // Raise to the high watermark
     for (int i = 0; i < 5; ++i) {
         bpm.applyBackpressure(150);  // 5 * 150 = 750 > 500
     }
     TEST_ASSERT(bpm.isHighWatermark(), "Should be high watermark");
     TEST_ASSERT(highTriggered, "High callback triggered");
 
-    // 闄嶅埌浣庢按浣?
+    // Lower to the low watermark
     bpm.pendingSize_.store(80, std::memory_order_relaxed);
     bpm.updateWatermark(80);
     TEST_ASSERT(bpm.isLowWatermark(), "Should be low watermark");
@@ -137,7 +137,7 @@ TEST_CASE(backpressure_drop_strategy) {
 
     BackpressureManager bpm(config);
 
-    // 瓒呰繃 buffer size 搴旇琚涪寮?
+    // Exceeding buffer size should drop the message
     auto result = bpm.applyBackpressure(1500);
     TEST_ASSERT(result == SendResult::Dropped, "Should drop when buffer exceeded");
 
@@ -152,17 +152,17 @@ TEST_CASE(backpressure_block_strategy) {
 
     BackpressureManager bpm(config);
 
-    // 濉弧鍒版帴杩戜笂闄?
+    // Fill to near the upper limit
     bpm.pendingSize_.store(900, std::memory_order_relaxed);
 
-    // 搴旇闃诲
+    // Should block
     auto start = std::chrono::steady_clock::now();
     auto result = bpm.applyBackpressure(200);
     auto end = std::chrono::steady_clock::now();
 
-    // 搴旇绛夊緟涓€娈垫椂闂?
+    // Should wait for some time
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-    TEST_ASSERT(duration >= 50, "Should block for some time");  // 鑷冲皯 50ms
+    TEST_ASSERT(duration >= 50, "Should block for some time");  // At least 50ms
 
     return true;
 }
@@ -175,7 +175,7 @@ TEST_CASE(backpressure_fail_strategy) {
 
     BackpressureManager bpm(config);
 
-    // 瓒呰繃楂樻按浣嶅簲璇ュけ璐?
+    // Should fail above the high watermark
     bpm.pendingSize_.store(600, std::memory_order_relaxed);
     auto result = bpm.applyBackpressure(100);
     TEST_ASSERT(result == SendResult::BufferFull, "Should fail when high watermark");
@@ -196,7 +196,7 @@ TEST_CASE(backpressure_concurrent_access) {
     std::atomic<int> failCount{0};
     std::vector<std::thread> threads;
 
-    // 澶氱嚎绋嬪苟鍙戝彂閫?
+    // Concurrent sends from multiple threads
     for (int i = 0; i < 4; ++i) {
         threads.emplace_back([&]() {
             for (int j = 0; j < 100; ++j) {
@@ -223,7 +223,7 @@ TEST_CASE(backpressure_concurrent_access) {
 //==============================================================================
 
 //==============================================================================
-// 双重水位线测试 - 消息数量 + 字节大小
+// Dual watermark tests - message count + byte size
 //==============================================================================
 
 TEST_CASE(backpressure_dual_watermark_init) {
@@ -369,16 +369,16 @@ TEST_CASE(backpressure_dual_watermark_tracking) {
     return true;
 }
 
-// TokenBucket 娴嬭瘯
+// TokenBucket tests
 //==============================================================================
 
 TEST_CASE(tokenbucket_basic) {
     TokenBucket bucket(1000, 100);  // 1000 tokens/sec, burst 100
 
-    // 鍒濆搴旇鏈?burst 鏁伴噺
+    // Initially should have the burst amount
     TEST_ASSERT(bucket.available() == 100, "Initial burst");
 
-    // 娑堣垂 50 tokens
+    // Consume 50 tokens
     TEST_ASSERT(bucket.tryConsume(50), "Consume 50");
     TEST_ASSERT(bucket.available() == 50, "50 remaining");
 
@@ -388,15 +388,15 @@ TEST_CASE(tokenbucket_basic) {
 TEST_CASE(tokenbucket_rate_limiting) {
     TokenBucket bucket(100, 100);  // 100 tokens/sec, burst 100
 
-    // 娑堣垂鍏ㄩ儴
+    // Consume all
     TEST_ASSERT(bucket.tryConsume(100), "Consume all");
     TEST_ASSERT(!bucket.tryConsume(1), "Should be empty");
 
-    // 绛夊緟琛ュ厖
+    // Wait for replenishment
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     bucket.refill();
 
-    // 搴旇鏈夋柊鐨?tokens
+    // Should have new tokens
     size_t available = bucket.available();
     TEST_ASSERT(available > 0, "Tokens refilled");
     TEST_ASSERT(available <= 100, "Not exceed burst");
@@ -433,7 +433,7 @@ TEST_CASE(tokenbucket_concurrent) {
 }
 
 //==============================================================================
-// 鍏变韩鍐呭瓨鐜舰缂撳啿鍖烘祴璇?
+// Shared-memory ring buffer tests
 //==============================================================================
 
 TEST_CASE(shm_ringbuffer_create) {
@@ -486,13 +486,13 @@ TEST_CASE(shm_ringbuffer_wraparound) {
     SharedMemoryRingBuffer buffer("test_wrap", 256);
     buffer.create();
 
-    // 鍐欏埌鎺ヨ繎鏈熬
+    // Write to near the end
     size_t writePos = buffer.header_->writePos.load();
     size_t capacity = buffer.capacity();
 
     buffer.header_->writePos.store(capacity - 10);
 
-    // 搴旇鑳藉鍥炵粫
+    // Should wrap around
     void* ptr = buffer.allocate(50, 1);
     TEST_ASSERT(ptr != nullptr, "Allocate with wraparound");
 
@@ -507,7 +507,7 @@ TEST_CASE(shm_ringbuffer_full_empty) {
     TEST_ASSERT(buffer.isEmpty(), "Initially empty");
     TEST_ASSERT(!buffer.isFull(), "Not full initially");
 
-    // 濉弧
+    // Fill up
     void* ptr = buffer.allocate(512, 1);
     TEST_ASSERT(ptr != nullptr, "Allocate full capacity");
     buffer.commit(512);
@@ -567,7 +567,7 @@ TEST_CASE(shm_ringbuffer_magic_validation) {
     SharedMemoryRingBuffer buffer("test_magic", 4096);
     buffer.create();
 
-    // 楠岃瘉榄旀暟
+    // Verify the magic number
     TEST_ASSERT(buffer.header_->magic == 0x41504C53, "Magic number correct");
 
     buffer.close();
@@ -578,7 +578,7 @@ TEST_CASE(shm_ringbuffer_multiple_instances) {
     const char* name = "test_multi";
     const size_t size = 4096;
 
-    // 鍒涘缓澶氫釜瀹炰緥
+    // Create multiple instances
     std::vector<std::unique_ptr<SharedMemoryRingBuffer>> buffers;
 
     for (int i = 0; i < 5; ++i) {
@@ -592,7 +592,7 @@ TEST_CASE(shm_ringbuffer_multiple_instances) {
         buffers.push_back(std::move(buf));
     }
 
-    // 娓呯悊
+    // Cleanup
     for (auto& buf : buffers) {
         buf->close();
     }
@@ -601,7 +601,7 @@ TEST_CASE(shm_ringbuffer_multiple_instances) {
 }
 
 //==============================================================================
-// FlatBuffers + 鍏变韩鍐呭瓨娴嬭瘯
+// FlatBuffers + shared memory tests
 //==============================================================================
 
 #ifdef APOLLO_HAS_FLATBUFFERS
@@ -640,20 +640,20 @@ TEST_CASE(flatbuffer_channel_zero_copy) {
     FlatBufferChannel channel("fb_zerocopy", 4096);
     channel.createServer();
 
-    // 鍙戦€?
+    // Send
     std::vector<uint8_t> data(1000, 0xAB);
     TEST_ASSERT(channel.send(data.data(), data.size(), 1), "Send");
 
-    // 鎺ユ敹 - 闆舵嫹璐濊闂?
+    // Receive - zero-copy access
     FlatBufferChannel::Message msg;
     TEST_ASSERT(channel.receive(msg), "Receive");
 
-    // 楠岃瘉鐩存帴璁块棶鍏变韩鍐呭瓨
+    // Verify direct access to shared memory
     const uint8_t* ptr = static_cast<const uint8_t*>(msg.data);
     TEST_ASSERT(ptr[0] == 0xAB, "First byte correct");
     TEST_ASSERT(ptr[999] == 0xAB, "Last byte correct");
 
-    // 楠岃瘉娌℃湁鎷疯礉 (妫€鏌ュ湴鍧€鏄惁鍦ㄥ悎鐞嗚寖鍥?
+    // Verify no copy occurs (check that the address is in a reasonable range)
     auto* rawBuf = reinterpret_cast<const uint8_t*>(channel.ringBuffer_->data());
     auto offset = ptr - rawBuf;
     TEST_ASSERT(offset >= 0 && offset < 4096, "Pointer within shared memory");
@@ -666,7 +666,7 @@ TEST_CASE(flatbuffer_channel_zero_copy) {
 #endif // APOLLO_HAS_FLATBUFFERS
 
 //==============================================================================
-// 杈圭晫鏉′欢娴嬭瘯
+// Boundary condition tests
 //==============================================================================
 
 TEST_CASE(edgecase_empty_channel) {
@@ -699,7 +699,7 @@ TEST_CASE(edgecase_max_size_message) {
     SharedMemoryRingBuffer buffer("test_max", 1024);
     buffer.create();
 
-    // 鍒嗛厤鍑犱箮鍏ㄩ儴绌洪棿
+    // Allocate almost all of the space
     void* ptr = buffer.allocate(1000, 1);
     TEST_ASSERT(ptr != nullptr, "Allocate large message");
     buffer.commit(1000);
@@ -714,7 +714,7 @@ TEST_CASE(edgecase_exceed_capacity) {
     SharedMemoryRingBuffer buffer("test_exceed", 512);
     buffer.create();
 
-    // 灏濊瘯鍒嗛厤瓒呰繃瀹归噺鐨勬秷鎭?
+    // Try to allocate a message larger than capacity
     void* ptr = buffer.allocate(1000, 1);
     TEST_ASSERT(ptr == nullptr, "Fail to allocate over capacity");
 
@@ -728,7 +728,7 @@ TEST_CASE(edgecase_rapid_write_read) {
 
     std::atomic<int> ops{0};
 
-    // 蹇€熻繛缁搷浣?
+    // Rapid consecutive operations
     for (int i = 0; i < 1000; ++i) {
         void* ptr = buffer.allocate(16, 1);
         if (ptr) {
@@ -748,7 +748,7 @@ TEST_CASE(edgecase_rapid_write_read) {
 }
 
 TEST_CASE(edgecase_corrupted_magic) {
-    // 涓嶅垱寤猴紝鐩存帴灏濊瘯鎵撳紑涓嶅瓨鍦ㄧ殑鍏变韩鍐呭瓨
+    // Do not create; try to open nonexistent shared memory directly
     SharedMemoryRingBuffer buffer("test_corrupt", 4096);
     TEST_ASSERT(!buffer.open(), "Fail to open non-existent");
     TEST_ASSERT(!buffer.isValid(), "Invalid after failed open");
@@ -757,7 +757,7 @@ TEST_CASE(edgecase_corrupted_magic) {
 }
 
 //==============================================================================
-// 鎬ц兘娴嬭瘯
+// Performance tests
 //==============================================================================
 
 TEST_CASE(performance_shared_memory_throughput) {
@@ -804,13 +804,13 @@ TEST_CASE(performance_shared_memory_throughput) {
 }
 
 TEST_CASE(perference_multiprocess_safe) {
-    // 杩欎釜娴嬭瘯楠岃瘉 fork 鍚庣殑鍏变韩鍐呭瓨瀹夊叏
-    // 鍦ㄥ疄闄呬娇鐢ㄤ腑锛屽杩涚▼鍏变韩鍐呭瓨闇€瑕佷粩缁嗘祴璇?
+    // This test verifies shared memory safety after fork
+    // In real use, sharing memory across processes needs careful testing
 
     SharedMemoryRingBuffer buffer("test_multiproc", 4096);
     buffer.create();
 
-    // 鍐欏叆涓€浜涙暟鎹?
+    // Write some data
     const char* testStr = "Multi-process test";
     size_t len = strlen(testStr);
 
@@ -818,11 +818,11 @@ TEST_CASE(perference_multiprocess_safe) {
     std::memcpy(ptr, testStr, len);
     buffer.commit(len);
 
-    // 鍦ㄥ瓙杩涚▼涓鍙?
+    // Read in the child process
     #ifdef __linux__
         pid_t pid = fork();
         if (pid == 0) {
-            // 瀛愯繘绋?
+            // Child process
             SharedMemoryRingBuffer childBuffer("test_multiproc", 4096);
             if (childBuffer.open()) {
                 SharedMemoryRingBuffer::ReadResult result;
@@ -834,7 +834,7 @@ TEST_CASE(perference_multiprocess_safe) {
             }
             _exit(0);
         } else {
-            // 鐖惰繘绋?
+            // Parent process
             int status;
             waitpid(pid, &status, 0);
             TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0, "Child succeeded");
@@ -850,7 +850,7 @@ TEST_CASE(perference_multiprocess_safe) {
 } // namespace test
 
 //==============================================================================
-// 涓荤▼搴?
+// Main program
 //==============================================================================
 
 int main() {
@@ -861,7 +861,7 @@ int main() {
 
     std::cout << "Testing Shared Memory Safety, Backpressure, and Edge Cases\n\n";
 
-    // 娴嬭瘯浼氶€氳繃闈欐€佹瀯閫犺嚜鍔ㄨ繍琛?
+    // The test runs automatically via static construction
 
     std::cout << "\n";
     test::g_stats.print();

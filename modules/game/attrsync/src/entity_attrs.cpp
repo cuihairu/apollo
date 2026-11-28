@@ -6,8 +6,9 @@ EntityAttrs::EntityAttrs(std::uint64_t entity_id, std::size_t history_capacity)
     : entity_id_(entity_id), history_(history_capacity) {}
 
 void EntityAttrs::set(std::uint32_t attr_id, std::int64_t value) {
-    // slice 容器 base 直写拒绝：长度正门 = set_slice_len（收缩联动擦除纪律，
-    // 直写绕过即状态面分叉）。
+    // Direct writes to a slice container's base are rejected: the length front
+    // door is set_slice_len (shrink-coupled erasure discipline; bypassing it by
+    // direct write forks the state surface).
     if (slices_.count(attr_id) != 0) {
         return;
     }
@@ -23,11 +24,12 @@ void EntityAttrs::set_raw_(std::uint32_t attr_id, std::int64_t value) {
 void EntityAttrs::set_slice_len(std::uint32_t base_attr, std::uint16_t len) {
     auto it = slices_.find(base_attr);
     if (it == slices_.end() || len > it->second) {
-        return;  // 未声明 / 超上限拒绝
+        return;  // undeclared / above the upper bound: rejected
     }
     const std::uint16_t old_len = slice_len(base_attr);
     if (len < old_len) {
-        // 收缩即终态：越界格值连脏标记一并擦除（§3.4 收缩越过 = 死格）
+        // Shrinking is final: out-of-bound slot values are erased together with
+        // their dirty flags (§3.4 shrinking past = dead slot)
         for (std::uint32_t slot = static_cast<std::uint32_t>(len) + 1;
              slot <= old_len; ++slot) {
             const std::uint32_t id = slice_slot_id(base_attr,
@@ -36,7 +38,7 @@ void EntityAttrs::set_slice_len(std::uint32_t base_attr, std::uint16_t len) {
             dirty_.erase(id);
         }
     }
-    set_raw_(base_attr, len);  // 长度格 = base 本体（组合 id slot 0）
+    set_raw_(base_attr, len);  // length slot = the base itself (composite id slot 0)
 }
 
 std::uint16_t EntityAttrs::slice_len(std::uint32_t base_attr) const {
@@ -50,7 +52,7 @@ void EntityAttrs::set_slot(std::uint32_t base_attr, std::uint16_t slot,
                            std::int64_t value) {
     if (slices_.count(base_attr) == 0 || slot == kSliceLenSlot ||
         slot > slice_len(base_attr)) {
-        return;  // 未声明 / 长度格正门 / 越界拒绝
+        return;  // undeclared / length-slot front door / out of bounds: rejected
     }
     set_raw_(slice_slot_id(base_attr, slot), value);
 }
@@ -59,7 +61,7 @@ std::optional<EntityAttrs::SliceCoord> EntityAttrs::slice_coord(
     std::uint32_t attr_id) const {
     for (const auto& [base, max_slots] : slices_) {
         if ((attr_id & 0xFFFFu) != base) {
-            continue;  // 低 16 位 = base
+            continue;  // low 16 bits = base
         }
         const std::uint32_t slot = attr_id >> 16;
         if (slot <= max_slots) {

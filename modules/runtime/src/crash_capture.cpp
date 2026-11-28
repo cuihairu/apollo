@@ -16,19 +16,20 @@
 namespace apollo::runtime {
 namespace {
 
-// 日志/监控打通（设计 §2.5）：init 行 cat=crash。helper 先于日志系统
-// 初始化运行——log 面走 write（LogManager 惰性安全），stderr 兜底恒写一行
-// （日志不可用时仍可见）。
+// Log/metric interlock (design §2.5): init lines go to cat=crash. The helper runs
+// before logging-system initialization — the log face uses write (LogManager is
+// lazily safe), and the stderr backstop always emits one line (still visible when
+// the log system is unavailable).
 void log_crash_line(apollo::core::log::LogLevel lv, const std::string& msg) {
     apollo::core::log::global_log_manager().write(lv, "crash", msg);
     std::fprintf(stderr, "[crash] %s %s\n",
                  apollo::core::log::toString(lv), msg.c_str());
 }
 
-// 自扫 --crash-* 参数（app 参数循环零改动）
+// Self-scan --crash-* arguments (the app's argument loop stays untouched)
 struct CrashArgs {
-    std::string dump_dir;    // --crash-dump-dir 覆盖
-    std::string handler_path; // --crash-handler-path 覆盖
+    std::string dump_dir;    // --crash-dump-dir override
+    std::string handler_path; // --crash-handler-path override
 };
 
 CrashArgs scan_args(int argc, char* const argv[]) {
@@ -46,7 +47,7 @@ CrashArgs scan_args(int argc, char* const argv[]) {
 
 #if APOLLO_HAS_CRASHPAD
 
-// 可执行文件目录（Linux：/proc/self/exe；handler 同级定位用）
+// Executable directory (Linux: /proc/self/exe; used for sibling handler lookup)
 std::filesystem::path exe_dir() {
     std::error_code ec;
     const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
@@ -56,9 +57,10 @@ std::filesystem::path exe_dir() {
     return self.parent_path();
 }
 
-// handler 三级定位（设计 §2.2）：①--crash-handler-path 显式；
-// ②可执行文件同级 crashpad_handler（POST_BUILD 复制保证——产物自带）；
-// ③编译期 find_file 缓存路径（APOLLO_CRASHPAD_HANDLER_DEFAULT）。
+// Three-step handler lookup (design §2.2): (1) explicit --crash-handler-path;
+// (2) crashpad_handler next to the executable (guaranteed by POST_BUILD copy —
+// the artifact ships it); (3) the compile-time find_file cached path
+// (APOLLO_CRASHPAD_HANDLER_DEFAULT).
 std::string locate_handler(const std::string& explicit_path) {
     if (!explicit_path.empty() && std::filesystem::exists(explicit_path)) {
         return explicit_path;
@@ -89,7 +91,8 @@ CrashCaptureStatus init_crash_capture(int argc, char* const argv[], const std::s
     (void)argc;
     (void)argv;
     (void)proc_name;
-    // no-op 桩：无 crashpad 环境（非 vcpkg configure），采集面缺位照常起。
+    // No-op stub: no crashpad environment (non-vcpkg configure); the process still
+    // starts with the capture face absent.
     status.compiled_in = false;
     log_crash_line(apollo::core::log::LogLevel::Info, "crash capture not compiled in (no crashpad)");
     return status;
@@ -97,16 +100,19 @@ CrashCaptureStatus init_crash_capture(int argc, char* const argv[], const std::s
     status.compiled_in = true;
     const CrashArgs args = scan_args(argc, argv);
 
-    // db 目录：crashdumps/<proc>/（cwd 相对；machined roster 拉起子进程继承
-    // cwd，编队各进程子目录自然隔离）
+    // db directory: crashdumps/<proc>/ (relative to cwd; child processes launched by
+    // machined roster inherit cwd, so each process in the formation is naturally
+    // isolated in its own subdirectory)
     const std::string db_dir =
         args.dump_dir.empty() ? "crashdumps/" + proc_name : args.dump_dir;
     std::error_code fs_ec;
     std::filesystem::create_directories(db_dir, fs_ec);
 
-    // 启动 pending sweep（设计 §2.5）：CrashReportDatabase 只读查 Pending
-    // 计数——崩溃是事后事件，活进程的观测面 = 上一次运行的遗留可见化。
-    // sweep 在 StartHandler 之前（handler 运行期独占数据库，起前读一次即退）。
+    // Pending sweep at startup (design §2.5): CrashReportDatabase is opened read-only
+    // to query the Pending count — a crash is an after-the-fact event, and the live
+    // process's observation face is the visible legacy of the previous run. The
+    // sweep runs before StartHandler (the handler holds the database exclusively while
+    // running; read once and exit before starting it).
     {
         auto db = crashpad::CrashReportDatabase::Initialize(base::FilePath(db_dir));
         if (db) {
@@ -123,18 +129,20 @@ CrashCaptureStatus init_crash_capture(int argc, char* const argv[], const std::s
                 }
             }
         }
-        // db 对象即释——数据库句柄交还 handler 进程独占
+        // The db object is released immediately — the database handle is handed
+        // back for the handler process to hold exclusively
     }
 
     const std::string handler = locate_handler(args.handler_path);
     if (handler.empty()) {
-        // 三级落空 → fail-open：采集关、服务照常
+        // All three steps missed -> fail-open: capture off, service continues
         log_crash_line(apollo::core::log::LogLevel::Error, "crash handler not found (capture disabled, service continues)");
         return status;
     }
 
     crashpad::CrashpadClient client;
-    // URL 空 = 本地模式：报告滞留 Pending 不外发（上传默认关，数据外发纪律）。
+    // Empty URL = local mode: reports stay Pending without egress (upload off by
+    // default, per the no-egress discipline).
     const bool started = client.StartHandler(
         base::FilePath(handler), base::FilePath(db_dir), base::FilePath(""),
         /*url=*/"", /*annotations=*/{{"proc", proc_name}},
@@ -158,10 +166,11 @@ bool crash_test(const std::string& kind) {
         return false;
     }
     log_crash_line(apollo::core::log::LogLevel::Info, "crash-test null requested: dereferencing null (acceptance hook)");
-    // 空指针解引用——采集面验收样例（volatile 防优化器抹除解引用）
+    // Null-pointer dereference — the capture face's acceptance sample (volatile
+    // prevents the optimizer from eliding the dereference)
     volatile int* p = nullptr;
     *p = 1;
-    return true; // 不可达（进程已崩）；编译器视角的收尾
+    return true; // Unreachable (the process has crashed); a compiler's-eye epilogue
 }
 
 } // namespace apollo::runtime

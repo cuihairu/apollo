@@ -1,6 +1,6 @@
 /**
  * @file service_discovery.cpp
- * @brief 服务发现实现
+ * @brief Service discovery implementation
  */
 
 #include "apollo/core/service_discovery.h"
@@ -15,7 +15,7 @@ namespace apollo {
 namespace core {
 
 //==============================================================================
-// LocalServiceDiscovery 实现
+// LocalServiceDiscovery implementation
 //==============================================================================
 
 LocalServiceDiscovery::LocalServiceDiscovery()
@@ -80,9 +80,9 @@ std::vector<ServerNode> LocalServiceDiscovery::discoverServers(ServerType type) 
     for (const auto& pair : servers_) {
         const auto& node = pair.second;
 
-        // 检查心跳超时
+        // Check heartbeat timeout
         if (now - node.lastHeartbeat > config_.heartbeatTimeoutMs) {
-            continue;  // 跳过超时的服务器
+            continue;  // Skip servers whose heartbeat expired
         }
 
         if (node.type == type) {
@@ -115,7 +115,7 @@ bool LocalServiceDiscovery::selectLeastLoaded(ServerType type, ServerNode& node)
     for (auto& pair : servers_) {
         auto& server = pair.second;
 
-        // 检查心跳超时和可用性
+        // Check heartbeat timeout and availability
         if (now - server.lastHeartbeat > config_.heartbeatTimeoutMs ||
             !server.isAvailable()) {
             continue;
@@ -141,7 +141,7 @@ bool LocalServiceDiscovery::selectRandom(ServerType type, ServerNode& node) {
         return false;
     }
 
-    // 过滤可用服务器
+    // Filter for available servers
     std::vector<ServerNode> availableServers;
     for (const auto& s : servers) {
         if (s.isAvailable()) {
@@ -153,7 +153,7 @@ bool LocalServiceDiscovery::selectRandom(ServerType type, ServerNode& node) {
         return false;
     }
 
-    // 随机选择
+    // Pick at random
     utils::Random rng(static_cast<uint32_t>(utils::Time::now()));
     size_t idx = rng.next(static_cast<uint32_t>(availableServers.size()));
     node = availableServers[idx];
@@ -280,7 +280,7 @@ void LocalServiceDiscovery::checkTimeouts() {
 }
 
 //==============================================================================
-// ServiceRegistry 实现
+// ServiceRegistry implementation
 //==============================================================================
 
 ServiceRegistry& ServiceRegistry::instance() {
@@ -382,7 +382,7 @@ void ServiceRegistry::heartbeatLoop() {
 }
 
 //==============================================================================
-// ServiceClient 实现
+// ServiceClient implementation
 //==============================================================================
 
 ServiceClient::ServiceClient(IServiceDiscovery* discovery)
@@ -437,7 +437,7 @@ void ServiceClient::setListener(IServiceDiscoveryListener* listener) {
 }
 
 //==============================================================================
-// ServiceHelper 实现
+// ServiceHelper implementation
 //==============================================================================
 
 namespace ServiceHelper {

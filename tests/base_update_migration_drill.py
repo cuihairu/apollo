@@ -1,26 +1,38 @@
-"""D22 Base 更新演练（单区服，一玩家两 Base）：真实进程 + 真实迁移编排。
+"""D22 Base update drill (single zone server, one player across two Bases): real
+processes + real migration orchestration.
 
-决策口径（docs/review/2026-10-30-decisions.md D22 立即执行动作）：做一玩家、
-两 Base 的更新演练，注入旧 Base 迟到保存和重启；检查拒旧及奖励待办不丢。
+Decision contract (docs/review/2026-10-30-decisions.md D22 immediate execution
+action): run an update drill with one player over two Bases, injecting a stale
+Base late save and a restart; verify stale-write rejection and that reward
+todos are not lost.
 
-全链（无一桩）：
-  1. 双 database + 双 base 独立进程；login 宿主目录 + M1 准入（player1
-     落 base A，915 盖章归属端点）。
-  2. fleetctl migrate（942 → 933 冻结 → 935/936 快照拉取 → 937 交权 →
-     目录改指 + 归属端点刷新）真编排真拨。
-  3. 断言面：
-     - 刷新路由：resolve（918）回带新归属 base=<B>；
-     - 拒旧生效：冻结源 958 业务写拒、迟到 DB 存档 wire 拒（旧状态不得
-       回写）、重启后旧 Base 无锚点写全拒（无复活）；
-     - 奖励待办不丢：冻结期挂账的结算重驱落新 Base（exp 落档）；迁移前
-       已受理结算跨迁移重放 = duplicate（去重环随快照携带，不双记）；
-     - 无第二个资料写入者：源库档案冻结在冻结时刻态（迟到保存/重启都
-       没再动它），权威态在新 Base 库；
-     - 更新阶段边界（D25）：源不可达（调用方超时形态 + 目录不动）、交权
-       中断（提交不明：冻结已生效、目录不改指、源停冻结）、目标复活后
-       重试收口（冻结幂等重受 → 交权直达 → 改指）；
-     - 替换端回归服务（D26 C++ 角色进程替换复用面）：反向迁移把玩家交
-       回重启后的旧 Base（快照自权威库拉取、目录回指、重放去重）。
+Full chain (no stubs):
+  1. Two databases + two base processes, independent; login hosts the directory
+     + M1 admission (player1 lands on base A, 915 stamps the owning endpoint).
+  2. fleetctl migrate (942 -> 933 freeze -> 935/936 snapshot pull -> 937 handoff
+     -> directory re-point + owning endpoint refresh) — real orchestration, real
+     dialing.
+  3. Assertion faces:
+     - Route refresh: resolve (918) replies carrying the new owner base=<B>;
+     - Stale rejection works: the frozen source rejects 958 business writes, the
+       wire rejects a late DB archive write (old state must not be written back),
+       and after restart the old Base rejects all anchor-less writes (no revival);
+     - Reward todos not lost: settlements held during the freeze are redriven onto
+       the new Base (exp lands in the profile); a settlement accepted before the
+       migration replays across migration as duplicate (the dedup ring rides the
+       snapshot, no double recording);
+     - No second profile writer: the source DB profile stays frozen at the freeze
+       instant (neither the late save nor the restart touches it), with the
+       authoritative state in the new Base DB;
+     - Update-phase boundaries (D25): unreachable source (caller-timeout shape +
+       directory untouched), interrupted handoff (commit unknown: freeze already
+       in effect, directory not re-pointed, source frozen), retry close-out after
+       the target revives (freeze re-accepted idempotently -> handoff straight
+       through -> re-point);
+     - Replacement-end return to service (D26 C++ role-process replacement reuse
+       face): the reverse migration hands the player back to the restarted old
+       Base (snapshot pulled from the authoritative DB, directory re-pointed,
+       replay deduped).
 """
 import json
 import pathlib
@@ -38,8 +50,8 @@ children = []
 
 PLAYER = 1001
 SEED = 1000
-SETTLE_1 = 0x6D220001  # 迁移前受理（随快照过河）
-SETTLE_2 = 0x6D220002  # 冻结期挂账（待办，重驱落新 Base）
+SETTLE_1 = 0x6D220001  # Accepted before migration (crosses with the snapshot)
+SETTLE_2 = 0x6D220002  # Held during the freeze (todo, redriven onto the new Base)
 
 
 def free_port():
@@ -118,7 +130,7 @@ try:
         for path in dirs.values():
             path.mkdir()
 
-        # ---- 1. 双 database 独立进程 + 档案播种（源库）----
+        # ---- 1. Two database independent processes + profile seeding (source DB) ----
         def database_args(db_dir):
             return ["--port", "0", "--route-json", routes,
                     "--data-dir", str(db_dir / "players"),
@@ -132,7 +144,7 @@ try:
                                    port_marker="database ready port=")
         probe(["--probe-seed", str(db_a_port), str(PLAYER), str(SEED)])
 
-        # ---- 2. 双 base 独立进程（各自挂各自 database）----
+        # ---- 2. Two base independent processes (each attached to its own database) ----
         def base_args(db_port):
             return ["--port", "0", "--database-port", str(db_port),
                     "--route-json", routes]
@@ -144,7 +156,7 @@ try:
                                        dirs["base_b"], ["base ready port="],
                                        port_marker="base ready port=")
 
-        # ---- 3. login 宿主目录 + M1 准入（worldStore 拨 base A）----
+        # ---- 3. login hosts the directory + M1 admission (worldStore dials base A) ----
         admission_port = free_port()
         login, _, directory_port = start(
             login_binary,
@@ -159,7 +171,7 @@ try:
             ["M1 admission listening on", "M1 control face listening on"],
             port_marker="M1 control face listening on")
 
-        # ---- 4. player1 登录 → base A 激活 + 目录落点；915 盖章归属 A ----
+        # ---- 4. player1 login -> activation on base A + directory placement; 915 stamps ownership as A ----
         rc, line = probe(["--probe-login", str(admission_port),
                           "player1", "pass1"])
         assert rc == 0 and f"ok=1 player={PLAYER}" in line, f"login: {line}"
@@ -171,15 +183,17 @@ try:
                             "--player", str(PLAYER)])
         assert rc == 0 and f"base=127.0.0.1:{base_a_port}" in out, f"resolve pre: rc={rc} {out}"
 
-        # ---- 5. 迁移前受理结算 1（冻结时随停写 flush 落源库、随快照过河）----
+        # ---- 5. Settlement 1 accepted before migration (lands in the source DB on the
+        #         stop-write flush at freeze; crosses with the snapshot) ----
         rc, line = probe(["--probe-base", str(base_a_port), "credit", str(PLAYER),
                           str(SETTLE_1), "120", "11"])
         assert rc == 0 and "accepted=1 duplicate=0" in line, f"credit 1: {line}"
 
-        # ---- 6a. 源不可达（超时形态）：回环拒连也走满拨号窗（StoreDial
-        #         waitUp 3s ≥ fleetctl RPC 窗 3s）——调用方见 MIGRATE_
-        #         UNREACHABLE（调用方先失 patience 的真实边界形态）；事后
-        #         对账 = 目录不动、源锚点照常受理（冻结未生效）。----
+        # ---- 6a. Unreachable source (timeout shape): even a loopback refusal runs the
+        #         full dial window (StoreDial waitUp 3s >= fleetctl RPC window 3s) —
+        #         the caller sees MIGRATE_UNREACHABLE (the real boundary shape where the
+        #         caller loses patience first); the post-hoc reconciliation = directory
+        #         untouched, source anchors still accepted (freeze not in effect). ----
         dead_port = free_port()
         rc, out = fleetctl(["migrate", "--host", "127.0.0.1", "--port", str(directory_port),
                             "--player", str(PLAYER),
@@ -196,10 +210,13 @@ try:
         assert rc == 0 and "accepted=1 duplicate=1" in line, \
             f"failed migrate disturbed source anchor: {line}"
 
-        # ---- 6b. 交权中断（提交不明/不可逆转换）：冻结已生效、目标不可达
-        #         = 冻结先行落地（源停写），交权拨号失败——回执面同 6a 是
-        #         调用方超时形态（编排在后台如实失败），事后对账 = 目录不
-        #         改指 + 源锚点已冻结（业务写拒）——③ 后不可撤销面。----
+        # ---- 6b. Interrupted handoff (commit unknown / irreversible transition): freeze
+        #         already in effect with the target unreachable = the freeze lands first
+        #         (source stops writing) and the handoff dial fails — the reply face, like
+        #         6a, is the caller-timeout shape (the orchestration fails truthfully in
+        #         the background); post-hoc reconciliation = directory not re-pointed +
+        #         source anchors frozen (business writes rejected) — the irreversible face
+        #         after step 3. ----
         stop(base_b, "base b before handoff")
         rc, out = fleetctl(["migrate", "--host", "127.0.0.1", "--port", str(directory_port),
                             "--player", str(PLAYER),
@@ -216,8 +233,10 @@ try:
         assert rc != 0 and "accepted=0" in line, \
             f"source not frozen after partial migrate: {line}"
 
-        # ---- 6c. 回滚边界（重试收口）：目标复活后同玩家重跑编排 = 补完
-        #         交接（冻结幂等重受、交权直达、改指落新端点）----
+        # ---- 6c. Rollback boundary (retry close-out): rerun the orchestration for the
+        #         same player after the target revives = finish the handoff (freeze
+        #         re-accepted idempotently, handoff straight through, re-point onto the
+        #         new endpoint) ----
         base_b, _, base_b_port = start(base_binary, base_args(db_b_port),
                                        dirs["base_b"], ["base ready port="],
                                        port_marker="base ready port=")
@@ -233,25 +252,29 @@ try:
         assert rc == 0 and f"base=127.0.0.1:{base_b_port}" in out, \
             f"resolve not re-pointed after retry: rc={rc} {out}"
 
-        # ---- 7. 刷新路由：918 回带新归属端点（D22 线 ③ 刷新 Base 路由）----
+        # ---- 7. Route refresh: 918 replies carrying the new owning endpoint (D22 line 3:
+        #         refresh the Base route) ----
         rc, out = fleetctl(["resolve", "--host", "127.0.0.1", "--port", str(directory_port),
                             "--player", str(PLAYER)])
         assert rc == 0 and f"base=127.0.0.1:{base_b_port}" in out, \
             f"resolve post-migrate not re-pointed (A={base_a_port} " \
             f"B={base_b_port}): rc={rc} {out}"
 
-        # ---- 8. 拒旧（冻结源）：958 业务写拒 + 迁移前结算重放也拒 ----
+        # ---- 8. Stale rejection (frozen source): 958 business writes rejected, and the
+        #         pre-migration settlement replay is rejected too ----
         rc, line = probe(["--probe-base", str(base_a_port), "credit", str(PLAYER),
                           str(SETTLE_1), "120", "12"])
         assert rc != 0 and "accepted=0" in line, f"frozen source credit: {line}"
 
-        # ---- 9. 跨迁移重放去重：同结算 ID 落新 Base = duplicate（不双记）----
+        # ---- 9. Cross-migration replay dedup: the same settlement ID on the new Base =
+        #         duplicate (no double recording) ----
         rc, line = probe(["--probe-base", str(base_b_port), "credit", str(PLAYER),
                           str(SETTLE_1), "120", "13"])
         assert rc == 0 and "accepted=1 duplicate=1" in line, \
             f"cross-migration replay: {line}"
 
-        # ---- 10. 奖励待办不丢：冻结期挂账（旧源拒）→ 重驱落新 Base ----
+        # ---- 10. Reward todos not lost: held during the freeze (old source rejects) ->
+        #          redriven onto the new Base ----
         rc, line = probe(["--probe-base", str(base_a_port), "credit", str(PLAYER),
                           str(SETTLE_2), "50", "14"])
         assert rc != 0 and "accepted=0" in line, f"held pending on frozen: {line}"
@@ -259,12 +282,14 @@ try:
                           str(SETTLE_2), "50", "15"])
         assert rc == 0 and "accepted=1 duplicate=0" in line, f"redrive: {line}"
 
-        # ---- 11. 迟到保存注入：旧 Base 持旧状态直拨 DB 存档 wire = 拒 ----
+        # ---- 11. Late-save injection: the old Base holds old state and dials the DB
+        #          archive wire directly = rejected ----
         rc, line = probe(["--probe-base", str(base_a_port), "save", str(PLAYER),
                           str(SEED), "16"])
         assert rc != 0 and "saved=0" in line, f"late save accepted: {line}"
 
-        # ---- 12. 旧 Base 重启注入：锚点内存态清零，写全拒无复活 ----
+        # ---- 12. Old-Base restart injection: in-memory anchors cleared, all writes
+        #          rejected, no revival ----
         stop(base_a, "base a")
         base_a2, _, base_a2_port = start(base_binary, base_args(db_a_port),
                                          dirs["base_a"], ["base ready port="],
@@ -277,14 +302,16 @@ try:
         assert rc == 0 and f"base=127.0.0.1:{base_b_port}" in out, \
             f"resolve after restart regressed: rc={rc} {out}"
 
-        # ---- 13. 替换端首停 → 源库冻结态复核（重启零写入）----
+        # ---- 13. Replacement end first stopped -> verify the source DB's frozen state
+        #          (zero writes after restart) ----
         stop(base_a2, "base a restarted")
         rc, line = probe(["--probe-load", str(db_a_port), str(PLAYER)])
         assert f"exp={SEED + 120} settled=1" in line, f"frozen profile: {line}"
 
-        # ---- 14. 替换端回归服务（反向迁移）：重启后的旧 Base 重新承接
-        #         玩家——锚点在现任源（B 在位）；快照自权威库拉取、交权、
-        #         目录回指替换端 ----
+        # ---- 14. Replacement end returns to service (reverse migration): the restarted
+        #          old Base takes the player back — the anchor is on the current source
+        #          (B holds it); snapshot pulled from the authoritative DB, handoff,
+        #          directory re-pointed at the replacement end ----
         base_a3, _, base_a3_port = start(base_binary, base_args(db_a_port),
                                          dirs["base_a"], ["base ready port="],
                                          port_marker="base ready port=")
@@ -304,7 +331,8 @@ try:
         assert rc == 0 and "accepted=1 duplicate=1" in line, \
             f"replay on replacement: {line}"
 
-        # ---- 15. 双库终态（替换端权威、原端冻结在反向冻结时刻态）----
+        # ---- 15. Final state of both DBs (replacement end authoritative, original end frozen
+        #          at the reverse-freeze instant) ----
         stop(base_a3, "base a replacement")
         stop(base_b, "base b reverse source")
         rc, line = probe(["--probe-load", str(db_a_port), str(PLAYER)])
@@ -319,7 +347,8 @@ try:
         stop(db_b, "database b")
         children.clear()
 
-        # ---- 16. 档案落盘断言：终态随反向迁移回替换端库、双库一致 ----
+        # ---- 16. Profile on-disk assertion: the final state rode the reverse migration back
+        #          to the replacement DB, and both DBs agree ----
         for db_dir in (dirs["db_a"], dirs["db_b"]):
             profile = load_json(db_dir / "players" / f"player_{PLAYER}.json")
             assert profile["exp"] == SEED + 120 + 50, (db_dir, profile)

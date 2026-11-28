@@ -1,15 +1,16 @@
-// ScriptRuntime 沙盒宿主（scripting-lua.md §2/§4/§6 第一批）。
+// ScriptRuntime sandbox host (scripting-lua.md §2/§4/§6, first batch).
 //
-// 交付面：
-//   - 一状态一 lua_State（§2：一逻辑线程一状态，无互锁）
-//   - 标准库白名单（base/string/table/math/utf8/coroutine；io/os/debug 不开）
-//   - base 危险面清除（dofile/loadfile/collectgarbage 禁；load 只收文本）
-//   - 指令预算（COUNT hook 粗检 10k 步进，超限中止当前调用）
-//   - 内存上限（自定义 allocf，超限拒绝分配）
-//   - pcall 隔离（错误分类入 fault 事件，不崩进程，状态可继续）
-//   - 具名模块注入（§4.1 启动期注入唯一通道：register_module）
+// Delivered surface:
+//   - one lua_State per state (§2: one state per logical thread, no cross-locking)
+//   - standard library whitelist (base/string/table/math/utf8/coroutine; io/os/debug disabled)
+//   - dangerous base surface removed (dofile/loadfile/collectgarbage forbidden; load accepts text only)
+//   - instruction budget (COUNT hook coarse check every 10k steps, abort current call on exceed)
+//   - memory limit (custom allocf, reject allocations over the limit)
+//   - pcall isolation (errors classified into fault events, no process crash, state stays usable)
+//   - named module injection (§4.1 startup injection via register_module, the only channel)
 //
-// 交付面：字节码缓存（§3.5 manifest 三元组校验，回退源码编译）、attach 调试（§7.1）。
+// Delivered surface: bytecode cache (§3.5 manifest triple verification, fallback to
+// source compilation), attach debugging (§7.1).
 
 #pragma once
 
@@ -31,49 +32,55 @@ namespace apollo {
 namespace script {
 
 struct ScriptConfig {
-    // 每次调用的指令预算（0 = 不限）。设计稿 §6：每状态每帧预算——
-    // 帧级执法归 §5.2 钩子窗口批，本批为 per-call 语义。
+    // Instruction budget per call (0 = unlimited). Design §6: per-state
+    // per-frame budget - frame-level enforcement belongs to the §5.2 hook-window
+    // batch; this batch carries per-call semantics.
     std::uint64_t instruction_budget = 100000;
-    // 每状态内存上限（0 = 不限）。超限 → 拒绝新分配（Lua 转 memory error）。
+    // Per-state memory limit (0 = unlimited). Over the limit -> reject new
+    // allocations (Lua turns this into a memory error).
     std::size_t memory_limit_bytes = 8u << 20;
-    // §6.1 模块熔断（W/M/Q 启动期配置非硬编码）：滑窗 W tick 内 M 次 FAULT
-    // → 隔离 Q tick；半开探针再 FAULT 隔离翻倍，封顶 max。
+    // §6.1 module circuit breaker (W/M/Q configured at startup, not hardcoded):
+    // M FAULTs within a sliding window of W ticks -> quarantine for Q ticks;
+    // another FAULT from a half-open probe doubles quarantine, capped at max.
     std::uint64_t breaker_window_ticks = 1000;
     std::uint32_t breaker_fault_limit = 3;
     std::uint64_t breaker_quarantine_ticks = 600;
     std::uint64_t breaker_max_quarantine_ticks = 4800;
-    // §7.1 attach eval：同 tick 次数上限（0 = 不限）与结果串大小上限。
+    // §7.1 attach eval: per-tick call cap (0 = unlimited) and result-string size cap.
     std::uint32_t debug_eval_max_per_tick = 8;
     std::size_t debug_eval_result_max = 4096;
-    // §6.1 WARN 软阈值（占预算百分比，默认 80；0 = 关闭 WARN）。
+    // §6.1 WARN soft threshold (percentage of budget, default 80; 0 = disable WARN).
     std::uint32_t warn_threshold_percent = 80;
-    // §8 异步：未显式给超时的服务默认超时（ms，0 = 不限时）；协程超龄阈值
-    // （tick 计，0 = 关闭泄漏检测——超龄即在协程清单标 leaked）。
+    // §8 async: default timeout for services without an explicit timeout
+    // (ms, 0 = unlimited); coroutine age threshold (in ticks, 0 = disable leak
+    // detection - aged-out coroutines are flagged leaked in the listing).
     std::uint64_t async_default_timeout_ms = 5000;
     std::uint64_t async_leak_threshold_ticks = 0;
-    // §3.2 current 版本指针持久化路径（patch 目录版本清单；空 = 关闭，
-    // 换表/回滚不写盘）。控制面设入，宿主侧读写纪律见 module_version_store。
+    // §3.2 path to persist the current version pointer (patch-directory version
+    // manifest; empty = disabled, no write on swap/rollback). Set by the control
+    // plane; see module_version_store for host-side read/write discipline.
     std::string version_store_path;
 };
 
 struct ScriptFaultEvent {
     enum class Kind {
-        kSyntax,           // 编译错误（含二进制 chunk 拒绝）
-        kRuntime,          // 运行时 error
-        kMemoryLimit,      // 内存超限
-        kInstructionBudget, // 指令预算超限
-        kWarnBudget,       // §6.1 WARN：单次消耗 ≥ 预算 80%（256 tick 去抖）
-        kCircuitTripped,   // §6.1 TRIP：模块隔离
-        kCircuitRecovered, // §6.1 隔离解除（半开销账/热更/回滚）
+        kSyntax,           // compile error (including binary chunk rejection)
+        kRuntime,          // runtime error
+        kMemoryLimit,      // memory limit exceeded
+        kInstructionBudget, // instruction budget exceeded
+        kWarnBudget,       // §6.1 WARN: a single call uses >= 80% of budget (256-tick debounce)
+        kCircuitTripped,   // §6.1 TRIP: module quarantine
+        kCircuitRecovered, // §6.1 quarantine lifted (half-open cleared / hot reload / rollback)
     };
     Kind kind;
-    std::string chunk;    // 来源名（chunkname / 模块名 / handler 名）
-    std::string message;  // 错误串
-    // §6.1 结构化字段（封闭集；引擎侧统一填充，下游按字段路由不解析文本）。
-    std::uint64_t ts_wall_ms = 0;  // wall 双写（clock-and-time §7 纪律）
-    std::uint64_t tick = 0;        // 宿主 tick（set_tick 喂入）
-    std::uint64_t consumed = 0;    // 本次指令消耗（10k 步进量化）
-    std::uint64_t budget = 0;      // 配置预算（0 = 不限）
+    std::string chunk;    // source name (chunkname / module name / handler name)
+    std::string message;  // error string
+    // §6.1 structured fields (closed set; filled uniformly by the engine,
+    // downstream routes by field without parsing text).
+    std::uint64_t ts_wall_ms = 0;  // wall-clock dual-write (clock-and-time §7 discipline)
+    std::uint64_t tick = 0;        // host tick (fed via set_tick)
+    std::uint64_t consumed = 0;    // instruction consumption this call (10k-step quantization)
+    std::uint64_t budget = 0;      // configured budget (0 = unlimited)
 };
 
 struct ScriptStats {
@@ -83,76 +90,83 @@ struct ScriptStats {
     std::uint64_t fault_runtime = 0;
     std::uint64_t fault_memory = 0;
     std::uint64_t fault_budget = 0;
-    std::uint64_t instructions = 0;   // 粗检近似（10k 步进累计）
-    std::uint64_t reload_success = 0;  // §3.2 换表成功
-    std::uint64_t reload_failed = 0;   // §3.2 换表拒载（编译/冒烟/依赖）
-    std::uint64_t attr_hook_calls = 0;             // §5.1 钩子调用
-    std::uint64_t attr_hook_skipped_whitelist = 0; // §5.1 白名单外跳过
-    std::uint64_t attr_hook_skipped_budget = 0;    // §5.2 预算耗尽跳过
-    std::uint64_t attr_hook_faults = 0;            // §5.1 钩子错误（原值保持）
-    std::uint64_t circuit_rejects = 0;             // §6.1 隔离期短路拒调
-    std::uint64_t budget_warns = 0;                // §6.1 WARN 去抖后事件数
-    std::uint64_t debug_evals = 0;                 // §7.1 attach eval 次数
-    std::uint64_t cache_hits = 0;                  // §3.5 字节码缓存命中
-    std::uint64_t cache_misses = 0;                // §3.5 缓存未命中（回退源码）
-    std::uint64_t async_requests = 0;              // §8 async.call 受理
-    std::uint64_t async_completed = 0;             // §8 正常完成 resume
-    std::uint64_t async_failed = 0;                // §8 服务侧失败终止
-    std::uint64_t async_timeouts = 0;              // §8 超时终止
-    std::uint64_t async_cancelled = 0;             // §8 协作式取消
-    std::uint64_t async_invalid = 0;               // §8 re-validate 失败终止
-    std::uint64_t async_late = 0;                  // §8 迟到/无主完成丢弃
+    std::uint64_t instructions = 0;   // coarse approximation (accumulated in 10k steps)
+    std::uint64_t reload_success = 0;  // §3.2 successful swaps
+    std::uint64_t reload_failed = 0;   // §3.2 rejected swaps (compile / smoke / dependencies)
+    std::uint64_t attr_hook_calls = 0;             // §5.1 hook invocations
+    std::uint64_t attr_hook_skipped_whitelist = 0; // §5.1 skipped (outside whitelist)
+    std::uint64_t attr_hook_skipped_budget = 0;    // §5.2 skipped (budget exhausted)
+    std::uint64_t attr_hook_faults = 0;            // §5.1 hook errors (original value preserved)
+    std::uint64_t circuit_rejects = 0;             // §6.1 calls short-circuit-rejected while quarantined
+    std::uint64_t budget_warns = 0;                // §6.1 WARN events after debounce
+    std::uint64_t debug_evals = 0;                 // §7.1 attach eval count
+    std::uint64_t cache_hits = 0;                  // §3.5 bytecode cache hits
+    std::uint64_t cache_misses = 0;                // §3.5 cache misses (fallback to source)
+    std::uint64_t async_requests = 0;              // §8 async.call accepted
+    std::uint64_t async_completed = 0;             // §8 completed normally and resumed
+    std::uint64_t async_failed = 0;                // §8 terminated on service-side failure
+    std::uint64_t async_timeouts = 0;              // §8 terminated on timeout
+    std::uint64_t async_cancelled = 0;             // §8 cooperative cancellation
+    std::uint64_t async_invalid = 0;               // §8 terminated on re-validation failure
+    std::uint64_t async_late = 0;                  // §8 late / orphaned completions discarded
 };
 
-// §3.1 模块 = Lua 源 + 头注释声明的元信息（name/version/deps）。
+// §3.1 module = Lua source + metadata declared in the header comment
+// (name/version/deps).
 struct ModuleSpec {
     std::string name;
     std::uint64_t version = 0;
     std::vector<std::string> deps;
 };
 
-// §7.2 Lua 状态面只读快照（检测原语在进程内；聚合呈现面归 observability
-// 后续批）。owning 线程 tick 边界调用（同 §7.1 eval 窗口纪律）。
+// §7.2 read-only snapshot of Lua state (detection primitive stays in-process;
+// aggregation/presentation belongs to a later observability batch). Call at
+// owning-thread tick boundaries (same window discipline as §7.1 eval).
 struct LuaGcState {
-    std::size_t used_bytes = 0;   // 宿主 allocf 计数（上限执法真值）
-    std::size_t limit_bytes = 0;  // 0 = 不限
-    std::size_t lua_gc_kib = 0;   // GC 自视角（LUA_GCCOUNT）
-    std::size_t gc_pause = 0;     // 增量模式参数（LUA_GCPARAM 只读查询）
+    std::size_t used_bytes = 0;   // host allocf count (authoritative for limit enforcement)
+    std::size_t limit_bytes = 0;  // 0 = unlimited
+    std::size_t lua_gc_kib = 0;   // GC's own view (LUA_GCCOUNT)
+    std::size_t gc_pause = 0;     // incremental-mode parameters (LUA_GCPARAM read-only query)
     std::size_t gc_stepmul = 0;
     std::size_t gc_stepsize = 0;
     bool gc_is_running = false;
 };
 
-// 热替换审计记录（§7.2「线上各模块跑的哪个版本、怎么到的这个版本」；
-// 拒载也是事件——失败同样入账）。
+// Hot-swap audit record (§7.2: which version each module runs in production
+// and how it got there; a rejected load is also an event - failures are
+// recorded too).
 struct LuaReloadRecord {
     std::string name;
-    std::uint64_t from_version = 0;  // 0 = 首次装载
+    std::uint64_t from_version = 0;  // 0 = first load
     std::uint64_t to_version = 0;
-    std::uint64_t tick = 0;          // 宿主喂入 tick（set_tick）
+    std::uint64_t tick = 0;          // host-fed tick (set_tick)
     bool success = false;
-    std::string reason;              // 拒载原因（截断到 256 字符）；成功为空
+    std::string reason;              // rejection reason (truncated to 256 chars); empty on success
 };
 
-// 模块 env 顶层值只读快照（深度 1，raw 遍历 + 类型化取值——不经元方法、
-// 不就地转换数值；超长值截断）。
+// Read-only snapshot of top-level module env values (depth 1, raw traversal +
+// typed get - no metamethods, no in-place numeric conversion; overlong values
+// truncated).
 struct LuaEnvSnapshot {
-    bool found = false;              // 模块名不在全局面 = false
-    bool truncated = false;          // 条目数上限截断标志
+    bool found = false;              // false if module name is absent from globals
+    bool truncated = false;          // flag set when truncated at the entry cap
     std::vector<std::pair<std::string, std::string>> entries;
 };
 
-// §7.3 性能归因分桶（COUNT hook 双职能的第二职能：指令计数在 hook 已付
-// 成本上分桶，墙钟在宿主调用边界掐表——不新增热路径机制）。
+// §7.3 performance attribution buckets (second role of the COUNT hook's dual
+// duty: bucket instruction counts on cost already paid in the hook, take
+// wall-clock measurements at the host call boundary - no new hot-path
+// mechanism).
 struct ProfileBucket {
-    std::string chunk;               // 归因键：chunk 名 / 模块名 / handler 点路径
+    std::string chunk;               // attribution key: chunk name / module name / handler dotted path
     std::uint64_t calls = 0;
-    std::uint64_t instructions = 0;  // 粗检近似（10k 步进量化，同 stats 口径）
-    std::uint64_t wall_us = 0;       // 宿主侧墙钟累计（steady，微秒）
+    std::uint64_t instructions = 0;  // coarse approximation (10k-step quantization, same terms as stats)
+    std::uint64_t wall_us = 0;       // host-side wall-clock accumulation (steady clock, microseconds)
 };
 
-// §7.3 超标事件状态面记录（死循环检测：指令预算中止——哪个 chunk、当次
-// 消耗、配置预算；事件面 ScriptFaultEvent 同拍仍发）。
+// §7.3 state-surface record of over-budget events (infinite-loop detection:
+// instruction-budget abort - which chunk, this call's consumption, configured
+// budget; the ScriptFaultEvent is still emitted in the same beat).
 struct OverBudgetRecord {
     std::string chunk;
     std::uint64_t tick = 0;
@@ -160,8 +174,10 @@ struct OverBudgetRecord {
     std::uint64_t budget = 0;
 };
 
-// §8.2 异步交接物（消息不是 future——跨 yield 不持 lua_State 引用；类型化
-// 单值快照，实参与完成共用；DB 行集等富载荷由消费批在单值语义上自组）。
+// §8.2 async handoff object (a message, not a future - no lua_State reference
+// held across yield; typed single-value snapshot shared by arguments and
+// completion; rich payloads such as DB row sets are composed by the consuming
+// batch on top of single-value semantics).
 struct LuaValue {
     enum class Type { kNil, kBool, kInt, kDouble, kString };
     Type type = Type::kNil;
@@ -184,44 +200,51 @@ struct LuaValue {
     }
 };
 
-// §7.2 协程清单行（§8.2 协程登记表 = 数据源）：状态、挂起原因、在等请求、
-// 超龄（泄漏检测）。running/normal 为 resume 期间瞬态，owning 线程快照点
-// 不可见——清单呈现 suspended/ready 两态加终态懒清扫。
+// §7.2 coroutine listing row (§8.2 coroutine registry = data source): status,
+// suspend reason, pending request, age-out (leak detection). running/normal are
+// transient during resume and invisible at the owning thread's snapshot point -
+// the listing presents suspended/ready plus lazily swept terminal states.
 struct LuaCoroutineInfo {
     std::uint64_t handle = 0;
-    std::string status;                  // "suspended"（await/yield）/ "ready"
+    std::string status;                  // "suspended" (await/yield) / "ready"
     std::string suspend_reason;          // "await <service>" / "yield" / ""
-    std::string origin;                  // 归因键：module:func / coroutine.create|wrap
+    std::string origin;                  // attribution key: module:func / coroutine.create|wrap
     std::uint64_t born_tick = 0;
     std::uint64_t age_ticks = 0;
-    std::uint64_t pending_request = 0;   // 0 = 无在等请求
-    std::uint64_t timeout_ms = 0;        // awaiting 时的超时配置
-    bool leaked = false;                 // 超龄（async_leak_threshold_ticks 命中）
+    std::uint64_t pending_request = 0;   // 0 = no pending request
+    std::uint64_t timeout_ms = 0;        // timeout config while awaiting
+    bool leaked = false;                 // aged out (async_leak_threshold_ticks hit)
 };
 
-// §8.2 L0 执行层服务注册点（Redis/DB/跨服随各自批次插入）：受理即返回
-// （真实 IO 归执行层独立线程/异步客户端），完成时（任意线程）调
-// complete_async/fail_async——不阻塞 owning 线程是 tick 红线。
+// §8.2 L0 execution-layer service registration point (Redis/DB/cross-server
+// plugged in by their own batches): return on acceptance (real IO belongs to
+// execution-layer threads / async clients), call complete_async/fail_async on
+// completion from any thread - not blocking the owning thread is a tick hard
+// line.
 using AsyncHandler = std::function<void(std::uint64_t request_id,
                                         const std::vector<LuaValue>& args)>;
 
-// §3.2 Phase A 产物：编译 + 求值 + 冒烟在独立预备沙盒完成（宿主自选线程——
-// 控制面串行调用），commit 在 owning 线程 tick 边界 O(1) 换表。
+// §3.2 Phase A artifact: compile + evaluate + smoke in a separate preparation
+// sandbox (the host chooses the thread - control plane calls serially); commit
+// does an O(1) table swap at the owning thread's tick boundary.
 struct PreparedModule {
     std::string name;
     std::uint64_t version = 0;
     std::vector<std::string> deps;
-    // lua_dump 自家管线产物（strip=0，与 lua_precompile 口径一致）。commit 走
-    // "b" 装载（Lua 自校产物头签名）+ hash 交接完整性校验；不经沙盒 `load`。
+    // Output of our own lua_dump pipeline (strip=0, same terms as
+    // lua_precompile). commit uses "b" loading (Lua self-checks the artifact
+    // header signature) plus hash handoff integrity verification; it does not
+    // go through sandbox `load`.
     std::vector<std::uint8_t> bytecode;
-    std::uint64_t bytecode_hash = 0;  // 防调包/产物串位（fnv1a64，同 §3.5 口径）
-    std::string error;                // 非空 = prepare 未通过（原因原文）
+    std::uint64_t bytecode_hash = 0;  // guards against substitution / artifact mix-up (fnv1a64, §3.5 terms)
+    std::string error;                // non-empty = prepare failed (raw reason)
     bool ok() const { return error.empty(); }
 };
 
 class ScriptRuntime {
 public:
-    // §5.1 钩子负载：C++ 侧快照拷贝（int64 对），无锁——同属 owning thread。
+    // §5.1 hook payload: snapshot copy on the C++ side (int64 pairs), lock-free
+    // - all on the owning thread.
     struct AttrChange {
         std::uint64_t entity;
         std::uint64_t attr_id;
@@ -235,163 +258,212 @@ public:
     ScriptRuntime(const ScriptRuntime&) = delete;
     ScriptRuntime& operator=(const ScriptRuntime&) = delete;
 
-    // 故障事件冷路径单点（§6.1）：不设则只计数。
+    // Single cold-path sink for fault events (§6.1): if unset, only counted.
     void set_fault_sink(std::function<void(const ScriptFaultEvent&)> sink);
 
-    // §4.1 启动期注入：具名模块表挂到全局（白名单制，非自动反射）。
+    // §4.1 startup injection: attach named module tables to globals
+    // (whitelist-based, no automatic reflection).
     void register_module(const char* name, const luaL_Reg* funcs);
-    // §4.1 模块注入（带宿主上下文）：每函数一 lightuserdata upvalue
-    //（lua_upvalueindex(1) = ctx），模块函数经此取宿主句柄（无全局态）。
+    // §4.1 module injection with host context: one lightuserdata upvalue per
+    // function (lua_upvalueindex(1) = ctx); module functions obtain the host
+    // handle through it (no global state).
     void register_module_ctx(const char* name, const luaL_Reg* funcs, void* ctx);
 
-    // §3.2 热替换：模块源必须 return 一个表。编译 + 冒烟（smoke()）在影子栈
-    // 完成，全部通过才原子换 _G[name]（Phase B）；任何一步失败旧表不动。
+    // §3.2 hot swap: the module source must return a table. Compile + smoke
+    // (smoke()) run on a shadow stack; only when all pass is _G[name] swapped
+    // atomically (Phase B); any failure leaves the old table untouched.
     bool swap_module(const ModuleSpec& spec, const std::string& source);
-    // §3.2 Phase C：冷冻区换回活跃区（一次替换对应用一次回滚）。
+    // §3.2 Phase C: restore the frozen area to the active area (one rollback
+    // per swap).
     bool rollback_module(const std::string& name);
 
-    // §3.2 Phase A（工作线程预加载）：编译 + 求值 + 冒烟在独立预备沙盒跑完
-    // （owning 线程不付解析与自检成本——宿主把本方法投到 worker 线程，控制面
-    // 串行纪律：prepare/commit 不并发）。预备镜像按拓扑序累积：依赖模块须先
-    // 经 prepare 备齐（跨预备面 swap 的模块不在镜像内，报缺依赖）。
-    // 返回 !ok 携带原因原文（编译/求值/冒烟/缺依赖），不抛错。
+    // §3.2 Phase A (worker-thread preload): compile + evaluate + smoke finish
+    // in a separate preparation sandbox (the owning thread pays no parse or
+    // self-check cost - the host dispatches this method to a worker thread;
+    // control-plane serial discipline: prepare/commit never concurrent). The
+    // preparation mirror accumulates in topological order: dependency modules
+    // must be prepared first (modules swapped outside the preparation surface
+    // are absent from the mirror and reported as missing dependencies).
+    // Returns !ok with the raw reason (compile / evaluate / smoke / missing
+    // dependency); does not throw.
     PreparedModule prepare_module(const ModuleSpec& spec, const std::string& source);
-    // §3.2 Phase B（tick 边界，O(1)）：装载预备产物 → 求值 → 原子换表。
-    // 冒烟不重跑（预备面已验，重复自检把 Phase A 省下的钱花在 Phase B）；
-    // 依赖在位、换表原子性、冷冻区/熔断清账/onReload 与 swap_module 同路。
+    // §3.2 Phase B (tick boundary, O(1)): load prepared artifact -> evaluate ->
+    // atomic table swap. Smoke is not rerun (already checked during preparation;
+    // repeating self-checks would spend what Phase A saved in Phase B);
+    // dependency presence, swap atomicity, frozen area / breaker accounting
+    // cleanup / onReload follow the same path as swap_module.
     bool commit_module(const PreparedModule& prepared);
 
     bool has_module(const char* name) const;
-    std::uint64_t module_version(const std::string& name) const;  // 无模块返回 0
-    std::map<std::string, std::uint64_t> active_modules() const;  // §7.2 版本矩阵
-    // §3.2 current 版本指针：读持久清单（换表/回滚写入的那份），供控制面重启
-    // 时装载「最新已知健康版本」。空路径 = 关闭（返回空表）。
+    std::uint64_t module_version(const std::string& name) const;  // returns 0 if no such module
+    std::map<std::string, std::uint64_t> active_modules() const;  // §7.2 version matrix
+    // §3.2 current version pointer: read the persistent manifest (the one
+    // written on swap/rollback) so the control plane can load the latest known
+    // healthy version on restart. Empty path = disabled (returns empty map).
     std::map<std::string, std::uint64_t> current_version_manifest() const;
 
-    // ModuleReloaded 广播（脚本侧 onReload 钩子重注册订阅）。
+    // ModuleReloaded broadcast (script-side onReload hook re-registers
+    // subscriptions).
     void set_reload_listener(std::function<void(const char*, std::uint64_t)> listener);
 
-    // §7.2 状态面只读内省（owning 线程；不经 Lua 可调函数、不改写值）。
+    // §7.2 read-only state introspection (owning thread; no callable Lua
+    // functions, no value mutation).
     [[nodiscard]] LuaGcState gc_state() const;
-    // 热替换审计环（含拒载；上限 kReloadHistoryCap 条，超限丢最旧）。
+    // Hot-swap audit ring (including rejected loads; capped at
+    // kReloadHistoryCap entries, oldest dropped on overflow).
     [[nodiscard]] const std::deque<LuaReloadRecord>& reload_history() const {
         return reload_history_;
     }
-    // 模块 env 顶层值快照（max_entries = 条目上限，0 恒返回未找到）。
+    // Snapshot of top-level module env values (max_entries = entry cap; 0
+    // always returns not-found).
     [[nodiscard]] LuaEnvSnapshot env_snapshot(const char* module,
                                               std::size_t max_entries) const;
 
-    // §7.3 归因快照（拷贝返回，键序 = chunk 名字典序；owning 线程 tick
-    // 边界调用）。MetricRegistry/呈现面聚合归 observability 后续批。
+    // §7.3 attribution snapshot (returned by copy, keys in chunk-name
+    // lexicographic order; call at owning-thread tick boundaries).
+    // MetricRegistry / presentation aggregation belongs to a later observability
+    // batch.
     [[nodiscard]] std::vector<ProfileBucket> profile_snapshot() const;
-    // §7.3 超标事件环（上限 64 条丢最旧）。
+    // §7.3 over-budget event ring (capped at 64 entries, oldest dropped).
     [[nodiscard]] const std::deque<OverBudgetRecord>& over_budget_history() const {
         return over_budget_history_;
     }
     void profile_reset();
 
-    // §5.1 属性钩子：注册全局函数 onAttrChanged(entity, attr, old, new) →
-    // 整数（nil/非整数 = 不修饰）；全局名不存在返回 false，重挂换引用。
+    // §5.1 attribute hook: register global function
+    // onAttrChanged(entity, attr, old, new) -> integer (nil/non-integer = no
+    // modification); returns false if the global name does not exist;
+    // rehooking replaces the reference.
     bool set_attr_hook(const char* global_name);
     void clear_attr_hook();
-    // §5.1/§5.2 钩子窗口：白名单外跳过计数；帧预算耗尽剩余跳过
-    // （reset_attr_frame 下一帧恢复）；钩子错误保持原值记 fault，状态可继续。
+    // §5.1/§5.2 hook window: skip-and-count for entries outside the whitelist;
+    // skip the rest once the frame budget is exhausted (reset_attr_frame
+    // restores it next frame); hook errors preserve the original value and
+    // record a fault, state stays usable.
     void run_attr_hook_window(std::vector<AttrChange>& changes,
                               const std::vector<std::uint64_t>& whitelist,
                               std::uint64_t frame_instruction_budget);
     void reset_attr_frame();
 
-    // 编译 + 执行（pcall 隔离）。失败记 fault 并返回 false，状态可继续。
+    // Compile + execute (pcall isolation). Failures record a fault and return
+    // false; the state stays usable.
     bool call_string(const char* chunk, const std::string& source);
-    // 调用已定义的全局函数（无参无返回）。
+    // Call an already-defined global function (no args, no return).
     bool call_global(const char* func);
 
     void set_global_string(const char* name, const std::string& value);
-    std::string get_global_string(const char* name);  // 不存在/非串返回 ""
-    bool get_global_bool(const char* name);           // 不存在/非布尔返回 false
+    std::string get_global_string(const char* name);  // returns "" if missing/not a string
+    bool get_global_bool(const char* name);           // returns false if missing/not a boolean
 
-    // 每帧预算复位（§6 帧语义；per-call 预算下为幂等）。
+    // Reset the per-frame budget (§6 frame semantics; idempotent under per-call
+    // budgets).
     void reset_budget();
 
-    // §6.1 模块熔断：宿主每 tick 喂当前 tick（熔断窗与隔离期均以 tick 计）。
+    // §6.1 module circuit breaker: the host feeds the current tick on every
+    // tick (both breaker window and quarantine are measured in ticks).
     void set_tick(std::uint64_t tick) { tick_ = tick; }
     [[nodiscard]] std::uint64_t current_tick() const { return tick_; }
-    // §3.2 Phase C canary 观察面：该模块自 since_tick 起的归因 fault 次数
-    // （call_module 路径入账；与熔断滑窗独立——canary 窗 N 是控制面参数）。
+    // §3.2 Phase C canary observation surface: number of faults attributed to
+    // this module since since_tick (recorded on the call_module path;
+    // independent of the breaker sliding window - canary window N is a
+    // control-plane parameter).
     [[nodiscard]] std::uint64_t module_faults_since(const std::string& module,
                                                     std::uint64_t since_tick) const;
-    // 模块 handler 调用（无参无返回，fault 归因到模块）：隔离期直接短路
-    // 返回 false（不进 Lua）；半开期满放行一次，探针成功销账、再 FAULT
-    // 隔离翻倍（封顶 max）；热更/回滚自动清零（新版本新账）。
+    // Module handler call (no args, no return, faults attributed to the
+    // module): during quarantine short-circuit and return false (no Lua
+    // entry); at half-open expiry allow one probe - success clears the
+    // account, another FAULT doubles quarantine (capped at max); hot reload /
+    // rollback clear it automatically (new version, new account).
     bool call_module(const std::string& module, const char* func);
-    // §7.2 状态面子集：隔离名单与剩余 tick。
+    // §7.2 state-surface subset: quarantine list and remaining ticks.
     [[nodiscard]] bool is_quarantined(const std::string& module) const;
     [[nodiscard]] std::uint64_t quarantine_remaining(const std::string& module) const;
     [[nodiscard]] std::map<std::string, std::uint64_t> quarantined_modules() const;
 
-    // §6.1 熔断/去抖状态持久化（防坏版本崩溃循环：重启后坏模块仍隔离、
-    // WARN 去抖窗口跨重启连续）。导出仅隔离中条目 + 去抖账；导入原子换面，
-    // 格式不符（魔数/版本/截断/尾随字节）返回 false 且状态不动。
+    // §6.1 persistence of breaker/debounce state (guards against the bad-version
+    // crash loop: bad modules stay quarantined after restart, WARN debounce
+    // windows continue across restarts). Export contains only quarantined
+    // entries plus the debounce ledger; import swaps the surface atomically,
+    // and a format mismatch (magic/version/truncation/trailing bytes) returns
+    // false with state unchanged.
     [[nodiscard]] std::vector<std::uint8_t> export_breaker_state() const;
     bool import_breaker_state(const std::vector<std::uint8_t>& blob);
 
-    // §3.4 契约表装载（contract.lua，apollo_gen 同批吐的服务端双形态）：
-    // 编译 → 结构校验（routes 必备）→ 路由完整性闸（bin 有 handler 而 Lua 无
-    // 即拒换）→ 原子换 _G["contract"] 与 C++ 数据面；任一步失败旧表不动。
+    // §3.4 contract table load (contract.lua, both server forms emitted by
+    // apollo_gen in the same batch): compile -> structure check (routes
+    // required) -> route integrity gate (reject the swap if bin has a handler
+    // but Lua does not) -> atomically swap _G["contract"] and the C++ data
+    // surface; any failure leaves the old table untouched.
     bool load_contract(const std::string& source);
     [[nodiscard]] std::uint64_t contract_version() const { return contract_version_; }
     [[nodiscard]] const std::map<std::uint32_t, std::string>& contract_routes() const {
         return contract_routes_;
     }
-    // §3.4 写白名单数据化：直接喂 run_attr_hook_window（替代宿主自备白名单）。
+    // §3.4 data-driven write whitelist: feed directly to run_attr_hook_window
+    // (replaces a host-supplied whitelist).
     [[nodiscard]] const std::vector<std::uint64_t>& contract_write_whitelist() const {
         return contract_whitelist_;
     }
-    // 契约路由分发：id → handler（全局函数或 module.func 点路径）。
-    // 未注册 id / handler 不可达 / 执行错误均返回 false。
+    // Contract route dispatch: id -> handler (global function or module.func
+    // dotted path). Unregistered id / unreachable handler / execution error
+    // all return false.
     bool call_route(std::uint32_t msg_id);
-    // 契约路由分发（带参）：args 逐值作 handler 实参（宿主 → 脚本传值面，
-    // 客户端消息进 Lua 消费端的通道）。其余语义同 call_route。
+    // Contract route dispatch with args: each value in args becomes a handler
+    // argument (host -> script value-passing surface, the channel for client
+    // messages entering the Lua consumer). Other semantics match call_route.
     bool call_route_args(std::uint32_t msg_id, const std::vector<LuaValue>& args);
 
-    // §7.1 attach eval：admin 单入口投递，owning 线程 tick 边界由宿主择机调用。
-    // 同一沙盒面（白名单/预算/内存上限全管辖）；表达式优先、语句回退；
-    // 结果串截断（debug_eval_result_max）、同 tick 次数限流（防打爆控制通道）。
-    // 失败面 result = 错误原文（限流/语法/运行错——回执与审计消费）。
+    // §7.1 attach eval: submitted through the single admin entry point,
+    // invoked by the host at an owning-thread tick boundary at its discretion.
+    // Same sandbox surface (whitelist/budget/memory limit all enforced);
+    // expressions first, statements as fallback; result string truncated
+    // (debug_eval_result_max) and per-tick rate limited (to avoid flooding the
+    // control channel). On failure result = raw error text (rate-limit /
+    // syntax / runtime error - for receipt and audit consumption).
     bool eval_debug(const std::string& source, std::string& result);
 
-    // ---- §8 异步底座（L1 交接 + L2 协程面；L0 执行层 = 宿主注册服务） ----
+    // ---- §8 async foundation (L1 handoff + L2 coroutine surface; L0 execution
+    // layer = host-registered services) ----
 
-    // 服务注册（同名后注册覆盖）；timeout_ms = 0 用 config 默认。
+    // Service registration (later registration with the same name overrides);
+    // timeout_ms = 0 uses the config default.
     void register_async_service(const char* name, AsyncHandler handler,
                                 std::uint64_t timeout_ms = 0);
-    // 业务 handler 以协程形态启动（§8.2 L2：脚本侧同步观感）；熔断隔离期
-    // 短路同 call_module。返回 false = 启动即错（模块/handler 缺失或首段
-    // 执行错误）；挂起（含 await）返回 true。
+    // Launch a business handler as a coroutine (§8.2 L2: synchronous appearance
+    // on the script side); short-circuits during breaker quarantine like
+    // call_module. Returns false = error at startup (missing module/handler or
+    // error in the first segment); suspension (including await) returns true.
     bool call_coroutine(const std::string& module, const char* func);
-    // 完成投递（任意线程可调；入队后由 drain_async 在 tick 边界统一 resume
-    // ——§8.2 交接物是消息不是 future）。fail_async = 服务侧失败。
+    // Completion delivery (callable from any thread; once enqueued,
+    // drain_async resumes uniformly at a tick boundary - §8.2 handoffs are
+    // messages, not futures). fail_async = service-side failure.
     void complete_async(std::uint64_t request_id, const LuaValue& value);
     void fail_async(std::uint64_t request_id, std::string error);
-    // tick 边界调试点（宿主择机调用）：超时清点 + 完成投递（validator →
-    // resume）。IO/DB 线程永不碰 lua_State（§8.3 纪律 1）。
+    // Tick-boundary debug point (invoked at the host's discretion): timeout
+    // sweep + completion delivery (validator -> resume). IO/DB threads never
+    // touch lua_State (§8.3 rule 1).
     void drain_async();
-    // 协作式取消（§8.3 纪律 3）：pending 协程下一 drain 以取消错误终止；
-    // 运行中的不强杀，自然收尾后于下一挂起点生效。
+    // Cooperative cancellation (§8.3 rule 3): pending coroutines terminate
+    // with a cancellation error on the next drain; running ones are not killed
+    // forcibly - after natural completion the effect takes hold at the next
+    // suspend point.
     void cancel_pending(const char* reason);
-    // resume 注入前 re-validate（§8.3 纪律 2；不设 = 恒通过，场景接线批挂
-    // 实体/会话/场景校验，失效即以错误终止不注入僵尸结果）。
+    // Re-validate before resume injection (§8.3 rule 2; unset = always pass;
+    // the scene-wiring batch attaches entity/session/scene checks, and a failed
+    // check terminates with an error instead of injecting a zombie result).
     void set_async_validator(std::function<bool(const LuaCoroutineInfo&)> validator);
-    // §7.2 协程清单（懒清扫终态条目；owning 线程 tick 边界调用）。
+    // §7.2 coroutine listing (terminal entries are lazily swept; call at
+    // owning-thread tick boundaries).
     [[nodiscard]] std::vector<LuaCoroutineInfo> coroutine_snapshot();
 
     std::size_t memory_used() const;
     const ScriptStats& stats() const { return stats_; }
 
-    // 后续批绑定面（属性钩子/契约表）用；本批测试不依赖。
+    // For binding surfaces in later batches (attribute hook / contract table);
+    // not relied on by this batch's tests.
     lua_State* raw() { return L_; }
 
-    // alloc/hook 回调桥（勿直接调用）。
+    // alloc/hook callback bridges (do not call directly).
     void release_bytes(std::size_t n);
     void acquire_bytes(std::size_t n);
     bool exceeds_limit(std::size_t delta) const;
@@ -400,49 +472,61 @@ public:
 
 private:
     bool run_chunk(const char* chunk, const std::string& source);
-    // §3.5 缓存装载面：manifest 三元组（源 hash / bytecode hash / 格式签名）
-    // 全过才走 "b" 分支；任一不过（含文件缺失/损坏）回退源码 "t" 编译。
-    // 运行期只读——产物由构建管线（lua_precompile）独占写。
+    // §3.5 cache load surface: take the "b" branch only when all three manifest
+    // fields (source hash / bytecode hash / format signature) pass; any failure
+    // (including missing/corrupt file) falls back to source "t" compilation.
+    // Read-only at runtime - artifacts are written exclusively by the build
+    // pipeline (lua_precompile).
     int load_source(const char* chunk, const std::string& source, bool& used_cache);
     void fault(ScriptFaultEvent::Kind kind, const char* chunk, const std::string& msg);
     ScriptFaultEvent::Kind classify(int rc, const std::string& msg) const;
     void breaker_on_fault(const std::string& module, bool probing);
     void breaker_on_success(const std::string& module);
-    // §6.1 热更/回滚清账（隔离中则先发 RECOVER 事件再抹状态）。
+    // §6.1 clear accounting on hot reload / rollback (if quarantined, emit a
+    // RECOVER event before erasing state).
     void breaker_clear(const std::string& module, const char* reason);
 
-    // 事件出口单点：填结构化字段（wall/tick/consumed/budget）后交 sink，
-    // 不动 fault 计数（fault() 与 WARN/TRIP 共用）。
+    // Single event exit point: fill structured fields
+    // (wall/tick/consumed/budget) then hand to the sink; does not touch the
+    // fault counter (shared by fault(), WARN and TRIP).
     void send(ScriptFaultEvent&& e);
-    // §6.1 WARN：单次消耗 ≥ 预算 80% 且未超限；同 chunk 256 tick 去抖。
+    // §6.1 WARN: a single call uses >= 80% of budget without exceeding it;
+    // debounced per chunk over 256 ticks.
     void warn_check(const char* chunk, std::uint64_t consumed);
-    // §3.4 handler 可达判定（全局名或一层 module.func 点路径）；找到则留
-    // 函数于栈顶（调用方负责弹出），未找到返回 false 且栈复原。
+    // §3.4 handler reachability check (global name or a one-level module.func
+    // dotted path); on success leaves the function on top of the stack (caller
+    // pops it), on failure returns false and restores the stack.
     bool resolve_handler(const std::string& handler);
-    // §3.2 换表尾（栈顶 = 已验证新表）：registry ref + 原子换 _G + 冷冻区 +
-    // 熔断清账 + reload 审计 + 广播 + onReload 钩子。swap_module 与
-    // commit_module 共用（Phase B 的 O(1) 落点）。
+    // §3.2 table-swap tail (top of stack = verified new table): registry ref +
+    // atomic _G swap + frozen area + breaker accounting cleanup + reload audit
+    // + broadcast + onReload hook. Shared by swap_module and commit_module
+    // (the O(1) landing point of Phase B).
     bool finish_module_swap_(const ModuleSpec& spec, std::uint64_t prev_version);
-    // §3.2 current 版本指针回写（整表读改写 + 原子 rename；路径空 = 关闭）。
+    // §3.2 write-back of the current version pointer (whole-table
+    // read-modify-write + atomic rename; empty path = disabled).
     void persist_current_version_(const std::string& name, std::uint64_t version);
-    // §3.2 Phase A 预备沙盒（懒建，同配置独立 lua_State）：模块表在预备镜像
-    // 内，供 prepare 的依赖拓扑校验。控制面串行调用，无内部互斥。
+    // §3.2 Phase A preparation sandbox (created lazily, separate lua_State with
+    // the same config): module tables live in the preparation mirror for
+    // prepare's dependency topological check. Control plane calls serially, no
+    // internal locking.
     std::unique_ptr<ScriptRuntime> preparer_;
 
-    // §6.1 持久化小端编码原语（仅本类内部使用）。
+    // §6.1 little-endian encoding primitives for persistence (internal to this
+    // class only).
     static void put_u16(std::vector<std::uint8_t>& out, std::uint16_t v);
     static void put_u32(std::vector<std::uint8_t>& out, std::uint32_t v);
     static void put_u64(std::vector<std::uint8_t>& out, std::uint64_t v);
     static void put_str(std::vector<std::uint8_t>& out, const std::string& s);
-    // §7.2 热替换审计入账（环形上限内丢最旧）。
+    // §7.2 hot-swap audit recording (drops the oldest within the ring cap).
     void record_reload(const std::string& name, std::uint64_t from_version,
                        std::uint64_t to_version, bool success, std::string reason);
-    // §7.3 调用边界入账（chunk、本次指令消耗、墙钟 us）。
+    // §7.3 call-boundary recording (chunk, this call's instruction consumption,
+    // wall-clock us).
     void profile_record(const char* chunk, std::uint64_t instructions,
                         std::uint64_t wall_us);
 
-    // ---- §8 异步底座内部 ----
-    // §8 服务表 + 协程登记表（owning 线程独占）。
+    // ---- §8 async foundation internals ----
+    // §8 service table + coroutine registry (exclusive to the owning thread).
     struct AsyncService {
         AsyncHandler handler;
         std::uint64_t timeout_ms = 0;
@@ -451,14 +535,14 @@ private:
         lua_State* thread = nullptr;
         int thread_ref = LUA_NOREF;      // registry anchor
         std::string origin;
-        std::string module;              // 归属模块（熔断归因；脚本自建为空）
+        std::string module;              // owning module (breaker attribution; empty for script-created)
         std::uint64_t born_tick = 0;
         bool started = false;
         bool awaiting = false;
         std::uint64_t request_id = 0;
-        std::string reason;              // "await <service>"；空 = 裸 yield
+        std::string reason;              // "await <service>"; empty = bare yield
         std::uint64_t timeout_ms = 0;
-        std::uint64_t deadline_ms = 0;   // steady-ms（0 = 不限时）
+        std::uint64_t deadline_ms = 0;   // steady-ms (0 = unlimited)
     };
     enum class AsyncCause { kDone, kError, kTimeout, kCancelled, kInvalid };
     struct AsyncCompletion {
@@ -469,38 +553,45 @@ private:
     };
     using CoroutineMap = std::map<std::uint64_t, CoroutineEntry>;
 
-    // 协程登记（T 须在 L_ 栈顶；hook + registry anchor 防 GC 回收挂起协程）。
+    // Coroutine registration (T must be on top of L_'s stack; hook + registry
+    // anchor prevent GC from collecting suspended coroutines).
     std::uint64_t register_coroutine_(lua_State* T, std::string origin,
                                       std::string module);
-    // 登记表除名（unref + 线程反查表抹除），返回下一迭代位。
+    // Remove from the registry (unref + erase from the thread reverse map),
+    // returns the next iterator position.
     CoroutineMap::iterator drop_coroutine_(CoroutineMap::iterator it);
-    // 完成注入 resume（cont 消费 async_delivered_；终态除名）。
+    // Completion-injection resume (cont consumes async_delivered_; terminal
+    // states are removed).
     void resume_with_completion_(std::uint64_t handle, AsyncCompletion&& comp);
-    // resume 收尾三态（跑完除名 / 再挂起 / 错误终止）。injected_error =
-    // 宿主注入错误（超时/取消/失效）——fault 照发但不计模块熔断。
+    // Three resume final states (finished and removed / suspended again /
+    // terminated with error). injected_error = host-injected error
+    // (timeout/cancellation/invalidation) - the fault is still emitted but
+    // does not count toward the module breaker.
     bool finalize_resume_(std::uint64_t handle, int rc, int nres,
                           bool injected_error = false);
     void install_async_surface_();
 
     static int async_call_impl_(lua_State* L);        // apollo.async.call
-    // 受理下沉（§8.2）：实参快照 + 记账 + handler 派发全部收在本 helper 帧，
-    // 正常返回后 entry 才 yield——luaL_error/lua_yieldk 的 longjmp 不横跨任何
-    // 持 RAII 局部的 C++ 帧（同文件错误路径纪律：C 入口帧只许平凡局部）。
+    // Acceptance sunk into one helper (§8.2): argument snapshot + accounting +
+    // handler dispatch all stay in this helper frame; entry yields only after a
+    // normal return - luaL_error/lua_yieldk longjmp must not cross any C++
+    // frame holding RAII locals (same error-path discipline in this file: C
+    // entry frames may hold only trivial locals).
     std::uint64_t async_call_submit_(lua_State* L, const char* svc,
                                      AsyncService& service, std::uint64_t handle,
                                      CoroutineEntry& e);
     static int async_cont_(lua_State* L, int status, lua_KContext ctx);
-    static int coroutine_create_impl_(lua_State* L);  // coroutine.create 替换（登记）
-    static int coroutine_wrap_impl_(lua_State* L);    // coroutine.wrap 替换（登记）
-    static int coroutine_wrap_resume_(lua_State* L);  // wrap 闭包
-    static int coroutine_resume_impl_(lua_State* L);  // coroutine.resume 替换（打点）
+    static int coroutine_create_impl_(lua_State* L);  // coroutine.create replacement (registers)
+    static int coroutine_wrap_impl_(lua_State* L);    // coroutine.wrap replacement (registers)
+    static int coroutine_wrap_resume_(lua_State* L);  // wrap closure
+    static int coroutine_resume_impl_(lua_State* L);  // coroutine.resume replacement (instrumented)
 
     std::map<std::string, AsyncService> async_services_;
     CoroutineMap coroutines_;
     std::map<lua_State*, std::uint64_t> coroutine_by_thread_;
-    std::map<std::uint64_t, std::uint64_t> async_pending_;      // request_id → handle
-    std::map<std::uint64_t, AsyncCompletion> async_delivered_;  // resume 期间交接
-    std::deque<AsyncCompletion> completions_;                   // async_mtx_ 守护
+    std::map<std::uint64_t, std::uint64_t> async_pending_;      // request_id -> handle
+    std::map<std::uint64_t, AsyncCompletion> async_delivered_;  // handoff during resume
+    std::deque<AsyncCompletion> completions_;                   // guarded by async_mtx_
     mutable std::mutex async_mtx_;
     std::function<bool(const LuaCoroutineInfo&)> async_validator_;
     std::uint64_t next_coroutine_handle_ = 1;
@@ -510,15 +601,18 @@ private:
     lua_State* L_ = nullptr;
     std::function<void(const ScriptFaultEvent&)> sink_;
     ScriptStats stats_;
-    // §3.5 字节码缓存面（env 门控；owning 线程独占——装载与统计同线程）
+    // §3.5 bytecode cache surface (env-gated; exclusive to the owning thread -
+    // loading and stats share the thread)
     std::string bytecode_cache_dir_;
     bool manifest_loaded_ = false;
     std::unique_ptr<std::vector<ManifestEntry>> manifest_;
     std::size_t allocated_ = 0;
     std::uint64_t used_instructions_ = 0;
 
-    // §3.2 模块注册表：活跃表 + 冷冻区（旧活跃表，供 rollback；仅保留最近一份）。
-    // registry ref 由本类独占（不交给宿主），析构随 lua_close 一并释放。
+    // §3.2 module registry: active tables + frozen area (old active tables for
+    // rollback; only the most recent is kept). Registry refs are owned
+    // exclusively by this class (not handed to the host) and released with
+    // lua_close on destruction.
     std::map<std::string, int> module_refs_;
     struct FrozenModule {
         int ref;
@@ -527,36 +621,42 @@ private:
     std::map<std::string, FrozenModule> module_frozen_;
     std::map<std::string, std::uint64_t> module_versions_;
     std::function<void(const char*, std::uint64_t)> reload_listener_;
-    // §7.2 热替换审计环（swap 拒载/成功 + rollback；进程内即可查版本漂移）。
+    // §7.2 hot-swap audit ring (swap rejections/successes + rollback; version
+    // drift is queryable in-process).
     std::deque<LuaReloadRecord> reload_history_;
-    // §7.3 归因分桶（owning 线程独占，无锁）+ 超标事件环。
+    // §7.3 attribution buckets (exclusive to the owning thread, lock-free) +
+    // over-budget event ring.
     std::map<std::string, ProfileBucket> profile_;
     std::deque<OverBudgetRecord> over_budget_history_;
 
-    // §5.1 钩子 registry ref（随 lua_close 释放）+ §5.2 帧级已用预算。
+    // §5.1 hook registry ref (released with lua_close) + §5.2 frame-level
+    // budget used.
     int hook_ref_ = LUA_NOREF;
-    std::string hook_name_;  // §7.3 归因键（注册名，fault 面沿用 "onAttrChanged"）
+    std::string hook_name_;  // §7.3 attribution key (registered name; fault surface keeps "onAttrChanged")
     std::uint64_t frame_hook_used_ = 0;
 
-    // §6.1 模块熔断状态：滑窗 FAULT 时间戳 + 隔离期（宿主喂 tick）。
+    // §6.1 module breaker state: sliding-window FAULT timestamps + quarantine
+    // (host feeds ticks).
     std::uint64_t tick_ = 0;
     struct ModuleBreaker {
-        std::deque<std::uint64_t> fault_ticks;   // 窗内 FAULT tick（滑窗 W）
-        std::uint64_t quarantined_until = 0;     // 0 = 未隔离
-        std::uint64_t quarantine_span = 0;       // 当前隔离跨度（翻倍基数）
+        std::deque<std::uint64_t> fault_ticks;   // FAULT ticks inside the window (sliding window W)
+        std::uint64_t quarantined_until = 0;     // 0 = not quarantined
+        std::uint64_t quarantine_span = 0;       // current quarantine span (doubling base)
     };
     std::map<std::string, ModuleBreaker> breakers_;
 
-    // §3.2 Phase C canary 观察：per-module fault tick 流水（call_module 归因
-    // 入账；保留窗覆盖任意控制面 canary 窗——按 tick 剪枝，不随熔断清账）。
+    // §3.2 Phase C canary observation: per-module fault-tick log (recorded from
+    // call_module attribution; the retention window covers any control-plane
+    // canary window - pruned by tick, not cleared with breaker accounting).
     std::map<std::string, std::deque<std::uint64_t>> module_fault_log_;
 
-    // §6.1 WARN 去抖账（chunk → 上次 WARN tick）。
+    // §6.1 WARN debounce ledger (chunk -> last WARN tick).
     std::map<std::string, std::uint64_t> warn_ticks_;
-    // §7.1 attach eval 同 tick 限流账。
+    // §7.1 attach eval per-tick rate-limit ledger.
     std::uint64_t debug_eval_tick_ = 0;
     std::uint32_t debug_eval_count_ = 0;
-    // §3.4 契约数据面（装载成功后与 _G["contract"] 同拍生效）。
+    // §3.4 contract data surface (takes effect in the same beat as
+    // _G["contract"] after a successful load).
     std::map<std::uint32_t, std::string> contract_routes_;
     std::vector<std::uint64_t> contract_whitelist_;
     std::uint64_t contract_version_ = 0;

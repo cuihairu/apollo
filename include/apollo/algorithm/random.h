@@ -1,20 +1,20 @@
 /**
  * @file random.h
- * @brief 游戏专用随机数生成器
+ * @brief Game-oriented random number generators
  *
- * 适用场景：
- * - 随机抽奖（概率控制）
- * - 掉落计算（权重随机）
- * - 暴击计算
- * - 随机事件触发
- * - 地图随机生成
+ * Typical use cases:
+ * - Random draws (probability control)
+ * - Loot rolls (weighted random)
+ * - Critical-hit rolls
+ * - Random event triggers
+ * - Procedural map generation
  *
- * 特性：
- * - 种子控制（可复现）
- * - 高性能（比 std::rand() 更快）
- * - 线程安全
- * - 多种分布支持
- * - 权重随机（抽取）
+ * Features:
+ * - Seed control (reproducible)
+ * - High performance (faster than std::rand())
+ * - Thread safety
+ * - Multiple distributions
+ * - Weighted random sampling
  */
 
 #pragma once
@@ -31,55 +31,55 @@ namespace apollo {
 namespace algorithm {
 
 //==============================================================================
-// 快速随机数生成器（XorShift 128+）
+// Fast random number generator (XorShift 128+)
 //==============================================================================
 
 /**
- * @brief XorShift 128+ 随机数生成器
+ * @brief XorShift 128+ random number generator
  *
- * 特点：
- * - 周期：2^128 - 1
- * - 速度：非常快（简单的位运算）
- * - 状态：128 位
- * - 质量：通过 BigCrush 测试
+ * Characteristics:
+ * - Period: 2^128 - 1
+ * - Speed: very fast (plain bit operations)
+ * - State: 128 bits
+ * - Quality: passes the BigCrush test suite
  *
- * 适合游戏场景：
- * - 不需要加密安全的随机性
- * - 需要高性能
- * - 需要可复现的结果（通过种子）
+ * Fits game scenarios that:
+ * - Do not need cryptographically secure randomness
+ * - Need high performance
+ * - Need reproducible results (via the seed)
  */
 class XorShift128Plus {
 public:
     using result_type = uint64_t;
 
     /**
-     * @brief 构造函数（使用固定种子）
+     * @brief Constructor (fixed default seed)
      */
     XorShift128Plus() {
         seed(12345);
     }
 
     /**
-     * @brief 构造函数（指定种子）
+     * @brief Constructor (explicit seed)
      */
     explicit XorShift128Plus(uint64_t seed) {
         this->seed(seed);
     }
 
     /**
-     * @brief 设置种子
+     * @brief Set the seed
      */
     void seed(uint64_t value) {
         state_[0] = value;
         state_[1] = value + 0x9e3779b97f4a7c15;
 
-        // 确保非零
+        // Ensure the state is non-zero
         if (state_[0] == 0) state_[0] = 1;
         if (state_[1] == 0) state_[1] = 1;
     }
 
     /**
-     * @brief 生成随机数
+     * @brief Generate a random number
      */
     uint64_t operator()() {
         uint64_t x = state_[0];
@@ -93,7 +93,7 @@ public:
     }
 
     /**
-     * @brief 生成 0 到 max 之间的随机数（包含）
+     * @brief Generate a random number in [0, max] (inclusive)
      */
     uint64_t range(uint64_t max) {
         if (max == 0) return 0;
@@ -101,7 +101,7 @@ public:
     }
 
     /**
-     * @brief 生成 min 到 max 之间的随机数
+     * @brief Generate a random number in [min, max]
      */
     uint64_t range(uint64_t min, uint64_t max) {
         if (max <= min) return min;
@@ -109,7 +109,7 @@ public:
     }
 
     /**
-     * @brief 生成 0.0 到 1.0 之间的浮点数
+     * @brief Generate a floating-point value in [0.0, 1.0]
      */
     double nextDouble() {
         return static_cast<double>((*this)()) /
@@ -117,7 +117,7 @@ public:
     }
 
     /**
-     * @brief 生成 0.0f 到 1.0f 之间的浮点数
+     * @brief Generate a floating-point value in [0.0f, 1.0f]
      */
     float nextFloat() {
         return static_cast<float>((*this)()) /
@@ -125,14 +125,14 @@ public:
     }
 
     /**
-     * @brief 最小值
+     * @brief Minimum value
      */
     static constexpr uint64_t min() {
         return 0;
     }
 
     /**
-     * @brief 最大值
+     * @brief Maximum value
      */
     static constexpr uint64_t max() {
         return std::numeric_limits<uint64_t>::max();
@@ -143,18 +143,18 @@ private:
 };
 
 //==============================================================================
-// 线程本地随机数生成器
+// Thread-local random number generator
 //==============================================================================
 
 /**
- * @brief 线程本地 RNG（无锁，高性能）
+ * @brief Thread-local RNG (lock-free, high performance)
  */
 class ThreadLocalRng {
 public:
     using result_type = uint64_t;
 
     uint64_t operator()() {
-        return rng_();  // 线程本地实例
+        return rng_();  // Thread-local instance
     }
 
     uint64_t range(uint64_t max) {
@@ -180,20 +180,20 @@ private:
 inline thread_local XorShift128Plus ThreadLocalRng::rng_;
 
 //==============================================================================
-// 概率分布工具
+// Probability distribution utilities
 //==============================================================================
 
 /**
- * @brief 概率分布工具类
+ * @brief Probability distribution helper class
  */
 class Random {
 public:
     //==========================================================================
-    // 基础随机数
+    // Basic random values
     //==========================================================================
 
     /**
-     * @brief 生成随机整数 [min, max]
+     * @brief Generate a random integer in [min, max]
      */
     static int32_t range(int32_t min, int32_t max) {
         static thread_local XorShift128Plus rng;
@@ -201,7 +201,7 @@ public:
     }
 
     /**
-     * @brief 生成随机浮点数 [min, max]
+     * @brief Generate a random float in [min, max]
      */
     static double range(double min, double max) {
         static thread_local XorShift128Plus rng;
@@ -209,7 +209,7 @@ public:
     }
 
     /**
-     * @brief 生成随机布尔值（真概率）
+     * @brief Generate a random boolean (given probability of true)
      */
     static bool boolean(double probability = 0.5) {
         static thread_local XorShift128Plus rng;
@@ -217,30 +217,30 @@ public:
     }
 
     //==========================================================================
-    // 常用分布
+    // Common distributions
     //==========================================================================
 
     /**
-     * @brief 均匀分布整数
+     * @brief Uniformly distributed integer
      */
     static int32_t uniformInt(int32_t min, int32_t max) {
         return range(min, max);
     }
 
     /**
-     * @brief 均匀分布浮点数
+     * @brief Uniformly distributed float
      */
     static double uniform(double min, double max) {
         return range(min, max);
     }
 
     /**
-     * @brief 正态分布（高斯分布）
-     * @param mean 均值
-     * @param stddev 标准差
+     * @brief Normal (Gaussian) distribution
+     * @param mean Mean
+     * @param stddev Standard deviation
      */
     static double normal(double mean = 0.0, double stddev = 1.0) {
-        // Box-Muller 变换
+        // Box-Muller transform
         static thread_local XorShift128Plus rng;
         static thread_local bool hasSpare = false;
         static thread_local double spare;
@@ -265,8 +265,8 @@ public:
     }
 
     /**
-     * @brief 指数分布
-     * @param lambda 速率参数
+     * @brief Exponential distribution
+     * @param lambda Rate parameter
      */
     static double exponential(double lambda = 1.0) {
         static thread_local XorShift128Plus rng;
@@ -274,15 +274,15 @@ public:
     }
 
     /**
-     * @brief 泊松分布
-     * @param lambda 平均发生率
+     * @brief Poisson distribution
+     * @param lambda Mean arrival rate
      */
     static int32_t poisson(double lambda = 1.0) {
         if (lambda <= 0.0) {
             return 0;
         }
 
-        // 使用 Knuth 算法
+        // Use Knuth's algorithm
         static thread_local XorShift128Plus rng;
 
         int32_t k = 0;
@@ -300,31 +300,31 @@ public:
     }
 
     //==========================================================================
-    // 游戏专用分布
+    // Game-specific distributions
     //==========================================================================
 
     /**
-     * @brief 暴击检测
-     * @param critRate 暴击率（0.0 - 1.0）
-     * @return 是否暴击
+     * @brief Critical-hit check
+     * @param critRate Critical-hit rate (0.0 - 1.0)
+     * @return Whether the hit is critical
      */
     static bool crit(double critRate) {
         return boolean(critRate);
     }
 
     /**
-     * @brief 暴击倍数（随机）
-     * @param minMult 最小倍数
-     * @param maxMult 最大倍数
+     * @brief Random critical-hit multiplier
+     * @param minMult Minimum multiplier
+     * @param maxMult Maximum multiplier
      */
     static double critMultiplier(double minMult = 1.5, double maxMult = 2.0) {
         return uniform(minMult, maxMult);
     }
 
     /**
-     * @brief 伤害浮动（±百分比）
-     * @param baseDamage 基础伤害
-     * @param variance 浮动百分比（0.1 = ±10%）
+     * @brief Damage variance (plus/minus a percentage)
+     * @param baseDamage Base damage
+     * @param variance Variance ratio (0.1 = plus/minus 10%)
      */
     static int32_t damageVariance(int32_t baseDamage, double variance = 0.1) {
         double factor = 1.0 + uniform(-variance, variance);
@@ -332,29 +332,29 @@ public:
     }
 
     /**
-     * @brief 技能命中检测
-     * @param hitRate 命中率（0.0 - 1.0）
-     * @return 是否命中
+     * @brief Skill hit check
+     * @param hitRate Hit rate (0.0 - 1.0)
+     * @return Whether the skill hits
      */
     static bool hitCheck(double hitRate) {
         return boolean(hitRate);
     }
 
     /**
-     * @brief 闪避检测
-     * @param evasionRate 闪避率（0.0 - 1.0）
-     * @return 是否闪避
+     * @brief Evasion check
+     * @param evasionRate Evasion rate (0.0 - 1.0)
+     * @return Whether the attack is evaded
      */
     static bool evasionCheck(double evasionRate) {
         return boolean(evasionRate);
     }
 
     //==========================================================================
-    // 集合操作
+    // Collection operations
     //==========================================================================
 
     /**
-     * @brief 随机打乱数组
+     * @brief Shuffle an array randomly
      */
     template<typename T>
     static void shuffle(std::vector<T>& vec) {
@@ -367,7 +367,7 @@ public:
     }
 
     /**
-     * @brief 随机选择一个元素
+     * @brief Pick a random element
      */
     template<typename T>
     static const T& choose(const std::vector<T>& vec) {
@@ -379,7 +379,7 @@ public:
     }
 
     /**
-     * @brief 随机选择 N 个不重复元素
+     * @brief Sample N distinct elements at random
      */
     template<typename T>
     static std::vector<T> sample(const std::vector<T>& vec, size_t n) {
@@ -394,11 +394,11 @@ public:
     }
 
     //==========================================================================
-    // 权重随机
+    // Weighted random
     //==========================================================================
 
     /**
-     * @brief 权重项
+     * @brief Weighted item
      */
     template<typename T>
     struct WeightedItem {
@@ -411,9 +411,9 @@ public:
     };
 
     /**
-     * @brief 按权重随机选择
-     * @param items 带权重的项列表
-     * @return 选中的项
+     * @brief Pick an item at random by weight
+     * @param items List of weighted items
+     * @return The selected item
      */
     template<typename T>
     static const T& weightedChoice(const std::vector<WeightedItem<T>>& items) {
@@ -445,7 +445,7 @@ public:
     }
 
     /**
-     * @brief 简化的权重选择（使用两个分离的 vector）
+     * @brief Simplified weighted choice (using two separate vectors)
      */
     template<typename T>
     static const T& weightedChoice(const std::vector<T>& items, const std::vector<uint64_t>& weights) {
@@ -477,7 +477,7 @@ public:
     }
 
     /**
-     * @brief 按权重随机选择 N 个不重复项
+     * @brief Sample N distinct items at random by weight
      */
     template<typename T>
     static std::vector<T> weightedSample(
@@ -492,7 +492,7 @@ public:
         std::vector<bool> used(items.size(), false);
 
         for (size_t count = 0; count < n && count < items.size(); ++count) {
-            // 构建可用项列表
+            // Build the list of available items
             std::vector<WeightedItem<T>> available;
             for (size_t i = 0; i < items.size(); ++i) {
                 if (!used[i]) {
@@ -506,7 +506,7 @@ public:
 
             const T& selected = weightedChoice(available);
 
-            // 标记为已使用
+            // Mark as used
             for (size_t i = 0; i < items.size(); ++i) {
                 if (!used[i] && items[i].item == selected) {
                     used[i] = true;
@@ -520,43 +520,43 @@ public:
     }
 
     //==========================================================================
-    // 掉落表
+    // Loot tables
     //==========================================================================
 
     /**
-     * @brief 掉落表
+     * @brief Loot table
      *
-     * 支持多个稀有度等级，每个等级有不同的概率
+     * Supports multiple rarity tiers, each with its own probability
      */
     template<typename ItemType>
     class LootTable {
     public:
         /**
-         * @brief 添加掉落项
-         * @param item 物品
-         * @param weight 权重（相对概率）
+         * @brief Add a loot entry
+         * @param item The item
+         * @param weight Weight (relative probability)
          */
         void add(const ItemType& item, uint64_t weight) {
             items_.emplace_back(item, weight);
         }
 
         /**
-         * @brief 随机抽取一个物品
-         * @return 抽中的物品指针，未抽中返回 nullptr
+         * @brief Roll one item at random
+         * @return Pointer to the rolled item, or nullptr when nothing is rolled
          */
         const ItemType* roll() const {
             if (items_.empty()) {
                 return nullptr;
             }
 
-            // 计算是否掉落（可以设置整体掉落率）
-            // 这里简化为一定掉落
+            // Decide whether anything drops (an overall drop rate could be configured here)
+            // Simplified here: an item always drops
 
             return &weightedChoice(items_);
         }
 
         /**
-         * @brief 抽取 N 个物品（可能重复）
+         * @brief Roll N items (duplicates allowed)
          */
         std::vector<const ItemType*> rollMultiple(size_t n) const {
             std::vector<const ItemType*> result;
@@ -572,7 +572,7 @@ public:
         }
 
         /**
-         * @brief 抽取 N 个不重复物品
+         * @brief Roll N distinct items
          */
         std::vector<const ItemType*> rollUnique(size_t n) const {
             std::vector<const ItemType*> result;
@@ -583,7 +583,7 @@ public:
             std::vector<bool> used(items_.size(), false);
 
             for (size_t i = 0; i < n; ++i) {
-                // 找到可用项
+                // Find the available items
                 std::vector<WeightedItem<const ItemType*>> available;
                 for (size_t j = 0; j < items_.size(); ++j) {
                     if (!used[j]) {
@@ -597,7 +597,7 @@ public:
 
                 const ItemType* selected = weightedChoice(available);
 
-                // 标记为已使用
+                // Mark as used
                 for (size_t j = 0; j < items_.size(); ++j) {
                     if (!used[j] && &items_[j].item == selected) {
                         used[j] = true;
@@ -618,55 +618,55 @@ public:
     };
 
     //==========================================================================
-    // 抽奖系统
+    // Gacha system
     //==========================================================================
 
     /**
-     * @brief 抽奖结果
+     * @brief Gacha result
      */
     template<typename T>
     struct GachaResult {
         T item;
-        bool isNew;         // 是否是新获得
-        bool isRare;        // 是否稀有
-        uint64_t rarity;    // 稀有度等级
+        bool isNew;         // Whether the item was newly obtained
+        bool isRare;        // Whether the item is rare
+        uint64_t rarity;    // Rarity tier
     };
 
     /**
-     * @brief 抽奖/扭蛋系统
+     * @brief Gacha (loot draw) system
      *
-     * 支持：
-     * - 保底机制
-     * - 概率提升
-     * - 多种稀有度
+     * Supports:
+     * - Pity mechanism
+     * - Probability boosts
+     * - Multiple rarity tiers
      */
     template<typename ItemType>
     class GachaSystem {
     public:
         /**
-         * @brief 稀有度配置
+         * @brief Rarity configuration
          */
         struct RarityConfig {
-            uint64_t rarity;         // 稀有度等级（越高越稀有）
-            double baseProbability;  // 基础概率
-            uint64_t pityCounter;     // 保底次数
-            double probabilityBoost;  // 每次未抽中的概率提升
+            uint64_t rarity;         // Rarity tier (higher is rarer)
+            double baseProbability;  // Base probability
+            uint64_t pityCounter;     // Pity threshold
+            double probabilityBoost;  // Probability increase per miss
 
             RarityConfig(uint64_t r, double p, uint64_t pity = 0, double boost = 0.0)
                 : rarity(r), baseProbability(p), pityCounter(pity), probabilityBoost(boost) {}
         };
 
         /**
-         * @brief 玩家状态
+         * @brief Player state
          */
         struct PlayerState {
-            uint64_t totalPulls = 0;       // 总抽取次数
-            std::unordered_map<uint64_t, uint64_t> pityCounters;  // 各稀有度保底计数
-            std::unordered_map<ItemType, uint64_t> ownedItems;    // 已拥有的物品
+            uint64_t totalPulls = 0;       // Total number of pulls
+            std::unordered_map<uint64_t, uint64_t> pityCounters;  // Pity counters per rarity tier
+            std::unordered_map<ItemType, uint64_t> ownedItems;    // Owned items
         };
 
         /**
-         * @brief 添加稀有度配置
+         * @brief Add a rarity configuration
          */
         void addRarity(const RarityConfig& config) {
             rarities_.push_back(config);
@@ -677,19 +677,19 @@ public:
         }
 
         /**
-         * @brief 添加物品
+         * @brief Add an item
          */
         void addItem(const ItemType& item, uint64_t rarity) {
             items_[rarity].push_back(item);
         }
 
         /**
-         * @brief 抽取
+         * @brief Perform one pull
          */
         GachaResult<ItemType> pull(PlayerState& state) {
             state.totalPulls++;
 
-            // 检查保底
+            // Check the pity thresholds
             for (const auto& rarity : rarities_) {
                 uint64_t& counter = state.pityCounters[rarity.rarity];
                 counter++;
@@ -700,12 +700,12 @@ public:
                 }
             }
 
-            // 正常抽取
+            // Regular pull
             return doPull(state);
         }
 
         /**
-         * @brief 十连抽
+         * @brief Perform ten consecutive pulls
          */
         std::vector<GachaResult<ItemType>> pullTen(PlayerState& state) {
             std::vector<GachaResult<ItemType>> results;
@@ -722,11 +722,11 @@ public:
         GachaResult<ItemType> doPull(PlayerState& state) {
             double rand = nextDouble();
 
-            // 根据概率选择稀有度
+            // Pick a rarity tier by probability
             double cumulative = 0.0;
             uint64_t selectedRarity = 0;
 
-            // 计算当前概率（考虑概率提升）
+            // Compute current probabilities (including boosts)
             for (const auto& rarity : rarities_) {
                 uint64_t counter = state.pityCounters[rarity.rarity];
                 double boostedProb = rarity.baseProbability +
@@ -736,7 +736,7 @@ public:
 
                 if (rand <= cumulative) {
                     selectedRarity = rarity.rarity;
-                    state.pityCounters[rarity.rarity] = 0;  // 重置该稀有度计数
+                    state.pityCounters[rarity.rarity] = 0;  // Reset the counter for this tier
                     break;
                 }
             }
@@ -747,7 +747,7 @@ public:
         GachaResult<ItemType> createResult(PlayerState& state, uint64_t rarity, bool isPity) {
             auto it = items_.find(rarity);
             if (it == items_.end() || it->second.empty()) {
-                // 没有该稀有度的物品，返回默认
+                // No items for this rarity tier: return a default result
                 return {ItemType(), false, isPity, rarity};
             }
 
@@ -768,16 +768,16 @@ public:
 };
 
 //==============================================================================
-// 种子随机数生成器（用于可复现的随机）
+// Seeded random number generator (for reproducible randomness)
 //==============================================================================
 
 /**
- * @brief 可播种的随机数生成器
+ * @brief Seedable random number generator
  *
- * 使用场景：
- * - 地图生成（同一种子生成相同地图）
- * - 战斗回放（随机数序列可复现）
- * - 程序化内容生成
+ * Use cases:
+ * - Map generation (the same seed produces the same map)
+ * - Battle replay (reproducible random sequences)
+ * - Procedural content generation
  */
 class SeededRandom {
 public:
@@ -785,25 +785,25 @@ public:
         : rng_(seed) {}
 
     /**
-     * @brief 重置种子
+     * @brief Reset the seed
      */
     void setSeed(uint64_t seed) {
         rng_.seed(seed);
     }
 
     /**
-     * @brief 保存当前状态
+     * @brief Save the current state
      */
     uint64_t getState() const {
-        // 简化实现
+        // Simplified implementation
         return 0;
     }
 
     /**
-     * @brief 恢复状态
+     * @brief Restore the state
      */
     void setState(uint64_t state) {
-        // 简化实现
+        // Simplified implementation
     }
 
     uint64_t operator()() { return rng_(); }
@@ -816,11 +816,11 @@ private:
 };
 
 //==============================================================================
-// 工具函数
+// Utility functions
 //==============================================================================
 
 /**
- * @brief 生成随机 UUID
+ * @brief Generate a random UUID
  */
 inline uint64_t generateUuid() {
     static thread_local XorShift128Plus rng(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -828,7 +828,7 @@ inline uint64_t generateUuid() {
 }
 
 /**
- * @brief 生成随机字符串
+ * @brief Generate a random string
  */
 inline std::string randomString(size_t length, const char* charset = "abcdefghijklmnopqrstuvwxyz0123456789") {
     static thread_local XorShift128Plus rng;
@@ -845,7 +845,7 @@ inline std::string randomString(size_t length, const char* charset = "abcdefghij
 }
 
 /**
- * @brief 生成随机颜色
+ * @brief Generate a random color
  */
 inline uint32_t randomColor() {
     static thread_local XorShift128Plus rng;

@@ -15,7 +15,7 @@ namespace net {
 namespace http {
 
 //==============================================================================
-// HTTP 方法
+// HTTP methods
 //==============================================================================
 
 enum class Method {
@@ -59,7 +59,7 @@ inline Method fromString(const std::string& method) {
 }
 
 //==============================================================================
-// HTTP 状态码
+// HTTP status codes
 //==============================================================================
 
 enum class StatusCode {
@@ -150,7 +150,7 @@ inline int toInt(StatusCode status) {
 }
 
 //==============================================================================
-// HTTP 版本
+// HTTP version
 //==============================================================================
 
 struct Version {
@@ -167,12 +167,12 @@ struct Version {
 };
 
 //==============================================================================
-// HTTP 头部
+// HTTP headers
 //==============================================================================
 
 struct Headers {
 private:
-    // 不区分大小写的哈希和相等比较
+    // Case-insensitive hash and equality
     struct StringHashIgnoreCase {
         size_t operator()(const std::string& key) const {
             size_t hash = 0;
@@ -233,7 +233,7 @@ public:
     Map::const_iterator begin() const { return headers.begin(); }
     Map::const_iterator end() const { return headers.end(); }
 
-    // 常用头部辅助方法
+    // Common header helpers
     std::string contentType() const { return get("Content-Type"); }
     void setContentType(const std::string& type) { set("Content-Type", type); }
 
@@ -243,7 +243,7 @@ public:
         try {
             return std::stoll(len);
         } catch (const std::exception&) {
-            return -1;  // 垃圾 Content-Length：无体处理（audit P1#7）
+            return -1;  // garbage Content-Length: treat as no body (audit P1#7)
         }
     }
     void setContentLength(int64_t len) { set("Content-Length", std::to_string(len)); }
@@ -262,7 +262,7 @@ public:
 };
 
 //==============================================================================
-// HTTP 请求
+// HTTP request
 //==============================================================================
 
 struct Request {
@@ -272,19 +272,19 @@ struct Request {
     Headers headers;
     std::string body;
 
-    // 解析后的查询参数
+    // Parsed query parameters
     std::unordered_map<std::string, std::string> queryParams;
 
-    // 路径参数（用于路由匹配）
+    // Path parameters (for route matching)
     std::unordered_map<std::string, std::string> pathParams;
 
-    // 客户端信息
+    // Client info
     std::string remoteAddress;
     uint16_t remotePort = 0;
 
     Request() = default;
 
-    // 获取完整的 URL
+    // Get the full URL
     std::string fullPath() const {
         if (queryParams.empty()) {
             return uri;
@@ -300,7 +300,7 @@ struct Request {
         return path;
     }
 
-    // 获取查询参数
+    // Get a query parameter
     std::string getQuery(const std::string& key, const std::string& defaultValue = "") const {
         auto it = queryParams.find(key);
         return it != queryParams.end() ? it->second : defaultValue;
@@ -315,7 +315,7 @@ struct Request {
         return queryParams.find(key) != queryParams.end();
     }
 
-    // 保持连接
+    // Keep the connection
     bool shouldKeepAlive() const {
         auto conn = headers.connection();
         return conn.empty() || conn == "keep-alive";
@@ -323,7 +323,7 @@ struct Request {
 };
 
 //==============================================================================
-// HTTP 响应
+// HTTP response
 //==============================================================================
 
 struct Response {
@@ -337,52 +337,52 @@ struct Response {
     Response(StatusCode code, const std::string& body = "")
         : status(code), body(body) {}
 
-    // 设置响应体
+    // Set the response body
     void setBody(const std::string& content, const std::string& contentType = "text/plain") {
         body = content;
         headers.setContentType(contentType);
         headers.setContentLength(body.size());
     }
 
-    // 设置 JSON 响应
+    // Set a JSON response
     void setJson(const std::string& json) {
         setBody(json, "application/json");
     }
 
-    // 设置 HTML 响应
+    // Set an HTML response
     void setHtml(const std::string& html) {
         setBody(html, "text/html");
     }
 
-    // 重定向
+    // Redirect
     void redirect(const std::string& url, StatusCode code = StatusCode::Found) {
         status = code;
         headers.set("Location", url);
     }
 
-    // 序列化为 HTTP 响应字符串
+    // Serialize to an HTTP response string
     std::string toString() const {
         std::ostringstream oss;
 
-        // 状态行
+        // Status line
         oss << version.toString() << " " << static_cast<int>(status)
             << " " << ::apollo::net::http::toString(status) << "\r\n";
 
-        // 头部
+        // Headers
         for (const auto& [key, value] : headers.headers) {
             oss << key << ": " << value << "\r\n";
         }
 
-        // 空行
+        // Blank line
         oss << "\r\n";
 
-        // 消息体
+        // Message body
         oss << body;
 
         return oss.str();
     }
 
-    // 创建常用响应
+    // Create common responses
     static Response ok(const std::string& body = "") {
         Response resp(StatusCode::OK, body);
         if (!body.empty()) {
@@ -418,18 +418,21 @@ struct Response {
 };
 
 //==============================================================================
-// HTTP 请求解析器
+// HTTP request parser
 //==============================================================================
 
 class RequestParser {
 public:
-    // 请求体上限（audit C2）：声明体长超过此值 = 413 拒绝面（连接面据此回
-    // PayloadTooLarge 并断开），不进入无限缓冲（原无上限可 OOM）
+    // Request body cap (audit C2): a declared body length over this value is
+    // a 413 rejection surface (the connection layer answers PayloadTooLarge
+    // and disconnects), never an unbounded buffer (the old uncapped form
+    // could OOM)
     static constexpr size_t kMaxBodySize = 16 * 1024 * 1024;
 
-    // 解析 HTTP 请求。bodyTooLarge（可空出参）：true = 声明 Content-Length
-    // 超上限——调用面应回 413 断开，而不是等更多数据（返回 false 的唯一
-    // 「拒绝」形态，原协议混淆+OOM 面）
+    // Parse an HTTP request. bodyTooLarge (nullable out param): true = the
+    // declared Content-Length exceeds the cap — the caller must answer 413
+    // and disconnect instead of waiting for more data (the only "reject"
+    // shape of a false return; the old protocol-confusion + OOM surface)
     static bool parse(const std::string& data, Request& request, size_t& bytesConsumed,
                       bool* bodyTooLarge = nullptr) {
         bytesConsumed = 0;
@@ -441,12 +444,12 @@ public:
         std::istringstream iss(data);
         std::string line;
 
-        // 解析请求行
+        // Parse the request line
         if (!std::getline(iss, line)) {
-            return false; // 不完整
+            return false; // incomplete
         }
 
-        // 移除 \r
+        // Strip \r
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
@@ -454,7 +457,7 @@ public:
         size_t pos = 0;
         size_t end;
 
-        // 方法
+        // Method
         end = line.find(' ', pos);
         if (end == std::string::npos) return false;
         request.method = fromString(line.substr(pos, end - pos));
@@ -466,11 +469,11 @@ public:
         request.uri = line.substr(pos, end - pos);
         pos = end + 1;
 
-        // 版本
+        // Version
         request.version.major = 1;
         request.version.minor = 1;
 
-        // 解析查询参数
+        // Parse query parameters
         size_t queryPos = request.uri.find('?');
         if (queryPos != std::string::npos) {
             std::string queryString = request.uri.substr(queryPos + 1);
@@ -480,33 +483,35 @@ public:
 
         bytesConsumed += line.size() + 2; // +2 for \r\n
 
-        // 解析头部
+        // Parse headers
         bool headersComplete = false;
         int64_t contentLength = -1;
 
         while (std::getline(iss, line)) {
-            // 先移除 \r 再计字节：getline 把 \n 消费掉但 \r 留在行内，若先
-            // +line.size()+2 会把 \r 计两次（line.size() 含 \r 又补 \r\n），
-            // 每头行多计 1 → bytesConsumed 越界 → substr 抛 out_of_range。
-            // （audit P1#7 往返测试暴露）
+            // Strip \r before counting bytes: getline consumes the \n but the
+            // \r stays in the line; counting +line.size()+2 first would count
+            // the \r twice (line.size() already includes \r, plus the \r\n),
+            // overcounting each header line by 1 → bytesConsumed runs past the
+            // end → substr throws out_of_range.
+            // (Exposed by the audit P1#7 round-trip test)
             if (!line.empty() && line.back() == '\r') {
                 line.pop_back();
             }
             bytesConsumed += line.size() + 2;
 
-            // 空行表示头部结束
+            // A blank line ends the headers
             if (line.empty()) {
                 headersComplete = true;
                 break;
             }
 
-            // 头部字段
+            // Header field
             size_t colonPos = line.find(':');
             if (colonPos != std::string::npos) {
                 std::string key = line.substr(0, colonPos);
                 std::string value = line.substr(colonPos + 1);
 
-                // 去除首尾空白
+                // Trim leading/trailing whitespace
                 size_t start = value.find_first_not_of(" \t");
                 size_t end2 = value.find_last_not_of(" \t");
                 if (start != std::string::npos && end2 != std::string::npos) {
@@ -519,12 +524,13 @@ public:
                     try {
                         contentLength = std::stoll(value);
                     } catch (const std::exception&) {
-                        contentLength = -1;  // 垃圾 Content-Length：按无体处理
+                        contentLength = -1;  // garbage Content-Length: treat as no body
                     }
                     if (contentLength < 0 ||
                         static_cast<uint64_t>(contentLength) > kMaxBodySize) {
-                        // 负值/超上限（含 u64 巨值——headerEnd+contentLength
-                        // 无符号回绕面）：拒绝信号交连接面 413 断开
+                        // Negative / over-cap (including huge u64 values — the
+                        // unsigned wrap of headerEnd+contentLength): hand the
+                        // rejection to the connection layer as a 413 disconnect
                         if (bodyTooLarge) {
                             *bodyTooLarge = true;
                         }
@@ -535,16 +541,17 @@ public:
         }
 
         if (!headersComplete) {
-            return false; // 不完整
+            return false; // incomplete
         }
 
-        // 读取消息体（减法形态防回绕：headerEnd ≤ data.size() 恒成立——
-        // 已消费行均来自 data；原 headerEnd + contentLength 无符号回绕为
-        // 小值 → 协议混淆，audit C2）
+        // Read the message body (subtraction form guards against wrap:
+        // headerEnd ≤ data.size() always holds — every consumed line came
+        // from data; the old headerEnd + contentLength form wrapped unsigned
+        // into a small value → protocol confusion, audit C2)
         if (contentLength > 0) {
             const size_t headerEnd = bytesConsumed;
             if (data.size() - headerEnd < static_cast<size_t>(contentLength)) {
-                return false; // 不完整
+                return false; // incomplete
             }
             request.body = data.substr(headerEnd, static_cast<size_t>(contentLength));
             bytesConsumed += static_cast<size_t>(contentLength);
@@ -575,15 +582,15 @@ private:
 };
 
 //==============================================================================
-// 请求处理器
+// Request handler
 //==============================================================================
 
 using RequestHandler = std::function<Response(const Request&)>;
 
-// 路由匹配器
+// Route matcher
 class Router {
 public:
-    // 添加路由
+    // Add a route
     void addRoute(const std::string& path, Method method, RequestHandler handler) {
         routes_.emplace_back(path, method, std::move(handler));
     }
@@ -604,7 +611,7 @@ public:
         addRoute(path, Method::Delete, std::move(handler));
     }
 
-    // 路由请求
+    // Route a request
     Response route(const Request& request) {
         for (const auto& route : routes_) {
             if (route.method == request.method && matchPath(route.path, request.uri)) {
@@ -627,7 +634,7 @@ private:
     std::vector<Route> routes_;
 
     static bool matchPath(const std::string& pattern, const std::string& path) {
-        // 简单匹配，支持 * 通配符
+        // Simple match with * wildcard support
         if (pattern == path) return true;
         if (pattern == "*") return true;
         if (pattern.back() == '*' && path.size() >= pattern.size() - 1) {
@@ -638,13 +645,15 @@ private:
 };
 
 //==============================================================================
-// 内置 HTTP 服务器 / 客户端（audit P1#7）
+// Built-in HTTP server / client (audit P1#7)
 //==============================================================================
 
-// 内置 HTTP 服务器。连接线程经 shared_ptr 状态（router/连接表）访问，server
-// 析构后不悬空；stop() 收线：置 shutdown 标志 → 连接线程 select 周期退出 →
-// join 全部连接线程（原 detached 线程捕获裸 this 在析构后 UAF，且
-// connections_ 只增不减泄漏）。
+// Built-in HTTP server. Connection threads access state (router / connection
+// table) via shared_ptr, so nothing dangles after the server is destroyed;
+// stop() winds down: set the shutdown flag → connection threads exit on
+// their periodic select → join all connection threads (the old detached
+// threads captured a raw this and UAF'd after destruction, and connections_
+// only ever grew — a leak).
 class HttpServer {
 public:
     virtual ~HttpServer() = default;
@@ -656,11 +665,13 @@ public:
     virtual size_t getConnectionCount() const = 0;
 };
 
-// 创建内置 HTTP 服务器
+// Create the built-in HTTP server
 std::unique_ptr<HttpServer> createHttpServer();
 
-// 内置 HTTP 客户端。receiveResponse 带超时与响应大小上限（原对端不发即永久
-// 阻塞/可 OOM）；Content-Length/状态码解析包 try（原垃圾值抛异常）。
+// Built-in HTTP client. receiveResponse carries a timeout and a response
+// size cap (the old form blocked forever if the peer never sent, and could
+// OOM); Content-Length / status-code parsing is wrapped in try (the old form
+// threw on garbage values).
 class HttpClient {
 public:
     virtual ~HttpClient() = default;
@@ -675,10 +686,11 @@ public:
     virtual void setMaxResponseSize(size_t maxSize) = 0;
 };
 
-// 创建内置 HTTP 客户端
+// Create the built-in HTTP client
 std::unique_ptr<HttpClient> createHttpClient();
 
-// 便捷 GET/POST（原忽略 url 恒连 localhost:80——按 url 解析 host/port/path）
+// Convenience GET/POST (the old form ignored the url and always connected to
+// localhost:80 — host/port/path are now parsed from the url)
 Response httpGet(const std::string& url, uint32_t timeoutMs);
 Response httpPost(const std::string& url, const std::string& body,
                   const std::string& contentType = "application/json",

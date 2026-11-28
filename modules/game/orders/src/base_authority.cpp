@@ -31,7 +31,7 @@ AuthoritySnapshot BaseAuthorityRegistry::activate(std::uint64_t player_id,
                                                   const std::string& address,
                                                   std::int64_t now_ms) {
     if (player_id == 0 || address.empty()) {
-        return {};  // 空身份/空地址不占代次、不写盘
+        return {};  // empty identity/address takes no generation and writes nothing
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (!opened_) {
@@ -40,10 +40,11 @@ AuthoritySnapshot BaseAuthorityRegistry::activate(std::uint64_t player_id,
     const std::uint64_t generation = next_generation(player_id);
     AuthoritySnapshot snapshot{generation, address, now_ms};
     if (!append_line(render_line('A', player_id, generation, now_ms, address))) {
-        return {};  // 写盘失败：代次未生效（下拍重新分配）
+        return {};  // write failure: generation did not take effect (reallocating next tick)
     }
-    holders_[player_id] = snapshot;  // 后到顶替先到（并发登录）
-    // 水位随激活推进（运行期与回放同口径；重启不回退代次）。
+    holders_[player_id] = snapshot;  // the later arrival evicts the earlier one (concurrent logins)
+    // The watermark advances with each activation (runtime and replay share the same contract; a
+    // restart never regresses the generation).
     generation_[player_id] = std::max(generation_[player_id], generation);
     return snapshot;
 }
@@ -66,13 +67,14 @@ bool BaseAuthorityRegistry::release(std::uint64_t player_id,
     }
     const auto it = holders_.find(player_id);
     if (it == holders_.end() || it->second.generation != generation || generation == 0) {
-        return false;  // 被顶替旧 Base 迟到释放不动新归属
+        return false;  // a late release of an already-evicted Base does not disturb the new owner
     }
     if (!append_line(render_line('R', player_id, generation, 0, ""))) {
-        return false;  // 写盘失败：持有者不动，不冒充释放
+        return false;  // write failure: the holder is unchanged, release is not claimed
     }
     holders_.erase(it);
-    // 水位不降：重启后同代次不能复活为持权凭据。
+    // The watermark never drops: after a restart the same generation must not revive as a
+    // holding credential.
     return true;
 }
 
@@ -105,7 +107,7 @@ std::string BaseAuthorityRegistry::render_line(char state, std::uint64_t player_
     line += '|';
     line += std::to_string(ms);
     line += '|';
-    line += address;  // R 行为空串：格式仍 5 字段
+    line += address;  // R lines carry an empty string: the format is still 5 fields
     return line;
 }
 
@@ -120,7 +122,7 @@ bool BaseAuthorityRegistry::append_line(const std::string& line) {
     out_ << line << '\n';
     out_.flush();
     if (!out_.good()) {
-        out_.close();  // 下拍 append 重开自愈
+        out_.close();  // next-tick append reopens and self-heals
         return false;
     }
     return true;
@@ -143,7 +145,8 @@ bool BaseAuthorityRegistry::replay() {
         if (line.empty()) {
             continue;
         }
-        // 切 5 字段（恰 4 个分隔符；address 为余量，禁含 '|'/'\n'）。
+        // Split into 5 fields (exactly 4 separators; address holds the remainder and must not
+        // contain '|'/'\n').
         std::vector<std::string> fields;
         fields.reserve(5);
         std::size_t begin = 0;
@@ -168,10 +171,12 @@ bool BaseAuthorityRegistry::replay() {
         }
         if (state == 'A') {
             AuthoritySnapshot snapshot{generation, fields[4], ms};
-            holders_[player_id] = snapshot;  // 同玩家后行覆盖前行（事件序）
+            holders_[player_id] = snapshot;  // later lines for the same player override earlier ones
+                                             // (event order)
         } else if (const auto it = holders_.find(player_id);
                    it != holders_.end() && it->second.generation == generation) {
-            holders_.erase(it);  // 释放仅在代次仍为当前持有者时生效
+            holders_.erase(it);  // a release takes effect only if the generation is still the
+                                 // current holder's
         }
         generation_[player_id] = std::max(generation_[player_id], generation);
     }

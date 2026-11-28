@@ -10,7 +10,7 @@ namespace apollo {
 namespace net {
 
 //==============================================================================
-// 数据包缓冲区 - 高效的包构建
+// Packet buffer — efficient packet construction
 //==============================================================================
 
 class PacketBuffer {
@@ -18,13 +18,13 @@ public:
     PacketBuffer() = default;
     explicit PacketBuffer(size_t capacity) { buffer_.reserve(capacity); }
 
-    // 写入原始字节
+    // Write raw bytes
     void writeBytes(const void* data, size_t length) {
         const char* ptr = static_cast<const char*>(data);
         buffer_.insert(buffer_.end(), ptr, ptr + length);
     }
 
-    // 写入整数（小端序）
+    // Write integer (little-endian)
     void writeUInt8(uint8_t value) {
         buffer_.push_back(value);
     }
@@ -46,7 +46,7 @@ public:
         writeUInt32LE((value >> 32) & 0xFFFFFFFF);
     }
 
-    // 写入整数（大端序/网络字节序）
+    // Write integer (big-endian / network byte order)
     void writeUInt16BE(uint16_t value) {
         buffer_.push_back((value >> 8) & 0xFF);
         buffer_.push_back(value & 0xFF);
@@ -64,12 +64,12 @@ public:
         writeUInt32BE(value & 0xFFFFFFFF);
     }
 
-    // 写入字符串
+    // Write a string
     void writeString(const std::string& str) {
         writeBytes(str.data(), str.size());
     }
 
-    // 写入带长度前缀的字符串
+    // Write a length-prefixed string
     void writeLPString(const std::string& str, bool length16 = false) {
         if (length16) {
             writeUInt16LE(static_cast<uint16_t>(str.size()));
@@ -79,47 +79,47 @@ public:
         writeString(str);
     }
 
-    // 写入定长字符串
+    // Write a fixed-length string
     void writeFixedString(const std::string& str, size_t length) {
         size_t writeLen = str.size() < length ? str.size() : length;
         writeBytes(str.data(), writeLen);
-        // 填充零
+        // Pad with zeros
         for (size_t i = writeLen; i < length; ++i) {
             buffer_.push_back(0);
         }
     }
 
-    // 填充
+    // Pad
     void pad(size_t count, uint8_t value = 0) {
         buffer_.insert(buffer_.end(), count, value);
     }
 
-    // 预留空间
+    // Reserve space
     void reserve(size_t capacity) {
         buffer_.reserve(capacity);
     }
 
-    // 获取缓冲区
+    // Get the buffer
     const std::vector<char>& buffer() const { return buffer_; }
     std::vector<char>& buffer() { return buffer_; }
 
-    // 获取数据指针
+    // Get the data pointer
     const char* data() const { return buffer_.data(); }
     char* data() { return buffer_.data(); }
 
-    // 大小
+    // Size
     size_t size() const { return buffer_.size(); }
     bool empty() const { return buffer_.empty(); }
 
-    // 清空
+    // Clear
     void clear() { buffer_.clear(); }
 
-    // 交换
+    // Swap
     void swap(PacketBuffer& other) noexcept {
         buffer_.swap(other.buffer_);
     }
 
-    // 释放所有权
+    // Release ownership
     std::vector<char> release() {
         return std::move(buffer_);
     }
@@ -129,7 +129,7 @@ private:
 };
 
 //==============================================================================
-// 数据包读取器
+// Packet reader
 //==============================================================================
 
 class PacketReader {
@@ -147,7 +147,7 @@ public:
         pos_ = 0;
     }
 
-    // 读取原始字节
+    // Read raw bytes
     bool readBytes(void* buffer, size_t length) {
         if (pos_ + length > size_) return false;
         std::memcpy(buffer, data_ + pos_, length);
@@ -155,13 +155,13 @@ public:
         return true;
     }
 
-    // 预览数据（不移动指针）
+    // Peek at data (does not advance the pointer)
     const char* peek(size_t offset = 0) const {
         if (pos_ + offset >= size_) return nullptr;
         return data_ + pos_ + offset;
     }
 
-    // 读取整数（小端序）
+    // Read integer (little-endian)
     bool readUInt8(uint8_t& value) {
         if (pos_ >= size_) return false;
         value = static_cast<uint8_t>(data_[pos_++]);
@@ -194,7 +194,7 @@ public:
         return true;
     }
 
-    // 读取整数（大端序）
+    // Read integer (big-endian)
     bool readUInt16BE(uint16_t& value) {
         if (pos_ + 2 > size_) return false;
         value = (static_cast<uint8_t>(data_[pos_]) << 8) |
@@ -213,7 +213,7 @@ public:
         return true;
     }
 
-    // 读取字符串
+    // Read a string
     bool readString(std::string& str, size_t length) {
         if (pos_ + length > size_) return false;
         str.assign(data_ + pos_, length);
@@ -221,7 +221,7 @@ public:
         return true;
     }
 
-    // 读取带长度前缀的字符串
+    // Read a length-prefixed string
     bool readLPString(std::string& str, bool length16 = false) {
         uint16_t len16;
         uint8_t len8;
@@ -238,29 +238,29 @@ public:
         return readString(str, len);
     }
 
-    // 跳过字节
+    // Skip bytes
     bool skip(size_t count) {
         if (pos_ + count > size_) return false;
         pos_ += count;
         return true;
     }
 
-    // 定位
+    // Seek
     bool seek(size_t pos) {
         if (pos > size_) return false;
         pos_ = pos;
         return true;
     }
 
-    // 位置
+    // Position
     size_t position() const { return pos_; }
 
-    // 剩余
+    // Remaining
     size_t remaining() const { return size_ - pos_; }
     bool hasRemaining() const { return pos_ < size_; }
     bool eos() const { return pos_ >= size_; }
 
-    // 获取原始数据
+    // Get the raw data
     const char* data() const { return data_; }
     size_t size() const { return size_; }
 
@@ -271,7 +271,7 @@ private:
 };
 
 //==============================================================================
-// 分片组装器（处理大包分片）
+// Packet assembler (handles large-packet fragmentation)
 //==============================================================================
 
 class PacketAssembler {
@@ -289,13 +289,13 @@ public:
     explicit PacketAssembler(size_t maxSize = MAX_PACKET_SIZE)
         : maxSize_(maxSize) {}
 
-    // 分片数据包
+    // Fragment a packet
     std::vector<Fragment> fragment(const void* data, size_t size,
                                    uint16_t packetId, size_t fragmentSize = DEFAULT_FRAGMENT_SIZE) {
         std::vector<Fragment> fragments;
 
         if (size > maxSize_) {
-            return fragments; // 包太大
+            return fragments; // Packet too large
         }
 
         const char* ptr = static_cast<const char*>(data);
@@ -319,7 +319,7 @@ public:
         return fragments;
     }
 
-    // 组装分片
+    // Assemble fragments
     struct AssemblyResult {
         bool complete = false;
         uint16_t packetId = 0;
@@ -332,52 +332,52 @@ public:
 
         auto& state = fragments_[fragment.packetId];
 
-        // 初始化
+        // Initialize
         if (state.totalFragments == 0) {
             state.totalFragments = fragment.totalFragments;
             state.receivedFragments.resize(fragment.totalFragments, false);
             state.data.resize(fragment.totalFragments);
         }
 
-        // 验证
+        // Validate
         if (fragment.fragmentIndex >= state.totalFragments) {
             return result;
         }
 
-        // 存储分片
+        // Store the fragment
         state.data[fragment.fragmentIndex] = fragment.data;
         state.receivedFragments[fragment.fragmentIndex] = true;
         ++state.receivedCount;
 
-        // 检查是否完整
+        // Check completeness
         if (state.receivedCount == state.totalFragments) {
             result.complete = true;
 
-            // 计算总大小
+            // Compute total size
             size_t totalSize = 0;
             for (const auto& frag : state.data) {
                 totalSize += frag.size();
             }
 
-            // 合并数据
+            // Merge data
             result.data.reserve(totalSize);
             for (const auto& frag : state.data) {
                 result.data.insert(result.data.end(), frag.begin(), frag.end());
             }
 
-            // 清理
+            // Clean up
             fragments_.erase(fragment.packetId);
         }
 
         return result;
     }
 
-    // 超时清理
+    // Timeout cleanup
     void cleanup() {
-        // TODO: 添加时间戳，清理超时的分片
+        // TODO: add timestamps, clean up timed-out fragments
     }
 
-    // 取消某个包的组装
+    // Cancel assembly for a packet
     bool cancel(uint16_t packetId) {
         return fragments_.erase(packetId) > 0;
     }
@@ -395,12 +395,12 @@ private:
 };
 
 //==============================================================================
-// 数据包校验
+// Packet checksum
 //==============================================================================
 
 class PacketChecksum {
 public:
-    // 简单异或校验
+    // Simple XOR checksum
     static uint8_t xor8(const void* data, size_t size) {
         const uint8_t* ptr = static_cast<const uint8_t*>(data);
         uint8_t checksum = 0;
@@ -410,7 +410,7 @@ public:
         return checksum;
     }
 
-    // 16位异或校验
+    // 16-bit XOR checksum
     static uint16_t xor16(const void* data, size_t size) {
         const uint8_t* ptr = static_cast<const uint8_t*>(data);
         uint16_t checksum = 0;
@@ -423,7 +423,7 @@ public:
         return checksum;
     }
 
-    // 校验和（Internet Checksum）
+    // Checksum (Internet Checksum)
     static uint16_t internetChecksum(const void* data, size_t size) {
         const uint16_t* ptr = static_cast<const uint16_t*>(data);
         size_t count = size / 2;
@@ -433,12 +433,12 @@ public:
             sum += ptr[i];
         }
 
-        // 处理奇数长度
+        // Handle odd length
         if (size % 2 == 1) {
             sum += static_cast<const uint8_t*>(data)[size - 1];
         }
 
-        // 折叠
+        // Fold carries
         while (sum >> 16) {
             sum = (sum & 0xFFFF) + (sum >> 16);
         }
@@ -489,7 +489,7 @@ public:
         static const uint32_t table[256] = {
             0x00000000, 0x77073096, 0xee0e612c, 0x990951ba,
             0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,
-            // ... (简化版，实际使用完整表)
+            // ... (simplified; full table used in practice)
         };
 
         const uint8_t* ptr = static_cast<const uint8_t*>(data);
@@ -532,23 +532,23 @@ public:
 };
 
 //==============================================================================
-// 数据包头定义
+// Packet header definitions
 //==============================================================================
 
 #pragma pack(push, 1)
 
 struct PacketHeader {
-    uint16_t packetId;      // 包ID
-    uint16_t length;        // 数据长度
-    uint32_t sequence;      // 序列号
-    uint8_t flags;          // 标志位
-    uint8_t checksum;       // 校验和
+    uint16_t packetId;      // Packet ID
+    uint16_t length;        // Data length
+    uint32_t sequence;      // Sequence number
+    uint8_t flags;          // Flag bits
+    uint8_t checksum;       // Checksum
 
-    // 标志位定义
-    static constexpr uint8_t FLAG_FRAGMENTED = 0x01;   // 分片包
-    static constexpr uint8_t FLAG_COMPRESSED = 0x02;   // 压缩包
-    static constexpr uint8_t FLAG_ENCRYPTED = 0x04;    // 加密包
-    static constexpr uint8_t FLAG_RELIABLE = 0x08;     // 可靠传输
+    // Flag definitions
+    static constexpr uint8_t FLAG_FRAGMENTED = 0x01;   // Fragmented packet
+    static constexpr uint8_t FLAG_COMPRESSED = 0x02;   // Compressed packet
+    static constexpr uint8_t FLAG_ENCRYPTED = 0x04;    // Encrypted packet
+    static constexpr uint8_t FLAG_RELIABLE = 0x08;     // Reliable delivery
 
     bool isFragmented() const { return (flags & FLAG_FRAGMENTED) != 0; }
     bool isCompressed() const { return (flags & FLAG_COMPRESSED) != 0; }
@@ -557,40 +557,40 @@ struct PacketHeader {
 };
 
 struct FragmentHeader {
-    uint16_t packetId;      // 原包ID
-    uint8_t fragmentIndex;  // 当前分片索引
-    uint8_t totalFragments; // 总分片数
-    uint16_t offset;        // 数据偏移
-    uint16_t length;        // 分片数据长度
+    uint16_t packetId;      // Original packet ID
+    uint8_t fragmentIndex;  // Current fragment index
+    uint8_t totalFragments; // Total fragment count
+    uint16_t offset;        // Data offset
+    uint16_t length;        // Fragment data length
 };
 
 #pragma pack(pop)
 
 //==============================================================================
-// MTU 工具
+// MTU utilities
 //==============================================================================
 
 class MTU {
 public:
-    // 常见 MTU 值
-    static constexpr int MIN_MTU = 576;          // 最小 MTU
-    static constexpr int ETHERNET_MTU = 1500;    // 以太网 MTU
-    static constexpr int JUMBO_FRAME = 9000;     // 巨型帧
-    static constexpr int LOOPBACK_MTU = 65536;   // 回环 MTU
+    // Common MTU values
+    static constexpr int MIN_MTU = 576;          // Minimum MTU
+    static constexpr int ETHERNET_MTU = 1500;    // Ethernet MTU
+    static constexpr int JUMBO_FRAME = 9000;     // Jumbo frame
+    static constexpr int LOOPBACK_MTU = 65536;   // Loopback MTU
 
-    // 计算安全的数据包大小（考虑 IP + UDP 头）
+    // Compute a safe UDP payload size (accounting for IP + UDP headers)
     static constexpr int safeUdpSize(int mtu = ETHERNET_MTU) {
         return mtu - 20 - 8; // IP(20) + UDP(8)
     }
 
-    // 计算 TCP 的安全数据包大小
+    // Compute a safe TCP payload size
     static constexpr int safeTcpSize(int mtu = ETHERNET_MTU) {
         return mtu - 20 - 20; // IP(20) + TCP(20)
     }
 
-    // 估算路径 MTU（简化版）
+    // Estimate path MTU (simplified)
     static int estimatePathMTU(const std::string& host) {
-        // TODO: 实现 PMTU 发现
+        // TODO: implement PMTU discovery
         return ETHERNET_MTU;
     }
 };

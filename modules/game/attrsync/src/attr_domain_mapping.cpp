@@ -1,11 +1,11 @@
-// attr_domain_mapping — 契约 sync 掩码 → AttrDomain 映射实现（attribute-sync §2.2）。
+// attr_domain_mapping — contract sync-mask → AttrDomain mapping implementation (attribute-sync §2.2).
 
 #include "apollo/game/attrsync/attr_domain_mapping.hpp"
 
 namespace apollo::game::attrsync {
 
 AttrDomain domain_from_sync_mask(std::uint8_t sync_mask) {
-    // 最宽可见性胜出：WORLD > APPR/PROP > GUILD > TEAM > SELF
+    // Widest visibility wins: WORLD > APPR/PROP > GUILD > TEAM > SELF
     if (sync_mask & kSyncMaskWorld) {
         return AttrDomain::kWorld;
     }
@@ -21,7 +21,7 @@ AttrDomain domain_from_sync_mask(std::uint8_t sync_mask) {
     if (sync_mask & kSyncMaskSelf) {
         return AttrDomain::kSelf;
     }
-    // 空掩码（或仅 IMMEDIATE/DB 位）= 默认公开
+    // Empty mask (or only IMMEDIATE/DB bits) = default public
     return AttrDomain::kPublic;
 }
 

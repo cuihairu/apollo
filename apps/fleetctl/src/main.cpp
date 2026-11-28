@@ -1,20 +1,29 @@
-// fleetctl — 编队探针（P0-1 路1 演练量测面：backup-revive §8 验收的
-// 「更新期间新玩家可登录成功率」量测件）：对 baseappmgr M1 控制面发
-// AssignWorld / ResolveRoute / Migrate，单行打印结果 + 按结果给退出码
-// （drill 脚本断言面）。客户端装配 = login m1_base_client 同型：
-// RouteTable + LinkManager active 端点 + RpcClient 自泵线程——call 同步
-// 等待在主线程（禁泵线程纪律不变）。
+// fleetctl — company probe (P0-1 path-1 drill measurement piece: the
+// "success rate of new-player logins during update" measurement artifact
+// verified by backup-revive §8): sends AssignWorld / ResolveRoute / Migrate
+// to the baseappmgr M1 control face, prints the result on one line and
+// derives the exit code from it (the drill script assertion face).
+// Client assembly = same shape as login m1_base_client: RouteTable +
+// LinkManager active endpoints + RpcClient with its own pump thread —
+// calls block synchronously on the main thread (the no-pump-thread rule
+// is unchanged).
 //
-// eval 子命令（scripting-lua §7.1 attach transport 的 admin 入口）：对
-// 目标进程（默认 world）发 944 debug_eval_request 裸帧 + 等 945 回执——
-// eval 结果晚一拍（Scene tick 边界执行），不可走 rpc 同步面，故 ControlDial
-// 另开契约裸帧 handler/send 面。
+// The eval subcommand (the scripting-lua §7.1 attach-transport admin
+// entry): sends a 944 debug_eval_request raw frame to the target process
+// (world by default) and awaits the 945 reply — an eval result lands one
+// tick later (executed at the Scene tick boundary), so it cannot ride the
+// RPC synchronous face; ControlDial therefore opens a separate contract
+// raw-frame handler/send face.
 //
-// 三态可观测（演练断言的三种录取面）：
-//   exit 0 = ASSIGN_OK / RESOLVE_OK / MIGRATE_OK / EVAL_OK（闸开/迁移成/求值成）
-//   exit 2 = *_REJECTED/*_FAILED/EVAL_FAILED （排空闸闭/迁移拒/求值败）
-//   exit 3 = UNREACHABLE（链不通/超时）     （进程更新中：拉起窗）
-// exit 1 = 用法/装配错误。
+// Three-state observability (the three admission faces of the drill
+// assertions):
+//   exit 0 = ASSIGN_OK / RESOLVE_OK / MIGRATE_OK / EVAL_OK (gate open /
+//           migration ok / eval ok)
+//   exit 2 = *_REJECTED/*_FAILED/EVAL_FAILED (drain-gate closed / migration
+//           rejected / eval failed)
+//   exit 3 = UNREACHABLE (chain broken / timeout) (process updating:
+//           bring-up window)
+// exit 1 = usage/assembly errors.
 #include "fleetctl_internal.hpp"
 #include <atomic>
 #include <cstdlib>
@@ -175,21 +184,25 @@ bool parseArgs(int argc, char* argv[], Options& opt) {
                        : (opt.command == "drain" ? "gateway" : "login");
     }
     if (opt.command == "eval") {
-        return !opt.source.empty();  // Lua 源必给（0 保留关联键由本进程单调分配）
+        return !opt.source.empty();  // Lua source must be given (0 is reserved; the correlation key is allocated monotonically by this process)
     }
     if (opt.command == "drain") {
-        // 编排面：目标必给（单 target H:P = 控制受理面；--peer 选组件——
-        // gateway 缺省 954/955，world 956/957）
+        // Orchestration face: a target must be given (a single target H:P
+        // = the control admission face; --peer selects the component —
+        // gateway defaults to 954/955, world to 956/957)
         return !opt.targets.empty();
     }
     if (opt.command == "retire") {
-        // 编排面：目标必给（单 target H:P = World M1 管理面）+ cell id 非 0
-        //（0 = 非法，对端亦拒）
+        // Orchestration face: a target must be given (a single target H:P =
+        // the World M1 admin face) + a non-zero cell id (0 = illegal, and
+        // the peer rejects it too)
         return !opt.targets.empty() && opt.cell_id != 0;
     }
     if (opt.command == "module") {
-        // 编排面：目标集 + 模块名/版本 + 源（文件或内联）必给；canary 缺省
-        // = 首个 target（port 不参本命令——各 target 自带 H:P）
+        // Orchestration face: target set + module name/version + source
+        // (file or inline) must be given; canary defaults to the first
+        // target (the port flag is not used by this command — each target
+        // carries its own H:P)
         return !opt.targets.empty() && !opt.module_name.empty()
             && opt.module_version != 0
             && !(opt.source_file.empty() && opt.source.empty());
@@ -224,8 +237,9 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // module / drain 编排自管拨号（一 target 一条 ControlDial；共享单拨号
-    // 只服单对端命令），先行分流。
+    // module / drain orchestration self-manages the dialing (one ControlDial
+    // per target; a shared single dial serves only single-peer commands),
+    // so they branch off first.
     if (opt.command == "module") {
         return runModule(opt);
     }
@@ -236,9 +250,11 @@ int main(int argc, char* argv[]) {
         return runRetire(opt);
     }
 
-    // 契约代次可注入（APOLLO_FLEETCTL_ROUTE_JSON）：滚动发布演练以旧代
-    // 路由表拨新代服务面（兼容窗验收；sdk-contract §6）。缺省仍用编译期
-    // 契约（与全端点同源）。
+    // Contract generation is injectable (APOLLO_FLEETCTL_ROUTE_JSON): the
+    // rolling-release drill dials the new-generation service face with an
+    // old-generation route table (compatibility-window acceptance;
+    // sdk-contract §6). The default still uses the compile-time contract
+    // (same source as all endpoints).
     const char* route_override = std::getenv("APOLLO_FLEETCTL_ROUTE_JSON");
     ControlDial dial(route_override && *route_override != 0
                          ? route_override
@@ -261,7 +277,9 @@ int main(int argc, char* argv[]) {
         return runMigrate(opt, dial);
     }
     if (opt.command == "eval") {
-        // 关联键本进程单调分配（0 保留；单发进程恒 1 也满足对端关联语义）
+        // The correlation key is allocated monotonically by this process
+        // (0 is reserved; a single-shot process using a constant 1 also
+        // satisfies the peer's correlation semantics)
         static std::atomic<std::uint64_t> next_eval_id{1};
         return runEval(opt, dial, next_eval_id.fetch_add(1, std::memory_order_relaxed));
     }

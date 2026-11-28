@@ -16,20 +16,20 @@
 
 namespace apollo::net {
 
-/// RPC消息类型
+/// RPC message type
 enum class RpcMessageType {
     REQUEST = 1,
     RESPONSE = 2,
     ERR = 3
 };
 
-/// RPC请求头
+/// RPC request header
 struct RpcRequestHeader {
-    uint64_t id;              // 请求ID
-    uint32_t serviceId;       // 服务ID
-    uint32_t methodId;        // 方法ID
+    uint64_t id;              // request ID
+    uint32_t serviceId;       // service ID
+    uint32_t methodId;        // method ID
 
-    // 序列化到Buffer
+    // Serialize into the buffer
     bool Serialize(Buffer& buffer) const {
         buffer.Write(&id, sizeof(id));
         buffer.Write(&serviceId, sizeof(serviceId));
@@ -37,7 +37,7 @@ struct RpcRequestHeader {
         return true;
     }
 
-    // 从Buffer反序列化
+    // Deserialize from the buffer
     bool Deserialize(Buffer& buffer) {
         if (buffer.GetReadableSize() < sizeof(id) + sizeof(serviceId) + sizeof(methodId)) {
             return false;
@@ -49,19 +49,19 @@ struct RpcRequestHeader {
     }
 };
 
-/// RPC响应头
+/// RPC response header
 struct RpcResponseHeader {
-    uint64_t id;              // 请求ID
-    int32_t errorCode;        // 错误码（0表示成功）
+    uint64_t id;              // request ID
+    int32_t errorCode;        // error code (0 = success)
 
-    // 序列化到Buffer
+    // Serialize into the buffer
     bool Serialize(Buffer& buffer) const {
         buffer.Write(&id, sizeof(id));
         buffer.Write(&errorCode, sizeof(errorCode));
         return true;
     }
 
-    // 从Buffer反序列化
+    // Deserialize from the buffer
     bool Deserialize(Buffer& buffer) {
         if (buffer.GetReadableSize() < sizeof(id) + sizeof(errorCode)) {
             return false;
@@ -72,7 +72,7 @@ struct RpcResponseHeader {
     }
 };
 
-/// RPC控制器
+/// RPC controller
 class RpcController : public google::protobuf::RpcController {
 public:
     RpcController() : failed_(false), errorCode_(0) {}
@@ -93,7 +93,7 @@ public:
     }
 
     void StartCancel() override {
-        // TODO: 实现取消功能
+        // TODO: implement cancellation
     }
 
     void SetFailed(const std::string& reason) override {
@@ -102,15 +102,15 @@ public:
     }
 
     bool IsCanceled() const override {
-        // TODO: 实现取消功能
+        // TODO: implement cancellation
         return false;
     }
 
     void NotifyOnCancel([[maybe_unused]] google::protobuf::Closure* callback) override {
-        // TODO: 实现取消功能
+        // TODO: implement cancellation
     }
 
-    // 自定义方法
+    // Extension methods
     void SetErrorCode(int32_t code) { errorCode_ = code; }
     int32_t GetErrorCode() const { return errorCode_; }
 
@@ -120,7 +120,7 @@ private:
     std::string errorText_;
 };
 
-/// RPC请求消息
+/// RPC request message
 template<typename Request>
 class RpcRequestMessage : public ProtobufMessageWrapper<Request> {
 public:
@@ -153,7 +153,7 @@ private:
     mutable RpcRequestHeader header_;
 };
 
-/// RPC响应消息
+/// RPC response message
 template<typename Response>
 class RpcResponseMessage : public ProtobufMessageWrapper<Response> {
 public:
@@ -183,19 +183,19 @@ private:
     mutable RpcResponseHeader header_;
 };
 
-/// RPC客户端
+/// RPC client
 class RpcClient {
 public:
     explicit RpcClient(const std::string& serverAddr, int serverPort);
     ~RpcClient();
 
-    /// 连接到服务器
+    /// Connect to the server
     bool Connect();
 
-    /// 断开连接
+    /// Disconnect
     void Disconnect();
 
-    /// 调用RPC方法（同步）
+    /// Invoke an RPC method (synchronous)
     template<typename Request, typename Response>
     bool Call(uint32_t serviceId, uint32_t methodId,
               const Request& request, Response& response,
@@ -203,15 +203,15 @@ public:
 
         uint64_t requestId = GenerateRequestId();
 
-        // 创建请求
+        // Build the request
         auto reqMsg = std::make_shared<RpcRequestMessage<Request>>(
             requestId, serviceId, methodId, request);
 
-        // 创建promise/future用于等待响应
+        // promise/future used to wait for the response
         std::promise<RpcResponseMessage<Response>> promise;
         auto future = promise.get_future();
 
-        // 注册回调
+        // Register the callback
         {
             std::lock_guard<std::mutex> lock(callbackMutex_);
             callbacks_[requestId] = [&promise](RpcResponseMessage<Response>&& resp) {
@@ -219,13 +219,13 @@ public:
             };
         }
 
-        // 发送请求
+        // Send the request
         if (!SendMessage(*reqMsg)) {
             RemoveCallback(requestId);
             return false;
         }
 
-        // 等待响应
+        // Wait for the response
         if (future.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::timeout) {
             RemoveCallback(requestId);
             return false;
@@ -240,7 +240,7 @@ public:
         return true;
     }
 
-    /// 调用RPC方法（异步）
+    /// Invoke an RPC method (asynchronous)
     template<typename Request, typename Response>
     void AsyncCall(uint32_t serviceId, uint32_t methodId,
                    const Request& request,
@@ -248,11 +248,11 @@ public:
 
         uint64_t requestId = GenerateRequestId();
 
-        // 创建请求
+        // Build the request
         auto reqMsg = std::make_shared<RpcRequestMessage<Request>>(
             requestId, serviceId, methodId, request);
 
-        // 注册回调
+        // Register the callback
         {
             std::lock_guard<std::mutex> lock(callbackMutex_);
             callbacks_[requestId] = [callback](RpcResponseMessage<Response>&& resp) {
@@ -266,7 +266,7 @@ public:
             };
         }
 
-        // 发送请求
+        // Send the request
         SendMessage(*reqMsg);
     }
 
@@ -288,22 +288,22 @@ private:
     std::atomic<bool> running_{false};
 };
 
-/// RPC服务端
+/// RPC server
 class RpcServer {
 public:
     explicit RpcServer(int port);
     ~RpcServer();
 
-    /// 注册服务
+    /// Register a service
     void RegisterService(std::shared_ptr<google::protobuf::Service> service);
 
-    /// 启动服务器
+    /// Start the server
     bool Start();
 
-    /// 停止服务器
+    /// Stop the server
     void Stop();
 
-    /// 处理单个连接
+    /// Handle a single connection
     void HandleConnection(std::unique_ptr<Socket> client);
 
 private:
@@ -318,7 +318,7 @@ private:
     void AcceptLoop();
 };
 
-/// RPC服务管理器
+/// RPC service manager
 class RpcServiceManager {
 public:
     static RpcServiceManager& Instance() {
@@ -326,17 +326,17 @@ public:
         return instance;
     }
 
-    /// 注册服务到管理器
+    /// Register a service with the manager
     void RegisterService(uint32_t serviceId,
                         std::shared_ptr<google::protobuf::Service> service);
 
-    /// 获取服务
+    /// Look up a service
     std::shared_ptr<google::protobuf::Service> GetService(uint32_t serviceId);
 
-    /// 获取服务ID
+    /// Get a service ID
     uint32_t GetServiceId(const std::string& serviceName) const;
 
-    /// 获取方法ID
+    /// Get a method ID
     uint32_t GetMethodId(const std::string& serviceName,
                          const std::string& methodName) const;
 
@@ -355,14 +355,14 @@ private:
                        PairHash> methodIds_;
 };
 
-/// 服务代理生成器（用于客户端）
+/// Service proxy factory (client side)
 template<typename ServiceType>
 class ServiceProxy {
 public:
     ServiceProxy(RpcClient* client, uint32_t serviceId)
         : client_(client), serviceId_(serviceId) {}
 
-    /// 获取服务代理
+    /// Get the service stub
     std::shared_ptr<typename ServiceType::Stub> GetStub() {
         return std::make_shared<typename ServiceType::Stub>(
             client_, serviceId_, this
@@ -374,7 +374,7 @@ private:
     uint32_t serviceId_;
 };
 
-/// 服务存根基类（用于服务端）
+/// Service stub base class (server side)
 class RpcServiceStub {
 public:
     virtual ~RpcServiceStub() = default;
@@ -384,7 +384,7 @@ public:
                            google::protobuf::Message& response) = 0;
 };
 
-/// 便捷宏定义
+/// Convenience macros
 #define REGISTER_RPC_SERVICE(ServiceClass, ServiceId) \
     RpcServiceManager::Instance().RegisterService(ServiceId, \
         std::make_shared<ServiceClass>())

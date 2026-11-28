@@ -18,7 +18,7 @@ using namespace apollo::net;
 void TestServerId() {
     std::cout << "\n=== Testing ServerId ===" << std::endl;
 
-    // 创建ServerId
+    // Create ServerId
     ServerId id = ServerId::Create(1, 2, ServerType::GAME_SERVER, 1);
     std::cout << "ServerId: " << id.ToString() << std::endl;
     std::cout << "Region: " << id.GetRegion() << std::endl;
@@ -26,11 +26,11 @@ void TestServerId() {
     std::cout << "Type: " << static_cast<int>(id.GetType()) << std::endl;
     std::cout << "Instance: " << id.GetInstance() << std::endl;
 
-    // 测试匹配
+    // Test matching
     std::cout << "Match GAME_SERVER: " << id.MatchType(ServerType::GAME_SERVER) << std::endl;
     std::cout << "Match Region 1: " << id.MatchRegion(1) << std::endl;
 
-    // 测试字符串转换
+    // Test string conversion
     ServerId id2 = ServerId::FromString("1-2-6-1");
     std::cout << "FromString result: " << (id == id2) << std::endl;
 }
@@ -52,7 +52,7 @@ void TestThreadPool() {
 
     ThreadPool pool(4);
 
-    // 提交任务
+    // Submit a task
     std::vector<std::future<int>> results;
 
     for (int i = 0; i < 8; ++i) {
@@ -64,7 +64,7 @@ void TestThreadPool() {
         );
     }
 
-    // 获取结果
+    // Retrieve result
     for (auto& result : results) {
         std::cout << "Result: " << result.get() << std::endl;
     }
@@ -75,7 +75,7 @@ void TestThreadPool() {
 void TestMemoryPool() {
     std::cout << "\n=== Testing MemoryPool ===" << std::endl;
 
-    // 测试对象池
+    // Test the object pool
     ObjectPool<std::vector<int>> pool(5, 10);
 
     {
@@ -84,11 +84,11 @@ void TestMemoryPool() {
         vec->push_back(2);
         vec->push_back(3);
         std::cout << "Vector size: " << vec->size() << std::endl;
-    } // 对象自动归还
+    } // Objects are returned automatically
 
     std::cout << "Available objects: " << pool.GetAvailableCount() << std::endl;
 
-    // 测试内存池
+    // Test the memory pool
     MemoryPoolManager& mgr = MemoryPoolManager::Instance();
 
     void* ptr = mgr.Allocate(1024);
@@ -105,7 +105,7 @@ void TestMemoryPool() {
 void TestAttribute() {
     std::cout << "\n=== Testing Attribute System ===" << std::endl;
 
-    // 注册属性定义
+    // Register attribute definitions
     AttributeManager& mgr = AttributeManager::Instance();
 
     AttributeDef hpDef;
@@ -120,22 +120,22 @@ void TestAttribute() {
 
     mgr.RegisterAttribute(hpDef);
 
-    // 创建属性容器
+    // Create an attribute container
     auto container = mgr.CreateContainer(1001);
 
-    // 设置属性
+    // Set an attribute
     SET_ATTR(container, 1, int32_t(150));
 
-    // 获取属性
+    // Get an attribute
     int32_t hp = GET_ATTR(container, 1, int32_t);
     std::cout << "Player HP: " << hp << std::endl;
 
-    // 增加属性
+    // Increment an attribute
     ADD_ATTR(container, 1, int32_t(50));
     hp = GET_ATTR(container, 1, int32_t);
     std::cout << "Player HP after add: " << hp << std::endl;
 
-    // 测试变更监听
+    // Test change listeners
     container->SetChangeListener([](const AttributeChangeEvent& event) {
         std::cout << "Attribute " << event.attributeId << " changed" << std::endl;
     });
@@ -148,18 +148,18 @@ void TestAttribute() {
 void TestSocket() {
     std::cout << "\n=== Testing Socket ===" << std::endl;
 
-    // 创建TCP Socket
+    // Create a TCP socket
     Socket socket;
 
     if (socket.CreateTCP()) {
         std::cout << "TCP Socket created successfully" << std::endl;
 
-        // 设置非阻塞
+        // Set non-blocking mode
         if (socket.SetNonBlocking(true)) {
             std::cout << "Socket set to non-blocking mode" << std::endl;
         }
 
-        // 设置TCP_NODELAY
+        // Set TCP_NODELAY
         if (socket.SetTcpNoDelay(true)) {
             std::cout << "TCP_NODELAY enabled" << std::endl;
         }
@@ -171,7 +171,7 @@ void TestSocket() {
 int main() {
     std::cout << "=== Apollo Framework Feature Tests ===" << std::endl;
 
-    // 初始化日志系统
+    // Initialize the logging system
     LogManager::Instance().Initialize();
 
     TestServerId();

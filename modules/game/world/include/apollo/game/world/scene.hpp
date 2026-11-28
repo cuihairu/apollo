@@ -15,16 +15,18 @@
 #include <vector>
 
 namespace apollo::script {
-class ScriptRuntime;  // 前向声明（适配桥实现留 scene.cpp，头不拉 lua 面）
+class ScriptRuntime;  // forward declaration (bridge implementation stays in
+                      // scene.cpp; the header does not pull in the Lua face)
 }
 
 namespace apollo::game::world {
 
 using EntityPtr = std::shared_ptr<apollo::game::core::Entity>;
 
-// Scene tick 六阶段（attribute-sync 口径，concurrency.md §表）：
-//   simulate → recalc → aoidecay → collect → budget+flush → persist-batch
-// P0-3 落骨架：阶段顺序固定、逐阶段计数可观察；实体 on_update 在 simulate。
+// The six Scene tick phases (attribute-sync terms, concurrency.md table):
+//   simulate -> recalc -> aoidecay -> collect -> budget+flush -> persist-batch
+// P0-3 landed the skeleton: fixed phase order, per-phase counters observable;
+// entity on_update runs in simulate.
 enum class SceneTickPhase : std::uint8_t {
     Simulate = 0,
     Recalc,
@@ -36,36 +38,45 @@ enum class SceneTickPhase : std::uint8_t {
 
 [[nodiscard]] std::string_view to_string(SceneTickPhase phase);
 
-// Scene（契约 §1.1）：世界中一块有归属的逻辑单元——实体容器、AOI 边界、
-// 地理数据载体。P0-3 升级为运行时容器：
-//   - 拥有实体集合（承接 EntityManager 职责，行为等价迁移）；
-//   - 拥有 AOI（SceneAoi，按 scene 隔离）；
-//   - 玩家进出 API（enter/leave，Avatar 进 scene 生出 scene 死）；
-//   - tick 六阶段骨架（单写者，scene 线程内权威）。
+// Scene (contract §1.1): a logically owned unit of the world -- entity
+// container, AOI boundary, geographic data carrier. P0-3 upgraded it into a
+// runtime container:
+//   - owns the entity set (takes over EntityManager duties, behavior
+//     migrated equivalently);
+//   - owns the AOI (SceneAoi, isolated by scene);
+//   - player enter/leave API (an Avatar is born with scene entry and dies
+//     with scene exit);
+//   - the six-phase tick skeleton (single writer, authoritative within the
+//     scene thread).
 class Scene {
 public:
     explicit Scene(std::string name = "DefaultScene");
     Scene(std::uint64_t scene_id, std::string name);
 
-    // ---- 身份 ----
+    // ---- Identity ----
     [[nodiscard]] std::uint64_t scene_id() const noexcept;
     const std::string& get_name() const { return name_; }
 
-    // ---- 实体集合（Scene 拥有）----
+    // ---- Entity set (owned by Scene) ----
     void spawn_entity(EntityPtr entity);
     void despawn_entity(apollo::game::core::EntityId id);
     EntityPtr get_entity(apollo::game::core::EntityId id) const;
     size_t get_entity_count() const { return entities_.size(); }
 
-    // ---- 玩家进出（Avatar 随进出生死；player-object-model §3）----
-    // enter：Avatar 挂 scene + AOI 入列；重复进入拒绝（返回 false）。
-    // position 为进场落点（出生点/门口由玩法规则决定）。
+    // ---- Player enter/leave (Avatar lives and dies with entry;
+    // player-object-model §3) ----
+    // enter: attach the Avatar to the scene + enqueue it in AOI; repeated
+    // entry is rejected (returns false).
+    // position is the entry landing point (spawn/door chosen by gameplay
+    // rules).
     bool enter(const apollo::game::cell::AvatarPtr& avatar, const SceneAoi::Vec3& position);
-    // leave：Avatar 出 scene（对象由调用方/Instance 处置——P0-3 由
-    // WorldApp 持容器，Instance::destroy 时清场）。
+    // leave: the Avatar exits the scene (object disposal belongs to the
+    // caller/Instance -- in P0-3 WorldApp holds the container and clearing
+    // happens in Instance::destroy).
     bool leave(apollo::game::core::PlayerId player_id);
-    // 断线挂机窗口（P1-6，lifecycle §2.4）：Avatar Active↔Suspended，
-    // 驻留场景（AOI 保留）；窗口满由调用方经 leave() 移除销毁
+    // Disconnect/idle window (P1-6, lifecycle §2.4): Avatar Active<->Suspended,
+    // staying in its scene (AOI retained); when the window fills, the caller
+    // removes and destroys it via leave().
     bool suspend_avatar(apollo::game::core::PlayerId player_id);
     bool resume_avatar(apollo::game::core::PlayerId player_id);
 
@@ -74,88 +85,106 @@ public:
     [[nodiscard]] std::size_t avatar_count() const noexcept;
     [[nodiscard]] const std::vector<apollo::game::core::PlayerId>& avatars() const noexcept;
 
-    // ---- AOI（Scene 拥有；scene_id 隔离）----
+    // ---- AOI (owned by Scene; isolated by scene_id) ----
     [[nodiscard]] SceneAoi& aoi() noexcept;
     [[nodiscard]] const SceneAoi& aoi() const noexcept;
 
-    // ---- attrsync 接线（attribute-sync §4.1；2026-10-14 批）----
-    // attach：既有实体/avatar 补注册 + 接管 AOI 事件 sink——
-    //   Enter/Sync 首见（manager 无该 (observer, subject) viewer 态）→
-    //     建 ViewerState + 产出快照帧（标记语义，负载组装留后续批）；
-    //   视野内跨格 Sync → 不触发协议；
-    //   Leave → 回收 ViewerState。
-    // 快照帧经 drain_attrsync_frames 交宿主（发送面留 P3-2）。
-    // attach 后 spawn_entity/enter 即时注册 entity id；detach 清 sink。
-    // sink 自捕获 this——Scene 不拷贝（World 以 unique_ptr 持有）。
+    // ---- attrsync wiring (attribute-sync §4.1; 2026-10-14 batch) ----
+    // attach: register existing entities/avatars and take over the AOI event
+    // sink --
+    //   Enter/Sync first sight (manager has no (observer, subject) viewer
+    //   state) -> build ViewerState + produce a snapshot frame (marker
+    //   semantics; payload assembly left to a later batch);
+    //   Sync with a cross-grid move while in view -> no protocol trigger;
+    //   Leave -> reclaim ViewerState.
+    // Snapshot frames are handed to the host via drain_attrsync_frames (the
+    // send face is left to P3-2).
+    // After attach, spawn_entity/enter register entity ids immediately;
+    // detach clears the sink.
+    // The sink captures this -- Scene is never copied (World holds it via
+    // unique_ptr).
     void attach_attrsync(apollo::game::attrsync::AttrSyncManager& mgr);
     void detach_attrsync();
     [[nodiscard]] bool attrsync_attached() const noexcept;
-    // 取走首见期累积的快照帧（此后重新累积）
+    // Take the snapshot frames accumulated during the first-sight period
+    // (accumulation restarts afterwards)
     [[nodiscard]] std::vector<apollo::game::attrsync::AttrSyncFrame>
     drain_attrsync_frames();
 
-    // ---- ScriptRuntime 接线（scripting-lua §5.1 钩子窗口宿主侧）----
-    // attach：与 attrsync 共架适配桥——每 tick Recalc 尾、Collect 前，
-    // attrsync 写入集（HookChange）转 ScriptRuntime::AttrChange 快照跑
-    // 钩子窗口（白名单取契约表、帧预算归 Scene 配置），修订值写回走
-    // attrsync 正规写路径落存储 + history + sink。attach 次序无关。
-    // 指针仅存引用（attach 期有效；sink 捕获 this，Scene 不拷贝）。
+    // ---- ScriptRuntime wiring (scripting-lua §5.1 hook-window host side) ----
+    // attach: bridge on the same scaffold as attrsync -- at the end of each
+    // tick's Recalc, before Collect, attrsync's write set (HookChange) is
+    // converted to a ScriptRuntime::AttrChange snapshot, the hook window runs
+    // (whitelist from the contract table, frame budget from Scene config), and
+    // revised values are written back through attrsync's regular write path
+    // to land in storage + history + sink. Attach order is irrelevant.
+    // The pointer is stored by reference only (valid during attach; the sink
+    // captures this, Scene is not copied).
     void attach_script(apollo::script::ScriptRuntime& rt);
     void detach_script();
     [[nodiscard]] bool script_attached() const noexcept;
-    // §5.2 帧级钩子预算（默认 200k ≈ 0.5ms 量级，宿主按实测校准）。
+    // §5.2 per-frame hook budget (default 200k, on the order of 0.5 ms; the
+    // host calibrates it by measurement).
     void set_attr_hook_frame_budget(std::uint64_t budget) noexcept;
     [[nodiscard]] std::uint64_t attr_hook_frame_budget() const noexcept;
 
-    // ---- §7.1 admin attach 执行队列（单写者纪律）----
-    // 投递面（任意线程，队列自持互斥——Scene 唯一跨线程面，同 WorldSessionManager
-    // 的跨线程惯例）：入队即返回；队列满或未 attach_script 时拒收返回 false。
-    // 执行面：Scene::tick 首拍固定调试点沙盒执行（eval_debug 语义全管辖——
-    // 预算/限流/结果截断），结果按 id 回传；未取走的结果按深度上限丢最旧。
+    // ---- §7.1 admin attach execution queue (single-writer discipline) ----
+    // Submission face (any thread, queue owns its mutex -- Scene's only
+    // cross-thread face, matching the WorldSessionManager cross-thread
+    // convention): enqueue returns immediately; it is rejected with false
+    // when the queue is full or script is not attached.
+    // Execution face: Scene::tick runs a fixed debug point in the first beat
+    // in the sandbox (eval_debug semantics fully apply -- budget, throttling,
+    // result truncation), results are returned by id; unclaimed results are
+    // dropped oldest-first subject to a depth cap.
     struct DebugEvalRequest {
-        std::uint64_t id;    // transport 关联回传
+        std::uint64_t id;    // transport correlation for the return path
         std::string source;
     };
     struct DebugEvalResult {
         std::uint64_t id;
         bool ok = false;
-        std::string result;  // 结果串（截断归 ScriptRuntime 管辖）
+        std::string result;  // result string (truncation is ScriptRuntime's job)
     };
     bool enqueue_debug_eval(std::uint64_t id, const std::string& source);
     std::vector<DebugEvalResult> drain_debug_eval_results();
     void set_debug_eval_queue_depth(std::size_t depth) noexcept;
     [[nodiscard]] std::size_t debug_eval_queue_depth() const noexcept;
 
-    // ---- tick 六阶段 ----
-    void update(float delta_time);        // 兼容旧调用（转发 tick）
+    // ---- Six tick phases ----
+    void update(float delta_time);        // legacy call shim (forwards to tick)
     void tick(double delta_seconds) noexcept;
     [[nodiscard]] std::uint64_t tick_count() const noexcept;
-    // 各阶段累计执行次数（可观察；正常时各阶段 == tick_count）
+    // Cumulative execution count per phase (observable; normally each phase
+    // count == tick_count)
     [[nodiscard]] std::uint64_t phase_count(SceneTickPhase phase) const noexcept;
 
 private:
     void run_phase(SceneTickPhase phase) noexcept;
     void on_aoi_event(const SceneAoi::Event& event) noexcept;
-    // attrsync 与 script 均在位时架桥（attach_script / attach_attrsync 入口）。
+    // Bridge installed when attrsync and script are both in place (entry via
+    // attach_script / attach_attrsync).
     void install_attr_hook_bridge();
 
     std::uint64_t scene_id_ = 0;
     std::string name_;
     std::unordered_map<std::uint64_t, EntityPtr> entities_;
     std::unordered_map<std::uint64_t, apollo::game::cell::AvatarPtr> avatars_;  // key = PlayerId.value()
-    std::vector<apollo::game::core::PlayerId> avatar_order_;  // 进场顺序可观察
+    std::vector<apollo::game::core::PlayerId> avatar_order_;  // entry order observable
     SceneAoi aoi_;
-    apollo::game::attrsync::AttrSyncManager* attrsync_ = nullptr;  // attach 期有效
+    apollo::game::attrsync::AttrSyncManager* attrsync_ = nullptr;  // valid during attach
     std::vector<apollo::game::attrsync::AttrSyncFrame> attrsync_outbound_;
-    apollo::script::ScriptRuntime* script_ = nullptr;  // attach 期有效
-    std::uint64_t attr_hook_frame_budget_ = 200000;    // §5.2 帧级钩子预算
+    apollo::script::ScriptRuntime* script_ = nullptr;  // valid during attach
+    std::uint64_t attr_hook_frame_budget_ = 200000;    // §5.2 per-frame hook budget
 
-    // §7.1 attach 执行队列：唯一跨线程面（投递互斥锁 + 请求/结果双端）。
+    // §7.1 attach execution queue: the sole cross-thread face (submission
+    // mutex + request/result deques).
     std::mutex debug_queue_mutex_;
     std::deque<DebugEvalRequest> debug_queue_;
     std::deque<DebugEvalResult> debug_results_;
-    std::size_t debug_eval_queue_depth_ = 8;  // 默认与 eval 同 tick 限流对齐
-    void run_debug_eval_window();             // tick 首拍固定调试点
+    std::size_t debug_eval_queue_depth_ = 8;  // default aligned with the eval
+                                              // per-tick throttle
+    void run_debug_eval_window();             // fixed debug point in the first beat
     std::uint64_t tick_count_ = 0;
     std::uint64_t phase_counts_[6] = {0, 0, 0, 0, 0, 0};
 };

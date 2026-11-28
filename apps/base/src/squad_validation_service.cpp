@@ -13,7 +13,8 @@ constexpr std::int32_t kCodeMemberMissing = 1;
 constexpr std::int32_t kCodeMemberFrozen = 2;
 constexpr std::int32_t kCodeBadRoster = 3;
 
-// 名册快照解析（逗号分隔 player_id）：空串/空段/非数字 → 非法（nullopt）。
+// Roster snapshot parsing (comma-separated player_id): empty string / empty
+// segment / non-digit → invalid (nullopt).
 bool parse_members(const std::string& text,
                    std::vector<std::uint64_t>& out) {
     out.clear();
@@ -25,7 +26,7 @@ bool parse_members(const std::string& text,
         const std::size_t comma = text.find(',', i);
         const std::size_t end = (comma == std::string::npos) ? text.size() : comma;
         if (end == i) {
-            return false;  // 空段（",100" / "100," / "100,,200"）
+            return false;  // empty segment (",100" / "100," / "100,,200")
         }
         std::uint64_t value = 0;
         for (std::size_t j = i; j < end; ++j) {
@@ -44,7 +45,8 @@ bool parse_members(const std::string& text,
     return !out.empty();
 }
 
-// 拒因成员清单（player_id 逗号分隔，契约 973.failed_members 口径）。
+// Rejection-reason member list (comma-separated player_id, the contract
+// 973.failed_members contract).
 std::string join_ids(const std::vector<std::uint64_t>& ids) {
     std::string out;
     for (const auto id : ids) {
@@ -112,8 +114,9 @@ void SquadValidationService::on_validation(
         return;
     }
 
-    // 逐成员盖资格章（档案存在 + 未冻结）：缺档与冻结并存报缺档码，
-    // failed_members 带全部拒因成员。
+    // Stamp eligibility per member (profile exists + not frozen): when
+    // missing profiles and frozen members coexist, report the missing code;
+    // failed_members carries every rejected member.
     std::vector<std::uint64_t> missing;
     std::vector<std::uint64_t> frozen;
     for (const auto member : members) {
@@ -138,8 +141,10 @@ void SquadValidationService::on_validation(
         return;
     }
 
-    // 全员合格：序无关 FNV-1a 盖章（与 cell 侧 enter 核验同算法同口径），
-    // 回 973 后即发 974 容量预留申请（槽数=成员数）。
+    // Everyone eligible: order-independent FNV-1a stamp (same algorithm and
+    // same contract as the cell-side enter verification); after replying 973,
+    // immediately send the 974 capacity-reservation request (slots = member
+    // count).
     const std::string roster_hash =
         squad_instance::roster_hash_of(members);
     if (!link_.send_validation_reply(request.request_id, true, roster_hash,
@@ -155,7 +160,7 @@ void SquadValidationService::on_validation(
                                      roster_hash,
                                      static_cast<std::int32_t>(members.size()))) {
         bump(&SquadValidationCounters::send_failures);
-        return;  // 未发即无在册申请（975 不会来，哑管道不重试）
+        return;  // never sent = never registered (975 will not come; the dumb pipe does not retry)
     }
     bump(&SquadValidationCounters::capacity_requests_out);
 
@@ -177,12 +182,13 @@ void SquadValidationService::on_grant(const SquadCapacityGrant& grant) {
     if (!grant.granted) {
         bump(&SquadValidationCounters::grants_rejected);
         std::lock_guard<std::mutex> guard(mutex_);
-        pending_.erase(grant.request_id);  // 拒绝即收册（整批不放凭证）
+        pending_.erase(grant.request_id);  // a rejection closes the ledger (no credentials released for the batch)
         return;
     }
 
-    // 签发时预留窗已过 = 按拒绝处理（04 §4.3 预留生命周期，不放凭证；
-    // expires_at=0 = 不设窗）。
+    // Reservation window already past at issue time = treat as a rejection
+    // (04 §4.3 reservation lifecycle; no credentials released;
+    // expires_at=0 = no window set).
     const std::uint64_t now = clock_();
     if (grant.expires_at != 0 && now >= grant.expires_at) {
         bump(&SquadValidationCounters::grants_expired);
@@ -200,11 +206,12 @@ void SquadValidationService::on_grant(const SquadCapacityGrant& grant) {
             return;
         }
         pending = it->second;
-        pending_.erase(it);  // 一次性裁决：重放同号不再签发
+        pending_.erase(it);  // one-shot verdict: replaying the same id never re-issues
     }
 
-    // 逐成员签发 976（967 每条目一帧）：expires_at 带预留窗原值（凭证
-    // 有效期 = 预留窗，enter 消费须在窗内），issuer=base:<id>。
+    // Issue 976 per member (967: one frame per entry): expires_at carries the
+    // reservation window's original value (credential validity = the
+    // reservation window; enter must consume within it), issuer=base:<id>.
     const std::string issuer =
         "base:" + std::to_string(config_.base_id);
     for (const auto member : pending.members) {
@@ -215,7 +222,7 @@ void SquadValidationService::on_grant(const SquadCapacityGrant& grant) {
                 pending.party_id, pending.instance_id, pending.cell_id,
                 pending.roster_hash, issued_at, grant.expires_at, issuer)) {
             bump(&SquadValidationCounters::send_failures);
-            return;  // 链路断：余员不签发（哑管道不重试，计数显形）
+            return;  // link down: remaining members not issued (the dumb pipe does not retry; counters make it visible)
         }
         bump(&SquadValidationCounters::credentials_out);
     }

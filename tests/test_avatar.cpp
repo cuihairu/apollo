@@ -1,17 +1,17 @@
-// Avatar 玩家对象模型单测（P0-2 产物验证）。
+// Avatar player object model unit tests (P0-2 artifact verification).
 //
-// 覆盖（player-object-model §2/§3 + term-contract §1.2 口径）：
-//   1. Avatar 身份与场景归属：进 scene 生（attach 即 Active）、出 scene 死；
-//   2. 移动权威（Cell 职责一）：server-authority 位置 + reconcile 序门禁
-//      （乱序/重放拒绝、非 Active 态拒绝）；
-//   3. 战斗权威（Cell 职责二）：hp 结算、击杀判定、Leaving 态不结算；
-//   4. AOI 广播（Cell 职责三）：viewer 集合幂等增删 + 广播计数；
-//   5. Avatar 投影（player-object-model §3）：home_zone_id 单向拷贝、
-//      Avatar 非 Online → Avatar 挂起、投影标记；
-//   6. Avatar P0-2 扩展：home_zone_id 变更即脏 + journal 钩子触发；
-//   7. PlayerId/EntityId 强分型：互不隐式转换（编译期校验）、无效哨兵、哈希键。
+// Coverage (player-object-model §2/§3 + term-contract §1.2 contract):
+//   1. Avatar identity and scene ownership: born on entering a scene (attach means Active), dies on leaving;
+//   2. Movement authority (Cell duty one): server-authority position + reconcile ordering gate
+//      (out-of-order/replay rejected, non-Active rejected);
+//   3. Combat authority (Cell duty two): hp settlement, kill adjudication, no settlement in Leaving state;
+//   4. AOI broadcast (Cell duty three): idempotent viewer-set add/remove + broadcast counts;
+//   5. Avatar projection (player-object-model §3): one-way copy of home_zone_id,
+//      Avatar not Online → Avatar suspended, projection flag;
+//   6. Avatar P0-2 extension: home_zone_id change immediately marks dirty + journal hook fires;
+//   7. PlayerId/EntityId strong typing: no implicit conversion (compile-time checked), invalid sentinels, hash keys.
 //
-// 无网络、无定时器：全部纯内存断言，确定性单测。
+// No network, no timers: purely in-memory assertions, deterministic unit tests.
 
 #include "apollo/game/core/entity.hpp"
 #include "apollo/game/base/avatar.hpp"
@@ -64,7 +64,7 @@ bool test_avatar_lifecycle_states() {
     avatar.suspend();
     TEST_ASSERT(avatar.state() == AvatarState::Suspended, "suspend 进入挂起");
 
-    avatar.suspend();  // 幂等
+    avatar.suspend();  // idempotent
     TEST_ASSERT(avatar.state() == AvatarState::Suspended, "重复 suspend 幂等");
 
     avatar.resume();
@@ -73,7 +73,7 @@ bool test_avatar_lifecycle_states() {
     avatar.begin_leave();
     TEST_ASSERT(avatar.state() == AvatarState::Leaving, "begin_leave 进入 Leaving");
 
-    avatar.suspend();  // Leaving 不可回退
+    avatar.suspend();  // Leaving cannot be rolled back
     TEST_ASSERT(avatar.state() == AvatarState::Leaving, "Leaving 不可被 suspend 覆盖");
     avatar.resume();
     TEST_ASSERT(avatar.state() == AvatarState::Leaving, "Leaving 不可被 resume 覆盖");
@@ -102,12 +102,12 @@ bool test_avatar_move_authority_reconcile() {
     TEST_ASSERT(avatar.reconcile(2, forward), "更大序应接受");
     TEST_ASSERT(avatar.position().y == 5.0f, "新位置生效");
 
-    // 非 Active 态不接收移动输入
+    // Non-Active states do not accept movement input
     avatar.suspend();
     TEST_ASSERT(!avatar.reconcile(3, rollback), "Suspended 态拒绝移动输入");
     avatar.resume();
 
-    // 场景初始化落点走 set_position（server 权威直接写）
+    // Scene initialization sets the landing spot via set_position (server authority writes directly)
     avatar.set_position({7.0f, 8.0f, 9.0f});
     TEST_ASSERT(avatar.position().z == 9.0f, "set_position 为权威直写路径");
     return true;
@@ -127,7 +127,7 @@ bool test_avatar_combat_authority() {
     TEST_ASSERT(avatar.hp() == 0, "hp 下限钳 0");
     TEST_ASSERT(avatar.hp() == 0, "致死判定于 hp<=0");
 
-    // Leaving 态不结算（出场景后战斗权威终止）
+    // No settlement in Leaving state (combat authority ends after leaving the scene)
     Avatar leaving(PlayerId(2), EntityId(3), "Left");
     leaving.begin_leave();
     leaving.apply_damage(10);
@@ -147,7 +147,7 @@ bool test_avatar_aoi_broadcast() {
     TEST_ASSERT(avatar.viewer_count() == 2, "两个 viewer 入列");
     TEST_ASSERT(avatar.is_viewer(v1) && avatar.is_viewer(v2), "viewer 在列");
 
-    avatar.add_viewer(v1);  // 幂等
+    avatar.add_viewer(v1);  // idempotent
     TEST_ASSERT(avatar.viewer_count() == 2, "重复 add 幂等");
 
     avatar.remove_viewer(v1);
@@ -168,7 +168,7 @@ bool test_avatar_projection_from_gameplay_snapshot() {
     TEST_ASSERT(avatar.home_zone_id() == 0, "投影前无 home zone");
     TEST_ASSERT(avatar.max_hp() == 100 && avatar.hp() == 100, "出厂态 100/100");
 
-    // 只读玩法快照单向投影（值拷贝；跨界不持 Avatar 指针，todo L84 纪律）
+    // Read-only gameplay snapshot, one-way projection (value copy; no cross-boundary Avatar pointer, todo L84 discipline)
     apollo::game::base::GameplaySnapshot snap;
     snap.home_zone_id = 3;
     snap.max_hp = 240;
@@ -180,7 +180,8 @@ bool test_avatar_projection_from_gameplay_snapshot() {
                 "基础属性从快照播种");
     TEST_ASSERT(avatar.state() == AvatarState::Active, "投影不改场景生命周期态");
 
-    // 快照越界收口：max_hp 缺失兜底 1、负 hp 落 0（血面上限恒有效）
+    // Snapshot out-of-range close-out: missing max_hp backstops to 1, negative hp clamps to 0
+    // (the health ceiling is always valid)
     apollo::game::base::GameplaySnapshot bad;
     bad.max_hp = -5;
     bad.hp = -1;
@@ -194,7 +195,7 @@ bool test_avatar_home_zone_journal() {
 
     TEST_ASSERT(base_avatar.home_zone_id() == 0, "初始未分配 home zone");
 
-    // 变更 → 脏 + journal 引发（用可观测计数验证）
+    // Change → dirty + journal trigger (verified via an observable counter)
     int call_count = 0;
     base_avatar.set_journal([&call_count](const apollo::game::base::Avatar& avatar_ref,
                                           std::string_view reason) -> bool {
@@ -209,7 +210,7 @@ bool test_avatar_home_zone_journal() {
     TEST_ASSERT(call_count == 1, "journal 钩子随脏上报触发一次");
     TEST_ASSERT(base_avatar.dirty_reasons().size() == 1, "脏原因入队");
 
-    base_avatar.set_home_zone_id(3);  // 同值幂等
+    base_avatar.set_home_zone_id(3);  // same value is idempotent
     TEST_ASSERT(call_count == 1, "同值设置不重复上报");
 
     base_avatar.set_home_zone_id(4);
@@ -222,7 +223,7 @@ bool test_avatar_home_zone_journal() {
 }
 
 bool test_playerid_strong_typing() {
-    // 编译期：PlayerId 与 EntityId 互不隐式转换（强分型的意义所在）
+    // Compile time: PlayerId and EntityId do not implicitly convert (the point of strong typing)
     static_assert(!std::is_convertible_v<EntityId, PlayerId>,
                   "EntityId 不得隐式转换为 PlayerId");
     static_assert(!std::is_convertible_v<PlayerId, EntityId>,
@@ -237,7 +238,7 @@ bool test_playerid_strong_typing() {
     TEST_ASSERT(PlayerId(5).value() == 5, "value 访问原值");
     TEST_ASSERT(PlayerId::invalid() == PlayerId{}, "invalid 哨兵 == 默认构造");
 
-    // 哈希键（WorldSessionManager::player_index_ 同型用法）
+    // Hash key (same typed usage as WorldSessionManager::player_index_)
     std::unordered_map<PlayerId, int, apollo::game::core::PlayerIdHash> index;
     index[PlayerId(1)] = 100;
     index[PlayerId(2)] = 200;
@@ -249,7 +250,7 @@ bool test_playerid_strong_typing() {
 bool test_avatar_migration_freeze_unfreeze() {
     Avatar avatar(PlayerId(31), EntityId(3031));
 
-    // 冻结窗口：Active → Frozen（D16 源冻结——确认前不收输入/伤害）
+    // Freeze window: Active → Frozen (D16 source freeze — no input/damage accepted before confirmation)
     avatar.set_hp(40, 90);
     avatar.reconcile(8, {1.0f, 2.0f, 3.0f});
     avatar.freeze();
@@ -259,13 +260,13 @@ bool test_avatar_migration_freeze_unfreeze() {
     TEST_ASSERT(!avatar.apply_damage(10), "冻结态不结算伤害");
     TEST_ASSERT(avatar.hp() == 40, "冻结态血量定格");
 
-    // 源解冻（取消路径唯一出口）：Frozen → Active，原态无损
+    // Source unfreeze (the only exit on the cancel path): Frozen → Active, original state intact
     avatar.unfreeze();
     TEST_ASSERT(avatar.state() == AvatarState::Active, "解冻回 Active");
     TEST_ASSERT(avatar.reconcile(9, {4.0f, 5.0f, 6.0f}), "解冻后恢复受理");
     TEST_ASSERT(avatar.apply_damage(10) == false && avatar.hp() == 30, "解冻后恢复结算");
 
-    // 非法迁移拒绝：仅 Active 可冻结；仅 Frozen 可解冻
+    // Illegal transitions rejected: only Active can be frozen; only Frozen can be unfrozen
     avatar.suspend();
     avatar.freeze();
     TEST_ASSERT(avatar.state() == AvatarState::Suspended, "挂起态不可冻结");
@@ -279,7 +280,7 @@ bool test_avatar_migration_freeze_unfreeze() {
 }
 
 bool test_avatar_runtime_capture_restore() {
-    // 捕获：cell 权威运行态定格（实体 ID/血量/序号水位）
+    // Capture: freeze-frame of the cell-authoritative runtime state (entity ID / hp / sequence watermark)
     Avatar source(PlayerId(32), EntityId(3032));
     source.set_hp(37, 80);
     source.reconcile(12, {1.0f, 1.0f, 1.0f});
@@ -289,7 +290,7 @@ bool test_avatar_runtime_capture_restore() {
     TEST_ASSERT(captured.last_reconciled_seq == 12, "捕获含序号水位");
     TEST_ASSERT(captured == source.capture_runtime(), "捕获值可比对（值语义）");
 
-    // 播种：同实体目标恢复运行态（血量越界收口、水位直移）
+    // Seed: restore runtime state on a target with the same entity (hp clamped, watermark moved directly)
     Avatar target(PlayerId(32), EntityId(3032));
     TEST_ASSERT(target.restore_runtime(captured), "同实体播种受理");
     TEST_ASSERT(target.hp() == 37 && target.max_hp() == 80, "血量恢复");
@@ -297,7 +298,8 @@ bool test_avatar_runtime_capture_restore() {
     TEST_ASSERT(!target.reconcile(5, {}), "旧包重放门随水位保留（迁移清零即失效）");
     TEST_ASSERT(target.reconcile(13, {2.0f, 2.0f, 2.0f}), "新序号受理");
 
-    // 越界收口：捕获值超界落回有效血面（max 兜底 1、hp 收进 [0, max]）
+    // Out-of-range close-out: captured values that exceed bounds fall back to a valid health surface
+    // (max backstops to 1, hp clamped into [0, max])
     Avatar clamped(PlayerId(32), EntityId(3032));
     auto over = captured;
     over.max_hp = 0;
@@ -305,7 +307,7 @@ bool test_avatar_runtime_capture_restore() {
     TEST_ASSERT(clamped.restore_runtime(over), "越界播种受理");
     TEST_ASSERT(clamped.max_hp() == 1 && clamped.hp() == 1, "越界值收口");
 
-    // 错体拒收：实体 ID 稳定跨迁移不变——错体不改状态
+    // Wrong-entity rejected: the entity ID stays stable across migration — a wrong entity leaves state unchanged
     Avatar stranger(PlayerId(32), EntityId(7777));
     const auto before = stranger.capture_runtime();
     TEST_ASSERT(!stranger.restore_runtime(captured), "错体播种拒收");

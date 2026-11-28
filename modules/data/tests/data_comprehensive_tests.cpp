@@ -266,7 +266,7 @@ TEST(memory_connection_reconnect) {
 TEST(memory_connection_query_without_connect) {
     apollo::data::orm::MemoryConnection conn;
 
-    // 未连接即查询：impl 显式拒答（ok=false + error），不返回空结果
+    // Querying while disconnected: the impl explicitly rejects it (ok=false + error) rather than returning an empty result
     auto result = conn.execute_query("SELECT 1");
 
     ASSERT_FALSE(result.ok);
@@ -636,17 +636,17 @@ TEST(orm_transaction_simulation) {
         std::make_shared<apollo::data::core::SimpleDataSource>(
             [conn]() -> apollo::data::core::ConnectionPtr { return conn; }));
 
-    // impl 口径：execute_update 对未 seed 的 SQL 是无操作（不模拟写），
-    // seed 按精确 SQL 串取回——UPDATE 返回 ok 但余额不变
+    // impl terms: execute_update is a no-op for SQL that was not seeded (no simulated write),
+    // seeds are keyed by the exact SQL string — UPDATE returns ok but the balance is unchanged
     templ.update("UPDATE accounts SET balance = 900 WHERE account = 'A'");
     templ.update("UPDATE accounts SET balance = 600 WHERE account = 'B'");
 
-    // Verify balances（用 seed 的原始 SQL 串取回）
+    // Verify balances (retrieved via the original seeded SQL string)
     auto accounts = templ.query("SELECT * FROM accounts");
 
     ASSERT_EQ(accounts.rows.size(), 2);
-    ASSERT_EQ(accounts.rows[0]["balance"], "1000");  // Account A（update 不生效）
-    ASSERT_EQ(accounts.rows[1]["balance"], "500");   // Account B（update 不生效）
+    ASSERT_EQ(accounts.rows[0]["balance"], "1000");  // Account A (update had no effect)
+    ASSERT_EQ(accounts.rows[1]["balance"], "500");   // Account B (update had no effect)
 
     conn->disconnect();
 

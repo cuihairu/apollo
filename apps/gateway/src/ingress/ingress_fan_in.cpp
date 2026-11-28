@@ -15,7 +15,8 @@ public:
         if (bindings_.empty()) {
             throw std::invalid_argument("ingress fan-in needs at least one child");
         }
-        // 号段互斥是 send/close 路由正确性的前提——重叠即装配拒绝。
+        // Mutually exclusive id ranges are the precondition for correct
+        // send/close routing — any overlap is an assembly rejection.
         for (std::size_t i = 0; i < bindings_.size(); ++i) {
             const std::uint64_t lo = bindings_[i].connectionIdBase + 1;
             const std::uint64_t hi = bindings_[i].connectionIdBase + stride_;
@@ -43,7 +44,8 @@ public:
                 started.push_back(i);
             }
         } catch (...) {
-            // 已启的子入口收干净再抛（半启动状态不留缝）。
+            // Cleanly stop the children already started before rethrowing
+            // (leave no half-started seam).
             for (const auto i : started) {
                 bindings_[i].server->stop();
             }
@@ -58,15 +60,16 @@ public:
     }
 
     void pump() override {
-        // 各子入口先泵后发事件：observer 回调在泵线程、重入 send/close 落
-        // 子入口投递队列（下拍排空）。
+        // Pump each child ingress before firing events: observer callbacks
+        // run on the pump thread and re-entrant send/close goes into the
+        // child's handoff queue (drained on the next tick).
         for (auto& binding : bindings_) {
             binding.server->pump();
         }
     }
 
     std::uint16_t listenPort() const override {
-        // 首个子入口的监听端口（装配序即主入口序）。
+        // The first child ingress's listen port (assembly order is primary-ingress order).
         for (const auto& binding : bindings_) {
             const std::uint16_t port = binding.server->listenPort();
             if (port != 0) {
@@ -123,7 +126,7 @@ public:
     }
 
     void setObserver(IClientIngressObserver* observer) override {
-        // 观测面统一转发：子入口各自持有同一指针（回调仍在其泵线程发）。
+        // Forward uniformly on the observation surface: each child holds the same pointer (callbacks still fire on its pump thread).
         for (auto& binding : bindings_) {
             binding.server->setObserver(observer);
         }
@@ -140,7 +143,7 @@ private:
                 return binding.server.get();
             }
         }
-        return nullptr;  // 越界号：迟到操作容忍（同 TCP 入口落地丢弃）
+        return nullptr;  // out-of-range id: tolerate late ops (drop on arrival, same as the TCP ingress)
     }
 
     std::vector<IngressFanInBinding> bindings_;

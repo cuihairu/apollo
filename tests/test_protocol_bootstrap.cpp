@@ -179,7 +179,7 @@ bool test_squad_wire_codec() {
     using apollo::protocol::MessageCodec;
     using apollo::protocol::MessageHeader;
 
-    // C2S 上行族：party create（空 body）/ join / launch / enter / start / kill。
+    // C2S uplink family: party create (empty body) / join / launch / enter / start / kill.
     const auto create = MessageCodec::encode(apollo::protocol::PartyCreateRequest{}, 42);
     auto header = MessageCodec::parseHeader(create);
     TEST_ASSERT(
@@ -232,7 +232,7 @@ bool test_squad_wire_codec() {
     TEST_ASSERT(decodedKill.partyId == 7001, "squad kill party decoded");
     TEST_ASSERT(decodedKill.monsterEntityId == 90002, "squad kill monster decoded");
 
-    // S2C 下行族：party result / squad result / squad state。
+    // S2C downlink family: party result / squad result / squad state.
     apollo::protocol::PartyResult partyResult;
     partyResult.op = static_cast<int32_t>(apollo::protocol::SquadOp::PARTY_CREATE);
     partyResult.code = 0;
@@ -295,7 +295,7 @@ bool test_squad_wire_codec() {
                     decodedState.monsters[2] == 91003,
                 "squad state live monsters decoded");
 
-    // 截断 body 必须拒收（短 body 不允许静默读越界）。
+    // A truncated body must be rejected (a short body must never silently read out of bounds).
     bool threw = false;
     try {
         const std::vector<uint8_t> truncated(stateFrame.begin(), stateFrame.begin() + 10);

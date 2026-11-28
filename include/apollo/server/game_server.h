@@ -14,21 +14,21 @@
 namespace apollo {
 namespace server {
 
-/// 服务器配置
+/// Server configuration
 struct ServerConfig {
-    std::string name;              // 服务器名称
-    std::string host;              // 绑定地址
-    uint16_t port;                 // 绑定端口
-    int threadCount;               // 工作线程数
-    int maxConnections;            // 最大连接数
+    std::string name;              // server name
+    std::string host;              // bind address
+    uint16_t port;                 // bind port
+    int threadCount;               // worker thread count
+    int maxConnections;            // max connection count
 
-    // 配置文件路径
+    // Config file path
     std::string configFile;
 
-    // 日志配置
+    // Logging configuration
     std::string logPath;
-    uint32_t logMaxSize;           // 日志文件最大大小（字节）
-    uint32_t logMaxFiles;          // 日志文件最大数量
+    uint32_t logMaxSize;           // max log file size (bytes)
+    uint32_t logMaxFiles;          // max log file count
 
     ServerConfig()
         : port(0), threadCount(0), maxConnections(1000)
@@ -36,7 +36,7 @@ struct ServerConfig {
         , logMaxFiles(10) {}
 };
 
-/// 服务器状态
+/// Server state
 enum class ServerState : uint8_t {
     Stopped = 0,
     Starting = 1,
@@ -45,67 +45,67 @@ enum class ServerState : uint8_t {
     Error = 4
 };
 
-/// 启动阶段
+/// Startup phases
 enum class StartupPhase : uint8_t {
-    PreInit = 0,        // 预初始化（加载配置等）
-    InitComponents = 1, // 初始化组件
-    PostInit = 2,       // 后初始化（组件依赖注入）
-    StartNetworking = 3, // 启动网络
-    Ready = 4           // 就绪
+    PreInit = 0,        // pre-initialization (config loading etc.)
+    InitComponents = 1, // component initialization
+    PostInit = 2,       // post-initialization (component dependency injection)
+    StartNetworking = 3, // start networking
+    Ready = 4           // ready
 };
 
-/// 组件接口
+/// Component interface
 class IServerComponent {
 public:
     virtual ~IServerComponent() = default;
 
-    /// 获取组件名称
+    /// Get the component name
     virtual std::string getName() const = 0;
 
-    /// 初始化
+    /// Initialize
     virtual bool initialize(const ServerConfig& config) = 0;
 
-    /// 启动
+    /// Start
     virtual bool start() = 0;
 
-    /// 停止
+    /// Stop
     virtual void stop() = 0;
 
-    /// 获取组件状态
+    /// Get the component state
     virtual bool isRunning() const = 0;
 };
 
-/// 生命周期监听器
+/// Lifecycle listener
 class IServerLifecycleListener {
 public:
     virtual ~IServerLifecycleListener() = default;
 
-    /// 配置加载后
+    /// After config is loaded
     virtual void onConfigLoaded(const ServerConfig&) {}
 
-    /// 初始化开始
+    /// Initialization started
     virtual void onInitializeStart() {}
 
-    /// 初始化完成
+    /// Initialization complete
     virtual void onInitializeComplete(bool) {}
 
-    /// 启动开始
+    /// Startup started
     virtual void onStartupStart() {}
 
-    /// 启动完成
+    /// Startup complete
     virtual void onStartupComplete(bool) {}
 
-    /// 关闭开始
+    /// Shutdown started
     virtual void onShutdownStart() {}
 
-    /// 关闭完成
+    /// Shutdown complete
     virtual void onShutdownComplete() {}
 
-    /// 阶段变化
+    /// Phase transition
     virtual void onPhaseChanged(StartupPhase, StartupPhase) {}
 };
 
-/// 默认生命周期监听器
+/// Default lifecycle listener
 class DefaultLifecycleListener : public IServerLifecycleListener {
 public:
     void onConfigLoaded(const ServerConfig& config) override {
@@ -147,17 +147,17 @@ public:
     }
 };
 
-/// 服务器统计信息
+/// Server statistics
 struct ServerStats {
-    uint64_t startTime;           // 启动时间（毫秒时间戳）
-    uint64_t uptime;              // 运行时间（毫秒）
-    uint32_t currentConnections;  // 当前连接数
-    uint32_t totalConnections;    // 总连接数
-    uint64_t totalBytesReceived;  // 总接收字节
-    uint64_t totalBytesSent;      // 总发送字节
-    uint32_t requestsPerSecond;   // 每秒请求数
-    double cpuUsage;              // CPU 使用率
-    double memoryUsage;           // 内存使用量（MB）
+    uint64_t startTime;           // start time (ms timestamp)
+    uint64_t uptime;              // uptime (ms)
+    uint32_t currentConnections;  // current connection count
+    uint32_t totalConnections;    // total connections
+    uint64_t totalBytesReceived;  // total bytes received
+    uint64_t totalBytesSent;      // total bytes sent
+    uint32_t requestsPerSecond;   // requests per second
+    double cpuUsage;              // CPU usage
+    double memoryUsage;           // memory usage (MB)
 
     ServerStats()
         : startTime(0), uptime(0)
@@ -166,63 +166,63 @@ struct ServerStats {
         , requestsPerSecond(0), cpuUsage(0.0), memoryUsage(0.0) {}
 };
 
-/// 游戏服务器基类
+/// Game server base class
 class GameServer {
 public:
     GameServer();
     virtual ~GameServer();
 
-    /// 禁止拷贝和移动
+    /// No copy / no move
     GameServer(const GameServer&) = delete;
     GameServer& operator=(const GameServer&) = delete;
 
-    /// 设置配置
+    /// Set the configuration
     void setConfig(const ServerConfig& config);
 
-    /// 添加组件
+    /// Add a component
     void addComponent(std::shared_ptr<IServerComponent> component);
 
-    /// 设置生命周期监听器
+    /// Set the lifecycle listener
     void setLifecycleListener(IServerLifecycleListener* listener);
 
-    /// 初始化服务器
+    /// Initialize the server
     bool initialize();
 
-    /// 启动服务器
+    /// Start the server
     bool start();
 
-    /// 停止服务器
+    /// Stop the server
     void stop();
 
-    /// 阻塞运行（直到服务器停止）
+    /// Run blocking (until the server stops)
     void run();
 
-    /// 获取服务器状态
+    /// Get the server state
     ServerState getState() const { return state_; }
 
-    /// 获取统计信息
+    /// Get statistics
     ServerStats getStats() const;
 
-    /// 获取配置
+    /// Get the configuration
     const ServerConfig& getConfig() const { return config_; }
 
-    /// 是否运行中
+    /// Whether running
     bool isRunning() const { return state_ == ServerState::Running; }
 
 protected:
-    /// 子类重写：自定义初始化逻辑
+    /// Override in subclasses: custom initialization
     virtual bool onInitialize() { return true; }
 
-    /// 子类重写：自定义启动逻辑
+    /// Override in subclasses: custom startup
     virtual bool onStart() { return true; }
 
-    /// 子类重写：自定义停止逻辑
+    /// Override in subclasses: custom shutdown
     virtual void onStop() {}
 
-    /// 子类重写：主循环（每帧调用）
+    /// Override in subclasses: main loop (called every frame)
     virtual void onUpdate() {}
 
-    /// 通知阶段变化
+    /// Notify a phase transition
     void notifyPhaseChanged(StartupPhase phase);
 
 private:
@@ -247,33 +247,33 @@ private:
     mutable std::mutex mutex_;
 };
 
-/// 服务器构建器
+/// Server builder
 class ServerBuilder {
 public:
     ServerBuilder();
 
-    /// 设置服务器名称
+    /// Set the server name
     ServerBuilder& name(const std::string& name);
 
-    /// 设置绑定地址
+    /// Set the bind address
     ServerBuilder& bind(const std::string& host, uint16_t port);
 
-    /// 设置线程数
+    /// Set the thread count
     ServerBuilder& threads(int count);
 
-    /// 设置最大连接数
+    /// Set the max connection count
     ServerBuilder& maxConnections(int count);
 
-    /// 设置配置文件
+    /// Set the config file
     ServerBuilder& configFile(const std::string& path);
 
-    /// 添加组件
+    /// Add a component
     ServerBuilder& component(std::shared_ptr<IServerComponent> component);
 
-    /// 设置生命周期监听器
+    /// Set the lifecycle listener
     ServerBuilder& lifecycleListener(IServerLifecycleListener* listener);
 
-    /// 构建服务器
+    /// Build the server
     std::unique_ptr<GameServer> build();
 
 private:
@@ -282,7 +282,7 @@ private:
     IServerLifecycleListener* lifecycleListener_;
 };
 
-/// 便捷宏定义
+/// Convenience macros
 #define SERVER_NAME(name) \
     std::string getServerName() const override { return name; }
 
@@ -290,10 +290,10 @@ private:
     type get##name() const { return config_.name; }
 
 //==============================================================================
-// 预定义组件
+// Predefined components
 //==============================================================================
 
-/// 日志组件
+/// Logging component
 class LoggingComponent : public IServerComponent {
 public:
     explicit LoggingComponent(const std::string& logPath);
@@ -309,7 +309,7 @@ private:
     std::atomic<bool> running_{false};
 };
 
-/// 定时器组件
+/// Timer component
 class TimerComponent : public IServerComponent {
 public:
     TimerComponent();
@@ -324,7 +324,7 @@ private:
     std::atomic<bool> running_{false};
 };
 
-/// 网络组件
+/// Network component
 class NetworkComponent : public IServerComponent {
 public:
     explicit NetworkComponent(uint16_t port);
@@ -342,7 +342,7 @@ private:
     std::atomic<bool> running_{false};
 };
 
-/// RPC 组件
+/// RPC component
 class RpcComponent : public IServerComponent {
 public:
     RpcComponent();
@@ -357,7 +357,7 @@ private:
     std::atomic<bool> running_{false};
 };
 
-/// 数据库组件
+/// Database component
 class DatabaseComponent : public IServerComponent {
 public:
     DatabaseComponent();

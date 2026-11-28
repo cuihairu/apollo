@@ -1,5 +1,5 @@
-// RemoteEntityCall 四件套测试（RemoteEntityRef / RemoteMethodSchema /
-// RouteResolver / RpcTrace）。
+// RemoteEntityCall four-piece tests (RemoteEntityRef / RemoteMethodSchema /
+// RouteResolver / RpcTrace).
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -35,7 +35,7 @@ TEST(RemoteEntityRef, FieldAccess) {
     ref.target_app    = "world-1";
     ref.role          = AuthorityRole::Replica;
     ref.route_version = 7;
-    ref.topology_version = 9;  // 与 route_version 分域（D07 版本域分立）
+    ref.topology_version = 9;  // separate domain from route_version (D07 version-domain split)
     ref.shard_key     = 3;
 
     EXPECT_EQ(ref.entity_id, 42u);

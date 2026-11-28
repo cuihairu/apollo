@@ -1,15 +1,15 @@
-// WorldHost 定帧语义单测（P0-1 产物验证）。
+// WorldHost fixed-step semantics unit test (P0-1 deliverable verification).
 //
-// 覆盖（contract clock-and-time §3 口径）：
-//   1. 默认 tick 率 = 10Hz（契约/文档裁决，非 20Hz）；
-//   2. 固定步长推进：tick 号全序单调、delta_seconds 恒为步长（不随真实间隔抖动）；
-//   3. 首帧不推进（0 为无效哨兵，首个完整 tick 计 1）；
-//   4. 有界追赶：积压在连跑上限内补齐；
-//   5. 跳拍：积压超出上限丢弃整步并计数 dropped_ticks；
-//   6. IWorldService initialize/tick/shutdown 生命周期与失败回滚；
-//   7. ThreadAffinity（P0-1 执行上下文标注）：bind/is_owner/check 语义。
+// Coverage (contract clock-and-time §3 terms):
+//   1. Default tick rate = 10Hz (contract/doc ruling, not 20Hz);
+//   2. Fixed-step advance: tick numbers strictly monotonic across the total order, delta_seconds constant at the step size (not jittering with real intervals);
+//   3. First frame doesn't advance (0 is an invalid sentinel, the first complete tick counts as 1);
+//   4. Bounded catch-up: backlog within the run-cap is fully caught up;
+//   5. Skipped ticks: backlog beyond the cap drops whole steps and counts dropped_ticks;
+//   6. IWorldService initialize/tick/shutdown lifecycle and failure rollback;
+//   7. ThreadAffinity (P0-1 execution-context annotation): bind/is_owner/check semantics.
 //
-// 时间确定性：通过注入 fake clock（手动推进虚拟时刻）实现，无 sleep、无 flake。
+// Time determinism: achieved by injecting a fake clock (manual advance of virtual time), no sleep, no flake.
 
 #include "apollo/runtime/world_host.hpp"
 #include "apollo/game/core/thread_affinity.hpp"
@@ -96,7 +96,7 @@ bool test_first_tick_does_not_advance() {
     host.add_world_service(service);
     TEST_ASSERT(host.start(), "start 应成功");
 
-    // 首帧：只记录起点
+    // First frame: only records the start point
     FakeClock::advance(std::chrono::milliseconds(10));
     host.tick();
     TEST_ASSERT(host.tick_context().tick_index == 0, "首帧不推进（0 为无效哨兵）");
@@ -112,27 +112,27 @@ bool test_fixed_step_advance() {
     host.add_world_service(service);
     TEST_ASSERT(host.start(), "start 应成功");
 
-    // 首帧
+    // First frame
     host.tick();
 
-    // 累计 30ms 不足以推进一个步长（100ms）
+    // Cumulative 30ms is not enough to advance one step (100ms)
     FakeClock::advance(std::chrono::milliseconds(30));
     host.tick();
     TEST_ASSERT(host.tick_context().tick_index == 0, "30ms 不足一步，不应推进");
 
-    // 再 30ms（累计 60ms）仍不足
+    // Another 30ms (cumulative 60ms) still not enough
     FakeClock::advance(std::chrono::milliseconds(30));
     host.tick();
     TEST_ASSERT(host.tick_context().tick_index == 0, "60ms 不足一步，不应推进");
 
-    // 再 40ms（累计 100ms）→ 推进 1 步
+    // Another 40ms (cumulative 100ms) -> advances 1 step
     FakeClock::advance(std::chrono::milliseconds(40));
     host.tick();
     TEST_ASSERT(host.tick_context().tick_index == 1, "累计满一步应推进，tick 号从 1 起");
     TEST_ASSERT(service->tick_count == 1, "service 收到 1 次 tick");
     TEST_ASSERT(service->last_delta == 0.1, "delta_seconds 应为固定步长 0.1s");
 
-    // 再 200ms → 推进 2 步（50ms 余量留到下一轮）
+    // Another 200ms -> advances 2 steps (50ms remainder carried to the next round)
     FakeClock::advance(std::chrono::milliseconds(200));
     host.tick();
     TEST_ASSERT(host.tick_context().tick_index == 3, "200ms 应对应 2 步");
@@ -148,9 +148,9 @@ bool test_bounded_catch_up() {
     auto service = std::make_shared<CountingService>();
     host.add_world_service(service);
     TEST_ASSERT(host.start(), "start 应成功");
-    host.tick(); // 首帧
+    host.tick(); // First frame
 
-    // 积压 400ms（4 步）仍在连跑上限（5 步）内 → 全部补齐
+    // Backlog 400ms (4 steps) still within the run-cap (5 steps) -> fully caught up
     FakeClock::advance(std::chrono::milliseconds(400));
     host.tick();
     TEST_ASSERT(host.tick_context().tick_index == 4, "400ms 积压应补齐 4 步");
@@ -165,18 +165,18 @@ bool test_drop_ticks_when_backlog_exceeds_catch_up_limit() {
     auto service = std::make_shared<CountingService>();
     host.add_world_service(service);
     TEST_ASSERT(host.start(), "start 应成功");
-    host.tick(); // 首帧
+    host.tick(); // First frame
 
-    // 积压 3000ms（30 步 >> 上限 5 步）：本轮最多连跑 5 步，其余跳拍
+    // Backlog 3000ms (30 steps >> cap 5 steps): at most 5 steps run this round, the rest are skipped
     FakeClock::advance(std::chrono::milliseconds(3000));
     host.tick();
     TEST_ASSERT(host.tick_context().tick_index == 5, "单次调用最多连跑 5 步");
     TEST_ASSERT(host.dropped_ticks() > 0, "超过上限应记录跳拍");
     TEST_ASSERT(service->tick_count == 5, "service 只收到 5 次 tick");
 
-    // 清理余量后（不足一步）不再推进
+    // After clearing the remainder (less than one step) no further advance
     const auto after_drop = host.tick_context().tick_index;
-    host.tick(); // 无时间流逝
+    host.tick(); // No time elapsed
     TEST_ASSERT(host.tick_context().tick_index == after_drop, "无时间流逝不推进");
 
     return true;
@@ -218,7 +218,7 @@ bool test_thread_affinity() {
     affinity.bind();
     TEST_ASSERT(affinity.is_bound(), "bind 后已绑定");
     TEST_ASSERT(affinity.is_owner(), "绑定线程视角应为 owner");
-    affinity.check(); // 不应触发断言
+    affinity.check(); // Should not trigger the assertion
 
     std::thread other([&] {
         TEST_ASSERT(!affinity.is_owner(), "其他线程视角不应是 owner");

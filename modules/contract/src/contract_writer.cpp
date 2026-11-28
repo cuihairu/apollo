@@ -1,7 +1,8 @@
 /**
  * @file contract_writer.cpp
- * @brief 规范序列化：模型 → 紧凑 XML（一行一属性、固定属性顺序、升序元素）。
- * 输出只依赖模型数据，与输入排版无关——这是 diff 稳定与 hash 稳定的前提。
+ * @brief Canonical serialization: model -> compact XML (one attribute per line,
+ * fixed attribute order, ascending elements). The output depends only on model
+ * data, never on input layout -- a prerequisite for diff and hash stability.
  */
 
 #include "apollo/contract/contract_writer.hpp"
@@ -14,9 +15,10 @@ namespace apollo::contract {
 
 namespace {
 
-// 规范序不信任调用方：即便 Contract 未经 validateAndResolve 排序（手工构造、
-// 部分填充），写出前仍在局部副本上排一遍——canonicalBundle/hash 的稳定性
-// 只依赖模型内容，不依赖输入顺序。
+// Canonical ordering does not trust the caller: even if a Contract has not been
+// sorted by validateAndResolve (hand-built, partially filled), we sort a local
+// copy before writing -- canonicalBundle/hash stability depends only on model
+// content, not on input order.
 std::vector<const AttrDef*> sortedAttrs(const Contract& c) {
     std::vector<const AttrDef*> v;
     v.reserve(c.attrs.size());
@@ -80,7 +82,7 @@ std::string escapeAttr(const std::string& s) {
     return out;
 }
 
-/// 可选字符串属性：空则整段省略
+/// Optional string attribute: omit the whole attribute when empty
 void optAttr(std::ostringstream& os, const char* name, const std::string& v) {
     if (!v.empty()) os << ' ' << name << "=\"" << escapeAttr(v) << "\"";
 }
@@ -138,8 +140,10 @@ std::string writeMessagesXml(const Contract& c) {
     os << "<messages version=\"" << c.version << "\">\n";
     for (const auto* mp : sortedMsgs(c)) {
         const auto& m = *mp;
-        // domain/binding 恒写出（binding 写解析后的值而非输入是否显式声明）——
-        // 输入侧 binding 缺省按通道展开，规范形态与输入排版无关（hash 稳定前提）。
+        // domain/binding are always written (binding writes the resolved value,
+        // not whether the input declared it explicitly) -- on the input side
+        // binding defaults are expanded by channel, so the canonical form is
+        // independent of input layout (a prerequisite for hash stability).
         os << "  <msg id=\"" << m.id << "\" name=\"" << m.name << "\" dir=\""
            << directionToString(m.dir) << "\" channel=\"" << m.channel << "\" domain=\""
            << msgDomainToString(m.domain) << "\" binding=\"" << msgBindingToString(m.binding)
@@ -205,10 +209,12 @@ std::string canonicalBundle(const Contract& c) {
 }
 
 std::string canonicalDomainBundle(const Contract& c, MsgDomain domain) {
-    // 只留该域内容：client 面 = client 域消息 + attrs + errors；internal 面 =
-    // internal 域消息 + entities。version 剥离（拷贝的 version 恒 0——各 write*
-    // 输出的 version="0" 对所有契约相同，不携带信息）。排序由各 write* 内部
-    // sortedXxx 兜底，无需在此排。
+    // Keep only this domain's content: client surface = client-domain messages
+    // + attrs + errors; internal surface = internal-domain messages + entities.
+    // version is stripped (the copy's version stays 0 -- every write* emits
+    // version="0" identically for all contracts, carrying no information).
+    // Sorting is handled by each write*'s internal sortedXxx backstop, so no
+    // sorting is needed here.
     Contract filtered;
     if (domain == MsgDomain::Client) {
         filtered.aliases = c.aliases;
@@ -222,7 +228,8 @@ std::string canonicalDomainBundle(const Contract& c, MsgDomain domain) {
     }
 
     std::ostringstream os;
-    // 域标签行：两 bundle 语义不同输入不同，标签再显式隔一道（空 bundle 也不撞）
+    // Domain marker line: the two bundles have different semantics and inputs,
+    // so we explicitly separate them with a marker (empty bundles still cannot collide).
     os << "domain:" << msgDomainToString(domain) << "\n";
     os << writeAttrsXml(filtered) << "\n";
     os << writeMessagesXml(filtered) << "\n";

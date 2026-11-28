@@ -5,7 +5,8 @@
 namespace apollo::game::world {
 
 bool Instance::is_transition_valid(State from, State to) {
-    // 八态单向生命周期校验表（任务书 §9）：仅相邻推进合法。
+    // Eight-state one-way lifecycle validation table (task brief section 9):
+    // only advancement to the adjacent state is legal.
     switch (from) {
     case State::Create:
         return to == State::Initialize;
@@ -22,7 +23,7 @@ bool Instance::is_transition_valid(State from, State to) {
     case State::Draining:
         return to == State::Destroyed;
     case State::Destroyed:
-        return false;  // 终态封死：Destroyed 后任何转换拒绝
+        return false;  // sealed terminal: any transition after Destroyed is rejected
     }
     return false;
 }
@@ -73,7 +74,7 @@ Instance::State Instance::state() const noexcept {
 
 bool Instance::transition_to(State next) {
     if (!is_transition_valid(state_, next)) {
-        return false;  // 非法转换：状态保持原样（调用方可见校验失败）
+        return false;  // illegal transition: state unchanged (caller-visible validation failure)
     }
     state_ = next;
     return true;
@@ -89,8 +90,10 @@ bool Instance::ready() {
 
 bool Instance::start() {
     if (!is_transition_valid(state_, State::Running)) return false;
-    // 挂了 battle 的 instance：start 前置校验参战者收集完成（battle.begin 需非空；
-    // 失败则 instance 状态不推进——八态与五段一致可观察）
+    // For an instance with a battle attached, start first verifies that
+    // participant collection is complete (battle.begin requires a non-empty
+    // roster; on failure the instance state does not advance — the eight
+    // states remain observably consistent with the five phases)
     if (battle_ && !battle_->begin()) {
         return false;
     }
@@ -101,7 +104,8 @@ bool Instance::finish() {
     if (!transition_to(State::Finishing)) {
         return false;
     }
-    // battle 结算五段尾（Battling→Rewarding→Finished；奖励经 sink 单向落账）
+    // Tail end of the battle's five phases (Battling -> Rewarding -> Finished;
+    // rewards are booked one-way via the sink)
     if (battle_ && battle_->phase() == apollo::game::battle::BattlePhase::Battling) {
         battle_->finish();
     }
@@ -137,7 +141,7 @@ bool Instance::is_destroyed() const noexcept {
 }
 
 bool Instance::enter(apollo::game::core::PlayerId player_id) {
-    // 准入窗口：Waiting（预进）/ Running（进行中）两态放行
+    // Admission window: only Waiting (pre-entry) / Running (in progress) admit
     if (state_ != State::Waiting && state_ != State::Running) {
         return false;
     }
@@ -145,16 +149,17 @@ bool Instance::enter(apollo::game::core::PlayerId player_id) {
         return false;
     }
     if (player_index_.count(player_id.value()) != 0) {
-        return false;  // 重复进入拒绝
+        return false;  // reject duplicate entry
     }
-    // battle 参战者收集同步（仅收集期 Created/Entering 转发；Battling 起进人
-    // 不参战——后进者观战，骨架口径）
+    // Battle participant collection sync (only forwarded during the collection
+    // phase, Created/Entering; entrants from Battling onward do not
+    // participate — latecomers spectate; skeleton contract)
     if (battle_) {
         const auto phase = battle_->phase();
         if (phase == apollo::game::battle::BattlePhase::Created ||
             phase == apollo::game::battle::BattlePhase::Entering) {
             if (!battle_->enter_player(player_id.value())) {
-                return false;  // 参战侧拒绝（满员等）则准入整体拒绝
+                return false;  // if the battle side rejects (e.g. full), reject admission overall
             }
         }
     }
@@ -193,15 +198,18 @@ void Instance::tick(double delta_seconds) noexcept {
 
 void Instance::tick(double delta_seconds,
                     const std::vector<apollo::game::battle::BattleInput>& battle_inputs) noexcept {
-    // 玩法节奏：Running 态才累加（等待/结算期不计玩法时长）
+    // Gameplay cadence: accumulate only in Running (waiting/settlement periods
+    // do not count toward gameplay time)
     if (state_ != State::Running) {
         return;
     }
     ++tick_count_;
     elapsed_seconds_ += delta_seconds;
-    // battle tick 接入（P2-2）：Running 态驱动玩法负载；tick_index 用累加后
-    // 的 tick_count_（严格递增，与 battle 复算口径一致）。battle 缺席/非
-    // Battling 时输入随拍丢弃（非 Running 本就拒收——与意图受理面同口径）。
+    // Battle tick hookup (P2-2): Running state drives the gameplay load;
+    // tick_index uses the post-accumulation tick_count_ (strictly increasing,
+    // consistent with battle's recompute contract). When there is no battle or
+    // it is not Battling, inputs are dropped per tick (non-Running already
+    // rejects them — same contract as the intent acceptance face).
     if (battle_ && battle_->phase() == apollo::game::battle::BattlePhase::Battling) {
         battle_->tick(static_cast<std::uint32_t>(tick_count_), battle_inputs);
     }
@@ -216,7 +224,8 @@ double Instance::elapsed_seconds() const noexcept {
 }
 
 bool Instance::attach_battle(std::unique_ptr<apollo::game::battle::BattleRuntime> battle) {
-    // 挂接窗口 = 开局装载三态；Running 起拒绝；一 instance 至多一 battle
+    // Attachment window = the three startup-loading states; rejected from
+    // Running onward; at most one battle per instance
     if (state_ != State::Create && state_ != State::Initialize && state_ != State::Waiting) {
         return false;
     }

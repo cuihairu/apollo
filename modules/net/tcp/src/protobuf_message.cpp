@@ -9,6 +9,7 @@
 
 namespace apollo::net {
 
-// ProtobufMessage 相关的实现已经在头文件中完成（因为是模板类）
+// The ProtobufMessage implementation lives in the header (it is a template
+// class).
 
 }  // namespace apollo::net

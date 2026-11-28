@@ -12,7 +12,7 @@
 
 namespace apollo::net {
 
-/// Protobuf消息基类
+/// Protobuf message base class
 class ProtobufMessage : public Message {
 public:
     using Ptr = std::shared_ptr<ProtobufMessage>;
@@ -20,31 +20,31 @@ public:
     ProtobufMessage() = default;
     ~ProtobufMessage() override = default;
 
-    /// 获取Protobuf消息
+    /// Get the protobuf message
     virtual google::protobuf::Message* GetProtoMessage() = 0;
     virtual const google::protobuf::Message* GetProtoMessage() const = 0;
 
-    /// 序列化到Buffer
+    /// Serialize into the buffer
     bool Serialize(Buffer& buffer) const override {
         const google::protobuf::Message* msg = GetProtoMessage();
         if (!msg) {
             return false;
         }
 
-        // 计算序列化后的长度
+        // Compute the serialized length
         size_t size = msg->ByteSizeLong();
         if (size > 0xFFFFFF) {  // 16MB limit
             return false;
         }
 
-        // 写入消息头
+        // Write the message header
         MessageHeader header;
         header.SetLength(static_cast<uint32_t>(size));
         header.SetType(GetType());
 
         buffer.Write(&header, sizeof(header));
 
-        // 写入消息体
+        // Write the message body
         if (size > 0) {
             std::vector<uint8_t> data(size);
             if (!msg->SerializeToArray(data.data(), static_cast<int>(size))) {
@@ -56,28 +56,28 @@ public:
         return true;
     }
 
-    /// 从Buffer反序列化
+    /// Deserialize from the buffer
     bool Deserialize(Buffer& buffer) override {
         google::protobuf::Message* msg = GetProtoMessage();
         if (!msg) {
             return false;
         }
 
-        // 读取消息头
+        // Read the message header
         MessageHeader header;
         if (buffer.Read(&header, sizeof(header)) != sizeof(header)) {
             return false;
         }
 
-        // 验证消息类型
+        // Validate the message type
         if (header.GetType() != GetType()) {
             return false;
         }
 
-        // 读取消息体
+        // Read the message body
         uint32_t length = header.GetLength();
         if (length == 0) {
-            return true;  // 空消息
+            return true;  // empty message
         }
 
         std::vector<uint8_t> data(length);
@@ -89,7 +89,7 @@ public:
     }
 };
 
-/// 模板类，用于包装任何Protobuf消息
+/// Template wrapper for any protobuf message
 template<typename T>
 class ProtobufMessageWrapper : public ProtobufMessage {
 public:
@@ -103,7 +103,7 @@ public:
     explicit ProtobufMessageWrapper(T&& msg) : message_(std::move(msg)) {}
 
     uint32_t GetType() const override {
-        // 使用消息类型的哈希值作为类型ID
+        // Use the hash of the message type name as the type ID
         static const uint32_t type = static_cast<uint32_t>(
             std::hash<std::string>{}(std::string(T::descriptor()->full_name())) & 0xFFu
         );
@@ -122,11 +122,11 @@ public:
         return &message_;
     }
 
-    /// 获取具体的消息类型
+    /// Get the concrete message type
     T* GetTypedMessage() { return &message_; }
     const T* GetTypedMessage() const { return &message_; }
 
-    /// 方便的构造函数
+    /// Convenience constructor
     template<typename... Args>
     static Ptr Create(Args&&... args) {
         return std::make_shared<ProtobufMessageWrapper<T>>(std::forward<Args>(args)...);
@@ -136,7 +136,7 @@ private:
     T message_;
 };
 
-/// Protobuf消息工厂
+/// Protobuf message factory
 class ProtobufMessageFactory {
 public:
     static ProtobufMessageFactory& Instance() {
@@ -144,7 +144,7 @@ public:
         return instance;
     }
 
-    /// 注册消息类型
+    /// Register a message type
     template<typename T>
     void Register() {
         static_assert(std::is_base_of<google::protobuf::Message, T>::value,
@@ -161,7 +161,7 @@ public:
         names_[type] = std::string(T::descriptor()->full_name());
     }
 
-    /// 创建消息
+    /// Create a message
     Message::Ptr Create(uint32_t msgType) {
         auto it = creators_.find(msgType);
         if (it != creators_.end()) {
@@ -170,7 +170,7 @@ public:
         return nullptr;
     }
 
-    /// 获取消息类型名称
+    /// Get a message type name
     std::string GetMessageName(uint32_t msgType) const {
         auto it = names_.find(msgType);
         if (it != names_.end()) {
@@ -179,7 +179,7 @@ public:
         return "";
     }
 
-    /// 获取已注册的消息类型
+    /// Get all registered message types
     std::vector<uint32_t> GetRegisteredTypes() const {
         std::vector<uint32_t> types;
         types.reserve(creators_.size());
@@ -196,10 +196,10 @@ private:
     std::unordered_map<uint32_t, std::string> names_;
 };
 
-/// Protobuf消息编解码器
+/// Protobuf message codec
 class ProtobufCodec {
 public:
-    /// 编码消息
+    /// Encode a message
     static bool Encode(const google::protobuf::Message& message,
                        uint32_t msgType,
                        Buffer& buffer) {
@@ -225,7 +225,7 @@ public:
         return true;
     }
 
-    /// 解码消息
+    /// Decode a message
     static std::pair<uint32_t, std::vector<uint8_t>> Decode(Buffer& buffer) {
         MessageHeader header;
         if (buffer.GetReadableSize() < sizeof(header)) {
@@ -251,15 +251,15 @@ public:
     }
 };
 
-/// 注册Protobuf消息的便捷宏
+/// Convenience macro: register a protobuf message
 #define REGISTER_PROTOBUF_MESSAGE(MessageClass) \
     ProtobufMessageFactory::Instance().Register<MessageClass>()
 
-/// 创建Protobuf消息的便捷宏
+/// Convenience macro: create a protobuf message
 #define CREATE_PROTOBUF_MESSAGE(MessageClass) \
     std::make_shared<ProtobufMessageWrapper<MessageClass>>()
 
-/// 获取消息类型ID的便捷函数
+/// Convenience function: get a message type ID
 template<typename T>
 inline uint32_t GetMessageType() {
     static_assert(std::is_base_of<google::protobuf::Message, T>::value,

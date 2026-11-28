@@ -1,11 +1,11 @@
 #pragma once
 
-// TLS 测试支撑（自签证书生成 + 非阻塞测试客户端）。
+// TLS test support (self-signed certificate generation + non-blocking test client).
 //
-// 只服务测试面：证书经 OpenSSL API 现场自签落盘（不依赖 openssl CLI 的
-// 版本旗标差异，不内置任何仓库凭据——机制层不生成证书，这里生成的是
-// 测试夹具）。客户端用 TLS_client_method 且不校验链——证书链/主机名校验
-// 是客户端验收（L49），底座测试只证服务端装载与传输语义。
+// Test-face only: certificates are self-signed on the fly via OpenSSL APIs and written to disk (no dependence on
+// openssl CLI version-flag differences, no embedded repository credentials -- the mechanism layer does not generate certificates; what is generated here is a
+// test fixture). The client uses TLS_client_method without chain verification -- certificate-chain/hostname verification
+// is client acceptance (L49); foundation tests only prove server-side loading and transport semantics.
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -16,8 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 
-// socket 面与 TlsClient 仅 POSIX（Windows CI 无这些头——底座/用例同批
-// POSIX only，Windows 下证书夹具仍可用，socket 面段整体缺席）。
+// socket face and TlsClient are POSIX-only (Windows CI lacks these headers -- foundation/tests are batch-wide
+// POSIX only; the certificate fixture remains usable on Windows, with the whole socket-face section absent).
 #if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <errno.h>
@@ -36,12 +36,12 @@
 
 namespace tls_test_support {
 
-// ---- 自签证书夹具 ----
+// ---- Self-signed certificate fixture ----
 
 struct CertPair {
     std::string cert_path;
     std::string key_path;
-    std::string error;  // 空 = 成功
+    std::string error;  // empty = success
 };
 
 inline bool write_pem(const std::string& path, int (*writer)(void*, FILE*), void* obj) {
@@ -54,7 +54,7 @@ inline bool write_pem(const std::string& path, int (*writer)(void*, FILE*), void
     return ok;
 }
 
-// 自签 RSA-2048 证书写 PEM 对（CN=cn）。任一步失败即整体失败并带原因。
+// Self-sign an RSA-2048 certificate and write a PEM pair (CN=cn). Any failing step fails the whole thing with a reason.
 inline CertPair generate_self_signed(const std::string& dir, const std::string& stem,
                                      const std::string& cn) {
     CertPair out;
@@ -112,11 +112,11 @@ inline CertPair generate_self_signed(const std::string& dir, const std::string& 
 
 #if !defined(_WIN32)
 
-// ---- 非阻塞 TLS 测试客户端 ----
+// ---- Non-blocking TLS test client ----
 //
-// 服务端是宿主泵步进握手（机制零内部线程），客户端若走阻塞
-// SSL_connect 会在等服务端航班时死锁——客户端同样按 WANT_READ/
-// WANT_WRITE 步进，由测试循环交替推两侧。
+// The server is a host-pump stepped handshake (mechanism has zero internal threads); a client that did a blocking
+// SSL_connect would deadlock while waiting for the server flight -- the client likewise steps on WANT_READ/
+// WANT_WRITE, and the test loop alternately pumps both sides.
 
 class TlsClient {
 public:
@@ -137,7 +137,7 @@ public:
         }
     }
 
-    // 非阻塞 connect + 客户端握手第一步。失败返回 false（error 带原因）。
+    // Non-blocking connect + first step of client handshake. Returns false on failure (error carries the reason).
     bool start(const std::string& host, std::uint16_t port, std::string& error) {
         ::addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
@@ -169,9 +169,9 @@ public:
             error = "ssl ctx failed";
             return false;
         }
-        // 默认 SSL_VERIFY_NONE = 自签夹具不校验链（底座/入口测试用）；
-        // configureVerify 先于本调用则装信任锚并置 SSL_VERIFY_PEER——verify
-        // 模式在 SSL_new 时拷进 SSL 对象，故必须先于 SSL_new 落到 ctx 上。
+        // Default SSL_VERIFY_NONE = self-signed fixture, no chain verification (foundation/entry tests);
+        // if configureVerify ran before this call, install the trust anchor and set SSL_VERIFY_PEER -- verify
+        // mode is copied into the SSL object at SSL_new time, so it must land on the ctx before SSL_new.
         SSL_CTX_set_verify(ctx_, verify_configured_ ? SSL_VERIFY_PEER : SSL_VERIFY_NONE,
                            nullptr);
         if (verify_configured_ &&
@@ -191,32 +191,32 @@ public:
         return true;
     }
 
-    // ---- 验签面（L61 WSS 验收）：默认关（自签夹具不校验）；装信任锚即开
-    //      SSL_VERIFY_PEER，绑主机名即把 SNI 与 subject/CN/SAN 校验都上。
-    //      start() 之后调也有效（SSL_new 尚未发起握手）——本测试里总在
-    //      start() 返回后、首个 step() 前设置。----
+    // ---- Verification face (L61 WSS acceptance): off by default (self-signed fixture, no verification); installing a trust anchor turns on
+    //      SSL_VERIFY_PEER, and binding a hostname brings up SNI plus subject/CN/SAN checks.
+    //      Calling after start() still works (SSL_new has not yet started the handshake) -- in these tests it is always set
+    //      after start() returns, before the first step().----
 
-    // 验签配置：信任锚（PEM，自签证书兼作 CA 亦可）+ 主机名（SNI 与
-    // subject/CN/SAN 校验同绑）。须在 start() 之前调用——SSL_new 会把
-    // ctx 的 verify 模式拷进 SSL 对象，事后改 ctx 静默不生效（验签码照
-    // 常计算但握手仍通过，等于没验）。已 start 则返 false，让调用方当场
-    // 看见配错顺序，而不是拿到一条没验签的加密通道。
+    // Verification config: trust anchor (PEM; a self-signed certificate may double as CA) + hostname (SNI and
+    // subject/CN/SAN checks bound together). Must be called before start() -- SSL_new copies
+    // the ctx verify mode into the SSL object; changing ctx afterwards silently does nothing (verify code is still
+    // computed as usual but the handshake succeeds, which amounts to no verification). Already started returns false, so the caller
+    // sees the wrong ordering immediately instead of getting an encrypted channel with no verification.
     bool configureVerify(const std::string& ca_pem_path, const std::string& host) {
         if (ssl_ != nullptr) {
-            return false;  // 已握手通道不可重配（见上方注释）
+            return false;  // an already-handshaking channel cannot be reconfigured (see note above)
         }
         trust_anchor_ = ca_pem_path;
         verify_host_ = host;
-        verify_configured_ = true;  // start() 建 ctx 时装锚并置 SSL_VERIFY_PEER
+        verify_configured_ = true;  // start() installs the anchor and sets SSL_VERIFY_PEER when building ctx
         return true;
     }
 
-    // X509 验签结论：0 = 通过（或未走到验签阶段）；非 0 = 验签错误码。
+    // X509 verification result: 0 = passed (or verification stage not reached); non-zero = verification error code.
     std::uint32_t verifyResult() const {
         return ssl_ != nullptr ? static_cast<std::uint32_t>(SSL_get_verify_result(ssl_)) : 0;
     }
 
-    // 最近一次 OpenSSL 错误串（step() 返回 kFailed 后读，供断言「原因可读」）。
+    // Most recent OpenSSL error string (read after step() returns kFailed, for asserting "reason is readable").
     std::string lastError() const {
         char buf[512];
         const unsigned long code = ERR_get_error();
@@ -229,7 +229,7 @@ public:
 
     enum class Step { kInProgress, kConnected, kFailed };
 
-    // 推进一步连接/握手：connect 未完先看 POLLOUT，随后 SSL_connect。
+    // Advance one step of connect/handshake: if connect is unfinished check POLLOUT first, then SSL_connect.
     Step step() {
         if (fd_ < 0 || ssl_ == nullptr) {
             return Step::kFailed;
@@ -259,8 +259,8 @@ public:
                                                                           : Step::kFailed;
     }
 
-    // 已连接后的阻塞式短读（测试单步用；WANT_* 视为 0）。返回 >0 字节数，
-    // 0 暂无，-1 EOF/错误。
+    // Blocking-style short read after connected (for single-step tests; WANT_* counts as 0). Returns >0 bytes,
+    // 0 for none yet, -1 EOF/error.
     int read(std::uint8_t* buf, std::size_t cap) {
         ERR_clear_error();
         const int n = SSL_read(ssl_, buf, static_cast<int>(cap));
@@ -281,7 +281,7 @@ public:
         return (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) ? 0 : -1;
     }
 
-    // 原始 fd 逃生口（垃圾握手负例：不经 SSL 层直接 send 非探测字节）。
+    // Raw fd escape hatch (garbage-handshake negative case: send non-probe bytes directly, bypassing the SSL layer).
     int socket_for_raw_probe() const { return fd_; }
 
 private:

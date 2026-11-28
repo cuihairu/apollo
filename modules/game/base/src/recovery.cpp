@@ -38,7 +38,7 @@ const char* to_string(RecoveryPhase phase) {
 
 const std::vector<RecoveryItem>& recovery_manifest() {
     static const std::vector<RecoveryItem> manifest = {
-        // lifecycle §3 恢复矩阵，逐行承载
+        // lifecycle §3 recovery matrix, one row per item
         {"player_avatar_state", RecoveryTier::MustPersist,
          "write-behind journal + 档案落盘（P1-4）；重启 replay 恢复位点"},
         {"scene_runtime_state", RecoveryTier::Recomputable,
@@ -114,7 +114,8 @@ std::size_t restore_avatars(AvatarManager& manager,
         if (!avatar) {
             continue;
         }
-        // 恢复态 Offline：档案在、会话无；登录路径再转 Online
+        // Restored state Offline: profile present, session absent; the login path
+        // transitions to Online later
         avatar->set_state(AvatarState::Offline);
         ++restored;
     }

@@ -10,8 +10,8 @@ namespace {
 
 bool test_sql_template_query_for_one() {
     auto connection = std::make_shared<apollo::data::orm::MemoryConnection>();
-    // impl 口径：MemoryConnection 默认断连，未连接的查询/更新一律拒答
-    // （ok=false）——先 connect 再 seed
+    // impl terms: MemoryConnection starts disconnected; queries/updates while disconnected are always rejected
+    // (ok=false) — connect first, then seed
     connection->connect();
     connection->seed_query(
         "SELECT name, level FROM player WHERE id = 1000",

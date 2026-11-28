@@ -7,14 +7,17 @@ namespace world_app {
 
 namespace {
 
-// 库面日志出口（detail 单定义，本单元转发——定义在 world_app.cpp）
+// Library-surface log outlet (single definition in detail; this TU forwards --
+// definition lives in world_app.cpp)
 apollo::core::log::Logger& worldLog() {
     return detail::world_log();
 }
 
-// 常量时间字符串相等（L109 认证凭据面）：凭据校验不得经计时侧信道泄
-// 露首字节差异——长度先比（泄不泄长度），再全量异或累积不早退。OpenSSL
-// CRYPTO_memcmp 口径同 apps/interfaces/src/callback_verifier.cpp:73。
+// Constant-time string equality (L109 auth-credential face): credential checks
+// must not leak the first differing byte via a timing side channel -- compare
+// the length first (whether that leaks length is out of scope), then accumulate
+// XOR over all bytes without early exit. Follows the OpenSSL CRYPTO_memcmp
+// contract in apps/interfaces/src/callback_verifier.cpp:73.
 bool constant_time_string_equal(const std::string& a, const std::string& b) {
     bool equal = a.size() == b.size();
     unsigned char mismatch = 0;
@@ -28,15 +31,20 @@ bool constant_time_string_equal(const std::string& a, const std::string& b) {
 } // namespace
 
 //==============================================================================
-// cell 登记与缩容（961 受理裁决 / 断链存疑 / 心跳摘除 / 963 缩容编排）
+// cell registration and retirement (961 admission ruling / link-down suspect /
+// heartbeat removal / 963 retire orchestration)
 //==============================================================================
 
 void WorldApp::onCellRegister(const std::string& peer,
                               const CellRegisterRequest& request) {
-    // 960 受理（L101 注册首切片；本回调在内核线程泵上下文——注册表单线程
-    // 独占无锁，受理点同步回 961）。request_id = 0 保留（无回执无登记）。
-    // 认证凭据面已落地（L109）：registerToken 非空时凭据逐字节匹配才受理
-    //（拒伪造注册，见下）；空 = 认证关（同 944/952/956 裸帧惯例）。
+    // 960 admission (L101 first registration slice; this callback runs in the
+    // kernel-thread pump context -- the registry is single-thread-owned and
+    // lock-free, and the admission point replies 961 synchronously). request_id
+    // = 0 is reserved (no reply, no registration).
+    // The auth-credential face has landed (L109): when registerToken is
+    // non-empty, admission requires a byte-identical credential match (rejecting
+    // forged registrations, see below); empty = auth off (same bare-frame
+    // convention as 944/952/956).
     if (request.request_id == 0) {
         return;
     }
@@ -48,8 +56,9 @@ void WorldApp::onCellRegister(const std::string& peer,
         }
     };
     if (request.cell_id == 0 || request.start_epoch == 0) {
-        // 差距 ①：身份/代次非法显式驳回——逻辑 ID 与启动代次是登记前提
-        //（PID/IP 不当身份，0 号即缺位）
+        // Gap 1: an invalid identity/epoch is explicitly rejected -- the logical
+        // ID and startup epoch are prerequisites of registration (PID/IP is not
+        // an identity; 0 means absent)
         reply(false, kCellRegisterRejectedInvalid, "invalid cell_id or start_epoch");
         return;
     }
@@ -57,29 +66,42 @@ void WorldApp::onCellRegister(const std::string& peer,
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
-    // 启动凭据自证（L109 认证凭据面）：World config.registerToken 非空时，
-    // cell 上报的 credential 须逐字节等于该值才受理——部署方经环境注入的
-    // 凭据源拒未持凭据/错凭据的伪造注册。空配置 = 认证关（任何值均可，
-    // 含未声明，同 944/952/956 裸帧惯例）。凭据不落可公开日志（detail 只
-    // 给布尔面）。常量时间比较：非定长 std::string operator!= 首字节不同即
-    // 短路，可经计时侧信道逐字节枚举（见 constant_time_string_equal）。
-    // 凭据裁决先于代次/兼容裁决：未持/错凭据的探测者一律 code 6，不因
-    // cell_id 是否已登记或其启动代次泄露任何登记状态（逐 cell_id 枚举无
-    // oracle）；code 6 在 cell 侧触发自冻结（cell_register_client 冻结条
-    // 件），故旧代次执行端凭据过期/轮换仍得隔离信号，不因 code 3/5 之外
-    // 抢答丢失。
+    // Startup credential self-proof (L109 auth-credential face): when World's
+    // config.registerToken is non-empty, the cell-reported credential must match
+    // byte-identically for admission -- the credential source injected via the
+    // environment by the deployer rejects credential-less or wrong-credential
+    // forged registrations. Empty config = auth off (any value is accepted,
+    // including undeclared; same bare-frame convention as 944/952/956).
+    // Credentials never reach publicly readable logs (the detail is boolean
+    // only). Constant-time comparison matters because non-fixed-length
+    // std::string operator!= short-circuits at the first differing byte,
+    // allowing byte-by-byte enumeration via a timing side channel (see
+    // constant_time_string_equal). The credential ruling precedes the epoch and
+    // compat rulings: a probe with no/wrong credential always gets code 6,
+    // leaking no registration state through whether the cell_id is registered
+    // or what its startup epoch is (no per-cell_id enumeration oracle). Code 6
+    // triggers self-freezing on the cell side (the freeze condition in
+    // cell_register_client), so a stale-epoch executor with an expired/rotated
+    // credential still receives an isolation signal and cannot lose it to a
+    // code 3/5 reply jumping the gun.
     if (!config_.registerToken.empty()
         && !constant_time_string_equal(request.credential, config_.registerToken)) {
         reply(false, kCellRegisterRejectedCredential, "register credential mismatch");
         return;
     }
     auto it = cellRegistrations_.find(request.cell_id);
-    // 代次裁决先于兼容裁决（code 3 先于 code 5）：旧代次复活凭 code 3 自冻
-    // 结隔离（客户端语义）——若被 code 5 抢答，旧执行端失去自隔离信号。
+    // The epoch ruling precedes the compat ruling (code 3 before code 5): a
+    // stale-epoch revival self-freezes and isolates on code 3 (client
+    // semantics) -- if code 5 replies first, the stale executor loses its
+    // self-isolation signal.
     if (it == cellRegistrations_.end()) {
-        // 旧执行端隔离（L101 隔离切片）：代次水位——摘除忘却登记，但本进程
-        // 曾受理的更高代次仍拒旧代次复活（旧端不能借摘除冒认首注册；同代次
-        // = 同一化身断链回拨，放行走首注册。内存水位，持久墓碑随管理日志批）
+        // Stale-executor isolation (L101 isolation slice): an epoch watermark --
+        // removal forgets the registration, but a higher epoch previously
+        // accepted by this process still rejects stale-epoch revival (a stale
+        // end cannot exploit removal to pose as a first registration; the same
+        // epoch = the same incarnation reconnecting after link-down, allowed
+        // through the first-registration path. In-memory watermark; persistent
+        // tombstones follow the management journal batch)
         const auto wm = cellEpochWatermarks_.find(request.cell_id);
         if (wm != cellEpochWatermarks_.end() && request.start_epoch < wm->second) {
             reply(false, kCellRegisterRejectedStaleEpoch,
@@ -87,16 +109,21 @@ void WorldApp::onCellRegister(const std::string& peer,
             return;
         }
     } else if (request.start_epoch < it->second.start_epoch) {
-        // §4.4：旧代次不可覆盖新登记（重启获新代次——旧连接回拨拒绝，
-        // 登记保持新代次；旧执行端隔离随 L101 后续切片）
+        // §4.4: a stale epoch cannot overwrite a newer registration (a restart
+        // obtains a new epoch -- the old connection's callback is rejected and
+        // the registration keeps the new epoch; stale-executor isolation follows
+        // in a later L101 slice)
         reply(false, kCellRegisterRejectedStaleEpoch,
               "stale epoch: registered=" + std::to_string(it->second.start_epoch));
         return;
     }
-    // 契约兼容裁决（960 版本/兼容切片 + L109 兼容范围白名单面，§4.3「World
-    // 验证所属关系、版本和身份」的版本面）：声明投影须落在「本进程投影 ∪
-    // compatWhitelist」内才受理——未声明（0）即不可验证，始终拒 code 5。
-    // 白名单非空时允许旧版投影（混编期间的旧 cell 与新版 World 并存）。
+    // Contract compat ruling (960 version/compat slice + L109 compat-range
+    // whitelist face, the version face of §4.3 "World verifies ownership,
+    // version, and identity"): the declared projection must fall inside
+    // [this process's projection ∪ compatWhitelist] to be accepted --
+    // undeclared (0) is unverifiable and always rejected with code 5. A
+    // non-empty whitelist allows older-version projections (an old cell
+    // coexisting with a newer World during a mixed-version window).
     const std::int64_t compat_projection = contract_compat_projection();
     bool compat_ok = request.compat == compat_projection;
     if (!compat_ok) {
@@ -133,14 +160,17 @@ void WorldApp::onCellRegister(const std::string& peer,
                         + " epoch=" + std::to_string(request.start_epoch)
                         + " peer=" + peer);
         reply(true, kCellRegisterAccepted, "registered");
-        // 分配推送（962 分配面）：裁决随刚落表的自报面——ready/drain/load
-        // 同拍生效，首注册即按资格认领池内未分配 Space
+        // Assignment push (962 assignment face): the ruling follows the
+        // just-recorded self-reported face -- ready/drain/load take effect on
+        // the same tick; a first registration claims unassigned Spaces from the
+        // pool by eligibility
         pushSpaceAssignments(peer, cellRegistrations_.at(request.cell_id));
         return;
     }
     const bool idempotent = request.start_epoch == it->second.start_epoch;
-    // 同代次幂等刷新 / 新代次替换：自报面整体刷新（peer 也换——重连 =
-    // 同名或新名链路，回执按名寻路）
+    // Same-epoch idempotent refresh / new-epoch replacement: the self-reported
+    // face is refreshed wholesale (the peer changes too -- a reconnect is the
+    // same-named or new-named link, and replies are routed by name)
     it->second.start_epoch = request.start_epoch;
     it->second.host = request.host;
     it->second.port = request.port;
@@ -151,9 +181,11 @@ void WorldApp::onCellRegister(const std::string& peer,
     it->second.ready = request.ready;
     it->second.registered_at_ms = now_ms;
     it->second.peer = peer;
-    it->second.suspect = false;  // 断链复核归来（961 受理裁决通过）清存疑
-    // 水位随受理推进 + 墓碑前进才落盘（recordEpochWatermark 统一判前进，
-    // 这里不再直写 map——先写会骗过前进判定漏落盘）
+    it->second.suspect = false;  // link-down recheck returned (961 admission passed) -- clear suspect
+    // The watermark advances on acceptance and persists only when the tombstone
+    // moves forward (recordEpochWatermark is the single forward-check; do not
+    // write the map directly here -- writing first would fool the forward check
+    // and skip persistence)
     recordEpochWatermark(request.cell_id, request.start_epoch);
     worldLog().info(std::string("cell re-") + (idempotent ? "registered: " : "placed (new epoch): ")
                     + "id=" + std::to_string(request.cell_id)
@@ -162,16 +194,20 @@ void WorldApp::onCellRegister(const std::string& peer,
     reply(true, idempotent ? kCellRegisterAcceptedIdempotent : kCellRegisterAccepted,
           idempotent ? "re-registered (same epoch, refreshed)"
                      : "replaced (new epoch)");
-    // 分配推送（962 分配面；code 1/2 受理都推——断链重拨后分配不丢）
+    // Assignment push (962 assignment face; both code 1 and code 2 admissions
+    // push -- assignments survive a link-down redial)
     pushSpaceAssignments(peer, it->second);
 }
 
 void WorldApp::onPeerLinkDown(const std::string& peer) {
-    // 断连存疑标记（L101 断连存疑切片，on_down 泵上下文 = 注册表单写者
-    // 线程）：peer 对上登记即置存疑——gap 表 §line71 断开后先标记，不立即
-    // 另端重建权威（释放/重认领仍走既有过期窗裁决）。未知 peer（gateway/
-    // admin 链路无登记）无操作；同名重连前旧标记不清除（清除只随 961
-    // 复核受理，见 onCellRegister）。
+    // Link-down suspect marking (L101 link-down-suspect slice; on_down runs in
+    // the pump context = the registry's single-writer thread): a registration
+    // matched by peer is marked suspect -- per gap list §line71, mark after
+    // disconnect first and do not immediately rebuild authority on another end
+    // (release/reclaim still goes through the existing expiry-window ruling).
+    // Unknown peers (gateway/admin links with no registration) are a no-op; the
+    // old flag is not cleared before a same-named reconnect (clearing happens
+    // only via 961 recheck acceptance, see onCellRegister).
     for (auto& entry : cellRegistrations_) {
         if (entry.second.peer == peer && !entry.second.suspect) {
             entry.second.suspect = true;
@@ -193,8 +229,9 @@ std::size_t WorldApp::suspect_cell_count() const {
 }
 
 std::string WorldApp::firstReadyCellPeer() const {
-    // 目标 cell peer 选择（切片2 转发）：首个就绪、未自报排空、未缩容的
-    // 登记 cell 的链路 peer。无合格目标返回空串。
+    // Target cell peer selection (slice 2 forwarding): the link peer of the
+    // first registered cell that is ready, not self-reporting drain, and not
+    // retiring. Returns an empty string when no target qualifies.
     for (const auto& entry : cellRegistrations_) {
         const auto& reg = entry.second;
         if (reg.ready && reg.drain_state == 0 && !reg.retire && !reg.suspect) {
@@ -205,8 +242,9 @@ std::string WorldApp::firstReadyCellPeer() const {
 }
 
 std::string WorldApp::firstRegisteredCellPeer() const {
-    // 管理命令 cell peer 选择：首个已登记、未缩容、未存疑的 cell（排空中
-    // 仍可接收 952/956 管理命令——begin/status 是排空推进面）。
+    // Management-command cell peer selection: the first registered, non-retiring,
+    // non-suspect cell (a draining cell can still receive 952/956 management
+    // commands -- begin/status is the drain-advancement face).
     for (const auto& entry : cellRegistrations_) {
         const auto& reg = entry.second;
         if (!reg.retire && !reg.suspect) {
@@ -218,15 +256,20 @@ std::string WorldApp::firstRegisteredCellPeer() const {
 
 std::string WorldApp::routeIntentPeer(std::uint64_t space_id,
                                       std::uint64_t cell_id) const {
-    // 模拟输入路由（多 cell 批）：932 信封路由提示 → 权威归属裁决，不逐条
-    // 经目录代理。裁决序：
-    //   ① space_id 提示 → 权威分配表（spaceAssignments_ 是唯一归属事实源，
-    //     网关提示投影可能迟到/过期——以本表裁决，迟到投影不致误路由）；
-    //   ② 归属 cell 不可服务（未登记/未就绪/自报排空/缩容/存疑）→ cell_id
-    //     提示同判据复验——空间未入池（单 cell 部署 assignSpaces 空）时
-    //     提示是唯一可路由事实；
-    //   ③ 首就绪回退（切片2 单 cell 行为保持——无提示即到此）。
-    // 空串 = 无可服务 cell（调用面即时回执模拟未托管，不静默丢）。
+    // Simulation-input routing (multi-cell batch): a 932 envelope routing hint
+    // goes straight to authoritative ownership adjudication instead of a
+    // per-message directory proxy. Ruling order:
+    //   1. space_id hint -> authoritative assignment table (spaceAssignments_ is
+    //      the sole ownership source of truth; gateway hint projections may be
+    //      late/stale -- this table rules so a late projection cannot misroute);
+    //   2. owning cell unserviceable (unregistered/not ready/self-reporting
+    //      drain/retiring/suspect) -> recheck the cell_id hint with the same
+    //      criteria -- when a space is not in the pool (single-cell deployment
+    //      with empty assignSpaces), the hint is the only routable fact;
+    //   3. first-ready fallback (slice 2 single-cell behavior preserved -- no
+    //      hint lands here).
+    // An empty string = no serviceable cell (the caller replies immediately that
+    // simulation is unhosted, never silently dropping).
     const auto serviceable = [](const CellRegistration& reg) {
         return reg.ready && reg.drain_state == 0 && !reg.retire && !reg.suspect;
     };
@@ -249,14 +292,19 @@ std::string WorldApp::routeIntentPeer(std::uint64_t space_id,
 }
 
 bool WorldApp::beginCellRetire(std::uint64_t cell_id) {
-    // 缩容编排（L104 缩容切片，注册表单写者上下文）：置 World 单方缩容意图
-    // ——与 cell 自报 drain_state 分面（自报是 cell 自己的活动状态，本位是
-    // World 的调度决定），此后该 cell 停止认领新 Space；名下归属即刻回池
-    // （owner 归零、版本不变——在途活动在 cell 本地自然排空，不强断）。撤
-    // 销标记由 releaseCellSpaces 直发 ready=0（L134 两 cell 回收确认批）——
-    // cell 侧按 ready 1→0 迁移放行版本闸（释放不推进版本），腾空 Space 即刻
-    // 销毁并经 969 回执确认（D14 #4）；占用中的留在本地待撤表逐拍重试至
-    // 腾空（在途活动自然排空）。
+    // Retire orchestration (L104 retire slice, registry single-writer context):
+    // set World's one-sided retire intent -- a face distinct from the cell's
+    // self-reported drain_state (that report is the cell's own activity state;
+    // this is World's scheduling decision). From then on the cell stops
+    // claiming new Spaces; its owned assignments return to the pool immediately
+    // (owner reset to zero, version unchanged -- in-flight activity drains
+    // naturally in the cell, without forced teardown). The revoke marker is
+    // sent by releaseCellSpaces as a direct ready=0 (L134 two-cell reclaim
+    // confirmation batch) -- the cell side passes the version gate on the ready
+    // 1->0 transition (release does not advance the version); an emptied Space
+    // is destroyed immediately and confirmed via a 969 reply (D14 #4), while an
+    // occupied one stays in the local pending-revoke table and retries each tick
+    // until empty (in-flight activity drains naturally).
     auto it = cellRegistrations_.find(cell_id);
     if (it == cellRegistrations_.end()) {
         return false;
@@ -271,9 +319,12 @@ bool WorldApp::beginCellRetire(std::uint64_t cell_id) {
 }
 
 bool WorldApp::cancelCellRetire(std::uint64_t cell_id) {
-    // 取消缩容（设计稿「尚未发出退出命令且重新缺容量时可取消排空」）：只清
-    // 意图，归属维持现状——已被他人重认领的不取回（不迁移不重分），仍释放
-    // （owner=0）的随本次推送由恢复资格的本人或最低负载 peer 重认领（版本 +1）。
+    // Cancel retire (design draft: "draining can be cancelled while no exit
+    // command has been issued yet and capacity is short again"): only the intent
+    // is cleared, ownership stays as-is -- what others have re-claimed is not
+    // taken back (no migration, no redistribution); what is still released
+    // (owner=0) is re-claimed by this peer once eligibility is restored, or by
+    // the lowest-load peer, via this push (version +1).
     auto it = cellRegistrations_.find(cell_id);
     if (it == cellRegistrations_.end()) {
         return false;
@@ -287,10 +338,13 @@ bool WorldApp::cancelCellRetire(std::uint64_t cell_id) {
 }
 
 void WorldApp::onCellRetire(const std::string& peer, const CellRetireRequest& request) {
-    // 缩容管理命令受理（963 cell_retire_request → 966，M1 泵上下文 = 登记表
-    // 单写者上下文）：与 onCellRegister 同口，请求/回执同步同线程回发端链路。
-    // 请求合法性先看（op 未知/cell_id 非法 → 拒收，不动表），再查登记
-    // （目标未登记 = 显式 miss——运维据此判命令目标是否打错）。
+    // Retire management-command admission (963 cell_retire_request -> 966, M1
+    // pump context = registry single-writer context): the same entry point as
+    // onCellRegister -- request and reply are sent back on the sender's link
+    // synchronously on the same thread. Request validity first (unknown op or
+    // illegal cell_id -> rejected without touching the table), then the
+    // registration lookup (an unregistered target = an explicit miss, letting
+    // ops tell whether the command targeted the wrong cell).
     if (m1Link_ == nullptr) {
         return;
     }
@@ -334,17 +388,20 @@ void WorldApp::onCellRetire(const std::string& peer, const CellRetireRequest& re
                                  "unknown op");
 }
 
-// 小队容量视图（D11 issuer=Base 批②过桥，成员类定义）：目标 instance 已知
-// = 分配表在册；排空 = 归属 cell 自报 drain_state 或 World 缩容意图 retire；
-// cell 余量原值 = 配置面 squadSlotsPerCell（真自报容量随 S03 落地批换装）。
-// 调用上下文 = 管理泵（注册表/分配池单写者），直查表无锁。
+// Squad capacity view (D11 issuer=Base batch-2 bridge, member class): the
+// target instance is known = present in the assignment table; draining = the
+// owning cell self-reports drain_state or World has the retire intent; the cell
+// free-slot figure = the config-side squadSlotsPerCell (the real self-reported
+// capacity arrives with the S03 landing batch).
+// Call context = the management pump (registry/assignment pool single writer);
+// table lookups are direct and lock-free.
 bool WorldApp::SquadCapacityBridgeView::instance_known(std::uint64_t instance_id) const {
     return owner != nullptr && owner->find_space_assignment(instance_id) != nullptr;
 }
 
 bool WorldApp::SquadCapacityBridgeView::instance_draining(std::uint64_t instance_id) const {
     if (owner == nullptr) {
-        return true;  // 未装配 = 不放行（防御，正常路径 owner 恒在）
+        return true;  // not assembled = not admitted (defensive; owner is always present on normal paths)
     }
     const auto* assignment = owner->find_space_assignment(instance_id);
     if (assignment == nullptr) {
@@ -355,15 +412,17 @@ bool WorldApp::SquadCapacityBridgeView::instance_draining(std::uint64_t instance
 }
 
 std::int32_t WorldApp::SquadCapacityBridgeView::free_slots(std::uint64_t cell_id) const {
-    (void)cell_id;  // 过桥口径：全 cell 同配置值；S03 自报落地后按 cell 分化
+    (void)cell_id;  // bridge contract: all cells share one config value; per-cell differentiation arrives with S03 self-reporting
     return owner != nullptr ? owner->config_.squadSlotsPerCell : 0;
 }
 
 void WorldApp::onSquadCapacityRequest(const std::string& peer,
                                       const SquadCapacityRequest& request) {
-    // 容量预留受理（974 → 975，D11 issuer=Base 批②；M1 泵上下文 = 账本
-    // 单写者）：账本裁决（实例未知/排空/无容量显式码）后按名回 975——
-    // granted 带预留号 + 过期窗；到期未消费整批回收见管理泵 sweep。
+    // Capacity-reservation admission (974 -> 975, D11 issuer=Base batch 2; M1
+    // pump context = ledger single writer): after the ledger ruling (explicit
+    // codes for unknown instance / draining / no capacity), reply 975 by name --
+    // granted carries a reservation id + expiry window; whole-batch reclaim of
+    // unconsumed expired grants happens in the management pump sweep.
     if (m1Link_ == nullptr) {
         return;
     }
@@ -378,13 +437,16 @@ void WorldApp::onSquadCapacityRequest(const std::string& peer,
 }
 
 void WorldApp::onSpaceCreate(const std::string& peer, const SpaceCreateRequest& request) {
-    // 动态创建分配受理（970 → 971，L134 动态创建分配路径批；M1 泵上下文 =
-    // 注册表/分配池单写者上下文）：与 onCellRetire 同口——请求合法性先看
-    //（cell_id 非法 → 拒 code 1），再查目标资格（未登记/未就绪/排空/缩容/
-    // 存疑 → code 1），再查 journal 证据（丢失冻结 → code 2）。合格才铸造
-    // space_id（单调计数，避开静态池 + 已铸 id），write-ahead D 行（铸标记）
-    // + A 行（归属）双行落盘后推 962 + 回 971（回带铸造 space_id，调用方据
-    // 此发起后续 963 缩容释放）。
+    // Dynamic-create allocation admission (970 -> 971, L134 dynamic-create path
+    // batch; M1 pump context = registry/assignment-pool single-writer context):
+    // same entry point as onCellRetire -- request validity first (illegal
+    // cell_id -> reject with code 1), then target eligibility (unregistered /
+    // not ready / draining / retiring / suspect -> code 1), then journal
+    // evidence (missing-journal freeze -> code 2). A qualified request mints a
+    // space_id (monotonic counter, skipping the static pool plus minted ids),
+    // then pushes 962 and replies 971 after both write-ahead D row (mint marker)
+    // and A row (ownership) persist (the reply carries the minted space_id, which
+    // the caller uses to initiate the later 963 retire release).
     if (m1Link_ == nullptr) {
         return;
     }
@@ -394,9 +456,11 @@ void WorldApp::onSpaceCreate(const std::string& peer, const SpaceCreateRequest& 
         return;
     }
     const auto it = cellRegistrations_.find(request.cell_id);
-    // 资格面（契约 971 code 1）：已注册 + 就绪 + 非排空 + 非缩容意图 + 非
-    // 存疑（链路未决不声明新归属）。动态空间无静态池 needs 声明（needs=0
-    // 恒覆盖——capability_fit(任意, 0) 恒真，无需显式裁决）。
+    // Eligibility face (contract 971 code 1): registered + ready + not draining
+    // + no retire intent + not suspect (an unresolved link declares no new
+    // ownership). Dynamic spaces have no static-pool needs declaration (needs=0
+    // always covers -- capability_fit(any, 0) is always true, so no explicit
+    // ruling is needed).
     const bool eligible = it != cellRegistrations_.end() && it->second.ready &&
                           it->second.drain_state == 0 && !it->second.retire &&
                           !it->second.suspect;
@@ -405,9 +469,11 @@ void WorldApp::onSpaceCreate(const std::string& peer, const SpaceCreateRequest& 
                                       kSpaceCreateRejectedCellUnfit);
         return;
     }
-    // 丢失 journal 证据冻结（§2）：全池冻结时不开新分配——丢失 journal 可能
-    // 含已铸 id（重启重铸会与在役动态空间撞 id），铸造一律拒（code 2 journal
-    // 面）。journal 关（纯内存语义）不受此闸。
+    // Missing-journal evidence freeze (§2): no new allocations while the whole
+    // pool is frozen -- a lost journal may contain already-minted ids (re-minting
+    // after restart would collide with in-service dynamic spaces), so minting is
+    // always rejected (code 2, journal face). Journal off (pure in-memory
+    // semantics) is not subject to this gate.
     if (journalMissingAtBoot_ || missingJournal_) {
         m1Link_->sendSpaceCreateReply(peer, request.request_id, 0, request.cell_id,
                                       kSpaceCreateRejectedJournal);
@@ -420,10 +486,14 @@ void WorldApp::onSpaceCreate(const std::string& peer, const SpaceCreateRequest& 
         return;
     }
     const std::uint64_t space_id = nextDynamicSpaceId_++;
-    // write-ahead（批A journal v2 口径，同静态认领）：D 行（铸标记）+ A 行
-    //（归属 version 1）append+flush 成功才推 962——持久决定先于对外声明。
-    // 失败回滚铸造计数并拒（D 行已落 = 铸了未分配，计数回退让同进程重试可
-    // 复用 id；重启后计数已过该 id，留一小间隔无害）。journal 关 = 恒成功。
+    // Write-ahead (batch A journal v2 semantics, same as static claiming): 962
+    // is pushed only after the D row (mint marker) + A row (ownership version 1)
+    // append+flush succeeds -- the durable decision precedes any outward
+    // declaration. On failure, roll back the mint counter and reject (a D row
+    // already on disk = minted but unassigned; rolling the counter back lets a
+    // same-process retry reuse the id; after restart the counter is already past
+    // that id, leaving a small gap that is harmless). Journal off = always
+    // succeeds.
     const bool journal_ok =
         config_.worldJournalPath.empty() ||
         (appendJournalRow("D " + std::to_string(space_id), true) &&
@@ -448,15 +518,17 @@ void WorldApp::onSpaceCreate(const std::string& peer, const SpaceCreateRequest& 
     spaceAssignments_.emplace(space_id, a);
     worldLog().info("dynamic space created: space=" + std::to_string(space_id)
                     + " cell=" + std::to_string(request.cell_id) + " version=1");
-    // 位置投影发布（同静态认领 L115 时序：journal 行 → 962 → 968）：
-    // ready=1；布局代次前进后随投影携带。
+    // Position-projection publish (L115 timing as in static claiming: journal
+    // rows -> 962 -> 968): ready=1; carried with the projection after the
+    // topology version advances.
     ++topology_version_;
     publishProjection(space_id, request.cell_id, 1, topology_version_,
                       it->second.host,
                       static_cast<std::uint32_t>(it->second.port < 0 ? 0 : it->second.port),
                       true);
-    // 962 推给目标 cell（cell 现有 962 监听建 scene——空间无关，默认
-    // descriptor map_id=1 由 space_descriptor_for 兜底）。
+    // 962 pushed to the target cell (the cell's existing 962 listener builds a
+    // scene -- space-agnostic; the default descriptor map_id=1 is the backstop
+    // from space_descriptor_for).
     if (m1Link_) {
         m1Link_->sendCellSpaceAssign(it->second.peer, 1, config_.m1AuthorityEpoch,
                                      space_id, request.cell_id, true);
@@ -477,23 +549,29 @@ std::size_t WorldApp::retired_cell_count() const {
 
 const WorldApp::CellRegistration* WorldApp::find_cell_registration(
     std::uint64_t cell_id) const {
-    // 泵上下文只读观测面（注册表单写者 = M1 泵上下文受理点）
+    // Pump-context read-only observation face (registry single writer = the M1
+    // pump-context admission point)
     const auto it = cellRegistrations_.find(cell_id);
     return it != cellRegistrations_.end() ? &it->second : nullptr;
 }
 
 void WorldApp::driveCellRegistry() {
-    // 执行位置投影 seed（L115，首拍一次）：journal 装载的已提交归属灌入发布
-    // 镜像——链路 kUp 跃迁全量重放补投目录（World 重启窗的目录重建面，D05
-    // §1.2）。发布面缺席（未注入/面关）= 待命清零不重试，零噪声。
+    // Execution-position projection seed (L115, once on the first tick): pour
+    // committed ownership loaded from the journal into the publish mirror --
+    // on a kUp link transition, a full mirror replay re-delivers to the
+    // directory (directory rebuild over the World restart window, D05 §1.2).
+    // Publish face absent (not injected / face off) = pending cleared without
+    // retry, zero noise.
     if (projectionSeedPending_) {
         projectionSeedPending_ = false;
         if (projection_ != nullptr) {
             for (const auto& entry : spaceAssignments_) {
                 if (entry.second.cell_id != 0) {
-                    // 端点发现面（L122）：归属 cell 的 M1 监听端点随投影携带；
-                    // 归属 cell 尚未（重新）登记（重启窗）= 空/0 未声明——目录
-                    // 透传不幻值，网关侧回落 World 中继。
+                    // Endpoint-discovery face (L122): the owning cell's M1 listen
+                    // endpoint is carried with the projection; if the owner has
+                    // not (re)registered yet (restart window) = empty/0
+                    // undeclared -- the directory passes that through without
+                    // inventing values, and the gateway falls back to World relay.
                     const auto* owning = find_cell_registration(entry.second.cell_id);
                     const std::string endpoint_host =
                         owning != nullptr ? owning->host : std::string{};
@@ -509,10 +587,13 @@ void WorldApp::driveCellRegistry() {
             }
         }
     }
-    // 注册表过期清扫（960 心跳批；post-tick 上下文 = 注册表单写者线程）：
-    // last-heard（registered_at_ms，每次受理刷新）超 cellExpiryMs 未刷新 =
-    // 心跳失效，整条摘除。摘除后该 cell 重注册走受理面首注册路径（登记
-    // 忘却——代次墓碑随旧执行端隔离批）；cell 侧心跳 = 周期 960 重发。
+    // Registry expiry sweep (960 heartbeat batch; post-tick context = the
+    // registry single-writer thread): last-heard (registered_at_ms, refreshed on
+    // every admission) older than cellExpiryMs means the heartbeat lapsed and
+    // the whole entry is removed. After removal that cell re-registers through
+    // the admission face's first-registration path (registration forgotten --
+    // epoch tombstones come with the stale-executor isolation batch); the cell
+    // side's heartbeat = periodic 960 resends.
     if (config_.cellExpiryMs == 0) {
         return;
     }
@@ -526,17 +607,21 @@ void WorldApp::driveCellRegistry() {
                 worldLog().info("cell expired: id=" + std::to_string(it->first)
                                 + " epoch=" + std::to_string(it->second.start_epoch)
                                 + " peer=" + it->second.peer);
-                releaseCellSpaces(it->first);  // 归属 Space 释放回池（L108 回收切片）
+                releaseCellSpaces(it->first);  // owned Spaces released back to the pool (L108 reclaim slice)
                 it = cellRegistrations_.erase(it);
             } else {
                 ++it;
             }
         }
     }
-    // journal 已知归属主过期窗（批A 装载终态重建）：装载面重建的归属，其主
-    // 未随登记面出现——窗内保持归属（不立即另端重建，设计稿 §4「过期窗不
-    // 来」行），超窗未归队即释放回池（R 行）。真身已登记 = 除名（此后随
-    // 登记面心跳/过期语义，不双轨）。
+    // Journal-known ownership expiry window (batch A load-time terminal-state
+    // rebuild): ownership rebuilt by the loading face whose owner has not shown
+    // up through the registration face -- keep ownership within the window (do
+    // not immediately rebuild on another end; the design draft's §4 "expiry
+    // window does not arrive" row), and release back to the pool (R row) once
+    // past the window without rejoining. The real owner having registered =
+    // remove it (from then on the registration face's heartbeat/expiry semantics
+    // apply -- no dual tracking).
     for (auto it = pendingJournalOwners_.begin(); it != pendingJournalOwners_.end();) {
         if (cellRegistrations_.count(it->first) > 0) {
             it = pendingJournalOwners_.erase(it);
@@ -550,8 +635,10 @@ void WorldApp::driveCellRegistry() {
             ++it;
         }
     }
-    // 在途关联账过期清扫（同窗）：cell 回执超窗未到即撤账显式回超时——
-    // 与注册表摘除同一裁决窗，不引入第二套过期口径。
+    // In-flight associated-account expiry sweep (same window): a cell reply that
+    // does not arrive within the window has its account removed with an explicit
+    // timeout -- the same ruling window as registry removal, with no second set
+    // of expiry terms.
     sweepExpiredCellReplyAccounts(now_ms);
 }
 

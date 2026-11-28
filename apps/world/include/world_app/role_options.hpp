@@ -1,18 +1,24 @@
 #pragma once
 
-// world 管理端角色（L104 收口片一）：manager 是唯一受理角色（缺省——无参
-// 数或未指定角色即管理端）。执行端不再由本二进制委托——`--role=cell` 由
-// cellServer 独立入口承担，此处显式拒绝并指引（不再保留双角色兼容分支）。
-// 解析只认 manager；未知角色与缺值（--role 后无参或下一参形如选项）都显式
-// 拒绝——返回 false 并填 err，由调用方退出非零，绝不静默回退。
+// world management-side role (L104 close-out part one): manager is the only
+// accepted role (default — with no argument or no role specified, the
+// management side is used). The execution side is no longer delegated by this
+// binary: `--role=cell` is handled by the separate cellServer entry, which is
+// explicitly rejected here with a pointer to it (no dual-role compatibility
+// branch remains). Parsing accepts only manager; unknown roles and missing
+// values (`--role` with no argument or with an option-like next argument) are
+// explicitly rejected — return false and fill err, and let the caller exit
+// nonzero; never silently fall back.
 
 #include <string>
 
 namespace world_app {
 
-// 纯解析（可直测）：遍历 argv 认 --role <v> 与 --role=<v>。manager 是唯一
-// 受理值；cell 与未知值均拒绝。重复指定不叠加——遇到 cell 即返回失败，
-// 不存在「后到覆盖」语义（cell 已移出本入口，任何一次出现都是错误）。
+// Pure parsing (directly testable): walk argv recognizing `--role <v>` and
+// `--role=<v>`. manager is the only accepted value; cell and unknown values are
+// rejected. Repeats do not stack — encountering cell returns failure; there is
+// no "last one wins" semantics (cell has moved out of this entry, so any
+// occurrence is an error).
 inline bool parse_world_role(int argc, char* argv[], std::string& role,
                              std::string& err) {
     role = "manager";

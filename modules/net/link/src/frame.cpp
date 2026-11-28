@@ -1,4 +1,5 @@
-// 帧定界实现（net M1 内核 · 增量 1）。线形与容错分界见 frame.hpp 头注。
+// Frame delimiting implementation (net M1 core, increment 1). The wire form
+// and fault-tolerance boundary are documented in the frame.hpp header note.
 
 #include "apollo/net/link/frame.hpp"
 
@@ -8,7 +9,8 @@ namespace apollo::net::link {
 
 namespace {
 
-// 反射 CRC32C（Castagnoli 0x82F63B78），查表法，表惰性初始化一次。
+// Reflected CRC32C (Castagnoli 0x82F63B78), table-driven; the table is
+// initialized lazily once.
 struct Crc32cTable {
     std::uint32_t v[256];
     Crc32cTable() {
@@ -101,13 +103,14 @@ ParseOutcome FrameParser::feed(const std::uint8_t* data, std::size_t size) {
 
     std::size_t off = 0;
     while (true) {
-        // 头不满：等更多字节。
+        // Incomplete header: wait for more bytes.
         if (buf_.size() - off < kFrameHeaderSize) {
             break;
         }
         const std::uint8_t* h = buf_.data() + off;
 
-        // 坏头：magic 或头校验不过 → 逐字节重同步。
+        // Bad header: magic or header checksum mismatch → resynchronize byte
+        // by byte.
         const bool magic_ok = get_u16(h) == kFrameMagic && h[2] == kFrameVersion;
         std::uint16_t hc_expect = 0;
         bool hcrc_ok = false;
@@ -129,7 +132,7 @@ ParseOutcome FrameParser::feed(const std::uint8_t* data, std::size_t size) {
         }
         const std::size_t frame_size = kFrameHeaderSize + len + kFrameTailSize;
         if (buf_.size() - off < frame_size) {
-            break;  // 整帧未到齐
+            break;  // Whole frame not yet received
         }
 
         const std::uint8_t* payload = h + kFrameHeaderSize;

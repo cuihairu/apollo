@@ -1,4 +1,4 @@
-// 契约路由表实现（net M1 内核 · 增量 2）。
+// Contract route table implementation (net M1 core, increment 2).
 
 #include "apollo/net/link/route_table.hpp"
 
@@ -24,7 +24,8 @@ void RouteTable::set_meta(std::string schema_hash, std::string client_hash,
 }
 
 std::uint64_t route_version_from_hash(const std::string& hash_hex) {
-    // 首 16 个 hex 字符 → 大端 u64；短串/非 hex 按前缀尽力解析（失配可检即可）。
+    // First 16 hex characters → big-endian u64; short/non-hex strings are
+    // parsed best-effort by prefix (a mismatch only has to be detectable).
     std::uint64_t v = 0;
     std::size_t taken = 0;
     for (char c : hash_hex) {
@@ -44,8 +45,9 @@ std::uint64_t route_version_from_hash(const std::string& hash_hex) {
         v = (v << 4) | static_cast<std::uint64_t>(d);
         ++taken;
     }
-    // taken=0（空/非 hex）时移位量 = 64 = UB（x86 掩码取模侥幸为 0，ARM 不然），
-    // 直接返回 0；taken≥1 时移位量 ≤60 安全。
+    // With taken=0 (empty/non-hex) the shift amount would be 64 = UB (x86
+    // masks it to 0 by modulo luck, ARM does not), so return 0 directly;
+    // with taken≥1 the shift is ≤60 and safe.
     if (taken == 0) {
         return 0;
     }
@@ -60,12 +62,12 @@ std::vector<std::uint64_t> compat_route_versions_from_text(const std::string& te
     std::string token;
     auto flush_token = [&] {
         if (token.empty()) {
-            return;  // 空段跳过（连续分隔符 / 尾逗号）
+            return;  // Skip empty segments (consecutive separators / trailing comma)
         }
         const std::uint64_t v = route_version_from_hash(token);
         token.clear();
         if (v != 0) {
-            out.push_back(v);  // 零值（空/非 hex）跳过：窗对空代无意义
+            out.push_back(v);  // Skip zero values (empty/non-hex): an empty slot in the window carries no meaning
         }
     };
     for (const char c : text) {

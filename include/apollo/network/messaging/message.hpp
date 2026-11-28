@@ -9,11 +9,11 @@
 
 namespace apollo::net {
 
-/// 消息头（4字节）
+/// Message header (4 bytes)
 ///
-/// 布局（host endian 的 32-bit packed 值）：
-/// - low  24 bits: length（最大 16MB）
-/// - high  8 bits: type（0-255）
+/// Layout (host-endian 32-bit packed value):
+/// - low  24 bits: length (max 16MB)
+/// - high  8 bits: type (0-255)
 struct MessageHeader {
     uint32_t packed = 0;
 
@@ -31,7 +31,7 @@ struct MessageHeader {
 
 static_assert(sizeof(MessageHeader) == 4, "MessageHeader must be 4 bytes");
 
-/// 消息基类
+/// Message base class
 class Message {
 public:
     using Ptr = std::shared_ptr<Message>;
@@ -45,14 +45,14 @@ public:
     virtual std::shared_ptr<Message> Clone() const = 0;
 };
 
-/// 消息处理器接口
+/// Message handler interface
 class IMessageHandler {
 public:
     virtual ~IMessageHandler() = default;
     virtual void HandleMessage(const Message::Ptr& msg) = 0;
 };
 
-/// 消息分发器
+/// Message dispatcher
 class MessageDispatcher {
 public:
     static MessageDispatcher& Instance() {
@@ -60,13 +60,13 @@ public:
         return instance;
     }
 
-    /// 注册消息处理器
+    /// Register a message handler
     bool RegisterHandler(uint32_t msgType, std::shared_ptr<IMessageHandler> handler);
 
-    /// 分发消息
+    /// Dispatch a message
     void Dispatch(const Message::Ptr& msg);
 
-    /// 处理原始数据
+    /// Handle raw data
     bool HandleRawData(const void* data, size_t len);
 
 private:
@@ -74,7 +74,7 @@ private:
     std::mutex mutex_;
 };
 
-/// 消息工厂
+/// Message factory
 class MessageFactory {
 public:
     static MessageFactory& Instance() {
@@ -82,13 +82,13 @@ public:
         return instance;
     }
 
-    /// 注册消息类型
+    /// Register a message type
     template<typename T>
     void Register(uint32_t msgType) {
         creators_[msgType] = []() { return std::make_shared<T>(); };
     }
 
-    /// 创建消息
+    /// Create a message
     Message::Ptr Create(uint32_t msgType) {
         auto it = creators_.find(msgType);
         if (it != creators_.end()) {
@@ -101,7 +101,7 @@ private:
     std::unordered_map<uint32_t, std::function<Message::Ptr()>> creators_;
 };
 
-/// 简单的消息定义宏
+/// Simple message-definition macro
 #define DECLARE_MESSAGE(MessageType, MessageClass) \
 public: \
     static const uint32_t TYPE = MessageType; \

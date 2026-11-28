@@ -1,22 +1,31 @@
 #pragma once
 
-// TCP 底座（net M1 内核 · 增量 5；net-abstraction §5.7 连接器——Mercury
-// TCPConnectionOpener 蓝本）。
+// TCP substrate (net M1 core · increment 5; net-abstraction §5.7 connector —
+// modeled on Mercury TCPConnectionOpener).
 //
-// 三件机制，全部零内部线程（宿主泵驱动，transport.hpp 缝纪律同源）：
-//   TcpTransport  已连 fd 的非阻塞字节流（ILinkTransport 实现）
-//   TcpConnector  出站连接状态机：非阻塞 connect + POLLOUT + 一次性超时；
-//                 失败按 errno 分类成类型化原因，机制不带重试
-//                 （ECONNREFUSED/ENETUNREACH/EHOSTUNREACH → kNoSuchPort、
-//                 超时 → kTimedOut；重试归 Link 管理器——策略不在机制里）
-//   TcpListener   入站接受：bind/listen + 非阻塞 accept（M1 接受面无
-//                 鉴权前移——鉴权在握手层 route_version/epoch 校验）
+// Three mechanisms, all with zero internal threads (driven by the host pump,
+// same seam discipline as transport.hpp):
+//   TcpTransport  non-blocking byte stream over an already-connected fd
+//                 (ILinkTransport implementation)
+//   TcpConnector  outbound connect state machine: non-blocking connect +
+//                 POLLOUT + one-shot timeout; failures are classified into
+//                 typed reasons by errno, the mechanism carries no retry
+//                 (ECONNREFUSED/ENETUNREACH/EHOSTUNREACH → kNoSuchPort,
+//                 timeout → kTimedOut; retry belongs to the Link manager —
+//                 policy is not in the mechanism)
+//   TcpListener   inbound accept: bind/listen + non-blocking accept (the M1
+//                 accept face does not move auth forward — auth lives in the
+//                 handshake layer's route_version/epoch check)
 //
-// M1 交付面：POSIX only（_WIN32 下本 TU 为空——Windows 底座不进 M1 内核批）。
-// 不做：证书/TLS（§5.9 归客户端段）、SO_REUSEPORT 多进程分流量。
-// 双栈主机名：getaddrinfo 全候选按序尝试——首候选拒连不判死（本机回环的非阻塞
-// connect 一律先报 EINPROGRESS，RST 在下一拍 POLLOUT 才显形），逐候选收敛、
-// 耗尽才上报首个 errno；不实现 happy-eyeballs 并行探测。
+// M1 delivery surface: POSIX only (this TU is empty under _WIN32 — the Windows
+// substrate is not part of the M1 core batch).
+// Out of scope: certs/TLS (§5.9 belongs to the client segment), SO_REUSEPORT
+// multi-process traffic splitting.
+// Dual-stack hostnames: all getaddrinfo candidates are tried in order — a
+// refused first candidate is not fatal (non-blocking connect on loopback
+// always reports EINPROGRESS first, RST only surfaces on the next POLLOUT
+// tick), converge candidate by candidate and report the first errno only when
+// exhausted; no happy-eyeballs parallel probing.
 
 #include "apollo/net/link/transport.hpp"
 
@@ -30,10 +39,12 @@
 
 namespace apollo::net::link {
 
-// 已连 TCP fd 的缝实现。fd 归本类所有（析构即关）。
+// Seam implementation for an already-connected TCP fd. The fd is owned by
+// this class (closed on destruction).
 class TcpTransport : public ILinkTransport {
 public:
-    // 接管裸 fd（须为已连 socket；本类置 O_NONBLOCK）。
+    // Take over a raw fd (must be a connected socket; this class sets
+    // O_NONBLOCK).
     explicit TcpTransport(int fd);
     ~TcpTransport() override;
 
@@ -42,13 +53,16 @@ public:
     void close() override;
     bool closed() const override { return fd_ < 0; }
 
-    // 移交 fd 所有权给记录层包装器（TLS 客户端/服务端传输接管同一 fd）：
-    // 本对象随即视为已关（closed()=true），不得再读写；端点元数据
-    // （peerAddress/peerPort）保持可读。返回 -1 = 已无 fd 可移交。
+    // Hand fd ownership to a record-layer wrapper (the TLS client/server
+    // transport takes over the same fd): this object is immediately treated as
+    // closed (closed()=true), must not read or write again; endpoint metadata
+    // (peerAddress/peerPort) stays readable. Returns -1 = no fd left to hand
+    // over.
     int releaseFd();
 
-    // 对端地址（构造时 getpeername 一次性捕获；入站接受面据此生成
-    // 连接端点——fd 级读数不随生命周期变，取不到时为空串/0）。
+    // Peer address (captured once via getpeername at construction; the inbound
+    // accept face derives connection endpoints from it — an fd-level reading
+    // does not change over the lifetime, empty string/0 when unavailable).
     std::string peerAddress() const override { return peer_address_; }
     std::uint16_t peerPort() const override { return peer_port_; }
 
@@ -58,20 +72,23 @@ private:
     std::uint16_t peer_port_ = 0;
 };
 
-// 连接失败分类（§5.7：ECONNREFUSED/ENETUNREACH → NO_SUCH_PORT、
-// ETIMEDOUT → TIMER_EXPIRED 的 apollo 命名；类型化原因，不代掷猜测）。
+// Connect failure classification (§5.7: apollo naming of ECONNREFUSED/
+// ENETUNREACH → NO_SUCH_PORT, ETIMEDOUT → TIMER_EXPIRED; typed reasons, no
+// speculative throw).
 enum class ConnectFailure {
-    kNoSuchPort,   // 对端端口无人听 / 路由不可达
-    kTimedOut,     // 连接超时（一次性定时器到期）
-    kSystemError,  // 其余 errno / 名字解析失败
+    kNoSuchPort,   // nobody listening on the peer port / route unreachable
+    kTimedOut,     // connect timed out (one-shot timer expired)
+    kSystemError,  // other errno / name resolution failure
 };
 
 enum class ConnectState { kIdle, kConnecting, kConnected, kFailed };
 
-// 出站连接状态机（Mercury TCPConnectionOpener 形态：机制不重试——失败即
-// 类型化回调，重连策略归 Link 管理器）。用法：
-//   start(host, port, timeout_ms, now_ms) → pump(now_ms) 循环直至
-//   kConnected（take_transport 取走）/ kFailed（failure() 看原因）。
+// Outbound connect state machine (Mercury TCPConnectionOpener shape: the
+// mechanism does not retry — failure yields a typed callback, the reconnect
+// policy belongs to the Link manager). Usage:
+//   start(host, port, timeout_ms, now_ms) → pump(now_ms) loop until
+//   kConnected (take the transport via take_transport) / kFailed (see
+//   failure() for the reason).
 class TcpConnector {
 public:
     TcpConnector() = default;
@@ -94,11 +111,13 @@ public:
 private:
     void classify_failure(int err);
     void free_candidates();
-    // 前移到下一候选；false = 候选耗尽。
+    // Advance to the next candidate; false = candidates exhausted.
     bool advance_candidate();
-    // 采纳当前候选（非阻塞 connect 已发起）；false = socket() 不可用，跳过。
+    // Adopt the current candidate (non-blocking connect already initiated);
+    // false = socket() unavailable, skip.
     bool begin_current(std::uint64_t now_ms);
-    // 收敛当前候选：在途 / 已建成 / 失败（首个 errno 记 first_err_）。
+    // Converge the current candidate: in progress / established / failed
+    // (the first errno is recorded in first_err_).
     PumpResult drain_current(std::uint64_t now_ms);
 
     int fd_ = -1;
@@ -107,11 +126,13 @@ private:
     std::uint64_t deadline_ms_ = 0;
     std::uint32_t connect_timeout_ms_ = 0;
     int first_err_ = 0;
-    struct addrinfo* candidates_ = nullptr;  // 候选链，归本连接器所有（cancel 释放）
-    struct addrinfo* cursor_ = nullptr;      // 当前候选
+    struct addrinfo* candidates_ = nullptr;  // candidate chain, owned by this
+                                             // connector (released by cancel)
+    struct addrinfo* cursor_ = nullptr;      // current candidate
 };
 
-// 入站接受面。port 0 = 内核分配（start 后 port() 读实际端口——测试用）。
+// Inbound accept face. port 0 = kernel-assigned (read the actual port via
+// port() after start — for tests).
 class TcpListener {
 public:
     TcpListener() = default;
@@ -121,8 +142,9 @@ public:
     TcpListener& operator=(const TcpListener&) = delete;
 
     bool start(const std::string& host, std::uint16_t port);
-    // 非阻塞 accept：暂无 → nullptr（accept 面不区分错误细节——M1 内核
-    // 正确性优先，连接级错误在握手/收发面显形）。
+    // Non-blocking accept: none yet → nullptr (the accept face does not
+    // distinguish error details — M1 core prioritizes correctness, connection
+    // level errors surface at the handshake/send-receive face).
     std::unique_ptr<ILinkTransport> accept();
     std::uint16_t port() const { return port_; }
     void close();
@@ -133,16 +155,19 @@ private:
     std::uint16_t port_ = 0;
 };
 
-// 底座装配面（detail：不属公开缝——TCP/TLS 底座共用同一份 bind/listen/
-// accept 循环，避免双份实现漂移。TLS 底座见 apollo::net::tls）。
+// Substrate assembly face (detail: not a public seam — the TCP/TLS substrates
+// share one bind/listen/accept loop to avoid two implementations drifting.
+// TLS substrate: see apollo::net::tls).
 namespace detail {
 
-// bind+listen（SO_REUSEADDR、listen backlog、置非阻塞、端口读回）。
-// 返回 false = 地址解析失败或占用/系统错。fd_out 归调用方关闭。
+// bind+listen (SO_REUSEADDR, listen backlog, set non-blocking, read back the
+// port). Returns false = address resolution failure or in-use/system error.
+// fd_out is closed by the caller.
 bool listen_socket(const std::string& host, std::uint16_t port, int& fd_out,
                    std::uint16_t& port_out);
 
-// 非阻塞 accept 一枚原始 fd：暂无连接或连接级错误 → -1。
+// Non-blocking accept of one raw fd: no connection yet or a connection-level
+// error → -1.
 int accept_one(int listen_fd);
 
 }  // namespace detail

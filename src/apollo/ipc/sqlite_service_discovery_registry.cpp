@@ -1,6 +1,6 @@
 /**
  * @file sqlite_service_discovery_registry.cpp
- * @brief SQLite 服务注册实现（register/deregister/heartbeat/update）
+ * @brief SQLite service registration implementation (register/deregister/heartbeat/update)
  */
 
 #include "apollo/ipc/sqlite_service_discovery.h"
@@ -15,7 +15,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 服务注册
+// Service registration
 //==============================================================================
 
 bool SQLiteServiceDiscovery::registerService(const std::string& serviceName,
@@ -24,7 +24,7 @@ bool SQLiteServiceDiscovery::registerService(const std::string& serviceName,
 
     std::lock_guard<std::mutex> lock(registeredMutex_);
 
-    // 记录注册的服务（用于心跳）
+    // Record the registered service (for heartbeat)
     registeredServices_[endpoint.id] = {serviceName, endpoint};
 
     return insertService(serviceName, endpoint);
@@ -59,7 +59,7 @@ bool SQLiteServiceDiscovery::insertService(const std::string& serviceName,
 
     if (rc != SQLITE_DONE) return false;
 
-    // 初始化健康状态
+    // Initialize the health state
     const char* healthSql = "INSERT OR REPLACE INTO service_health (id, healthy, last_check) VALUES (?, 1, ?)";
     rc = sqlite3_prepare_v2(db_, healthSql, -1, &stmt, nullptr);
     if (rc != SQLITE_OK) return false;
@@ -70,7 +70,7 @@ bool SQLiteServiceDiscovery::insertService(const std::string& serviceName,
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 
-    // 发布事件给 watcher
+    // Publish the event to watchers
     DiscoveryEventInfo event;
     event.type = DiscoveryEvent::Added;
     event.endpoint = endpoint;

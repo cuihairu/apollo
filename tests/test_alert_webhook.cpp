@@ -1,21 +1,28 @@
-// 告警 webhook 出站面测试（AlertWebhookTests，logging.md §5.2 批）。
+// Alert webhook egress surface tests (AlertWebhookTests, logging.md §5.2 batch).
 //
-// 覆盖：
-//   1. 四家模板渲染（纯逻辑，Windows 同跑）：家族信封 + 正文 = 封闭集
-//      结构化行（特殊字符经 JSON 转义逐位保真）；未知家族按通用体；
-//   2. 加签 URL：空 secret 原样；钉钉（ms + urlencode sign）/飞书（秒 +
-//      原样 base64）query 拼 分隔符正确、确定性、时变签名；企业微信/
-//      Slack 家族无签名原样；
-//   3. env 装配面（POSIX）：URL/provider 小写归一/secret；
-//   4. 队列面：有界丢计数（不启动 worker 即可证）；
-//   5. 环回真 POST e2e：送达计数 + 请求体/头到达面（家族信封 + 结构化
-//      行 + application/json）；
-//   6. 重试退避：家族 code 非零判失败 → 首发 + 3 重试（服务端 4 连接）
-//      → failed 计数 + fallback 回写（告警不丢）；
-//   7. stop 可中断：重试等待中叫停 → 立即回写收束（不悬挂）。
+// Covers:
+//   1. all four template families render (pure logic, same on Windows):
+//      family envelope + body = the closed structured-line set (special
+//      characters survive bit-exactly through JSON escaping); unknown
+//      families fall back to the generic body;
+//   2. signing URLs: empty secret passes through unchanged; DingTalk (ms +
+//      urlencoded sign) / Feishu (seconds + base64 as-is) query-join use the
+//      right separator, are deterministic and time-variant; WeCom/Slack
+//      families carry no signature at all;
+//   3. env assembly surface (POSIX): URL/provider lowercase normalization /
+//      secret;
+//   4. queue surface: bounded drop counting (provable without starting a
+//      worker);
+//   5. loopback real POST e2e: delivered count + request body/header arrival
+//      surface (family envelope + structured lines + application/json);
+//   6. retry backoff: non-zero family code counts as failure → first send +
+//      3 retries (4 server-side connections) → failed count + fallback
+//      writeback (no alert is lost);
+//   7. stop is interruptible: stopping during retry wait → immediate writeback
+//      and settle (no hang).
 //
-// 服务端走 link TCP 底座（POSIX only——Windows 只跑纯逻辑用例，同
-// metricspush_tests 口径）。
+// The server rides the link TCP foundation (POSIX only — Windows runs the
+// pure-logic cases only, same as metricspush_tests).
 
 #include "admin/alert_webhook.hpp"
 
@@ -63,7 +70,7 @@ AlertEvent sample_event() {
     return e;
 }
 
-// ---- 模板渲染面（纯逻辑，Windows 同跑）----
+// ---- Template rendering surface (pure logic, runs on Windows too) ----
 
 bool test_render_body() {
     const AlertEvent e = sample_event();
@@ -89,7 +96,8 @@ bool test_render_body() {
         apollo::admin::render_webhook_body("slack", e));
     TEST_ASSERT(slack["text"] == line, "slack text = closed line");
 
-    // 未知家族按通用体；特殊字符经 JSON 转义逐位保真（防注入 = 封闭集）
+    // Unknown family gets the generic body; special characters stay
+    // bit-exact through JSON escaping (anti-injection = closed set)
     AlertEvent special = sample_event();
     special.proc = "cell\"1\\2";
     const auto generic = nlohmann::json::parse(
@@ -114,7 +122,8 @@ bool test_signed_url() {
     TEST_ASSERT(ding != apollo::admin::signed_webhook_url("dingtalk", base, "s3cret",
                                                           12346),
                 "dingtalk sign time-variant");
-    // base64 的 +/= 经 url 编码不裸奔：sign= 后只允许 base64 字母与 % 转义
+    // base64's +/= must not appear raw after url encoding: after sign= only
+    // base64 letters and %-escapes are allowed
     {
         const std::string encoded = ding.substr(ding.find("sign=") + 5);
         TEST_ASSERT(!encoded.empty(), "dingtalk sign present");
@@ -129,7 +138,7 @@ bool test_signed_url() {
         TEST_ASSERT(clean, "dingtalk sign url-encoded (no raw +//=)");
     }
 
-    // 裸 URL（无既有 query）走 ? 分隔
+    // A bare URL (no pre-existing query) uses ? as the separator
     const std::string bare = "https://open.feishu.cn/open-apis/bot/v2/hook/xxx";
     const std::string feishu =
         apollo::admin::signed_webhook_url("feishu", bare, "s3cret", 61234);
@@ -144,7 +153,8 @@ bool test_signed_url() {
                                                             61234),
                 "feishu sign deterministic");
 
-    // 企业微信/Slack 家族即凭证——带 secret 也不改 URL
+    // The WeCom/Slack families are themselves the credential — even with a
+    // secret the URL stays unchanged
     TEST_ASSERT(apollo::admin::signed_webhook_url("wecom", base, "s3cret", 1) == base,
                 "wecom has no signing");
     TEST_ASSERT(apollo::admin::signed_webhook_url("slack", base, "s3cret", 1) == base,
@@ -152,12 +162,12 @@ bool test_signed_url() {
     return true;
 }
 
-// ---- 队列面（不启动 worker 即可证）----
+// ---- Queue surface (provable without starting a worker) ----
 
 bool test_queue_overflow() {
     AlertWebhookConfig config;
     config.max_queue = 1;
-    AlertWebhook hook(config);  // 不 start：入队面独立成立
+    AlertWebhook hook(config);  // No start: the enqueue surface stands alone
     hook.send(sample_event());
     hook.send(sample_event());
     TEST_ASSERT(hook.dropped() == 1, "bounded queue drops with count");
@@ -168,7 +178,7 @@ bool test_queue_overflow() {
 
 #if !defined(_WIN32)
 
-// ---- env 装配面（POSIX，getenv/setenv）----
+// ---- env assembly surface (POSIX, getenv/setenv) ----
 
 bool test_env_config_parse() {
     ::setenv("APOLLO_WEBHOOK_URL", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
@@ -187,7 +197,7 @@ bool test_env_config_parse() {
     return true;
 }
 
-// ---- 极小 HTTP 受面（真端口）----
+// ---- Minimal HTTP receiving surface (real port) ----
 
 struct Receiver {
     apollo::net::link::TcpListener listener;
@@ -263,7 +273,7 @@ struct Receiver {
             if (n > 0) {
                 out.append(reinterpret_cast<const char*>(buf), static_cast<std::size_t>(n));
                 if (out.find("\r\n\r\n") != std::string::npos) {
-                    break;  // 头齐即够（POST 小体同包到达为常态）
+                    break;  // Complete headers are enough (small POST bodies normally arrive in one packet)
                 }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -313,7 +323,7 @@ bool wait_for(Pred&& done, int timeout_ms = 5000) {
     return done();
 }
 
-// ---- 环回真 POST e2e ----
+// ---- Loopback real POST e2e ----
 
 bool test_e2e_delivered() {
     Receiver receiver;
@@ -347,11 +357,11 @@ bool test_e2e_delivered() {
     return true;
 }
 
-// ---- 重试退避 + fallback 回写（告警不丢）----
+// ---- Retry backoff + fallback writeback (no alert lost) ----
 
 bool test_retry_then_fallback() {
     Receiver receiver;
-    // 家族 code 非零 = 失败（HTTP 200 也不算送达）
+    // Non-zero family code = failure (HTTP 200 does not count as delivered)
     TEST_ASSERT(receiver.start(http_response(200, "OK", "{\"errcode\":93000}")),
                 "receiver up");
 
@@ -365,9 +375,9 @@ bool test_retry_then_fallback() {
 
     AlertWebhook hook(config);
     int fallback_calls = 0;
-    std::string fallback_rule;  // 断言在测试线程做——lambda 体内 return false
-    hook.set_fallback([&](const AlertEvent& e) {  // 会把推导返回型做成 bool，
-        ++fallback_calls;                         // 断言通过即 fall off end = UB
+    std::string fallback_rule;  // Assert in the test thread: a return false inside
+    hook.set_fallback([&](const AlertEvent& e) {  // the lambda makes the deduced return
+        ++fallback_calls;                         // type bool, and a passing assert falls off the end = UB
         fallback_rule = e.rule_name;
     });
     hook.start();
@@ -393,7 +403,7 @@ bool test_stop_interrupts_backoff() {
     config.provider = "slack";
     config.url = receiver.base_url();
     config.timeout_ms = 1000;
-    config.retry_delay_ms[0] = 10000;  // 长退避：stop 必须可中断
+    config.retry_delay_ms[0] = 10000;  // Long backoff: stop must be interruptible
     config.retry_delay_ms[1] = 10000;
     config.retry_delay_ms[2] = 10000;
 
@@ -403,10 +413,10 @@ bool test_stop_interrupts_backoff() {
     hook.start();
     hook.send(sample_event());
 
-    // 等首发失败进入第一次退避等待，再叫停
+    // Wait for the first send to fail and enter its first backoff wait, then stop
     TEST_ASSERT(wait_for([&] { return hook.attempts() == 1; }), "first attempt done");
     const auto begin = std::chrono::steady_clock::now();
-    hook.stop();  // 排干语义：退避中叫停 → 立即回写收束
+    hook.stop();  // Drain semantics: stop during backoff → immediate writeback and settle
     const auto stop_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - begin)

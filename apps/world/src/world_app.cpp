@@ -4,7 +4,7 @@
 #include "apollo/script/script_runtime.hpp"
 #include <algorithm>
 #include <chrono>
-// POSIX journal fsync（批A 决定收口）
+// POSIX journal fsync (batch A decision, closed out)
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
@@ -21,8 +21,9 @@ namespace world_app {
 
 namespace detail {
 
-// 库面日志出口单定义（world_app 拆分单元共享——detail 头声明，
-// cat=world_app 检索键不变）
+// Single definition of the library-surface log outlet (shared by the world_app
+// split units -- declared in the detail header; the cat=world_app search key
+// stays unchanged)
 apollo::core::log::Logger& world_log() {
     return *apollo::core::log::global_log_manager().createLogger("world_app");
 }
@@ -30,7 +31,8 @@ apollo::core::log::Logger& world_log() {
 
 namespace {
 
-// 库面日志出口（detail 单定义，本单元转发——定义在 world_app.cpp）
+// Library-surface log outlet (single definition in detail; this TU forwards --
+// definition lives in world_app.cpp)
 apollo::core::log::Logger& worldLog() {
     return detail::world_log();
 }
@@ -94,7 +96,8 @@ private:
 } // namespace
 
 //==============================================================================
-// WorldApp 生命周期（manager 角色壳：M1 传输端点装配 + 管理泵启停）
+// WorldApp lifecycle (manager role shell: M1 transport endpoint assembly plus
+// manager pump start/stop)
 //==============================================================================
 
 WorldApp::WorldApp(const WorldAppConfig& config)
@@ -119,27 +122,35 @@ void WorldApp::start() {
     if (!config_.worldJournalPath.empty()) {
         volumeLocked_ = PersistentVolumeLock::acquire(config_.worldJournalPath);
     }
-    // 管理日志装载（L101 管理日志切片 → 批A journal v2）：闸开前——受理面
-    // 未开，无并发写者（损坏行显式拒启，见 loadWorldJournal；B 行铸代次
-    // 先记后开受理面——本调用先于 makeM1LinkServer 装配）
+    // Management journal load (L101 management journal slice -> batch A journal
+    // v2): before the gate opens -- the acceptance face is not up and there are
+    // no concurrent writers (corrupt lines explicitly refuse startup, see
+    // loadWorldJournal; the B-row mint epoch is recorded before opening the
+    // acceptance face -- this call precedes makeM1LinkServer assembly)
     loadWorldJournal();
 
-    // net M1 接收端（2b-ii，2b-iii 起 WorldApp 唯一受理入口——legacy RepSocket
-    // 已退役）：InterServerLink passive 端点装配（先建对象不监听——管理泵
-    // 泵引用它在位；bind/listen 在泵起之后）
+    // net M1 receiving end (2b-ii; since 2b-iii the sole acceptance entry of
+    // WorldApp -- the legacy RepSocket is retired): assembly of the passive
+    // InterServerLink endpoint (build the object first without listening -- the
+    // manager pump holds a reference to it while in place; bind/listen happens
+    // after the pump starts)
     m1Link_ = makeM1LinkServer(
         M1LinkConfig{config_.host, config_.m1Port, config_.m1RouteJson,
                      config_.m1AuthorityEpoch},
         [this](IntentEnvelope /*intent*/) {
-            // 转发成功时延时应答由注册 cell 回程；失败/无 cell 时在 raw 回
-            // 调回 2001（此处只承载受理计数，不重复回执）。
+            // A held reply for successful forwarding comes back from the
+            // registered cell; on failure / no cell, the raw callback replies
+            // 2001 (this spot only carries the acceptance count, no duplicate
+            // reply).
         },
         [this](const std::vector<std::uint8_t>& payload) {
-            // 切片2 意图族转发（多 cell 批）：932 原始 envelope 按路由提示
-            // （space_id → 权威空间归属 cell；cell_id 提示次之；无提示回退
-            // 首就绪）经注册 cell 连接反向转发，不逐条经目录代理；空目标/
-            // 发送失败 = ADR-017 即时回执（2001），不静默丢弃（gateway
-            // pending-reply 超时面不再重发）。
+            // Slice 2 intent-family forwarding (multi-cell batch): the raw 932
+            // envelope is forwarded back over the registered cell connection by
+            // routing hint (space_id -> authoritative space-owning cell; the
+            // cell_id hint is next; no hint falls back to the first ready cell),
+            // not one directory-proxy hop per message; empty target / send
+            // failure = ADR-017 immediate reply (2001), never silently dropped
+            // (the gateway pending-reply timeout face no longer re-sends).
             std::uint64_t hint_space = 0;
             std::uint64_t hint_cell = 0;
             decodeEnvelopeRoutingHints(payload, hint_space, hint_cell);
@@ -194,11 +205,12 @@ void WorldApp::start() {
         [this](const std::string& peer, const SquadCapacityRequest& request) {
             onSquadCapacityRequest(peer, request);
         });
-    // 断连存疑标记接线（L101 断连存疑切片）：on_peer_down 在 M1 泵上下文
-    //（管理泵线程）触发——注册表单写者上下文，直接改表。
+    // Link-down suspect marking wiring (L101 link-down suspect slice):
+    // on_peer_down fires in the M1 pump context (manager pump thread) -- the
+    // registry's single-writer context, so the table is edited directly.
     m1Link_->on_peer_down([this](const std::string& peer) { onPeerLinkDown(peer); });
 
-    // 监听后置：bind 失败同契约显形，回滚再抛
+    // After listening: a bind failure surfaces per the contract; roll back and rethrow
     if (!m1Link_->start()) {
         m1Link_->stop();
         m1Link_.reset();
@@ -206,7 +218,7 @@ void WorldApp::start() {
         throw std::runtime_error("failed to start WorldApp M1 link endpoint (route table load or bind failed)");
     }
 
-    // 管理壳泵线程：M1 传输泵 + 管理推进。
+    // Manager shell pump thread: M1 transport pump + manager advancement.
     managerThread_ = std::thread([this] {
         const auto tick = std::chrono::milliseconds(10);
         while (running_) {
@@ -217,7 +229,7 @@ void WorldApp::start() {
             if (m1Link_) m1Link_->pump(now_ms);
             if (managerPreTick_) managerPreTick_(now_ms);
             driveCellRegistry();
-            squadLedger_.sweep_expired(now_ms);  // D11 批②：到期整批回收
+            squadLedger_.sweep_expired(now_ms);  // D11 batch 2: whole-batch reclaim on expiry
             std::this_thread::sleep_for(tick);
         }
     });
@@ -227,7 +239,7 @@ void WorldApp::start() {
 }
 
 void WorldApp::stop() {
-    // 停机：管理泵线程停（join）→ M1 端点停
+    // Shutdown: stop the manager pump thread (join) -> stop the M1 endpoint
     running_ = false;
     if (managerThread_.joinable()) {
         managerThread_.join();

@@ -1,14 +1,17 @@
 #pragma once
 
-// §3.2 Phase C 灰度观察期原语（canary）：换表提交后在观察窗内数该模块的
-// fault，超阈即提前判坏。promote（全量推广）与 rollback（换回旧表）由控制面
-// 按 verdict 驱动既有面（commit_module / rollback_module）——本面不持有第二套
-// 换表路径，也不做线程调度（tick() 由控制面在 owning 线程逐拍调用，同 §7.1
-// tick 窗口纪律）。
+// §3.2 Phase C canary observation-window primitive: after the table swap commit, count
+// this module's faults within the observation window and flag it unhealthy early once
+// over threshold. promote (full rollout) and rollback (swap back to the old table) are
+// driven by the control plane through the existing surfaces (commit_module /
+// rollback_module) per the verdict — this surface owns no second table-swap path and
+// does no thread scheduling (tick() is called beat by beat by the control plane on the
+// owning thread, same as the §7.1 tick window discipline).
 //
-// fault 归因：ScriptRuntime 内 per-module fault 流水（call_module 的
-// breaker_on_fault 是模块级 fault 的唯一归因点）；观察窗以 runtime tick 计
-// （宿主 set_tick 喂入），begin 前的既有 fault 不入窗。
+// Fault attribution: the per-module fault ledger inside ScriptRuntime (breaker_on_fault
+// of call_module is the sole attribution point for module-level faults); the observation
+// window is counted in runtime ticks (fed by the host via set_tick), and faults that
+// predate begin() stay out of the window.
 
 #include <cstdint>
 #include <string>
@@ -18,27 +21,31 @@ namespace apollo::script {
 class ScriptRuntime;
 
 struct CanaryParams {
-    std::uint64_t observe_ticks = 100;  // 观察窗长度（tick 计）
-    std::uint64_t fault_threshold = 0;  // 窗内该模块 fault 上限；超 = unhealthy
+    std::uint64_t observe_ticks = 100;  // observation window length (in ticks)
+    std::uint64_t fault_threshold = 0;  // fault ceiling for this module within the window; over = unhealthy
 };
 
 class ModuleCanary {
 public:
     ModuleCanary(ScriptRuntime& rt, std::string module, CanaryParams params);
 
-    // 提交（prepare+commit 或 swap）后调用：以 runtime 当前 tick 为窗起点。
+    // Call after the commit (prepare+commit or swap): the window starts at the
+    // runtime's current tick.
     void begin();
 
-    // 控制面每 tick 调用（owning 线程）。超阈提前结束观察（早失败省窗）。
+    // Called by the control plane every tick (owning thread). Over threshold ends the
+    // observation early (early failure saves the rest of the window).
     void tick();
 
-    // 窗满或超阈即 true；未 begin / 窗未满为 false。
+    // true once the window is full or the threshold is exceeded; false if begin() was
+    // not called or the window is not yet full.
     [[nodiscard]] bool finished() const { return finished_; }
 
-    // finished 后可查：窗内 fault ≤ 阈值（begin 前 fault 不计）。
+    // Query after finished(): faults within the window ≤ threshold (pre-begin faults
+    // are not counted).
     [[nodiscard]] bool healthy() const;
 
-    // 窗内（[begin_tick, now]）该模块归因 fault 次数。
+    // Number of faults attributed to this module within the window ([begin_tick, now]).
     [[nodiscard]] std::uint64_t window_faults() const;
 
     [[nodiscard]] const std::string& module() const { return module_; }

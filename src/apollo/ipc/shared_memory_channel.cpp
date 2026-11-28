@@ -1,6 +1,6 @@
 /**
  * @file shared_memory_channel.cpp
- * @brief 共享内存 + FlatBuffers 零拷贝 IPC 实现
+ * @brief Shared memory + FlatBuffers zero-copy IPC implementation
  */
 
 #include "apollo/ipc/shared_memory_channel.h"
@@ -11,23 +11,23 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 常量
+// Constants
 //==============================================================================
 
 namespace {
     constexpr uint32_t SHM_MAGIC = 0x41504C53;  // "APLS" - Apollo Shared Memory
-    constexpr size_t ALIGNMENT = 64;            // 缓存行对齐
+    constexpr size_t ALIGNMENT = 64;            // Cache-line alignment
 }
 
 //==============================================================================
-// SharedMemoryRingBuffer 实现
+// SharedMemoryRingBuffer implementation
 //==============================================================================
 
 SharedMemoryRingBuffer::SharedMemoryRingBuffer(const std::string& name, size_t capacity)
     : name_(name)
     , capacity_(capacity)
     , totalSize_(sizeof(Header) + capacity) {
-    // 对齐到缓存行
+    // Align to the cache line
     totalSize_ = (totalSize_ + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
 }
 
@@ -66,7 +66,7 @@ bool SharedMemoryRingBuffer::create() {
         return false;
     }
 
-    // 初始化 Header
+    // Initialize the Header
     header_ = static_cast<Header*>(ptr);
     new (header_) Header{
         .writePos = 0,
@@ -87,7 +87,7 @@ bool SharedMemoryRingBuffer::create() {
         return false;
     }
 
-    // 设置大小
+    // Set the size
     if (ftruncate(fd_, totalSize_) < 0) {
         std::cerr << "Failed to set size: " << strerror(errno) << "\n";
         ::close(fd_);
@@ -95,7 +95,7 @@ bool SharedMemoryRingBuffer::create() {
         return false;
     }
 
-    // 映射内存
+    // Map the memory
     void* ptr = mmap(nullptr, totalSize_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
     if (ptr == MAP_FAILED) {
         std::cerr << "Failed to mmap: " << strerror(errno) << "\n";
@@ -104,7 +104,7 @@ bool SharedMemoryRingBuffer::create() {
         return false;
     }
 
-    // 初始化 Header
+    // Initialize the Header
     header_ = static_cast<Header*>(ptr);
     new (header_) Header{
         .writePos = 0,
@@ -148,7 +148,7 @@ bool SharedMemoryRingBuffer::open() {
         handle_ = nullptr;
         return false;
     }
-    // 容量不校验则读写两端按各自 size 寻址 → OOB（audit P0#4②）
+    // Without a capacity check, reader and writer index by their own sizes -> OOB (audit P0#4(ii))
     if (header_->capacity != capacity_) {
         std::cerr << "Shared memory capacity mismatch: " << header_->capacity
                   << " != " << capacity_ << "\n";
@@ -182,7 +182,7 @@ bool SharedMemoryRingBuffer::open() {
         fd_ = -1;
         return false;
     }
-    // 容量不校验则读写两端按各自 size 寻址 → OOB（audit P0#4②）
+    // Without a capacity check, reader and writer index by their own sizes -> OOB (audit P0#4(ii))
     if (header_->capacity != capacity_) {
         std::cerr << "Shared memory capacity mismatch: " << header_->capacity
                   << " != " << capacity_ << "\n";
@@ -221,7 +221,7 @@ void SharedMemoryRingBuffer::close() {
         fd_ = -1;
     }
 
-    // 如果是创建者，删除共享内存
+    // If we are the creator, unlink the shared memory
     if (owner_) {
         shm_unlink(name_.c_str());
     }
@@ -233,55 +233,55 @@ void* SharedMemoryRingBuffer::allocate(size_t size, uint32_t type) {
     size_t writePos = header_->writePos.load(std::memory_order_relaxed);
     size_t readPos = header_->readPos.load(std::memory_order_acquire);
 
-    // 检查空间。writePos == readPos 是歧义几何：count==0 为空环（全空）；
-    // count>0 为回绕悬挂（exact-fill 提交回 0 后写端爬升追平读端），未读
-    // [readPos,capacity)∪[0,writePos) 覆盖整环，可用空间为 0——原式
-    // `capacity - writePos + readPos` 误判整环空闲，会覆盖读端 read()-
-    // consume() 窗口内的零拷贝消息（压测实测撕裂）。
+    // Check available space. writePos == readPos is ambiguous: count==0 means an empty ring;
+    // count>0 means a wrap-around standoff (after an exact-fill commit to 0 the writer climbs to meet
+    // the reader), unread [readPos,capacity) U [0,writePos) covers the whole ring with zero free space --
+    // the old `capacity - writePos + readPos` mistakes a full ring for free space and overwrites zero-copy
+    // messages inside the reader read()-consume() window (stress tests reproduced torn messages).
     size_t available;
     if (writePos > readPos) {
-        available = capacity_ - writePos + readPos;  // 未读 [readPos, writePos)
+        available = capacity_ - writePos + readPos;  // Unread [readPos, writePos)
     } else if (writePos < readPos) {
-        available = readPos - writePos;              // 未读尾部 [readPos, capacity)
+        available = readPos - writePos;              // Unread tail [readPos, capacity)
     } else {
         available = (header_->count.load(std::memory_order_acquire) == 0)
             ? capacity_ : 0;
     }
 
     if (available < totalSize) {
-        return nullptr;  // 空间不足
+        return nullptr;  // Not enough space
     }
 
-    // 处理环绕
+    // Handle wrap-around
     if (writePos + totalSize > capacity_) {
-        // 回绕前提：读端已完全排空（count==0，此时 readPos 恰在尾前沿）。
-        // count==0 是下界，快照必精确。若旧一圈尚有未读就回绕爬升
-        // [0,readPos)，writePos 单变量无法同时表示爬升前沿与旧尾前沿：
-        // 写端爬到 writePos==readPos 时 available 误判整环空闲，会直接
-        // 覆盖旧圈未读/读端 read()-consume() 窗口内的零拷贝消息（压测
-        // 实测撕裂）。未排空时拒绝分配，写端背压等待读端追平。
+        // Wrap prerequisite: reader fully drained (count==0, readPos at the tail edge).
+        // count==0 is a lower bound, so the snapshot is exact. If the previous lap still has unread data while
+        // wrapping and climbing [0,readPos), one writePos cannot represent both the climbing frontier and
+        // the old tail frontier: when writer reaches writePos==readPos, available falsely reports the full ring
+        // free and overwrites previous-lap unread data / zero-copy messages in the reader read()-consume() window
+        // (stress tests reproduced tearing). Refuse allocation until drained; writer waits for reader to catch up.
         if (header_->count.load(std::memory_order_acquire) != 0) {
             return nullptr;
         }
-        // 不够空间，回绕到开头
+        // Not enough space; wrap around to the beginning
         if (readPos > 0) {
             if (capacity_ - writePos >= sizeof(MessageBlock)) {
-                // 在末尾写入一个跳过标记
+                // Write a skip marker at the tail
                 auto* skip = reinterpret_cast<MessageBlock*>(data_ + writePos);
                 skip->size = capacity_ - writePos;
-                skip->type = 0xFFFFFFFF;  // 跳过标记
+                skip->type = 0xFFFFFFFF;  // Skip marker
             }
-            // 残尾不足一块时放不下跳过标记：读端对 <sizeof(MessageBlock)
-            // 残尾统一跳回 0（read/consume），故这里静默回绕即可，不能把
-            // 16 字节标记写出 data 区界外
+            // A tail < sizeof(MessageBlock) cannot hold a skip marker: the reader jumps back to 0 for any
+            // residual tail < sizeof(MessageBlock) (read/consume), so wrapping silently here is fine --
+            // do not write the 16-byte marker past the end of the data region
             header_->writePos.store(0, std::memory_order_release);
             writePos = 0;
 
-            // 再次检查空间：块 [0,totalSize) 不得与未读区 [readPos,capacity)
-            // 重叠，即需 totalSize <= readPos；readPos == totalSize 恰好接界
-            // 合法（audit P0#4③ 边界差一：原 `<=` 误拒合法接界）
+            // Check space again: block [0,totalSize) must not overlap unread region [readPos,capacity), so
+            // totalSize <= readPos is required; readPos == totalSize is a valid exact boundary touch
+            // (audit P0#4(iii) off-by-one: the original `<=` rejected a legitimate boundary case)
             if (readPos < totalSize) {
-                return nullptr;  // 开头空间也不够
+                return nullptr;  // Not enough space at the beginning either
             }
         } else {
             return nullptr;
@@ -293,7 +293,7 @@ void* SharedMemoryRingBuffer::allocate(size_t size, uint32_t type) {
     block->type = type;
     block->timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
 
-    return block + 1;  // 返回数据区域指针
+    return block + 1;  // Return a pointer to the data region
 }
 
 void SharedMemoryRingBuffer::commit(size_t size) {
@@ -301,24 +301,24 @@ void SharedMemoryRingBuffer::commit(size_t size) {
     size_t writePos = header_->writePos.load(std::memory_order_relaxed);
     size_t newWritePos = writePos + totalSize;
 
-    // 恰好写满到 capacity：回绕到 0 而非 totalSize。totalSize 只适用于
-    // allocate 已回绕、消息写在 [0,totalSize) 的情形；消息写在尾部且恰好
-    // 顶满时置 totalSize 会让写端跳到 totalSize、读端（consume 的 >= 判定）
-    // 跳到 0，两端约定分裂——读端会重读 [0,totalSize) 的上一圈陈旧消息并
-    // 冲过写端前沿，撕裂后续消息（审计 P0#4③ 同源，实测复现）。
+    // Exactly filled to capacity: wrap to 0, not totalSize. totalSize applies only when allocate has
+    // already wrapped and the message sits in [0,totalSize); if a tail message exactly fills capacity,
+    // totalSize makes the writer jump to totalSize while the reader (consume >=) jumps to 0 -- the ends
+    // disagree, so the reader re-reads stale messages from the previous lap in [0,totalSize) and runs past
+    // the writer frontier, tearing later messages (same root as audit P0#4(iii), reproduced in testing).
     if (newWritePos >= capacity_) {
         newWritePos = 0;
     }
 
     header_->writePos.store(newWritePos, std::memory_order_release);
-    // release：read() 以 count acquire 判空，须与块数据写入同步
+    // release: read() uses an acquire on count to test emptiness, must sync with the block data write
     header_->count.fetch_add(1, std::memory_order_release);
 }
 
 bool SharedMemoryRingBuffer::write(const void* data, size_t size, uint32_t type) {
-    // audit P0#4①：allocate+memcpy+commit 非原子——并发 send 重叠分配、
-    // 撕裂发布。全程持写锁串行化；writePos 在 memcpy 完成后才 release
-    // 发布，读端 acquire 读到即完整块。
+    // audit P0#4(i): allocate+memcpy+commit is not atomic -- concurrent send calls overlap allocations
+    // and publish torn data. Hold the write lock throughout; writePos is released only after memcpy
+    // completes, so an acquire read sees a complete block.
     std::lock_guard<std::mutex> lock(writeMutex_);
     void* buf = allocate(size, type);
     if (!buf) {
@@ -330,18 +330,18 @@ bool SharedMemoryRingBuffer::write(const void* data, size_t size, uint32_t type)
 }
 
 bool SharedMemoryRingBuffer::read(ReadResult& result) {
-    // 空/非空以 count_ 为准（audit P0#4③ 同类）：回绕后 writePos 折回与
-    // readPos 数值重合（例：readPos=writePos=2056 且消息 B 在 [0,2056) 未读），
-    // `readPos == writePos` 判空会把已发布消息永久误判为空丢失。count_ 由
-    // commit/consume 维护，跳过标记不计数，可无歧义区分。
+    // Empty/non-empty is decided by count_ (same class as audit P0#4(iii)): after wrapping writePos folds
+    // back to a value equal to readPos (e.g. readPos=writePos=2056 with B unread in [0,2056));
+    // testing `readPos == writePos` for emptiness would permanently lose published messages. count_ is
+    // maintained by commit/consume and skip markers are not counted, so the cases are unambiguous.
     if (header_->count.load(std::memory_order_acquire) == 0) {
-        return false;  // 空
+        return false;  // Empty
     }
     size_t readPos = header_->readPos.load(std::memory_order_relaxed);
     size_t writePos = header_->writePos.load(std::memory_order_acquire);
 
-    // 残尾 < sizeof(MessageBlock) 时不可能有完整消息（每块至少 16 字节头），
-    // 跳回 0 继续读；否则 readPos 落在 capacity 处会读到界外幻影块
+    // A residual tail < sizeof(MessageBlock) cannot hold a full message (each block has a 16-byte header),
+    // so jump back to 0 and keep reading; otherwise readPos at capacity reads a phantom out-of-bounds block
     if (capacity_ - readPos < sizeof(MessageBlock)) {
         header_->readPos.store(0, std::memory_order_release);
         return read(result);
@@ -349,10 +349,10 @@ bool SharedMemoryRingBuffer::read(ReadResult& result) {
 
     auto* block = reinterpret_cast<MessageBlock*>(data_ + readPos);
 
-    // 检查跳过标记
+    // Check for a skip marker
     if (block->type == 0xFFFFFFFF) {
         header_->readPos.store(0, std::memory_order_release);
-        return read(result);  // 递归重试
+        return read(result);  // Retry recursively
     }
 
     result.data = block + 1;
@@ -365,7 +365,7 @@ bool SharedMemoryRingBuffer::read(ReadResult& result) {
 
 void SharedMemoryRingBuffer::consume() {
     size_t readPos = header_->readPos.load(std::memory_order_relaxed);
-    // 与 read() 同一残尾规则：<16 字节残尾无完整块，跳回 0
+    // Same residual-tail rule as read(): a <16-byte tail has no complete block, jump back to 0
     if (capacity_ - readPos < sizeof(MessageBlock)) {
         header_->readPos.store(0, std::memory_order_release);
         header_->count.fetch_sub(1, std::memory_order_relaxed);
@@ -406,7 +406,7 @@ size_t SharedMemoryRingBuffer::writable() const {
 }
 
 bool SharedMemoryRingBuffer::isEmpty() const {
-    // 同 read()：回绕后 readPos/writePos 数值重合不代表空，以 count_ 为准
+    // Same as read(): after wrapping, numeric readPos/writePos equality does not mean empty; trust count_
     return header_->count.load(std::memory_order_acquire) == 0;
 }
 
@@ -415,7 +415,7 @@ bool SharedMemoryRingBuffer::isFull() const {
 }
 
 //==============================================================================
-// FlatBufferChannel 实现
+// FlatBufferChannel implementation
 //==============================================================================
 
 #ifdef APOLLO_HAS_FLATBUFFERS
@@ -446,7 +446,7 @@ void FlatBufferChannel::disconnect() {
 }
 
 bool FlatBufferChannel::send(const void* flatbufferData, size_t size, uint32_t type) {
-    // audit P0#4①：改走 write()，allocate+memcpy+commit 持 writeMutex_ 原子
+    // audit P0#4(i): route through write(), where allocate+memcpy+commit is atomic under writeMutex_
     return ringBuffer_->write(flatbufferData, size, type);
 }
 

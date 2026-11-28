@@ -6,18 +6,24 @@
 
 namespace apollo::game::core {
 
-// 轻量线程归属标注（P0-1「执行上下文」基础件）。
+// Lightweight thread-ownership annotation (P0-1 "execution context"
+// foundation piece).
 //
-// 用途：对象声明「由哪个线程创建并拥有、只允许 owner 线程修改」，配合
-// concurrency 收敛把「mutex 保护一切」逐步降级为「单写者 + 断言校验」。
-// 约定：对象构造时（owner 线程）调用 bind()；check() 在修改路径上调用，
-// Debug 构建下断言调用线程 == owner；Release 构建下 check() 编译为空。
+// Purpose: an object declares "created and owned by thread X, only the owner
+// thread may mutate it"; paired with the concurrency convergence this
+// gradually downgrades "a mutex guards everything" to "single writer + assert
+// validation". Convention: call bind() at construction (on the owner thread);
+// call check() on mutation paths — Debug builds assert that the calling
+// thread == owner; in Release builds check() compiles to nothing.
 //
-// 线程安全：bind() 只允许在对象生命周期早期（owner 线程，此时对象尚未跨线程可见）
-// 调用一次；之后 bound_ 以 acquire/release 语义保护 owner_ 的单次写入/多次读取。
+// Thread safety: bind() may be called exactly once, early in the object's
+// lifetime (owner thread, while the object is not yet visible across
+// threads); afterwards bound_ guards the single write / many reads of owner_
+// with acquire/release semantics.
 class ThreadAffinity {
 public:
-    // 绑定到当前调用线程。同一对象只允许绑定一次（再次 bind 触发断言/忽略）。
+    // Bind to the current calling thread. An object may be bound only once
+    // (a second bind asserts/is ignored).
     void bind() {
         if (bound_.exchange(true, std::memory_order_acq_rel)) {
             assert(false && "ThreadAffinity: double bind");
@@ -32,7 +38,7 @@ public:
 
     bool is_owner() const {
         if (!is_bound()) {
-            return true; // 未绑定：允许任意线程（保守过渡期）
+            return true; // unbound: any thread is allowed (conservative transition period)
         }
         return owner_ == std::this_thread::get_id();
     }
@@ -41,7 +47,8 @@ public:
         return owner_;
     }
 
-    // 修改/访问路径上的校验；Release 下为空操作（靠纪律，不靠运行时开销）。
+    // Validation on mutation/access paths; a no-op in Release builds (by
+    // discipline, not runtime overhead).
     void check() const {
 #ifndef NDEBUG
         assert(is_owner() && "ThreadAffinity violation: mutation from non-owner thread");

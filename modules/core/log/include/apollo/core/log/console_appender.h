@@ -10,7 +10,7 @@ namespace core {
 namespace log {
 
 /**
- * @brief 控制台颜色支持
+ * @brief Console color support
  */
 enum class ConsoleColor {
     Default,
@@ -25,14 +25,14 @@ enum class ConsoleColor {
 };
 
 /**
- * @brief 控制台追加器配置
+ * @brief Console appender configuration
  */
 struct ConsoleAppenderConfig {
-    bool useColor = true;              ///< 是否使用颜色
-    bool useStderr = false;            ///< 输出到 stderr 而非 stdout
-    bool flushOnWrite = false;         ///< 写入后立即刷新
+    bool useColor = true;              ///< Whether to use colors
+    bool useStderr = false;            ///< Write to stderr instead of stdout
+    bool flushOnWrite = false;         ///< Flush immediately after each write
 
-    // 颜色映射
+    // Color mapping
     ConsoleColor debugColor = ConsoleColor::Cyan;
     ConsoleColor infoColor = ConsoleColor::Green;
     ConsoleColor warningColor = ConsoleColor::Yellow;
@@ -41,40 +41,40 @@ struct ConsoleAppenderConfig {
 };
 
 /**
- * @brief 控制台日志追加器
+ * @brief Console log appender
  *
- * 将日志输出到标准输出或标准错误
- * 支持彩色输出（可选）
+ * Writes logs to standard output or standard error
+ * Supports colored output (optional)
  */
 class ConsoleAppender : public IAppender {
 public:
     /**
-     * @brief 构造函数
+     * @brief Constructor
      */
     explicit ConsoleAppender(const ConsoleAppenderConfig& config = ConsoleAppenderConfig{});
 
     /**
-     * @brief 析构函数
+     * @brief Destructor
      */
     ~ConsoleAppender() override = default;
 
     /**
-     * @brief 追加日志记录
+     * @brief Append a log record
      */
     void append(const LogRecord& record) override;
 
     /**
-     * @brief 刷新缓冲区
+     * @brief Flush the buffer
      */
     void flush() override;
 
     /**
-     * @brief 获取配置
+     * @brief Get the configuration
      */
     const ConsoleAppenderConfig& getConfig() const { return config_; }
 
     /**
-     * @brief 设置配置
+     * @brief Set the configuration
      */
     void setConfig(const ConsoleAppenderConfig& config) { config_ = config; }
 
@@ -83,28 +83,28 @@ private:
     mutable std::mutex mutex_;
 
     /**
-     * @brief 设置控制台颜色
+     * @brief Set the console color
      */
     void setColor(ConsoleColor color);
 
     /**
-     * @brief 重置控制台颜色
+     * @brief Reset the console color
      */
     void resetColor();
 
     /**
-     * @brief 获取级别对应的颜色
+     * @brief Get the color corresponding to a log level
      */
     ConsoleColor getColorForLevel(LogLevel level) const;
 
     /**
-     * @brief 获取输出流
+     * @brief Get the output stream
      */
     std::ostream& getStream();
 };
 
 /**
- * @brief 控制台追加器智能指针类型
+ * @brief Smart pointer type for the console appender
  */
 using ConsoleAppenderPtr = std::shared_ptr<ConsoleAppender>;
 

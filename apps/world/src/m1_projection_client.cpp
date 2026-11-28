@@ -1,11 +1,16 @@
 #include "world_app/m1_projection_client.hpp"
 
-// 执行位置投影发布客户端真实现（L115 位置投影首切片，契约 968）：LinkManager
-// active 端点拨 login 服务注册受理面 + 968 裸帧发送。机制零内部线程——泵由
-// 宿主（manager_pre_tick 钩子）驱动；publish 由 WorldApp 分配/释放路径在
-// 管理泵上下文直调——publish/pump/镜像全同线程串行，无锁面（镜像 m1_projection_
-// client.hpp 线程纪律段）。968 无回执面——裁决在目录侧水位幂等，本端不重试
-// 不记账回执（断链缺口由 kUp 全量镜像重放收敛）。
+// Real implementation of the execution-position projection publisher (L115
+// first position-projection slice, contract 968): a LinkManager active endpoint
+// dials the login service-registration acceptance face and sends raw 968 frames.
+// No internal threads -- the pump is driven by the host (manager_pre_tick hook),
+// and publish is called directly from WorldApp's assignment/release paths in
+// the manager pump context; publish/pump/mirror are all serialized on one
+// thread, lock-free (mirror the thread-discipline section of
+// m1_projection_client.hpp). 968 has no acknowledgement face -- adjudication is
+// idempotent by watermark on the directory side; this end neither retries nor
+// accounts acknowledgements (link-down gaps converge via full mirror replay on
+// kUp).
 
 #include "apollo/net/link/link_manager.hpp"
 #include "apollo/net/link/route_json.hpp"
@@ -32,18 +37,22 @@ using apollo::contract::gen::MsgId;
 
 constexpr std::uint16_t id_of(MsgId id) { return static_cast<std::uint16_t>(id); }
 constexpr std::uint16_t kProjectionId = id_of(MsgId::space_position_projection);
-constexpr char kLoginEndpoint[] = "login-proj";  // 对端组件名（login passive
-                                                 // 端点按握手自报名寻路，本端
-                                                 // 链路名独立于 964 注册链）
+constexpr char kLoginEndpoint[] = "login-proj";  // peer component name (the
+                                                 // login passive endpoint
+                                                 // routes by handshake-advertised
+                                                 // name; this link name is
+                                                 // independent of the 964
+                                                 // registration chain)
 
-// 镜像条目（当前已提交视图；kUp 重放事实源）
+// Mirror entry (the currently committed view; kUp replay source of truth)
 struct MirrorEntry {
     std::uint64_t space_id = 0;
     std::uint64_t cell_id = 0;
     std::uint64_t assignment_version = 0;
     std::uint64_t topology_version = 0;
     std::uint64_t management_epoch = 0;
-    // 归属 cell 的 M1 监听端点（L122 端点发现面；空/0 = 未声明）
+    // The owning cell's M1 listen endpoint (L122 endpoint-discovery face;
+    // empty/0 = undeclared)
     std::string cell_host;
     std::uint32_t cell_port = 0;
 };
@@ -59,9 +68,10 @@ public:
 
     bool start() override {
         if (manager_) {
-            return true;  // 已在运行（幂等）
+            return true;  // already running (idempotent)
         }
-        // 入口校验显形（配置缺位/路由表不可读 = 拒起，不带隐式回退）
+        // Entry validation is explicit (missing config or unreadable route
+        // table = refuse to start, with no implicit fallback)
         if (config_.login_host.empty() || config_.login_port == 0
             || config_.world_id == 0 || config_.route_json.empty()) {
             return false;
@@ -88,7 +98,8 @@ public:
             route_table_.reset();
             return false;
         }
-        // 968 单向面：无下行 handler 装配（目录无回执；裁决在目录侧水位）。
+        // 968 is one-way: no downlink handler is wired (the directory sends no
+        // acknowledgement; adjudication uses the directory-side watermark).
         up_seen_ = false;
         return true;
     }
@@ -104,8 +115,10 @@ public:
             return;
         }
         manager_->pump(now_ms);
-        // kUp 跃迁（首连/断链重连）即全量镜像重放（D05 §1.2 目录重启重建
-        // ——同版本幂等在目录侧收敛，重放不重复记账）。
+        // A kUp transition (first connect or reconnect after link-down) triggers
+        // a full mirror replay (D05 §1.2 directory restart rebuild -- same-version
+        // idempotence converges on the directory side; replay does not
+        // double-account).
         const bool up = link_up();
         if (up && !up_seen_) {
             up_seen_ = true;
@@ -123,8 +136,10 @@ public:
                  std::uint64_t management_epoch,
                  const std::string& cell_host, std::uint32_t cell_port,
                  bool ready) override {
-        // 镜像先行（重放事实源）：claim 入表 / 墓碑抹除。镜像 = World 当前
-        // 已提交视图，version 0 的 claim 是非法发布（962 版本自 1 起）不记账。
+        // Mirror first (the replay source of truth): insert the claim / erase the
+        // tombstone. The mirror is World's current committed view; a claim with
+        // version 0 is an illegal publication (962 versions start at 1) and is
+        // not accounted.
         if (ready && cell_id != 0) {
             if (assignment_version == 0) {
                 return;
@@ -136,7 +151,7 @@ public:
         } else if (!ready && cell_id == 0) {
             mirror_.erase(space_id);
         } else {
-            return;  // ready/cell_id 不配对：解耦面违例，不发布不记账
+            return;  // ready/cell_id mismatch: decoupled-face violation, no publish and no accounting
         }
         send_frame(space_id, cell_id, assignment_version,
                    topology_version, management_epoch,
@@ -178,11 +193,12 @@ private:
                     bool ready) {
         auto* l = manager_ ? manager_->link(kLoginEndpoint) : nullptr;
         if (l == nullptr) {
-            return;  // 未启动/链路缺席：镜像先行，kUp 重放补投
+            return;  // not started or link absent: mirror first, kUp replay delivers later
         }
-        // 968 九字段：world_id / space_id / cell_id / assignment_version /
+        // 968 nine fields: world_id / space_id / cell_id / assignment_version /
         // topology_version / management_epoch / ready / cell_host / cell_port
-        //（受理面同序解；端点承载域随归属事实逐帧透传）。
+        // (the acceptance face decodes in the same order; the endpoint payload
+        // domain is carried through with the ownership facts frame by frame).
         std::vector<wire::FieldValue> fields(9);
         fields[0].integer = config_.world_id;
         fields[1].integer = static_cast<std::int64_t>(space_id);
@@ -227,7 +243,7 @@ private:
     std::unique_ptr<link::LinkManager> manager_;
     bool up_seen_ = false;
     std::unordered_map<std::uint64_t, MirrorEntry> mirror_;
-    M1PositionProjectionState state_;  // 泵上下文同线程写；state() 同线程读
+    M1PositionProjectionState state_;  // written on the pump thread; state() reads on that same thread
 };
 
 } // namespace
@@ -241,8 +257,10 @@ std::unique_ptr<M1PositionProjectionClient> makeM1PositionProjectionClient(
 
 namespace {
 
-// Windows：link TCP 底座不进本批（POSIX only）——镜像记账照常（重放事实源
-// 不因面关失真），发送面恒缺席（kUp 永不成立 = 零发送）。
+// Windows: the link TCP underlayer is outside this batch (POSIX only) -- mirror
+// accounting continues as normal (the replay source of truth is not distorted
+// by the face being off), while the send face is permanently absent (kUp never
+// occurs = zero sends).
 class NullPositionProjectionClient final : public M1PositionProjectionClient {
 public:
     bool start() override { return false; }

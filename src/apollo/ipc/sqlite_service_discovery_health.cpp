@@ -1,6 +1,6 @@
 /**
  * @file sqlite_service_discovery_health.cpp
- * @brief SQLite 服务健康检查与后台线程实现
+ * @brief SQLite service health checking and background thread implementation
  */
 
 #include "apollo/ipc/sqlite_service_discovery.h"
@@ -14,7 +14,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 健康检查
+// Health checking
 //==============================================================================
 
 bool SQLiteServiceDiscovery::markUnhealthy(const std::string& serviceName,
@@ -73,7 +73,7 @@ std::vector<std::string> SQLiteServiceDiscovery::getServiceNames() const {
 }
 
 //==============================================================================
-// 后台线程
+// Background thread
 //==============================================================================
 
 void SQLiteServiceDiscovery::heartbeatThreadFunc() {

@@ -26,8 +26,10 @@ int set_nonblocking(int fd) {
     return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-// 取对端地址：入站接受面据此填连接端点。失败留空（端点降级为未知，
-// 不影响传输语义）。ntohs 在 Darwin 是宏（展开含类型转换），不能加 ::。
+// Read the peer address: the inbound accept face fills the connection endpoint
+// from it. On failure the values stay empty (the endpoint degrades to unknown,
+// without affecting transport semantics). ntohs is a macro on Darwin (its
+// expansion contains a cast), so it cannot take a :: prefix.
 void read_peer_endpoint(int fd, std::string& address, std::uint16_t& port) {
     ::sockaddr_storage ss{};
     ::socklen_t slen = sizeof ss;
@@ -56,8 +58,10 @@ void read_peer_endpoint(int fd, std::string& address, std::uint16_t& port) {
 
 TcpTransport::TcpTransport(int fd) : fd_(fd) {
     set_nonblocking(fd_);
-    // 交互式小帧流量：Nagle 批量与延迟 ACK 相互作用会造成几十毫秒级
-    // 停顿（本批 TCP e2e 门禁实测踩中）——游戏进程间链路默认关 Nagle。
+    // Interactive small-frame traffic: Nagle batching interacting with
+    // delayed ACK produces pauses on the order of tens of milliseconds (hit
+    // for real by this batch's TCP e2e gate) — Nagle is disabled by default
+    // for inter-process game links.
     int one = 1;
     ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     read_peer_endpoint(fd_, peer_address_, peer_port_);
@@ -69,7 +73,7 @@ TcpTransport::~TcpTransport() {
 
 int TcpTransport::releaseFd() {
     const int fd = fd_;
-    fd_ = -1;  // 所有权已移交：closed() 即 true，析构不再关（记录层负责）
+    fd_ = -1;  // Ownership has been handed over: closed() becomes true and the destructor will not close it (the record layer owns that)
     return fd;
 }
 
@@ -83,7 +87,7 @@ int TcpTransport::read(std::uint8_t* buf, std::size_t cap) {
             return static_cast<int>(n);
         }
         if (n == 0) {
-            return -1;  // EOF（FIN）——缝语义里对端关闭与错误同形
+            return -1;  // EOF (FIN) — under this seam's contract a peer close has the same shape as an error
         }
         if (errno == EINTR) {
             continue;
@@ -100,10 +104,11 @@ int TcpTransport::write(const std::uint8_t* data, std::size_t size) {
         return -1;
     }
     for (;;) {
-        // MSG_NOSIGNAL：宿主泵模型不假设信号面，断管走 -1 返回码。
+        // MSG_NOSIGNAL: the host pump model assumes nothing about the signal
+        // face; broken pipes surface as a -1 return code.
         const ssize_t n = ::send(fd_, data, size, MSG_NOSIGNAL);
         if (n >= 0) {
-            return static_cast<int>(n);  // 可短写——余量链路层重试
+            return static_cast<int>(n);  // Short writes are allowed — the remainder is retried by the link layer
         }
         if (errno == EINTR) {
             continue;
@@ -141,7 +146,7 @@ bool TcpConnector::start(const std::string& host, std::uint16_t port, std::uint3
     if (::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 ||
         res == nullptr) {
         state_ = ConnectState::kFailed;
-        failure_ = ConnectFailure::kSystemError;  // 名字解析失败归系统错（M1 不细分 DNS）
+        failure_ = ConnectFailure::kSystemError;  // Name resolution failures count as system errors (M1 does not distinguish DNS)
         return false;
     }
     candidates_ = res;
@@ -155,7 +160,7 @@ bool TcpConnector::start(const std::string& host, std::uint16_t port, std::uint3
         }
     }
     state_ = ConnectState::kFailed;
-    failure_ = ConnectFailure::kSystemError;  // socket() 全候选不可用
+    failure_ = ConnectFailure::kSystemError;  // socket() unavailable for every candidate
     return false;
 }
 
@@ -185,10 +190,11 @@ bool TcpConnector::advance_candidate() {
 bool TcpConnector::begin_current(std::uint64_t now_ms) {
     const int fd = ::socket(cursor_->ai_family, cursor_->ai_socktype, cursor_->ai_protocol);
     if (fd < 0) {
-        return false;  // socket() 不可用：跳过该候选
+        return false;  // socket() unavailable: skip this candidate
     }
 #if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
-    // 旧平台无 MSG_NOSIGNAL：套接字级关断 SIGPIPE（audit C3 统一防断管策略）
+    // Older platforms without MSG_NOSIGNAL: disable SIGPIPE at socket level
+    // (the unified broken-pipe policy of audit C3)
     {
         int on = 1;
         ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
@@ -198,9 +204,9 @@ bool TcpConnector::begin_current(std::uint64_t now_ms) {
     set_nonblocking(fd_);
     deadline_ms_ = now_ms + connect_timeout_ms_;
     if (::connect(fd_, cursor_->ai_addr, cursor_->ai_addrlen) == 0) {
-        state_ = ConnectState::kConnected;  // 本机回环常见：立即建成
+        state_ = ConnectState::kConnected;  // Common on local loopback: connected immediately
     } else {
-        state_ = ConnectState::kConnecting;  // EINPROGRESS：在途，drain_current 收敛
+        state_ = ConnectState::kConnecting;  // EINPROGRESS: in flight, converged by drain_current
     }
     return true;
 }
@@ -222,7 +228,7 @@ TcpConnector::PumpResult TcpConnector::drain_current(std::uint64_t now_ms) {
     pfd.fd = fd_;
     pfd.events = POLLOUT;
     if (::poll(&pfd, 1, 0) <= 0) {
-        return PumpResult::kInProgress;  // 未就绪 / 被信号打断：下个泵周期再看
+        return PumpResult::kInProgress;  // Not ready / interrupted by a signal: check again next pump cycle
     }
     int so_err = 0;
     ::socklen_t len = sizeof so_err;
@@ -253,9 +259,12 @@ TcpConnector::PumpResult TcpConnector::pump(std::uint64_t now_ms) {
         if (r != PumpResult::kFailed) {
             return r;
         }
-        // 当前候选失败不判死：前移下一候选（双栈主机名常 ::1 在前、监听只绑
-        // IPv4 字面量 → ::1 拒连）。全部候选耗尽才类型化上报首个 errno——
-        // 错误仍是数据，只是不再因解析顺序而判死整次拨号。
+        // A failed candidate is not a death sentence: move to the next one (a
+        // dual-stack hostname often lists ::1 first while the listener is
+        // bound only to an IPv4 literal → ::1 refuses). Only when all
+        // candidates are exhausted is the first errno reported as a typed
+        // failure — errors remain data, and resolution order alone no longer
+        // kills the whole dial.
         if (!advance_candidate() || !begin_current(now_ms)) {
             classify_failure(first_err_);
             return PumpResult::kFailed;
@@ -291,7 +300,7 @@ void TcpConnector::classify_failure(int err) {
     state_ = ConnectState::kFailed;
 }
 
-// ---- 底座装配面（detail）----
+// ---- Base assembly face (detail) ----
 
 bool detail::listen_socket(const std::string& host, std::uint16_t port, int& fd_out,
                            std::uint16_t& port_out) {
@@ -330,7 +339,8 @@ bool detail::listen_socket(const std::string& host, std::uint16_t port, int& fd_
     ::sockaddr_storage ss{};
     ::socklen_t slen = sizeof ss;
     if (::getsockname(fd_out, reinterpret_cast<::sockaddr*>(&ss), &slen) == 0) {
-        // ntohs 在 Darwin 是宏（展开含类型转换），不能加 :: 前缀。
+        // ntohs is a macro on Darwin (its expansion contains a cast), so it
+        // cannot take a :: prefix.
         port_out = ss.ss_family == AF_INET
                        ? ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port)
                        : ntohs(reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port);
@@ -347,7 +357,7 @@ int detail::accept_one(int listen_fd) {
         if (errno == EINTR) {
             continue;
         }
-        return -1;  // EAGAIN 暂无；其余连接级错误下个泵周期再试
+        return -1;  // EAGAIN means none available; other connection-level errors are retried next pump cycle
     }
 }
 

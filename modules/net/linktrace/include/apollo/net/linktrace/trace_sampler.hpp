@@ -1,12 +1,14 @@
 #pragma once
 //
-// 头部采样器（logging.md §5.1：默认 1/10⁴、配置常量、入口进程决定；
-// 下游按旗标传播不再重采）。确定性计数取模（every-Nth）——测试可断言
-// 精确命中数；对「慢链路定位」用途，非随机化采样足够（地位 = 观测采样
-// 面，非安全面）。
+// Head sampler (logging.md §5.1: default 1/10⁴, config constant, decided by
+// the entry process; downstream propagates the flag and does not re-sample).
+// Deterministic modulo counting (every-Nth) — tests can assert exact hit
+// counts; for "locating slow links", non-randomized sampling is sufficient
+// (its standing = observation sampling face, not a security face).
 //
-// dev 覆写：APOLLO_TRACE_SAMPLE_RATE（正整数 = 1/N 的 N；1 = 全采；
-// 未设/坏值/0 = 缺省 10000）。编队演练可设 1 实证 span 行。
+// dev override: APOLLO_TRACE_SAMPLE_RATE (positive integer = N in 1/N; 1 =
+// sample everything; unset/bad value/0 = default 10000). Formation drills can
+// set it to 1 to produce real span lines.
 
 #include <atomic>
 #include <cstdint>
@@ -21,8 +23,10 @@ public:
     explicit HeadSampler(std::uint32_t rate_denom = kDefaultSampleRateDenom)
         : rate_denom_(rate_denom == 0 ? 1 : rate_denom) {}
 
-    // 头部采样裁决（入口进程对每条新链首消息调用一次；线程安全——
-    // 原子推进，命中位 = counter ≡ 0 (mod N)，首条恒命中便于连通自证）
+    // Head sampling decision (called once by the entry process for the first
+    // message of each new chain; thread-safe — atomic advance, hit when
+    // counter ≡ 0 (mod N); the first message always hits to self-prove
+    // connectivity)
     bool should_sample() {
         return counter_.fetch_add(1, std::memory_order_relaxed) % rate_denom_ == 0;
     }
@@ -34,10 +38,11 @@ private:
     std::atomic<std::uint64_t> counter_{0};
 };
 
-// APOLLO_TRACE_SAMPLE_RATE 读取（dev 面；生产以配置常量装配 HeadSampler
-// 为准——装配面 = gateway configure 期 -DAPOLLO_TRACE_SAMPLE_RATE=<N>，
-// 定死编译期常量 APOLLO_TRACE_SAMPLE_RATE_CONST 并压过本 env 面）。
-// 未设/空/非数字/0 = 缺省；溢出截断为缺省。
+// Reads APOLLO_TRACE_SAMPLE_RATE (dev face; in production the config
+// constant assembling HeadSampler takes precedence — assembly face = at
+// gateway configure time, -DAPOLLO_TRACE_SAMPLE_RATE=<N> pins the compile-time
+// constant APOLLO_TRACE_SAMPLE_RATE_CONST and overrides this env face).
+// Unset/empty/non-numeric/0 = default; overflow saturates to the default.
 inline std::uint32_t sample_rate_from_env() {
     const char* v = std::getenv("APOLLO_TRACE_SAMPLE_RATE");
     if (v == nullptr || *v == '\0') return kDefaultSampleRateDenom;

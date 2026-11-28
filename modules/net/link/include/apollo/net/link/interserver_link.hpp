@@ -1,37 +1,53 @@
 #pragma once
 
-// InterServerLink（net M1 内核 · 增量 4；net-abstraction §5.7 + §5.6 M1 行）。
+// InterServerLink (net M1 core · increment 4; net-abstraction §5.7 + §5.6 M1
+// row).
 //
-// 进程间稳定连接的一等公民设施：拨号/接受产出的已连传输 attach 进来，
-// 本类管握手、心跳、按 id 分发、可靠队列（seq 去重 + 累积 ack）、
-// 四级水位背压、断连事件。零内部线程——全部由宿主 pump(now_ms) 驱动。
+// First-class facility for stable inter-process connections: attach an
+// already-connected transport produced by dialing/accepting, and this class
+// manages the handshake, heartbeat, dispatch by id, reliable queue (seq
+// dedup + cumulative ack), four-level watermark backpressure, and disconnect
+// events. Zero internal threads — everything is driven by the host
+// pump(now_ms).
 //
-// 握手三元组（§5.7）：进程身份（组件名）+ route_version + authority_epoch，
-// 双方 attach 后各发一帧 Hello（control 帧子类型 0）：
-//   route_version 失配 → 断连（kRouteVersionMismatch）；
-//   对端 epoch 与本 Link 实例记住的上次不同 → on_peer_restart（对端已重启，
-//   ≠ 断线重连——上层在此清状态重协商，框架不代办）。
+// Handshake triple (§5.7): process identity (component name) + route_version
+// + authority_epoch. After both sides attach, each sends one Hello frame
+// (control frame subtype 0):
+//   route_version mismatch → disconnect (kRouteVersionMismatch);
+//   peer epoch differs from what this Link instance last remembered →
+//   on_peer_restart (the peer has restarted, ≠ a link bounce — the upper layer
+//   clears state and renegotiates here, the framework does not do it for you).
 //
-// 可靠语义（连接内 TCP 有序 + 跨重连 seq 续传的进程间最小版）：
-//   发端 Reliable 帧入未确认队列（有界 = 水位容量），seq 在入队时分配、
-//   每 Link 实例单调（跨重连不清零）；收端对 reliable 帧按 seq 去重
-//   （≤ 已分发水位即重复，丢弃计数）并在泵末尾回累积 Ack；
-//   发端收到 Ack 即出队——断线重连（同 epoch）后重发未确认帧 = 恰一次；
-//   对端重启（epoch 变）→ 清可靠队列 + on_peer_restart 上层裁决。
-//   Droppable（§5.7 OneWay 默认丢弃语义）：不 ack 不去重，断连即清队。
+// Reliable semantics (the minimal inter-process version of in-connection TCP
+// ordering + seq continuation across reconnects):
+//   Sender: a Reliable frame enters the unacknowledged queue (bounded by the
+//   watermark capacity), seq assigned at enqueue time, monotonic per Link
+//   instance (not reset across reconnects). Receiver: dedups reliable frames
+//   by seq (≤ the dispatched watermark means a duplicate, dropped and counted)
+//   and sends a cumulative Ack at the end of each pump; when the sender
+//   receives the Ack it dequeues — after a link bounce (same epoch),
+//   resending unacknowledged frames = exactly once; peer restart (epoch
+//   changed) → clear the reliable queue + on_peer_restart for the upper layer
+//   to rule on. Droppable (§5.7 OneWay default-drop semantics): no ack, no
+//   dedup, queue cleared on disconnect.
 //
-// 背压（§4.2/§5.7）：一条 Link 一组水位，判据 = reliable+droppable 队列
-// 字节占用；服务器间不 trim——soft 起 Droppable 拒新、cut 起 Reliable 冻结、
-// Control 走独立小预算；cut 持续 cut_close_ms → 断连（kBackpressureCut）。
+// Backpressure (§4.2/§5.7): one Link, one set of watermarks, judged by the
+// bytes occupied by the reliable+droppable queues; no server-to-server trim —
+// at soft the Droppable queue starts rejecting new frames, at cut the
+// Reliable queue freezes, Control uses its own small budget; cut sustained
+// for cut_close_ms → disconnect (kBackpressureCut).
 //
-// control 帧子类型（载荷首字节）：0=Hello 1=Ack 2=Ping 3=Pong。
-// Hello 载荷：u32 魔数('LINK') + u64 route_version + u64 authority_epoch
-//            + u32 名长 + 名字字节。
-// Ack 载荷：u32 已确认最高 reliable seq（累积确认，§3 L2 思想）。
-// Ping/Pong 载荷：空（收任意帧即刷新活性，pong 仅作礼节回应）。
+// Control frame subtypes (first payload byte): 0=Hello 1=Ack 2=Ping 3=Pong.
+// Hello payload: u32 magic ('LINK') + u64 route_version + u64 authority_epoch
+//               + u32 name length + name bytes.
+// Ack payload: u32 highest acknowledged reliable seq (cumulative ack, §3 L2
+// thinking).
+// Ping/Pong payload: empty (any inbound frame refreshes liveness, pong is
+// just a courtesy reply).
 //
-// 业务帧载荷：u16 LE msg id + 载荷（信封纪律同 offload_wire；id 归契约，
-// 分发经 Dispatcher——路由表/白名单/handler 由装配注入）。
+// Business frame payload: u16 LE msg id + payload (same envelope discipline
+// as offload_wire; the id belongs to the contract, dispatch goes through the
+// Dispatcher — route table/whitelist/handler are injected at assembly).
 
 #include "apollo/net/link/dispatcher.hpp"
 #include "apollo/net/link/frame.hpp"
@@ -47,52 +63,67 @@
 
 namespace apollo::net::link {
 
-// 进程代次自铸（LinkConfig.authority_epoch = 0 时的缺省源）：首次调用取
-// 系统钟计数并进程内缓存——同进程全部链路同一标识。它不是持久化
-// 权威代次，不提供跨主机唯一性或单调性；需强保证的宿主应显式配置。
+// Process generation self-minting (the default source when
+// LinkConfig.authority_epoch = 0): the first call takes the system clock
+// counter and caches it in-process — all links in the same process share one
+// identifier. It is not a persistent authoritative generation and offers no
+// cross-host uniqueness or monotonicity; hosts needing strong guarantees
+// should configure it explicitly.
 std::uint64_t process_authority_epoch();
 
 enum class LinkState {
-    kIdle,         // 未挂传输
-    kHandshaking,  // 传输已挂，Hello 未齐
-    kUp,           // 握手完成，业务可收发
-    kDown,         // 断连（可 re-attach 重连）
+    kIdle,         // no transport attached
+    kHandshaking,  // transport attached, Hello not yet exchanged
+    kUp,           // handshake complete, business traffic can flow
+    kDown,         // disconnected (can re-attach to reconnect)
 };
 
 enum class LinkDownReason {
-    kLocalClose,           // 本端主动 close
-    kPeerClosed,           // 对端关闭（读 EOF / 写 -1）
-    kTransportError,       // 传输层错误
-    kProtocolError,        // 帧校验 fatal（尾校验/超限）
-    kHeartbeatTimeout,     // 心跳超时（含握手超时）
-    kBackpressureCut,      // cut 水位持续超时
-    kRouteVersionMismatch, // 握手 route_version 失配
+    kLocalClose,           // local side actively called close
+    kPeerClosed,           // peer closed (read EOF / write -1)
+    kTransportError,       // transport-layer error
+    kProtocolError,        // fatal frame validation (trailer check/over-limit)
+    kHeartbeatTimeout,     // heartbeat timeout (including handshake timeout)
+    kBackpressureCut,      // cut watermark sustained past timeout
+    kRouteVersionMismatch, // handshake route_version mismatch
 };
 
 struct LinkEventSink {
     std::function<void()> on_up;
     std::function<void(LinkDownReason)> on_down;
-    // 对端重启（epoch 失配）：old/new 为本 Link 实例先后记住的两个 epoch。
+    // Peer restart (epoch mismatch): old/new are the two epochs this Link
+    // instance remembered in sequence.
     std::function<void(std::uint64_t old_epoch, std::uint64_t new_epoch)> on_peer_restart;
 };
 
 struct LinkConfig {
-    std::string self_name;            // 进程身份（G-1 组件名）
-    std::uint64_t route_version = 0;  // 握手比对（schema hash 前缀）
-    // N-1 兼容窗口（sdk-contract §6 发布窗）：受理集 = {route_version} ∪
-    // 本表。滚动发布期两端各带窗口（hello 互检按各自受理集裁决），收敛后
-    // 撤窗恢复唯一版本纪律。空 = 无窗（仅本代，行为同前）。
+    std::string self_name;            // process identity (G-1 component name)
+    std::uint64_t route_version = 0;  // handshake comparison (schema hash
+                                      // prefix)
+    // N-1 compatibility window (sdk-contract §6 release window): the accepted
+    // set = {route_version} ∪ this table. During a rolling release both ends
+    // carry a window (Hello cross-checks are ruled by each side's own accepted
+    // set); once converged, the window is removed to restore the single-
+    // version discipline. Empty = no window (current generation only,
+    // behavior unchanged).
     std::vector<std::uint64_t> compat_route_versions;
-    // 进程代次（§5.7）：0 = 进程自铸（首次取链时刻的系统钟 ns，进程内全部
-    // 链同一值）。代次恒增 → 进程重启必换代次，对端以换代判定重启并清旧
-    // 代次在途态；同代次断线重连不清（恰一次补投语义）。显式非 0 值原样
-    // 使用（重启语义单测在此注入）。
+    // Process generation (§5.7): 0 = process mints its own (system clock ns at
+    // the first link-take time, one value for every link in the process).
+    // Generations always increase → a process restart necessarily changes the
+    // generation; the peer detects a restart by the change and clears stale
+    // in-flight state for the old generation; a same-generation link bounce
+    // does not clear it (exactly-once redelivery semantics). Explicit
+    // non-zero values are used verbatim (restart-semantics unit tests inject
+    // here).
     std::uint64_t authority_epoch = 0;
     WatermarkConfig watermark;
-    std::uint64_t cut_close_ms = 5000;            // cut 持续 → 断
-    std::uint32_t heartbeat_interval_ms = 5000;   // 空闲 ping 间隔
-    std::uint32_t heartbeat_timeout_ms = 15000;   // 无入帧（含握手）→ 断
-    std::uint64_t max_reliable_bytes = 0;         // 0 = 随 watermark 容量
+    std::uint64_t cut_close_ms = 5000;            // cut sustained → disconnect
+    std::uint32_t heartbeat_interval_ms = 5000;   // idle ping interval
+    std::uint32_t heartbeat_timeout_ms = 15000;   // no inbound frame
+                                                  // (handshake included) →
+                                                  // disconnect
+    std::uint64_t max_reliable_bytes = 0;         // 0 = follow the watermark
+                                                  // capacity
 };
 
 class InterServerLink {
@@ -103,22 +134,29 @@ public:
     InterServerLink(const InterServerLink&) = delete;
     InterServerLink& operator=(const InterServerLink&) = delete;
 
-    // 装配面：路由表 / 域白名单 / handler 挂到内部分发器。
+    // Assembly face: attach the route table / domain whitelist / handler to
+    // the internal dispatcher.
     Dispatcher& dispatcher() { return dispatcher_; }
 
     void set_sink(LinkEventSink sink) { sink_ = std::move(sink); }
 
-    // 挂已连传输（连接器/监听器产出）。kDown/kIdle 均可重挂（重连语义）；
-    // 重挂保持可靠队列（同 epoch 重发未确认帧），清 droppable（§5.7 OneWay
-    // 默认丢弃），重置心跳/协议状态。对端 epoch 记忆跨重连保留（重启可检）。
-    // 业务帧待握手完成（kUp）才上线——重启检出（读对端 Hello 清队）必然
-    // 先于本连接任何业务帧过线。
+    // Attach an already-connected transport (produced by the connector/
+    // listener). Re-attach is allowed from kDown/kIdle (reconnect semantics);
+    // re-attach preserves the reliable queue (resend unacknowledged frames
+    // within the same epoch), clears droppable (§5.7 OneWay default-drop), and
+    // resets heartbeat/protocol state. The remembered peer epoch survives
+    // re-attachment (restart is detectable). Business frames go live only
+    // after the handshake completes (kUp) — restart detection (reading the
+    // peer's Hello clears the queue) necessarily precedes any business frame
+    // crossing this connection.
     void attach(std::unique_ptr<ILinkTransport> transport, std::uint64_t now_ms);
 
-    // 发送入口（§2 四动作的进程间实例）。business payload = u16 id + 载荷，
-    // 由本类封帧。kControl 是链路保留类，外部传它按拒绝计。
-    // kHandshaking/kUp 受理入队；kIdle/kDown 仅 Reliable 受理（断连排队，
-    // §5.7 in-flight 表）——Droppable 断连即拒（默认丢弃语义的直接投影）。
+    // Send entry point (the inter-process instance of the §2 four actions).
+    // business payload = u16 id + payload, framed by this class. kControl is
+    // reserved for the link itself; passing it externally counts as a reject.
+    // kHandshaking/kUp accept and enqueue; kIdle/kDown accept Reliable only
+    // (disconnect queueing, §5.7 in-flight table) — Droppable is rejected on
+    // disconnect (a direct projection of default-drop semantics).
     SendCode send(std::uint16_t msg_id, const std::uint8_t* payload, std::size_t size,
                   SendClass cls);
     SendCode send(std::uint16_t msg_id, const std::vector<std::uint8_t>& payload,
@@ -126,54 +164,70 @@ public:
         return send(msg_id, payload.data(), payload.size(), cls);
     }
 
-    // 宿主泵：读传输 → 拆帧 → 分发；刷发送队列；心跳与 cut 计时。
-    // now_ms = 单调毫秒（注入，可测）；返回 false = 链路已断。
+    // Host pump: read transport → parse frames → dispatch; flush the send
+    // queue; tick heartbeat and cut timing. now_ms = monotonic milliseconds
+    // (injected, testable); returns false = link is down.
     bool pump(std::uint64_t now_ms);
 
-    // 主动断连（对端将见 EOF）。
+    // Active disconnect (the peer will see EOF).
     void close(LinkDownReason reason = LinkDownReason::kLocalClose);
 
     LinkState state() const { return state_; }
     std::uint64_t peer_epoch() const { return peer_epoch_; }
-    // 对端已确认的本端发出最高 reliable seq（0 = 从未确认；同 epoch 内单调）。
+    // Highest reliable seq sent by this side that the peer has acknowledged
+    // (0 = never acknowledged; monotonic within an epoch).
     std::uint32_t acked_seq() const { return acked_seq_; }
-    // 本端已分配的最高 reliable seq（0 = 未发过可靠帧）。与 acked_seq() 之差
-    // 即「已发出未确认」区间——L2 会话层据此报 missing_seq 范围。
+    // Highest reliable seq allocated by this side (0 = no reliable frame sent
+    // yet). The difference from acked_seq() is the "sent, unacknowledged"
+    // interval — the L2 session layer reports the missing_seq range from it.
     std::uint32_t last_sent_seq() const { return next_seq_ - 1; }
-    // 对端自报名（Hello 携带的组件名；空 = 握手未毕）。1:N 接收端据它
-    // 归档/路由（LinkManager passive fan-out 按此键）。
+    // Peer self-reported name (component name carried in Hello; empty =
+    // handshake incomplete). A 1:N receiving side uses it to file/route
+    // (LinkManager passive fan-out keys on it).
     const std::string& peer_name() const { return peer_name_; }
-    // 对端 Hello 携带的 route_version（0 = 握手未毕/被拒）。兼容窗口期上
-    // 层据它识别对端代次，选对应解码口径（sdk-contract §6：协商与配套解
-    // 码器成对验证）。
+    // route_version carried in the peer's Hello (0 = handshake incomplete/
+    // rejected). During the compatibility window the upper layer uses it to
+    // identify the peer's generation and select the matching decode contract
+    // (sdk-contract §6: negotiation and companion decoder are validated as a
+    // pair).
     std::uint64_t peer_route_version() const { return peer_route_version_; }
     const LinkConfig& config() const { return config_; }
 
-    // 观测面（§5.6 M1 验收：背压可见、断连可检）。
+    // Observation face (§5.6 M1 acceptance: backpressure visible, disconnect
+    // detectable).
     struct Stats {
-        std::uint64_t reliable_queued = 0;   // 累计受理 Reliable 帧数
-        std::uint64_t reliable_acked = 0;    // 累计确认出队帧数
-        std::uint64_t droppable_dropped = 0; // 断连清队丢弃帧数
-        std::uint64_t send_rejected = 0;     // 背压拒收次数
-        std::uint64_t dup_dropped = 0;       // 收端重复帧丢弃数
-        std::uint64_t dispatched = 0;        // 分发器 dispatched（镜像）
-        std::uint64_t dispatch_rejected = 0; // 分发器三类拒收合计（镜像）
-        std::uint64_t reliable_cleared = 0;  // 对端重启清队的未确认帧数
+        std::uint64_t reliable_queued = 0;   // cumulative accepted Reliable
+                                             // frames
+        std::uint64_t reliable_acked = 0;    // cumulative confirmed dequeued
+                                             // frames
+        std::uint64_t droppable_dropped = 0; // frames dropped on disconnect
+                                             // queue clear
+        std::uint64_t send_rejected = 0;     // backpressure rejections
+        std::uint64_t dup_dropped = 0;       // duplicate frames dropped by
+                                             // receiver
+        std::uint64_t dispatched = 0;        // dispatcher dispatched (mirror)
+        std::uint64_t dispatch_rejected = 0; // dispatcher three-category
+                                             // rejects total (mirror)
+        std::uint64_t reliable_cleared = 0;  // unacknowledged frames cleared
+                                             // on peer restart
     };
     const Stats& stats() const { return stats_; }
     std::uint64_t queued_bytes() const { return reliable_bytes_ + droppable_bytes_; }
     std::size_t reliable_pending() const { return reliable_queue_.size(); }
-    // 记录层是否 TLS（DASH-1 dashboard 快照观测面；未挂传输 = false）。
+    // Whether the record layer is TLS (DASH-1 dashboard snapshot observation
+    // face; no attached transport = false).
     bool isTls() const { return transport_ != nullptr && transport_->isTls(); }
 
 private:
     struct QueuedFrame {
         std::uint32_t seq = 0;
-        std::vector<std::uint8_t> payload;  // u16 LE msg id + 载荷（帧载荷原样）
-        std::uint64_t wire_size = 0;        // 封帧后字节数（水位记账口径）
+        std::vector<std::uint8_t> payload;  // u16 LE msg id + payload (frame
+                                            // payload verbatim)
+        std::uint64_t wire_size = 0;        // bytes after framing (watermark
+                                            // accounting contract)
     };
 
-    // control 帧子类型。
+    // Control frame subtypes.
     static constexpr std::uint8_t kCtrlHello = 0;
     static constexpr std::uint8_t kCtrlAck = 1;
     static constexpr std::uint8_t kCtrlPing = 2;
@@ -200,7 +254,8 @@ private:
     std::unique_ptr<ILinkTransport> transport_;
     FrameParser parser_;
 
-    // 发送面：control / reliable（未确认）/ droppable 三队 + 已序列化余量。
+    // Send face: control / reliable (unacknowledged) / droppable three queues
+    // plus the serialized remainder.
     std::deque<std::vector<std::uint8_t>> control_queue_;
     std::uint64_t control_bytes_ = 0;
     std::deque<QueuedFrame> reliable_queue_;
@@ -210,25 +265,32 @@ private:
     std::vector<std::uint8_t> tx_buffer_;
     std::size_t tx_offset_ = 0;
     Watermark watermark_;
-    std::size_t sent_count_ = 0;  // 本连接已写出、未确认的 reliable 数（重连归零）
+    std::size_t sent_count_ = 0;  // reliable frames written on this connection
+                                  // but unacknowledged (reset to zero on
+                                  // reconnect)
 
-    // seq 分配：每 Link 实例单调（跨重连延续；重连不清零——收端按它去重）。
+    // seq allocation: monotonic per Link instance (continues across
+    // reconnects; not reset — the receiver dedups on it).
     std::uint32_t next_seq_ = 1;
 
-    // 握手 / 对端身份。
+    // Handshake / peer identity.
     std::uint64_t peer_epoch_ = 0;
-    bool peer_epoch_seen_ = false;  // 本实例是否收到过 Hello（重启判定基准）
-    std::string peer_name_;         // 对端自报名（Hello；空 = 握手未毕）
-    std::uint64_t peer_route_version_ = 0;  // 对端代次（Hello；0 = 握手未毕）
+    bool peer_epoch_seen_ = false;  // whether this instance has received a
+                                    // Hello (restart-detection baseline)
+    std::string peer_name_;         // peer self-reported name (Hello; empty =
+                                    // handshake incomplete)
+    std::uint64_t peer_route_version_ = 0;  // peer generation (Hello; 0 =
+                                            // handshake incomplete)
 
-    // 收端去重 / ack 面（keyed by 对端 epoch；epoch 变即重置）。
+    // Receiver dedup / ack face (keyed by peer epoch; reset on epoch change).
     std::uint64_t rx_epoch_ = 0;
-    std::uint32_t last_reliable_seq_ = 0;  // 已分发最高 reliable seq
-    std::uint32_t ack_watermark_ = 0;      // 待回累积 ack
+    std::uint32_t last_reliable_seq_ = 0;  // highest dispatched reliable seq
+    std::uint32_t ack_watermark_ = 0;      // cumulative ack awaiting send
     bool ack_dirty_ = false;
-    std::uint32_t acked_seq_ = 0;         // 对端已确认的本端发出最高 seq
+    std::uint32_t acked_seq_ = 0;         // highest seq sent by this side that
+                                          // the peer acknowledged
 
-    // 心跳 / cut 计时。
+    // Heartbeat / cut timing.
     std::uint64_t last_rx_ms_ = 0;
     std::uint64_t last_ping_ms_ = 0;
     CutSustainer cut_sustainer_;

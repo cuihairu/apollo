@@ -52,7 +52,8 @@ bool ArchiveWriter::open() {
     }
     current_date_ = date_provider_ ? date_provider_() : archive_today();
     current_path_ = path_for(current_date_);
-    // app 模式：同日重启续写，不覆写既有
+    // Append mode: a restart on the same day continues the existing file
+    // instead of overwriting it
     stream_.open(current_path_, std::ios::app | std::ios::binary);
     if (!stream_) {
         std::cerr << "archive writer: cannot open " << current_path_ << std::endl;
@@ -69,10 +70,13 @@ void ArchiveWriter::write_line(const std::string& line) {
         rotate_to(today);
     }
     if (!stream_.is_open()) {
-        return;  // 重开失败 = 写失败降级（归档主路停行不抛，受理面存活）
+        return;  // failed reopen = write-failure degradation (archive main path
+                 // stops writing lines without throwing; receive face stays up)
     }
-    // 逐行冲刷：采集面 durability 优先（编队日志速率低）——硬杀不吞缓冲，
-    // scan/follow 即时可见（§5 本地文件真相源同口径）。
+    // Flush per line: durability first on the collection face (fleet log rates
+    // are low) -- a hard kill cannot swallow buffered lines, and scan/follow
+    // see them immediately (same contract as the §5 local-file source of
+    // truth).
     stream_ << line << '\n';
     stream_.flush();
 }
@@ -84,8 +88,10 @@ void ArchiveWriter::flush() {
 }
 
 void ArchiveWriter::rotate_to(const std::string& date) {
-    // 关旧→开新当日本名（FileAppender doRotation 同构：close 即落盘，
-    // 不落 rename）；重开失败不回滚——写面自停行，日期面已前移。
+    // Close the old file and open the new one under its current-day name
+    // (structurally the same as FileAppender doRotation: close flushes to
+    // disk, no rename); a failed reopen does not roll back -- the write face
+    // just stops writing lines, while the date has already advanced.
     stream_.close();
     stream_.clear();
     current_date_ = date;
@@ -112,9 +118,11 @@ void ArchiveWriter::cleanup_old_files() {
     if (!fs::is_directory(config_.directory, ec)) {
         return;
     }
-    // 只清本写入器名下的 <base>_*.log（BI tap / 旧名 collector.log 等
-    // 他名文件不动）；排序按文件名——定宽日期命名下字典序恒等时间序
-    //（mtime 在 rename 缺席的本 scheme 下无信息量）。
+    // Only clean up <base>_*.log files owned by this writer (files under other
+    // names, e.g. the BI tap or the legacy collector.log, are untouched);
+    // sorting is by file name -- with fixed-width date naming, lexicographic
+    // order is exactly chronological order (mtime carries no information in
+    // this scheme where rename never happens).
     const std::string prefix = config_.base_name + "_";
     std::vector<std::string> files;
     for (const auto& entry : fs::directory_iterator(config_.directory, ec)) {

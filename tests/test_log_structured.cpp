@@ -1,14 +1,22 @@
-// 结构化行格式单测（P3-3 批 C，logging.md §5.1 外采契约）。
+// Structured line format unit tests (P3-3 batch C, logging.md §5.1 adopted
+// contract).
 //
-// 覆盖：
-//   1. 稳定键集与序：ts= level= proc= tick= cat= msg= 六键固定序、ts 恒数字；
-//   2. LogContext 注入：proc 启动期 / tick 每帧，缺省 "-" / 0；
-//   3. 引号规则：安全字符不加引号、空白/=/控制符/UTF-8 进引号、
-//      " \ \n \r \t 转义、空值 key=——含「单行保证」（无裸换行）；
-//   4. kv 扩展段：键清洗（[A-Za-z0-9_.] 外替 _）、值同引号规则、段序尾随；
-//   5. 溯源 src=<file>:<line>（LogRecord 带 file 时首随 kv 段）；
-//   6. FileAppender structuredOutput 开关：结构化行落文件、默认人读不破坏；
-//   7. logfmt 微解析器全行通过（filebeat/fluent-bit 类采集器可解析契约）。
+// Covers:
+//   1. Stable key set and order: the six keys ts= level= proc= tick= cat= msg=
+//      in a fixed order, ts always numeric;
+//   2. LogContext injection: proc at startup / tick per frame, defaults "-" / 0;
+//   3. Quoting rules: safe characters unquoted, whitespace/=/control
+//      characters/UTF-8 quoted, " \ \n \r \t escaped, empty values as
+//      key= -- including the "single-line guarantee" (no raw newlines);
+//   4. kv extension section: key sanitization (anything outside
+//      [A-Za-z0-9_.] becomes _), values follow the same quoting rules, the
+//      section trails last;
+//   5. Provenance src=<file>:<line> (when LogRecord carries a file, it comes
+//      right before the kv section);
+//   6. FileAppender structuredOutput switch: structured lines land in the
+//      file, the default human-readable output is untouched;
+//   7. the logfmt mini-parser passes the whole line (the parseability contract
+//      required by filebeat/fluent-bit-style collectors).
 
 #include "apollo/core/log/file_appender.h"
 #include "apollo/core/log/log_level.h"
@@ -42,29 +50,31 @@ using apollo::core::log::LogRecord;
 using apollo::core::log::LogRotationMode;
 using apollo::core::log::to_structured_line;
 
-// logfmt 微解析器：取 key 的值（支持双引号转义），未命中返回 false。
-// 顺带充当「可解析性」断言——行无法解析 = 外采契约破。
+// logfmt mini-parser: extracts a key's value (supports double-quote
+// escaping), returns false on a miss.
+// It doubles as the "parseability" assertion -- a line that cannot be parsed
+// breaks the adopted contract.
 bool extractValue(const std::string& line, const std::string& key, std::string& out) {
     std::size_t pos = 0;
     while (pos < line.size()) {
-        // 跳过空白
+        // Skip whitespace
         while (pos < line.size() && line[pos] == ' ') {
             ++pos;
         }
         if (pos >= line.size()) {
             return false;
         }
-        // 读 key 至 '='
+        // Read the key up to '='
         std::size_t key_start = pos;
         while (pos < line.size() && line[pos] != '=' && line[pos] != ' ') {
             ++pos;
         }
         if (pos >= line.size() || line[pos] != '=') {
-            return false;  // 空值键未实现（本契约键恒带值）
+            return false;  // Empty-value keys unimplemented (keys always carry a value in this contract)
         }
         const std::string k = line.substr(key_start, pos - key_start);
-        ++pos;  // 跳过 '='
-        // 读值
+        ++pos;  // Skip '='
+        // Read the value
         std::string value;
         if (pos < line.size() && line[pos] == '"') {
             ++pos;
@@ -79,7 +89,7 @@ bool extractValue(const std::string& line, const std::string& key, std::string& 
                     } else if (next == 't') {
                         value.push_back('\t');
                     } else {
-                        value.push_back(next);  // 还原转义对（引号与反斜杠）
+                        value.push_back(next);  // Restore escape pairs (quotes and backslashes)
                     }
                     pos += 2;
                     continue;
@@ -123,7 +133,7 @@ bool test_basic_key_order() {
     LogContext::set_tick(0);
     const LogRecord r(LogLevel::Info, "hello");
     const std::string line = to_structured_line(r);
-    // 稳定键序：ts → level → proc → tick → cat → msg（逐键前缀断言）
+    // Stable key order: ts -> level -> proc -> tick -> cat -> msg (prefix asserted key by key)
     TEST_ASSERT(line.rfind("ts=", 0) == 0, "ts 首键");
     std::string v;
     TEST_ASSERT(extractValue(line, "ts", v) && allDigits(v), "ts 恒数字");
@@ -132,7 +142,7 @@ bool test_basic_key_order() {
     TEST_ASSERT(extractValue(line, "tick", v) && v == "0", "tick 缺省 0");
     TEST_ASSERT(extractValue(line, "cat", v) && v == "-", "cat 空缺省 -");
     TEST_ASSERT(extractValue(line, "msg", v) && v == "hello", "msg 值");
-    // 键序断言：ts 出现于 level 之前，msg 恒尾（无 kv 时）
+    // Key-order assertion: ts appears before level, msg always last (when there is no kv section)
     const auto ts_pos = line.find("ts=");
     const auto level_pos = line.find(" level=");
     const auto tick_pos = line.find(" tick=");
@@ -175,7 +185,7 @@ bool test_quoting_rules() {
     std::string v;
     TEST_ASSERT(extractValue(empty, "msg", v) && v.empty(), "空值解析回空串");
 
-    // 转义：嵌套引号与反斜杠
+    // Escaping: nested quotes and backslashes
     const std::string quoted = to_structured_line(LogRecord(LogLevel::Info, "say \"hi\""));
     TEST_ASSERT(quoted.find("msg=\"say \\\"hi\\\"\"") != std::string::npos, "双引号转义");
     TEST_ASSERT(extractValue(quoted, "msg", v) && v == "say \"hi\"", "解析还原嵌套引号");
@@ -184,13 +194,13 @@ bool test_quoting_rules() {
     TEST_ASSERT(backslash.find("msg=\"c:\\\\path\"") != std::string::npos, "反斜杠转义");
     TEST_ASSERT(extractValue(backslash, "msg", v) && v == "c:\\path", "解析还原反斜杠");
 
-    // 单行保证：换行进消息 → 行内无裸 '\n'
+    // Single-line guarantee: a newline enters the message -> no raw '\n' in the line
     const std::string multiline = to_structured_line(LogRecord(LogLevel::Error, "line1\nline2"));
     TEST_ASSERT(multiline.find('\n') == std::string::npos, "无裸换行（tail 行式不断裂）");
     TEST_ASSERT(multiline.find("\\n") != std::string::npos, "换行转义为 \\n");
     TEST_ASSERT(extractValue(multiline, "msg", v) && v == "line1\nline2", "解析还原换行");
 
-    // UTF-8（CJK）：进引号且原样保留
+    // UTF-8 (CJK): quoted and preserved verbatim
     const std::string cjk = to_structured_line(LogRecord(LogLevel::Info, "启动完成"));
     TEST_ASSERT(cjk.find("msg=\"启动完成\"") != std::string::npos, "UTF-8 进引号原样");
     TEST_ASSERT(extractValue(cjk, "msg", v) && v == "启动完成", "解析还原 UTF-8");
@@ -210,7 +220,7 @@ bool test_kv_extension_and_src() {
     TEST_ASSERT(extractValue(line, "bad_key_", v) && v == "v", "非法键字符清洗为 _");
     TEST_ASSERT(extractValue(line, "note", v) && v == "a b", "kv 值引号规则同 msg");
 
-    // 键序：src 在 msg 之后、kv 尾随
+    // Key order: src after msg, the kv section trailing
     const auto msg_pos = line.find(" msg=");
     const auto src_pos = line.find(" src=");
     const auto op_pos = line.find(" op=");
@@ -243,7 +253,7 @@ bool test_file_appender_structured_output() {
                           appender.getConfig().baseName + "." +
                           appender.getConfig().extension;
     }
-    // 人读路径不受影响（默认关）
+    // The human-readable path is unaffected (off by default)
     std::string human_path;
     {
         FileAppenderConfig cfg;

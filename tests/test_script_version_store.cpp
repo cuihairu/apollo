@@ -1,14 +1,18 @@
-// §3.2 current 版本指针持久化测试（scripting-lua.md §3.2「回滚要持久化
-// current 版本指针」——防坏版本崩溃循环）。
+// §3.2 current version pointer persistence tests (scripting-lua.md §3.2:
+// rollback must persist the current version pointer -- prevents a bad-version
+// crash loop).
 //
-// 覆盖：
-//   - 清单行解析/整表原子写/缺文件与坏行容错（store 函数面）
-//   - 换表成功/commit 成功/回滚成功三处回写落盘（runtime 集成面）
-//   - 空路径 = 关闭（不写盘、读空表）
-//   - prepare 不写（版本尚未激活）
-//   - 崩溃循环防护：回滚 → 进程重启（新 runtime 同路径）→ current 指针
-//     仍为回滚版本（已判坏版本不再被默认装载）
-//   - 跨 runtime 持久性：A 写入、B 读取
+// Coverage:
+//   - manifest line parsing / whole-table atomic write / missing-file and
+//     bad-line tolerance (store function side)
+//   - writeback to disk on successful swap / commit / rollback (runtime
+//     integration side)
+//   - empty path = disabled (no disk write, empty table read)
+//   - prepare does not write (version not yet active)
+//   - crash-loop prevention: rollback -> process restart (new runtime, same
+//     path) -> current pointer still the rolled-back version (the version
+//     judged bad is no longer loaded by default)
+//   - cross-runtime persistence: A writes, B reads
 
 #include <cstdint>
 #include <filesystem>
@@ -26,7 +30,8 @@ using namespace apollo::script;
 
 namespace {
 
-// 测试工作目录（每测试独享，结束即清）。临时目录路径随平台。
+// Test working directory (private to each test, cleaned on exit). Temp dir
+// path is platform-dependent.
 class VersionStore : public ::testing::Test {
   protected:
     void SetUp() override {
@@ -59,7 +64,7 @@ return {
 
 }  // namespace
 
-// ── store 函数面 ──────────────────────────────────────────
+// ── store function side ───────────────────────────────────
 
 TEST_F(VersionStore,ParseWriteLoadRoundTrip) {
     const std::vector<VersionEntry> in = {{"math", 1}, {"physics", 7}, {"net", 42}};
@@ -77,7 +82,8 @@ TEST_F(VersionStore,LoadMissingReturnsEmpty) {
 }
 
 TEST_F(VersionStore,LoadSkipsBadLines) {
-    // 注释行/空行/字段缺失/hex 非法/尾随字段 全跳过，好行保留。
+    // Comment lines / blank lines / missing fields / bad hex / trailing fields
+    // are all skipped; good lines are kept.
     std::ofstream out(path_, std::ios::binary);
     out << "# comment\n"
         << "\n"
@@ -109,7 +115,7 @@ TEST_F(VersionStore,ParseLineRejectsMalformed) {
 TEST_F(VersionStore,WriteAtomicNoTmpLeftover) {
     ASSERT_TRUE(write_version_manifest(path_, {{"a", 1}}));
     EXPECT_FALSE(std::filesystem::exists(path_ + ".tmp"));
-    // 二次写覆盖，仍无临时残留。
+    // Second write overwrites, still no temp-file leftover.
     ASSERT_TRUE(write_version_manifest(path_, {{"a", 2}}));
     EXPECT_FALSE(std::filesystem::exists(path_ + ".tmp"));
     const auto entries = load_version_manifest(path_);
@@ -117,7 +123,7 @@ TEST_F(VersionStore,WriteAtomicNoTmpLeftover) {
     EXPECT_EQ(entries[0].version, 2u);
 }
 
-// ── runtime 集成面 ────────────────────────────────────────
+// ── runtime integration side ──────────────────────────────
 
 TEST_F(VersionStore, PersistOnSwap) {
     ScriptRuntime rt(store_config(path_));
@@ -144,7 +150,7 @@ TEST_F(VersionStore, PersistOnRollback) {
     ASSERT_TRUE(rt.rollback_module("math"));
     auto after = rt.current_version_manifest();
     ASSERT_EQ(after.size(), 1u);
-    EXPECT_EQ(after["math"], 1u);  // 回滚把 current 改回上一版本
+    EXPECT_EQ(after["math"], 1u);  // rollback set current back to the previous version
 }
 
 TEST_F(VersionStore, PersistUpdatesExistingEntry) {
@@ -155,7 +161,7 @@ TEST_F(VersionStore, PersistUpdatesExistingEntry) {
     EXPECT_EQ(m1.size(), 2u);
     ASSERT_TRUE(rt.swap_module({"math", 2, {}}, kBody));
     auto m2 = rt.current_version_manifest();
-    EXPECT_EQ(m2.size(), 2u);  // 两模块并存，非单模块文件
+    EXPECT_EQ(m2.size(), 2u);  // both modules coexist, not a single-module file
     EXPECT_EQ(m2["math"], 2u);
     EXPECT_EQ(m2["net"], 4u);
 }
@@ -164,17 +170,17 @@ TEST_F(VersionStore, DisabledWhenPathEmpty) {
     ScriptConfig cfg;
     cfg.instruction_budget = 100000;
     cfg.memory_limit_bytes = 1 << 20;
-    ScriptRuntime rt(cfg);  // version_store_path 默认空
+    ScriptRuntime rt(cfg);  // version_store_path defaults to empty
     ASSERT_TRUE(rt.swap_module({"math", 1, {}}, kBody));
     EXPECT_TRUE(rt.current_version_manifest().empty());
-    EXPECT_FALSE(std::filesystem::exists(path_));  // 不写盘
+    EXPECT_FALSE(std::filesystem::exists(path_));  // no disk write
 }
 
 TEST_F(VersionStore, PrepareDoesNotPersist) {
     ScriptRuntime rt(store_config(path_));
     rt.prepare_module({"math", 1, {}}, kBody);
     EXPECT_TRUE(rt.current_version_manifest().empty());
-    EXPECT_FALSE(std::filesystem::exists(path_));  // 预备不写（未激活）
+    EXPECT_FALSE(std::filesystem::exists(path_));  // prepare does not write (not activated)
 }
 
 TEST_F(VersionStore, PersistOnRejectedSwapNoWrite) {
@@ -184,20 +190,22 @@ TEST_F(VersionStore, PersistOnRejectedSwapNoWrite) {
     EXPECT_FALSE(std::filesystem::exists(path_));
 }
 
-// ── 崩溃循环防护（核心场景）───────────────────────────────
+// ── crash-loop prevention (core scenario) ─────────────────
 
 TEST_F(VersionStore, CrashLoopPrevention) {
-    // 版本 1 健康 → 装载；版本 2 判坏 → 回滚 → 进程崩溃（作用域退出）。
+    // Version 1 healthy -> loaded; version 2 judged bad -> rollback -> process
+    // crash (scope exit).
     {
         ScriptRuntime rt1(store_config(path_));
         ASSERT_TRUE(rt1.swap_module({"math", 1, {}}, kBody));
         ASSERT_TRUE(rt1.swap_module({"math", 2, {}}, kBody));
         EXPECT_EQ(rt1.current_version_manifest()["math"], 2u);
-        ASSERT_TRUE(rt1.rollback_module("math"));  // 回滚到版本 1
+        ASSERT_TRUE(rt1.rollback_module("math"));  // roll back to version 1
         EXPECT_EQ(rt1.current_version_manifest()["math"], 1u);
-    }  // rt1 析构 = 模拟进程崩溃
+    }  // rt1 destructor = simulated process crash
 
-    // 重启：新 runtime 同路径读清单 → current = 1（健康版本），非 2（判坏）。
+    // Restart: a new runtime reads the manifest at the same path -> current = 1
+    // (healthy version), not 2 (judged bad).
     ScriptRuntime rt2(store_config(path_));
     auto m = rt2.current_version_manifest();
     ASSERT_EQ(m.size(), 1u);
@@ -205,11 +213,12 @@ TEST_F(VersionStore, CrashLoopPrevention) {
 }
 
 TEST_F(VersionStore, PersistSurvivesRuntimeRestart) {
-    // A 写入 → A 析构 → B 读取（跨进程持久性的进程内等价）。
+    // A writes -> A destructs -> B reads (in-process equivalent of
+    // cross-process persistence).
     {
         ScriptRuntime rt_a(store_config(path_));
         ASSERT_TRUE(rt_a.swap_module({"math", 5, {}}, kBody));
-    }  // rt_a 析构
+    }  // rt_a destructor
 
     ScriptRuntime rt_b(store_config(path_));
     auto m = rt_b.current_version_manifest();
@@ -218,7 +227,8 @@ TEST_F(VersionStore, PersistSurvivesRuntimeRestart) {
 }
 
 TEST_F(VersionStore, ManifestReadByFreshRuntimeWithNoWrite) {
-    // 预置清单（模拟控制面或前次运行写入），新 runtime 直接可读。
+    // Preseeded manifest (as if written by the control plane or a previous
+    // run) is directly readable by a fresh runtime.
     ASSERT_TRUE(write_version_manifest(path_, {{"math", 8}, {"net", 3}}));
     ScriptRuntime rt(store_config(path_));
     auto m = rt.current_version_manifest();

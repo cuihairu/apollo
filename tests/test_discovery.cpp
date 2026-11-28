@@ -1,24 +1,24 @@
-// 进程编队服务发现单测（P3-1 批 B 库层 + 批 C UDP 传输件 + G-1 收尾批增量①）。
+// Process fleet service discovery unit tests (P3-1 batch B library layer + batch C UDP transport + G-1 closeout increment ①).
 //
-// 覆盖（骨架口径——批 B 内存桩传输零 flake；批 C loopback 集成）：
-//   1. WirePacket：编码→解码往返一致 + 偏移表（前 4 字节即 magic）；
-//   2. 报文校验：错 magic / 错 version / 未知 op / 零 component_id 整包丢；
-//   3. Registry：注册→members 可见；心跳/重复注册幂等刷新 last_seen；
-//   4. TTL 死亡：expire 超时移出 + drain_deaths 收到；
-//   5. 优雅注销：即时下线且不入死亡队列（与异常死亡语义分立）；
-//   6. Beacon：发包走 transport、is_valid 拒发、beat 自增 seq；
-//   7. UDP（批 C）：Feed 临时端口/幂等 open、loopback Beacon→Registry 全链、
-//      守卫面（未 open 拒发/非法端点拒发/空收非阻塞/超长报文静默丢）；
-//   8. 发现层（批 E）：Query/Advertise wire 往返 + 成员面隔离、定向广播
-//      Query 可达、locator 两段原语 loopback 握手（两组真广播用例带环境
-//      探测：定向广播 loopback 不可达——BSD 栈不保证 127.255.255.255
-//      回环，CI macOS runner 实测——打 SKIP 按过计，可达环境照跑真断言）；
-//   9. 死亡面（G-1 收尾批增量①）：DeathSubscribe/DeathNotify wire 往返 +
-//      成员面隔离、DeathNotifier 订阅表（注册/刷新/过期/通知广播）、
-//      DeathListener 订阅发包、death_event_from 解码守卫、订阅→通知
-//      loopback 全链；
-//  10. 编队成员驱动（P3-4 收尾批）：FleetMember 首拍心跳即注册/interval 节流/
-//      stop 幂等注销/身份与端口守卫、loopback 全链。
+// Coverage (skeleton contract — batch B in-memory stub transport has zero flakes; batch C loopback integration):
+//   1. WirePacket: encode→decode round-trip consistency + offset table (the first 4 bytes are the magic);
+//   2. Packet validation: wrong magic / wrong version / unknown op / zero component_id → whole packet dropped;
+//   3. Registry: registration → visible in members; heartbeat/duplicate registration idempotently refresh last_seen;
+//   4. TTL death: expire removes timed-out entries + drain_deaths reports them;
+//   5. Graceful deregistration: immediate offline and not queued as a death (distinct from abnormal death semantics);
+//   6. Beacon: packets go through transport, is_valid rejects invalid sends, beat increments seq;
+//   7. UDP (batch C): Feed ephemeral port/idempotent open, full loopback Beacon→Registry chain,
+//      guard surface (reject send before open/reject invalid endpoint/nonblocking empty receive/silently drop oversized packets);
+//   8. Discovery layer (batch E): Query/Advertise wire round trip + member-surface isolation, directed broadcast
+//      Query reachability, two-stage locator primitive loopback handshake (two real-broadcast cases carry an environment
+//      probe: directed broadcast may not loop back — BSD stacks do not guarantee 127.255.255.255
+//      loopback, as measured on the CI macOS runner — marked SKIP counts as pass; environments where it is reachable run the real assertions);
+//   9. Death surface (G-1 closeout increment ①): DeathSubscribe/DeathNotify wire round trip +
+//      member-surface isolation, DeathNotifier subscription table (register/refresh/expire/notification broadcast),
+//      DeathListener subscription sending, death_event_from decode guards, subscription→notification
+//      full loopback chain;
+//  10. Fleet member driver (P3-4 closeout): FleetMember registers on the first heartbeat tick / interval throttling /
+//      idempotent deregistration on stop / identity and port guards, full loopback chain.
 
 #include "apollo/net/discovery/directory_locator.hpp"
 #include "apollo/net/discovery/discovery.hpp"
@@ -55,7 +55,7 @@ namespace {
 
 using namespace apollo::net::discovery;
 
-// 内存桩传输：捕获目的端点与全部原始报文（wire 字节）
+// In-memory stub transport: captures the destination endpoint and all raw packets (wire bytes)
 struct CapturingTransport : BeaconTransport {
     std::string host;
     std::uint16_t port = 0;
@@ -103,7 +103,7 @@ bool test_wire_roundtrip_and_layout() {
                     out.seq == p.seq,
                 "解码往返字段一致");
 
-    // 小端序锚点：seq=42 落 buf[25]=42
+    // Little-endian anchor: seq=42 lands in buf[25]=42
     TEST_ASSERT(buf[25] == 42 && buf[26] == 0, "seq 小端落在 offset 25");
     return true;
 }
@@ -117,15 +117,15 @@ bool test_wire_rejects() {
     WirePacket out;
     TEST_ASSERT(WirePacket::decode_from(buf, out), "基线合法");
 
-    buf[0] = 'X';  // 错 magic
+    buf[0] = 'X';  // Wrong magic
     TEST_ASSERT(!WirePacket::decode_from(buf, out), "错 magic 丢");
     buf[0] = 'A';
 
-    buf[4] = 9;  // 错 version（低字节）
+    buf[4] = 9;  // Wrong version (low byte)
     TEST_ASSERT(!WirePacket::decode_from(buf, out), "错 version 丢");
     buf[4] = 1;
 
-    buf[6] = 99;  // 未知 op
+    buf[6] = 99;  // Unknown op
     TEST_ASSERT(!WirePacket::decode_from(buf, out), "未知 op 丢");
     buf[6] = static_cast<std::uint8_t>(Op::Register);
 
@@ -138,7 +138,7 @@ bool test_registry_lifecycle() {
     DiscoveryRegistry reg(1000);
     TEST_ASSERT(reg.ttl_ms() == 3000, "TTL = 3 × 心跳周期");
 
-    // 注册 → 可见
+    // Register → visible
     std::uint8_t buf[kWireSize];
     {
         WirePacket p;
@@ -154,20 +154,20 @@ bool test_registry_lifecycle() {
                     reg.members()[0].member.service_port == 7000,
                 "成员身份字段还原");
 
-    // 心跳刷新 last_seen（TTL 内不死）
+    // Heartbeat refreshes last_seen (no death within TTL)
     buf[6] = static_cast<std::uint8_t>(Op::Heartbeat);
     TEST_ASSERT(reg.on_packet(buf, 1500), "心跳包接受");
     TEST_ASSERT(reg.members()[0].last_seen_ms == 1500, "心跳刷新 last_seen");
 
-    // 重复注册 = 幂等刷新（不新增条目，端口可变更）
+    // Duplicate registration = idempotent refresh (no new entry; port may change)
     buf[6] = static_cast<std::uint8_t>(Op::Register);
-    buf[20] = 0x59; buf[21] = 0x1B;  // 7001 = 0x1B59 小端（端口变更）
+    buf[20] = 0x59; buf[21] = 0x1B;  // 7001 = 0x1B59 little-endian (port changed)
     TEST_ASSERT(reg.on_packet(buf, 2000), "重复注册接受");
     TEST_ASSERT(reg.member_count() == 1, "重复注册不新增条目");
     TEST_ASSERT(reg.members()[0].member.service_port == 7001, "刷新携带新端口");
     TEST_ASSERT(reg.members()[0].last_seen_ms == 2000, "重复注册刷新 last_seen");
 
-    // 未注册组件心跳视作注册（首包丢失不挂起——Heartbeat 语义）
+    // Heartbeat from an unregistered component acts as registration (a lost first packet does not stall — Heartbeat semantics)
     {
         WirePacket p;
         p.op = Op::Heartbeat;
@@ -196,16 +196,16 @@ bool test_registry_ttl_death() {
 
     TEST_ASSERT(inject(1, 0) && inject(2, 500) && inject(3, 2500), "三个成员先后注册");
 
-    reg.expire(3000);  // 成员 1：3000-0=3000 > 3000? 不——TTL 判定用严格大于
+    reg.expire(3000);  // Member 1: 3000-0=3000 > 3000? No — TTL uses strict greater-than
     TEST_ASSERT(reg.drain_deaths().empty(), "3000 恰在 TTL 边界内不死（3000 > 3000 假）");
     TEST_ASSERT(reg.member_count() == 3, "边界内全活");
 
-    reg.expire(3001);  // 成员 1（last=0）超时
+    reg.expire(3001);  // Member 1 (last=0) times out
     auto deaths = reg.drain_deaths();
     TEST_ASSERT(deaths.size() == 1 && deaths[0].component_id == 1, "成员 1 超时死亡入队");
     TEST_ASSERT(reg.member_count() == 2, "死者移出注册表");
 
-    reg.expire(99999);  // 其余全超时
+    reg.expire(99999);  // All the rest time out
     deaths = reg.drain_deaths();
     TEST_ASSERT(deaths.size() == 2, "剩余成员全部超时");
     TEST_ASSERT(reg.drain_deaths().empty(), "死亡队列取空后为空（drain 语义）");
@@ -248,7 +248,7 @@ bool test_beacon_sends_and_guards() {
                     transport.port == 9600,
                 "首包发往目录端点");
 
-    // 首包可从 wire 还原身份
+    // Identity can be restored from the first packet on the wire
     WirePacket out;
     std::uint8_t buf[kWireSize];
     std::memcpy(buf, transport.last_packet.data(), kWireSize);
@@ -267,7 +267,7 @@ bool test_beacon_sends_and_guards() {
     TEST_ASSERT(WirePacket::decode_from(buf, out) && out.op == Op::Deregister,
                 "注销 op 上 wire");
 
-    // 非法身份拒发（0 组件号）
+    // Invalid identity rejected (zero component id)
     DiscoveryBeacon bad(MemberId{}, "127.0.0.1", 9600, transport, 1000);
     TEST_ASSERT(!bad.register_self(), "零组件号拒发");
     TEST_ASSERT(transport.send_count == 3, "拒发无副作用");
@@ -278,7 +278,7 @@ bool test_registry_drops_invalid_identity() {
     DiscoveryRegistry reg(1000);
     std::uint8_t buf[kWireSize];
     WirePacket p;
-    p.component_id = 0;  // 零组件号
+    p.component_id = 0;  // Zero component id
     p.service_port = 1234;
     p.encode_to(buf);
     TEST_ASSERT(!reg.on_packet(buf, 0), "零组件号注册包整包丢");
@@ -286,9 +286,9 @@ bool test_registry_drops_invalid_identity() {
     return true;
 }
 
-// ---- 批 C：UDP 传输件（loopback 集成）----
+// ---- Batch C: UDP transport (loopback integration) ----
 
-// 测试内直发任意长度报文（越出 BeaconTransport 32B 契约面，守卫面用例需要）
+// Send arbitrary-length packets directly in the test (outside the BeaconTransport 32B contract surface, needed for guard cases)
 bool raw_sendto(std::uint16_t port, const char* data, std::size_t len) {
 #ifdef _WIN32
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -316,7 +316,7 @@ bool raw_sendto(std::uint16_t port, const char* data, std::size_t len) {
     return ok;
 }
 
-// 轮询取包（loopback 投递非即时——上限 2s 防调度抖动）
+// Poll for packets (loopback delivery is not immediate — 2s cap to tolerate scheduling jitter)
 bool poll_receive(UdpFeed& feed, std::uint8_t (&buf)[kWireSize]) {
     for (int i = 0; i < 2000; ++i) {
         if (feed.try_receive(buf)) {
@@ -331,7 +331,7 @@ bool poll_receive(UdpFeed& feed, std::uint8_t (&buf)[kWireSize]) {
     return false;
 }
 
-// 同上，捕获发送方端点（发现层用例）
+// Same as above, capturing the sender endpoint (for discovery-layer cases)
 bool poll_receive_with(UdpFeed& feed, std::uint8_t (&buf)[kWireSize],
                        std::string& sender_host, std::uint16_t& sender_port) {
     for (int i = 0; i < 2000; ++i) {
@@ -347,10 +347,10 @@ bool poll_receive_with(UdpFeed& feed, std::uint8_t (&buf)[kWireSize],
     return false;
 }
 
-// 定向广播 loopback 可达性探测（真广播断言的环境前提）：发一次 Query 广播
-// 看能否自收。BSD 栈对 127.255.255.255 定向广播不保证 loopback 回环
-//（CI macOS runner 实测不可达，Linux 部署目标可达）——不可达环境跳过
-// 真广播断言（打 SKIP 按过计），可达环境照跑。
+// Directed broadcast loopback reachability probe (environment precondition for real-broadcast assertions): send one Query broadcast
+// and see whether it comes back to us. BSD stacks do not guarantee loopback of 127.255.255.255 directed broadcasts
+//(unreachable on the CI macOS runner as measured; reachable on the Linux deployment target) — skip in unreachable environments
+// Real broadcast assertions (marked SKIP counts as pass); run normally where reachable.
 bool broadcast_loopback_reachable() {
     UdpFeed feed;
     if (!feed.open(0, "0.0.0.0")) {
@@ -435,13 +435,13 @@ bool test_udp_send_guards_and_oversize() {
                 "非法端点拒发");
     TEST_ASSERT(!closed_transport.send_to("127.0.0.1", 0, buf), "零端口拒发");
 
-    // 广播开关：未 open 拒绝；open 后幂等置位
+    // Broadcast switch: rejected before open; idempotent set after open
     UdpBeaconTransport never_opened;
     TEST_ASSERT(!never_opened.enable_broadcast(), "未 open 开广播拒绝");
     TEST_ASSERT(closed_transport.enable_broadcast(), "open 后开广播");
     TEST_ASSERT(closed_transport.enable_broadcast(), "重复开广播幂等");
 
-    // 超长报文（33B）静默丢，且不污染后续合法报文
+    // Oversized packet (33B) silently dropped without corrupting subsequent valid packets
     char garbage[kWireSize + 1] = {};
     TEST_ASSERT(raw_sendto(feed.port(), garbage, sizeof(garbage)), "超长报文已投递");
     TEST_ASSERT(!feed.try_receive(buf), "超长报文丢弃");
@@ -456,16 +456,16 @@ bool test_udp_send_guards_and_oversize() {
     return true;
 }
 
-// ---- 批 E：发现层（Query/Advertise + 广播引导）----
+// ---- Batch E: Discovery layer (Query/Advertise + broadcast bootstrap) ----
 
 bool test_discovery_plane_ops_wire_and_registry_isolation() {
-    // wire 往返：Query/Advertise 合法通过 decode
+    // Wire round trip: valid Query/Advertise pass decode
     std::uint8_t buf[kWireSize];
     {
         WirePacket p;
         p.op = Op::Query;
         p.component_id = 55;
-        p.service_port = 4321;  // 回执端口语义
+        p.service_port = 4321;  // Reply-port semantics
         p.encode_to(buf);
     }
     WirePacket out;
@@ -484,7 +484,7 @@ bool test_discovery_plane_ops_wire_and_registry_isolation() {
                     out.component_id == kDirectoryComponentId,
                 "Advertise wire 往返");
 
-    // 成员面隔离：发现层 op 不入 Registry（machined 路由层分流）
+    // Member-surface isolation: discovery-layer ops do not enter the Registry (machined routing layer splits them)
     DiscoveryRegistry reg(1000);
     TEST_ASSERT(!reg.on_packet(buf, 0), "Advertise 拒入成员面");
     TEST_ASSERT(reg.member_count() == 0, "无副作用");
@@ -530,7 +530,7 @@ bool test_locator_handshake_loopback() {
     UdpFeed directory_feed;
     TEST_ASSERT(directory_feed.open(0, "0.0.0.0"), "目录端 bind");
 
-    // 请求方：广播 Query（回执端口 = 自己的临时 feed）
+    // Requester: broadcast Query (reply port = its own ephemeral feed)
     UdpFeed reply_feed;
     TEST_ASSERT(reply_feed.open(0, "0.0.0.0"), "请求方回执 feed");
     UdpBeaconTransport transport;
@@ -540,7 +540,7 @@ bool test_locator_handshake_loopback() {
                                              reply_feed.port(), make_member(77)),
                 "Query 广播");
 
-    // 目录侧自演 machined：收 Query → Advertise 回执到回执端口
+    // Directory side plays machined: receive Query → Advertise reply to the reply port
     std::uint8_t buf[kWireSize];
     std::string sender_host;
     std::uint16_t sender_port = 0;
@@ -561,7 +561,7 @@ bool test_locator_handshake_loopback() {
                     "Advertise 回执发出");
     }
 
-    // 请求方 collect_reply 收敛
+    // Requester converges via collect_reply
     DirectoryEndpoint ep;
     TEST_ASSERT(DirectoryLocator::collect_reply(reply_feed, 2000, ep),
                 "collect_reply 命中");
@@ -570,10 +570,10 @@ bool test_locator_handshake_loopback() {
     return true;
 }
 
-// ---- G-1 收尾批增量①：死亡事件跨进程上报 ----
+// ---- G-1 closeout increment ①: cross-process death event reporting ----
 
 bool test_death_plane_wire() {
-    // DeathSubscribe wire 往返（component = 订阅者，service_port = 监听端口）
+    // DeathSubscribe wire round trip (component = subscriber, service_port = listening port)
     std::uint8_t buf[kWireSize];
     {
         WirePacket p;
@@ -589,7 +589,7 @@ bool test_death_plane_wire() {
                     out.service_port == 9601,
                 "DeathSubscribe wire 往返");
 
-    // DeathNotify wire 往返：reserved0 = kind，seq = exit_code
+    // DeathNotify wire round trip: reserved0 = kind, seq = exit_code
     {
         WirePacket p;
         p.op = Op::DeathNotify;
@@ -609,7 +609,7 @@ bool test_death_plane_wire() {
                     death.kind == DeathKind::ChildDied && death.exit_code == 1,
                 "DeathEvent 字段（身份/kind/exit_code）");
 
-    // 未知 op 依旧整包丢（新 op 不放宽未知 op 校验）
+    // Unknown ops still drop the whole packet (new ops do not relax unknown-op validation)
     buf[6] = 8;
     TEST_ASSERT(!WirePacket::decode_from(buf, out), "未知 op 8 仍丢");
     return true;
@@ -637,12 +637,12 @@ bool test_death_notifier_subscribers() {
     TEST_ASSERT(notifier.ttl_ms() == 3000, "订阅者 TTL = 3 × 周期");
     TEST_ASSERT(notifier.subscriber_count() == 0, "初始无订阅者");
 
-    // 守卫：零组件号 / 零端口拒绝
+    // Guards: zero component id / zero port rejected
     TEST_ASSERT(!notifier.on_subscribe(0, 9601, "127.0.0.1", 0), "零组件号拒");
     TEST_ASSERT(!notifier.on_subscribe(2, 0, "127.0.0.1", 0), "零端口拒");
     TEST_ASSERT(notifier.subscriber_count() == 0, "拒绝无副作用");
 
-    // 新订阅（true）+ 刷新（false，端点可迁移）
+    // New subscription (true) + refresh (false, endpoint may move)
     TEST_ASSERT(notifier.on_subscribe(kLoginDirectoryComponentId, 9601, "127.0.0.1", 100),
                 "新订阅");
     TEST_ASSERT(notifier.subscriber_count() == 1, "订阅入表");
@@ -650,17 +650,17 @@ bool test_death_notifier_subscribers() {
                 "重复订阅 = 刷新");
     TEST_ASSERT(notifier.subscriber_count() == 1, "刷新不新增条目");
 
-    // 订阅者过期（TTL 兜底——订阅者死亡停推）
+    // Subscriber expiry (TTL backstop — stop pushing after subscriber death)
     notifier.expire(999999);
     TEST_ASSERT(notifier.subscriber_count() == 0, "超期订阅者移出");
 
-    // 无订阅者 notify = true 且零发送
+    // notify with no subscribers returns true and sends nothing
     MemberId dead = make_member(42, 7000);
     transport.send_count = 0;
     TEST_ASSERT(notifier.notify(dead, DeathKind::TtlExpired, 0) && transport.send_count == 0,
                 "无订阅者 notify true 且零发送");
 
-    // 双订阅者通知广播：每端点一包，报文可还原 DeathEvent
+    // Two-subscriber notification broadcast: one packet per endpoint, each packet decodes back to a DeathEvent
     TEST_ASSERT(notifier.on_subscribe(2, 9601, "127.0.0.1", 100), "订阅 A");
     TEST_ASSERT(notifier.on_subscribe(3, 9602, "10.0.0.5", 150), "订阅 B");
     transport.send_count = 0;
@@ -678,7 +678,7 @@ bool test_death_notifier_subscribers() {
                     death.kind == DeathKind::ChildDied && death.exit_code == 129,
                 "通知报文还原 DeathEvent（kind/exit_code）");
 
-    // 死者身份非法拒绝
+    // Invalid deceased identity rejected
     TEST_ASSERT(!notifier.notify(MemberId{}, DeathKind::ChildDied, 0),
                 "零组件号死者拒发");
     return true;
@@ -704,7 +704,7 @@ bool test_death_listener_subscribe_wire() {
                     out.service_port == 9601,
                 "订阅报文 wire 还原（op/component/监听端口）");
 
-    // 零组件号身份拒发
+    // Zero component id identity rejected
     DeathListener bad(MemberId{}, "127.0.0.1", 9600, transport);
     TEST_ASSERT(!bad.subscribe(), "零组件号拒发");
     TEST_ASSERT(transport.send_count == 1, "拒发无副作用");
@@ -715,27 +715,27 @@ bool test_death_event_decode_guards() {
     std::uint8_t buf[kWireSize];
     DeathEvent death;
 
-    // 非死亡通知 op 拒绝
+    // Non-death-notification op rejected
     WirePacket p;
     p.op = Op::Heartbeat;
     p.component_id = 5;
     p.encode_to(buf);
     TEST_ASSERT(!death_event_from(p, death), "非 DeathNotify op 拒绝");
 
-    // 死者零组件号拒绝
+    // Zero component id for the deceased rejected
     p.op = Op::DeathNotify;
     p.component_id = 0;
     p.reserved0 = static_cast<std::uint8_t>(DeathKind::TtlExpired);
     p.encode_to(buf);
     TEST_ASSERT(!death_event_from(p, death), "零组件号死者拒绝");
 
-    // kind 越界拒绝
+    // Out-of-range kind rejected
     p.component_id = 5;
     p.reserved0 = 99;
     p.encode_to(buf);
     TEST_ASSERT(!death_event_from(p, death), "kind 越界拒绝");
 
-    // GaveUp 合法通过（exit_code 0）
+    // GaveUp passes as valid (exit_code 0)
     p.reserved0 = static_cast<std::uint8_t>(DeathKind::GaveUp);
     p.seq = 0;
     p.encode_to(buf);
@@ -746,14 +746,14 @@ bool test_death_event_decode_guards() {
 }
 
 bool test_udp_death_loopback() {
-    // machined 侧：订阅收包 feed + 通知回执面
+    // machined side: subscription receive feed + notification reply surface
     UdpFeed notifier_feed;
     TEST_ASSERT(notifier_feed.open(0, "127.0.0.1"), "machined 订阅面 bind");
     UdpBeaconTransport notify_transport;
     TEST_ASSERT(notify_transport.open(), "machined 通知面 open");
     DeathNotifier notifier(notify_transport, 1000);
 
-    // manager 侧：死亡监听 feed（临时端口）+ 订阅发包
+    // manager side: death listener feed (ephemeral port) + subscription sending
     UdpFeed death_feed;
     TEST_ASSERT(death_feed.open(0, "127.0.0.1"), "manager 监听 feed bind");
     UdpBeaconTransport sub_transport;
@@ -764,7 +764,7 @@ bool test_udp_death_loopback() {
     DeathListener listener(self, "127.0.0.1", notifier_feed.port(), sub_transport);
     TEST_ASSERT(listener.subscribe(), "订阅上 wire");
 
-    // machined 收订阅（捕获发送方端点）→ 注册
+    // machined receives subscription (capturing sender endpoint) → registers
     std::uint8_t buf[kWireSize];
     std::string sender_host;
     std::uint16_t sender_port = 0;
@@ -776,7 +776,7 @@ bool test_udp_death_loopback() {
     TEST_ASSERT(notifier.on_subscribe(p.component_id, p.service_port, sender_host, 100),
                 "订阅注册（新订阅者）");
 
-    // 通知广播 → manager feed 收包 → 解码
+    // Notification broadcast → manager feed receives → decodes
     MemberId dead = make_member(42, 7000);
     TEST_ASSERT(notifier.notify(dead, DeathKind::ChildDied, 129), "通知发出");
     TEST_ASSERT(poll_receive_with(death_feed, buf, sender_host, sender_port),
@@ -791,14 +791,14 @@ bool test_udp_death_loopback() {
     return true;
 }
 
-// ---- P3-4 收尾批：编队成员驱动（应用壳注册缝）----
+// ---- P3-4 closeout: fleet member driver (application shell registration seam) ----
 
-// 应用壳驱动契约：首拍即心跳（Heartbeat 对未注册组件=注册，目录侧语义）、
-// 按 interval 节流、stop 优雅注销幂等、身份非法或目录端口零全静默。
+// Application shell driver contract: first tick is a heartbeat (Heartbeat for an unregistered component means registration, per directory semantics),
+// throttle by interval, idempotent graceful deregistration on stop, and total silence for invalid identity or zero directory port.
 bool test_fleet_member_driver_lifecycle() {
     CapturingTransport transport;
 
-    // 身份非法：tick/stop 全静默，不上 wire 垃圾
+    // Invalid identity: tick/stop stay silent, no garbage on the wire
     {
         FleetMember bad(MemberId{}, "127.0.0.1", 9600, transport, 1000);
         bad.tick(0);
@@ -808,7 +808,7 @@ bool test_fleet_member_driver_lifecycle() {
         TEST_ASSERT(!bad.registered(), "未注册语义");
     }
 
-    // 目录端口零（单机跑，编队关）：同全静默
+    // Zero directory port (standalone run, fleet disabled): likewise fully silent
     {
         FleetMember off(make_member(42, 9004), "127.0.0.1", 0, transport, 1000);
         off.tick(0);
@@ -816,12 +816,12 @@ bool test_fleet_member_driver_lifecycle() {
         TEST_ASSERT(transport.send_count == 0, "端口零全静默");
     }
 
-    // 正常生命周期：首拍心跳即注册 → interval 内节流 → 到拍再发 → stop 注销
+    // Normal lifecycle: first heartbeat tick registers → throttled within interval → next tick sends again → stop deregisters
     {
         FleetMember m(make_member(42, 9004), "127.0.0.1", 9600, transport, 1000);
         TEST_ASSERT(!m.registered(), "构造后未上 wire");
 
-        // 桩存 vector，decode_from 收定长数组——拷栈解
+        // Stub stores a vector while decode_from takes a fixed-size array — copy to a stack buffer before decoding
         auto last_op = [&](WirePacket& p) {
             std::uint8_t raw[kWireSize];
             std::memcpy(raw, transport.last_packet.data(), kWireSize);
@@ -853,8 +853,8 @@ bool test_fleet_member_driver_lifecycle() {
     return true;
 }
 
-// loopback 全链：FleetMember 经真 UDP → Feed → Registry，心跳注册、刷新、
-// 优雅下线无死亡事件——应用壳将走的同一条路径。
+// Full loopback chain: FleetMember over real UDP → Feed → Registry, heartbeat registration, refresh,
+// graceful exit with no death event — the same path the application shell will take.
 bool test_fleet_member_loopback() {
     UdpFeed feed;
     TEST_ASSERT(feed.open(0, "127.0.0.1"), "目录端 bind");

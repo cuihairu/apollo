@@ -1,18 +1,18 @@
-// gateway 会话连续测试（L53 断线重连：保留窗内跨连接/跨传输恢复同一会话）。
+// Gateway session continuity test (L53 disconnect/reconnect: resume the same session across connections and transports within the retention window).
 //
-// 覆盖：
-//   1. TCP 掉线保留已认证会话（连接计数归零、会话仍在册）；
-//   2. 窗内新 TCP 连接首包携旧会话号上行即恢复：PONG 回执头 sessionId
-//      与旧号一致，连接/会话计数各归 1，同号继续走心跳；
-//   3. 保留窗到期销毁（会话计数归零），窗后携旧号重连得新会话号（不恢复）；
-//   4. 未绑定玩家的会话掉线立即销毁（无可保留，重连即全新会话）；
-//   5. sessionRetentionMs=0 关窗回旧语义（掉线即销毁、旧号不恢复）；
-//   6. TCP 掉线后经 WS 重连恢复同一会话（跨传输正向）；
-//   7. WS 掉线后经 TCP 重连恢复同一会话（跨传输反向）。
+// Coverage:
+//   1. TCP drop retains an authenticated session (connection count goes to zero, session stays registered);
+//   2. A new TCP connection within the window resumes by carrying the old session id in its first uplink frame: the PONG reply header sessionId
+//      matches the old id, connection/session counts each return to 1, and heartbeats continue on that same id;
+//   3. Retention window expiry destroys the session (session count back to zero); reconnecting with the old id afterwards yields a fresh id (no resume);
+//   4. A session with no bound player is destroyed immediately on drop (nothing to retain; reconnect yields a brand-new session);
+//   5. sessionRetentionMs=0 closes the window and restores legacy behavior (destroy on drop, no resume of old ids);
+//   6. After a TCP drop, resume the same session over WS (cross-transport forward direction);
+//   7. After a WS drop, resume the same session over TCP (cross-transport reverse direction).
 //
-// 恢复判据走线缆可见面：上行 PING 帧头 sessionId = 客户端记住的旧会话号，
-// 服务端 PONG 回执头带当前会话号——恢复成功回执同号，落回全新会话则回执
-// 新号。Windows：link TCP/TLS 底座不进 M1 批，用例本体空转。
+// Resume evidence is taken from the wire-visible face: the uplink PING header sessionId equals the old session id remembered by the client,
+// while the server PONG reply header carries the current session id — a successful resume echoes the same id; falling back to a fresh session replies with a
+// new id. Windows: the link TCP/TLS base is out of scope for the M1 batch, so the test body is a no-op.
 
 #include "gateway/gateway_server.hpp"
 #include "apollo/net/link/frame.hpp"
@@ -53,7 +53,7 @@ namespace ws = apollo::net::ws;
 
 #if !defined(_WIN32)
 
-// macOS CI 裸自旋必 flake：重试循环每拍 sleep ≥2ms。
+// Bare spinning flakes on macOS CI: the retry loop sleeps at least 2 ms per tick.
 const auto kTick = std::chrono::milliseconds(2);
 
 std::vector<std::uint8_t> frame_bytes(std::uint32_t seq, std::uint8_t flags,
@@ -63,7 +63,7 @@ std::vector<std::uint8_t> frame_bytes(std::uint32_t seq, std::uint8_t flags,
     return out;
 }
 
-// 空闲端口探测（GatewayConfig 层 0 = 监听关闭，测试需要真实端口）。
+// Probe a free port (at the GatewayConfig layer 0 means listening disabled; the test needs a real port).
 std::uint16_t probe_free_port() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     std::uint16_t port = 0;
@@ -83,7 +83,7 @@ std::uint16_t probe_free_port() {
     return port;
 }
 
-// ---- TCP 测试客户端（阻塞 socket；独立实现，不复用被测代码收发路径）----
+// ---- TCP test client (blocking socket; standalone implementation, does not reuse the send/receive path under test) ----
 
 class TcpTestClient {
 public:
@@ -95,7 +95,7 @@ public:
             return false;
         }
         timeval tv{};
-        tv.tv_sec = 10;  // 单收上限：CI 挂死守门
+        tv.tv_sec = 10;  // Per-recv timeout: guards against CI hangs
         ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ::sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -123,7 +123,7 @@ public:
         }
     }
 
-    // 读一个 link 帧，回载荷（协议全帧）。
+    // Read one link frame and return its payload (the full protocol frame).
     bool recvLinkFrame(std::vector<std::uint8_t>& payload) {
         for (;;) {
             if (!pending_.empty()) {
@@ -169,7 +169,7 @@ private:
     std::deque<std::vector<std::uint8_t>> pending_;
 };
 
-// ---- ws 测试客户端（与 ws 入口测试同款最小实现）----
+// ---- WS test client (minimal implementation, same as the WS ingress test) ----
 
 const char* kClientKey = "dGhlIHNhbXBsZSBub25jZQ==";
 
@@ -272,7 +272,7 @@ public:
                 const std::uint8_t b0 = buf_[0];
                 const std::uint8_t b1 = buf_[1];
                 if ((b1 & 0x80) != 0) {
-                    return false;  // 服务端帧不掩码
+                    return false;  // Server frames are never masked
                 }
                 const std::size_t len7 = b1 & 0x7F;
                 if ((len7 == 126 && buf_.size() < 4) ||
@@ -332,7 +332,7 @@ private:
     std::vector<std::uint8_t> buf_;
 };
 
-// ---- 协议消息帮手 ----
+// ---- Protocol message helpers ----
 
 std::vector<std::uint8_t> ping_packet(std::uint64_t session_id) {
     apollo::protocol::Ping ping;
@@ -357,8 +357,8 @@ bool wait_until(const std::function<bool()>& pred, int timeout_ms) {
     return pred();
 }
 
-// 阶段一公用件：建立已认证会话并异常掉线，回旧会话号。
-// retention 全组共用小窗 + 快检查拍；sessionTimeoutMs 拉满防心跳超时干扰。
+// Phase-one shared helper: establish an authenticated session, drop abnormally, and return the old session id.
+// All retention cases share a short window and fast check tick; sessionTimeoutMs is set high to keep heartbeat timeouts out of the way.
 struct RetainFixture {
     gateway::GatewayConfig config;
     gateway::SessionID session_id = 0;
@@ -369,20 +369,20 @@ gateway::GatewayConfig base_config(std::int64_t retention_ms) {
     config.host = "127.0.0.1";
     config.port = 0;
     config.sessionRetentionMs = retention_ms;
-    config.sessionTimeoutMs = 600000;      // 心跳超时不干扰（保留窗单独裁决）
-    config.heartbeatCheckIntervalMs = 50;  // 到期销毁的检查拍
-    config.controlM1Port = 0;              // 排空控制面不开（测试无 ops 面）
+    config.sessionTimeoutMs = 600000;      // Heartbeat timeout kept out of the way (retention window is judged separately)
+    config.heartbeatCheckIntervalMs = 50;  // Check tick for expiry-driven destruction
+    config.controlM1Port = 0;              // Drain control plane disabled (the test has no ops face)
     return config;
 }
 
-// ---- 线缆准入（登录串联入口帧接线）----
+// ---- Wire admission (login chained ingress frame wiring) ----
 
 bool test_wire_auth_login_path() {
     std::cout << "Running: test_wire_auth_login_path..." << std::endl;
 
-    // 线缆可见面准入：GATEWAY_ASSIGN_REQUEST → RESPONSE(success) + 会话绑玩
-    // 家 + /api/state 会话面对账；LOGIN_REQUEST 在 gateway 端显式 decline
-    // （归 login 进程）；已绑定会话重复准入拒绝（防抢线同口径）。
+    // Wire-visible admission: GATEWAY_ASSIGN_REQUEST -> RESPONSE(success) plus session-to-player
+    // binding, reconciled on the /api/state session face; LOGIN_REQUEST is explicitly declined at the gateway
+    // (it belongs to the login process); repeated admission of an already bound session is rejected (same contract for preventing line stealing).
     gateway::GatewayServer server(base_config(2000));
     server.start();
     TEST_ASSERT(server.listenPort() != 0, "tcp ingress listening");
@@ -396,8 +396,8 @@ bool test_wire_auth_login_path() {
     TEST_ASSERT(session_id != 0, "session allocated");
     TEST_ASSERT(server.authRequests() == 0, "no auth traffic yet");
 
-    // LOGIN_REQUEST 归 login 进程：gateway 端显式 decline（success=false，
-    // 回执仍按 GATEWAY_ASSIGN_RESPONSE 寻址本会话——客户端可读原因不悬空）。
+    // LOGIN_REQUEST belongs to the login process: the gateway explicitly declines it (success=false,
+    // but the reply is still addressed to this session as a GATEWAY_ASSIGN_RESPONSE, so the client gets a readable reason rather than a dead end).
     apollo::protocol::LoginRequest login_frame;
     login_frame.username = "bot";
     login_frame.clientVersion = "bots-test";
@@ -418,8 +418,8 @@ bool test_wire_auth_login_path() {
     }
     TEST_ASSERT(server.authRejected() == 1, "login decline counted");
 
-    // 线缆准入：GATEWAY_ASSIGN_REQUEST{playerId, sessionId, ticket} →
-    // success + 会话绑玩家（容忍准入面：loginM1Port=0 仅拒空票）。
+    // Wire admission: GATEWAY_ASSIGN_REQUEST{playerId, sessionId, ticket} ->
+    // success plus session-to-player binding (tolerant admission face: loginM1Port=0 rejects only an empty ticket).
     apollo::protocol::GatewayAssignRequest assign;
     assign.playerId = 4242;
     assign.sessionId = session_id;
@@ -438,7 +438,7 @@ bool test_wire_auth_login_path() {
     TEST_ASSERT(server.authAccepted() == 1, "accept counted");
     TEST_ASSERT(server.authRequests() == 2, "both auth frames counted");
 
-    // /api/state 会话面对账：在线 1、已认证 1、未认证拒收零、tick 面在位。
+    // /api/state session-face reconciliation: one online, one authenticated, zero unauthenticated rejects, tick face present.
     const auto state = server.dashboardJson();
     TEST_ASSERT(state.find("\"role\":\"gateway\"") != std::string::npos,
                 "dashboard role gateway");
@@ -453,7 +453,7 @@ bool test_wire_auth_login_path() {
     TEST_ASSERT(state.find("\"pump_hz\"") != std::string::npos,
                 "dashboard tick face present");
 
-    // 已绑定会话重复准入：拒绝不换主。
+    // Repeated admission of an already bound session: rejected without changing the binding.
     client.sendAll(frame_bytes(
         4, 0, apollo::protocol::MessageCodec::encode(assign, session_id)));
     TEST_ASSERT(client.recvLinkFrame(reply), "re-auth reply");
@@ -471,7 +471,7 @@ bool test_wire_auth_login_path() {
     return true;
 }
 
-// ---- 1. TCP 掉线保留已认证会话 ----
+// ---- 1. TCP drop retains an authenticated session ----
 
 bool test_tcp_drop_retains_authed_session() {
     std::cout << "Running: test_tcp_drop_retains_authed_session..." << std::endl;
@@ -490,7 +490,7 @@ bool test_tcp_drop_retains_authed_session() {
 
     TEST_ASSERT(server.authenticateSession(fresh, 900001, "ticket"), "player bound");
 
-    client.close();  // 异常掉线（FIN，无 logout 通道）
+    client.close();  // Abnormal drop (FIN, no logout channel)
     TEST_ASSERT(wait_until([&] { return server.getRegisteredConnectionCount() == 0; }, 2000),
                 "connection torn down");
     TEST_ASSERT(server.getSessionCount() == 1, "authed session retained across drop");
@@ -500,7 +500,7 @@ bool test_tcp_drop_retains_authed_session() {
     return true;
 }
 
-// ---- 2. 窗内携旧会话号重连恢复同一会话 ----
+// ---- 2. Resume the same session by reconnecting with the old id within the window ----
 
 bool test_tcp_resume_same_session() {
     std::cout << "Running: test_tcp_resume_same_session..." << std::endl;
@@ -522,7 +522,7 @@ bool test_tcp_resume_same_session() {
                 "connection torn down");
     TEST_ASSERT(server.getSessionCount() == 1, "session retained");
 
-    // 重连：首包 PING 头携旧会话号 → 恢复，PONG 回执同号。
+    // Reconnect: the first PING header carries the old session id -> resume, and the PONG reply echoes the same id.
     TcpTestClient second;
     TEST_ASSERT(second.connect("127.0.0.1", server.listenPort()), "second connected");
     second.sendAll(frame_bytes(1, 0, ping_packet(old_id)));
@@ -531,7 +531,7 @@ bool test_tcp_resume_same_session() {
     TEST_ASSERT(server.getRegisteredConnectionCount() == 1, "one connection registered");
     TEST_ASSERT(server.getSessionCount() == 1, "fresh session discarded, retained rebound");
 
-    // 同号继续心跳：恢复后的会话走原心跳路径。
+    // Heartbeats continue on the same id: the resumed session uses the original heartbeat path.
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     second.sendAll(frame_bytes(2, 0, ping_packet(old_id)));
     TEST_ASSERT(second.recvLinkFrame(reply), "post-resume pong received");
@@ -542,7 +542,7 @@ bool test_tcp_resume_same_session() {
     return true;
 }
 
-// ---- 3. 保留窗到期销毁，窗后旧号不恢复 ----
+// ---- 3. Retention window expiry destroys the session; old ids are not resumed afterwards ----
 
 bool test_tcp_resume_after_expiry() {
     std::cout << "Running: test_tcp_resume_after_expiry..." << std::endl;
@@ -562,11 +562,11 @@ bool test_tcp_resume_after_expiry() {
     TEST_ASSERT(wait_until([&] { return server.getSessionCount() == 1; }, 2000),
                 "session retained initially");
 
-    // 窗到期（retention 300ms + 50ms 检查拍）：延迟的断线销毁。
+    // Window expiry (300 ms retention + 50 ms check tick): deferred destruction after the drop.
     TEST_ASSERT(wait_until([&] { return server.getSessionCount() == 0; }, 3000),
                 "retention expired, session destroyed");
 
-    // 窗后携旧号重连：恢复被拒，落全新会话。
+    // Reconnect with the old id after the window: resume is refused and a brand-new session is created.
     TcpTestClient second;
     TEST_ASSERT(second.connect("127.0.0.1", server.listenPort()), "second connected");
     second.sendAll(frame_bytes(1, 0, ping_packet(old_id)));
@@ -579,7 +579,7 @@ bool test_tcp_resume_after_expiry() {
     return true;
 }
 
-// ---- 4. 未认证会话掉线立即销毁 ----
+// ---- 4. Unauthenticated sessions are destroyed immediately on drop ----
 
 bool test_tcp_drop_unauthed_destroyed() {
     std::cout << "Running: test_tcp_drop_unauthed_destroyed..." << std::endl;
@@ -603,7 +603,7 @@ bool test_tcp_drop_unauthed_destroyed() {
     return true;
 }
 
-// ---- 5. retention=0 关窗回旧语义 ----
+// ---- 5. retention=0 closes the window and restores legacy semantics ----
 
 bool test_retention_zero_legacy_destroy() {
     std::cout << "Running: test_retention_zero_legacy_destroy..." << std::endl;
@@ -634,7 +634,7 @@ bool test_retention_zero_legacy_destroy() {
     return true;
 }
 
-// ---- 6. TCP 掉线 → WS 重连恢复（跨传输正向）----
+// ---- 6. TCP drop -> WS reconnect resume (cross-transport forward) ----
 
 bool test_ws_resume_after_tcp_drop() {
     std::cout << "Running: test_ws_resume_after_tcp_drop..." << std::endl;
@@ -659,7 +659,7 @@ bool test_ws_resume_after_tcp_drop() {
                 "tcp connection torn down");
     TEST_ASSERT(server.getSessionCount() == 1, "session retained");
 
-    // 经 WS 重连：升级 /game → masked binary（载荷 = link Frame 载协议全帧）。
+    // Reconnect over WS: upgrade /game -> masked binary (payload = a link Frame carrying the full protocol frame).
     WsTestClient ws;
     TEST_ASSERT(ws.connect("127.0.0.1", server.wsListenPort()), "ws connected");
     ws.sendAll(upgrade_request("/game"));
@@ -689,7 +689,7 @@ bool test_ws_resume_after_tcp_drop() {
     return true;
 }
 
-// ---- 7. WS 掉线 → TCP 重连恢复（跨传输反向）----
+// ---- 7. WS drop -> TCP reconnect resume (cross-transport reverse) ----
 
 bool test_tcp_resume_after_ws_drop() {
     std::cout << "Running: test_tcp_resume_after_ws_drop..." << std::endl;
@@ -721,12 +721,12 @@ bool test_tcp_resume_after_ws_drop() {
     TEST_ASSERT(old_id != 0, "session id echoed");
     TEST_ASSERT(server.authenticateSession(old_id, 900006, "ticket"), "player bound");
 
-    ws.close();  // TCP FIN 直断（无 ws close 帧）
+    ws.close();  // Abrupt TCP FIN (no WS close frame)
     TEST_ASSERT(wait_until([&] { return server.getRegisteredConnectionCount() == 0; }, 2000),
                 "ws connection torn down");
     TEST_ASSERT(server.getSessionCount() == 1, "session retained");
 
-    // 经 TCP 重连恢复。
+    // Resume over a TCP reconnect.
     TcpTestClient tcp;
     TEST_ASSERT(tcp.connect("127.0.0.1", server.listenPort()), "tcp connected");
     tcp.sendAll(frame_bytes(1, 0, ping_packet(old_id)));
@@ -739,12 +739,12 @@ bool test_tcp_resume_after_ws_drop() {
     return true;
 }
 
-// ---- 8. 网关重启（新进程实例）认证绑定不跨进程携带（D10 case 3 隔离半面）：
-// 会话表在网关内存、重启即失。同 gateway_id 重启复用号域（nextSessionId_
-// 基址随 gateway_id、进程内计数——号值相等是文档化性质，非会话复活）；判别
-// 面是认证态：新实例上零认证计数（旧绑定未随号携带），恢复须显式重走
-// authenticateSession。恢复半面（重启后免重认证恢复原位置）需会话持久化/
-// 交接协议，另行设计拍板。
+// ---- 8. A gateway restart (new process instance) does not carry auth bindings across processes (D10 case 3, isolation half-face):
+// The session table lives in gateway memory and is lost on restart. Restarting with the same gateway_id reuses the id domain (nextSessionId_
+// base follows gateway_id and the counter is per-process — equal id values are a documented property, not session revival); the
+// discriminating face is auth state: the new instance has zero auth accepts (old bindings are not carried with the id), so resuming requires explicitly re-running
+// authenticateSession. The resume half-face (restoring the original position after restart without re-auth) needs session persistence /
+// a handover protocol, to be ruled on in a separate design pass.
 
 bool test_gateway_restart_discards_old_sessions() {
     std::cout << "Running: test_gateway_restart_discards_old_sessions..." << std::endl;
@@ -760,10 +760,10 @@ bool test_gateway_restart_discards_old_sessions() {
     TEST_ASSERT(old_id != 0, "session id echoed");
     TEST_ASSERT(server_a.authenticateSession(old_id, 900004, "ticket"), "player bound");
 
-    // 「重启」：旧实例下线（内存会话表随之消失）
+    // "Restart": take the old instance down (its in-memory session table disappears with it)
     server_a.stop();
 
-    // 新实例：同 gateway_id 号域 + 同长保留窗
+    // New instance: same gateway_id id domain plus the same retention window length
     gateway::GatewayServer server_b(base_config(600000));
     server_b.start();
     TcpTestClient second;
@@ -771,16 +771,16 @@ bool test_gateway_restart_discards_old_sessions() {
                 "restarted gateway connected");
     second.sendAll(frame_bytes(1, 0, ping_packet(old_id)));
     TEST_ASSERT(second.recvLinkFrame(reply), "pong received on restarted gateway");
-    // 号域复用（进程内计数器基址随 gateway_id，重启归 1）——同 gateway_id
-    // 重启后首个会话号与旧号同值是预期性质，此处显式钉住。
+    // Id-domain reuse (the per-process counter base follows gateway_id and resets to 1 on restart) — with the same gateway_id,
+    // the first session id after restart matching the old value is expected and pinned explicitly here.
     TEST_ASSERT(header_of(reply).sessionId == old_id,
                 "session id domain restarts with gateway (per-process counter)");
     TEST_ASSERT(server_b.getSessionCount() == 1, "only the fresh session exists");
-    // 隔离面：旧认证绑定未随号复活——新实例零认证计数，携旧号不等于已认证。
+    // Isolation face: the old auth binding does not revive with the id — the new instance counts zero accepts, so carrying the old id does not mean authenticated.
     TEST_ASSERT(server_b.authAccepted() == 0,
                 "no auth binding carried across restart");
-    // 恢复须显式重走认证（同玩家重登同一会话号照常受理；authAccepted_ 计数
-    // 只随 wire 登录路径自增，直调 API 不入账——零计数即「未携带」的铁证）。
+    // Resuming requires explicitly re-running auth (re-login of the same player onto the same id is accepted as usual; the authAccepted_ counter
+    // only increments along the wire login path and does not count direct API calls — a zero count is hard proof that nothing was carried).
     TEST_ASSERT(server_b.authenticateSession(old_id, 900004, "ticket"),
                 "explicit re-auth binds the fresh session");
 

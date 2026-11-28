@@ -1,6 +1,6 @@
 /**
  * @file id_pool.cpp
- * @brief ID 池实现
+ * @brief ID pool implementation
  */
 
 #include "apollo/utils/id_pool.h"
@@ -10,7 +10,7 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// IdPool 实现
+// IdPool implementation
 //==============================================================================
 
 IdPool::IdPool(uint32_t minId, uint32_t maxId)
@@ -36,7 +36,7 @@ void IdPool::init(uint32_t minId, uint32_t maxId) {
     maxId_ = maxId;
     size_ = maxId - minId + 1;
 
-    // 计算需要的 bitmap 大小（每个 uint64_t 存储 64 位）
+    // Compute the required bitmap size (each uint64_t holds 64 bits)
     size_t bitmapSize = (size_ + 63) / 64;
     bitmap_.assign(bitmapSize, 0);
 
@@ -59,7 +59,7 @@ void IdPool::init(uint32_t minId, uint32_t maxId) {
 
 uint32_t IdPool::allocate() {
     if (freeList_ == nullptr) {
-        return UINT32_MAX;  // 池已满
+        return UINT32_MAX;  // Pool is full
     }
 
     FreeNode* node = freeList_;
@@ -78,19 +78,19 @@ void IdPool::release(uint32_t id) {
         return;
     }
     if (id < minId_ || id > maxId_) {
-        return;  // 无效 ID
+        return;  // Invalid ID
     }
 
     uint32_t index = id - minId_;
 
     if (!getBit(index)) {
-        return;  // 未分配
+        return;  // Not allocated
     }
 
     clearBit(index);
     --allocatedCount_;
 
-    // 加入空闲链表（复用节点）
+    // Add to the free list (reuse the node)
     FreeNode* node = nodes_[index].get();
     node->next = freeList_;
     freeList_ = node;
@@ -138,10 +138,10 @@ bool IdPool::reserve(uint32_t id) {
     uint32_t index = id - minId_;
 
     if (getBit(index)) {
-        return false;  // 已分配
+        return false;  // Already allocated
     }
 
-    // 从空闲链表中移除该 ID
+    // Remove this ID from the free list
     FreeNode* prev = nullptr;
     for (FreeNode* curr = freeList_; curr != nullptr; prev = curr, curr = curr->next) {
         if (curr->id == id) {

@@ -1,19 +1,23 @@
 #pragma once
 
-// 结算分值入账受理 wire 面（P1 基础业务与结算迁入；契约 958/959）：World
-// 玩法域结算以「返回业务请求」落账——锚点写权在 Base（L19 资料归属切换后
-// World 不跨界持锚点指针）。拨号底座 = StoreDial（同 migration 族）；Base
-// 受理面 = PlayerStore M1 dispatch（同 933/935/937 分流）。
+// Wire face for crediting settlement scores (P1 core business and settlement migration;
+// contracts 958/959): World gameplay-domain settlements are recorded as a returned business
+// request — anchor write authority lives in Base (after the L19 data-ownership switch, World
+// no longer holds anchor pointers across the boundary). The dialing base is StoreDial (same
+// family as migration); the Base acceptance face is PlayerStore M1 dispatch (sharing the
+// 933/935/937 demultiplexing).
 //
-// 幂等口径：重复投递去重归调用方账本（World 侧 SettlementLedger applied
-// 标记 + retry 补账），Base 只受理不回放判定——与本地锚点落账同语义
-// （AvatarRewardSink 幂等面 = exp 键 + mark_dirty 随 SaveQueue 落档）。
-// 锚点暂不可得（离线/迁移中 Transferring）→ accepted=0，调用方挂账待补。
-// header-only 直编习语（app 域件，不进 game_session 模块）。
+// Idempotency contract: deduplication of repeated deliveries belongs to the caller's ledger
+// (World-side SettlementLedger applied flag + retry top-up); Base only accepts and does not
+// adjudicate replays — the same semantics as local anchor crediting (the AvatarRewardSink
+// idempotency face = exp key + mark_dirty persisted through SaveQueue). When the anchor is
+// temporarily unavailable (offline or Transferring during migration) → accepted=0, and the
+// caller keeps the entry pending a top-up.
+// Header-only direct-compile idiom (an app-domain file, not part of the game_session module).
 
 #include "apollo/protocol/codec.hpp"
 #include "apollo_contract.h"
-#include "player_store/migration_wire.hpp"  // encodeFrame/decodeFrame/BodyReader 同族复用
+#include "player_store/migration_wire.hpp"  // Reuse encodeFrame/decodeFrame/BodyReader from the same family
 
 #include <cstdint>
 #include <string>
@@ -21,13 +25,13 @@
 
 namespace player_store {
 
-namespace protocol = apollo::protocol;  // 自足：任何包含顺序可用（重复
-                                        // 声明同名别名合法）
+namespace protocol = apollo::protocol;  // Self-contained: works with any include order (redeclaring
+                                        // the same alias is legal)
 
 namespace business {
 
-// 编解码原语复用 migration 族（同目录同习语）：put_*/BodyReader 均在
-// player_store::migration 命名空间。
+// Codec primitives are reused from the migration family (same directory, same idiom):
+// put_*/BodyReader all live in the player_store::migration namespace.
 using migration::put_u32;
 using migration::put_u64;
 using migration::put_bool;
@@ -37,25 +41,25 @@ using migration::BodyReader;
 static_assert(static_cast<std::uint16_t>(apollo::contract::gen::MsgId::player_score_credit_request) == 958);
 static_assert(static_cast<std::uint16_t>(apollo::contract::gen::MsgId::player_score_credit_reply) == 959);
 
-// ---- 载荷结构（字段序 = 契约 958/959 字段序）----
+// ---- Payload structures (field order = contract 958/959 field order) ----
 
 struct ScoreCreditRequest {
     static constexpr std::uint16_t TYPE = 958;
-    std::uint64_t request_id = 0;    // 调用方关联号（单次投递关联；跨重试非稳定）
+    std::uint64_t request_id = 0;    // Caller correlation id (correlates a single delivery; not stable across retries)
     std::uint64_t player_id = 0;
-    std::int64_t score = 0;          // 结算分值（入 exp 键）
-    std::uint32_t source_zone_id = 0; // 发起玩法域（排查面）
-    std::uint64_t settlement_id = 0; // 稳定玩法/结算 ID（重试/回执丢失重放不变；0=旧口径）
+    std::int64_t score = 0;          // Settlement score (feeds the exp key)
+    std::uint32_t source_zone_id = 0; // Originating gameplay domain (diagnostics)
+    std::uint64_t settlement_id = 0; // Stable gameplay/settlement id (invariant across retries / lost-reply replays; 0 = legacy contract)
 };
 
 struct ScoreCreditReply {
     static constexpr std::uint16_t TYPE = 959;
     std::uint64_t request_id = 0;
     std::uint64_t player_id = 0;
-    bool accepted = false;           // 1=已入锚点长期态；0=暂不可落（挂账待补）
+    bool accepted = false;           // 1 = committed to the anchor's long-term state; 0 = not yet writable (kept pending a top-up)
     std::string error_message;
-    std::uint64_t settlement_id = 0; // 回带稳定玩法/结算 ID（关联/排查面）
-    bool duplicate = false;          // 1=同结算 ID 已受理的重放——不再落账
+    std::uint64_t settlement_id = 0; // Echoes the stable gameplay/settlement id (correlation/diagnostics)
+    bool duplicate = false;          // 1 = replay of an already-accepted settlement id — no further crediting
 };
 
 inline std::vector<std::uint8_t> encodeBody(const ScoreCreditRequest& m) {
@@ -79,16 +83,19 @@ inline std::vector<std::uint8_t> encodeBody(const ScoreCreditReply& m) {
     return b;
 }
 
-// ---- D19 真实字段演进兼容（旧形 = 4 字段请求 / 4 字段回执）----
-// 958/959 曾各演进一次：请求+回执加 settlement_id、回执加 duplicate。
-// 未升级端并存期旧形字节仍须互通：
-//   旧写新读：旧端帧新端解码受理——缺尾字段取默认（settlement_id=0 落
-//     既有「旧口径不记重放」环语义，duplicate=false）；
-//   新写旧读：新端回执按请求帧形回带（score_credit_request_legacy_shape
-//     + handlePlayerScoreCreditRequest）——旧形请求得旧形回执，新形请求
-//     得全字段回执；新帧对真旧端的整帧拒语义以 decodeFrameLegacyStrict
-//     （旧端实现快照：公共前部 + done()）样本验证——旧端拒 → 结构化
-//     ERROR → 调用方挂账待补（不假受理不崩）。
+// ---- D19 real field-evolution compatibility (legacy shape = 4-field request / 4-field reply) ----
+// 958/959 each evolved once: request+reply gained settlement_id, and the reply gained duplicate.
+// While un-upgraded peers coexist, legacy-shape bytes must still interoperate:
+//   Legacy writes, new reads: a legacy-peer frame is decoded and accepted by the new end —
+//     the missing tail fields take defaults (settlement_id=0 keeps the existing "legacy
+//     contract records no replays" loop semantics, duplicate=false);
+//   New writes, legacy reads: the new end echoes replies in the request's frame shape
+//     (score_credit_request_legacy_shape + handlePlayerScoreCreditRequest) — a legacy-shape
+//     request gets a legacy-shape reply and a new-shape request gets the full-field reply;
+//     the whole-frame rejection semantics of new frames against a true legacy peer are
+//     verified against the decodeFrameLegacyStrict sample (a snapshot of the legacy peer's
+//     implementation: common prefix + done()) — a legacy-peer rejection → structured
+//     ERROR → the caller keeps the entry pending a top-up (no false acceptance, no crash).
 
 inline std::vector<std::uint8_t> encodeBodyLegacy(const ScoreCreditRequest& m) {
     std::vector<std::uint8_t> b;
@@ -117,7 +124,7 @@ inline bool decodeBody(BodyReader& r, ScoreCreditRequest& m) {
     }
     m.score = static_cast<std::int64_t>(score);
     if (r.done()) {
-        m.settlement_id = 0;  // 旧端帧：缺尾部稳定结算 ID（0=旧口径）
+        m.settlement_id = 0;  // Legacy-peer frame: tail stable settlement id missing (0 = legacy contract)
         return true;
     }
     return r.u64(m.settlement_id);
@@ -130,7 +137,7 @@ inline bool decodeBody(BodyReader& r, ScoreCreditReply& m) {
         return false;
     }
     if (r.done()) {
-        // 旧端回执：无稳定结算 ID/重放标记，不污染新面
+        // Legacy-peer reply: no stable settlement id / replay flag; do not pollute the new face
         m.settlement_id = 0;
         m.duplicate = false;
         return true;
@@ -138,8 +145,9 @@ inline bool decodeBody(BodyReader& r, ScoreCreditReply& m) {
     return r.u64(m.settlement_id) && r.boolean(m.duplicate);
 }
 
-// 旧端实现快照（严格 done()）：历史旧代码对 958/959 的读法——只读公共
-// 前部字段，帧尾余字节整帧拒（新写旧读样本按此口径验证）。
+// Snapshot of the legacy peer implementation (strict done()): how historical old code reads
+// 958/959 — it consumes only the common prefix fields and rejects the whole frame if any
+// trailing bytes remain (the new-write/legacy-read sample is verified against this contract).
 inline bool decodeBodyLegacyStrict(BodyReader& r, ScoreCreditRequest& m) {
     std::uint64_t score = 0;
     return r.u64(m.request_id) && r.u64(m.player_id) && r.u64(score)
@@ -152,8 +160,9 @@ inline bool decodeBodyLegacyStrict(BodyReader& r, ScoreCreditReply& m) {
            && r.str(m.error_message);
 }
 
-// 请求帧形探测（回执按请求形回带）：公共前部读尽 = 旧形（无 settlement_id
-// 尾字段）。按帧形判不按值判——新形请求显式 settlement_id=0 仍是新形。
+// Request frame-shape probe (replies echo the request's shape): common prefix consumed with
+// nothing left = legacy shape (no settlement_id tail). Classify by shape, not by value — a
+// new-shape request with an explicit settlement_id=0 is still new-shape.
 inline bool score_credit_request_legacy_shape(
     const std::vector<std::uint8_t>& frame) {
     try {
@@ -170,7 +179,8 @@ inline bool score_credit_request_legacy_shape(
     }
 }
 
-// 旧形帧拼装/解析（帧头同 migration 族；body 只含旧字段）。
+// Legacy-shape frame assembly/parsing (header shared with the migration family; body carries
+// only the legacy fields).
 inline std::vector<std::uint8_t> encodeLegacyFrame(std::vector<std::uint8_t> body,
                                                    std::uint16_t type,
                                                    protocol::SessionID session_id) {
@@ -196,8 +206,9 @@ inline std::vector<std::uint8_t> encodeFrameLegacy(const ScoreCreditReply& m,
     return encodeLegacyFrame(encodeBodyLegacy(m), ScoreCreditReply::TYPE, session_id);
 }
 
-// 旧端实现快照读帧：历史旧 decodeFrame——公共前部 + done() 严格（余字节
-// 拒）。新形帧对真旧端整帧拒的样本口径。
+// Legacy peer implementation snapshot for frame reads: the historical old decodeFrame —
+// common prefix + strict done() (rejects trailing bytes). This is the sample contract for
+// whole-frame rejection of new-shape frames by a true legacy peer.
 template <typename T, typename DecodeLegacy>
 bool decodeFrameLegacyStrictImpl(const std::vector<std::uint8_t>& frame, T& out,
                                  protocol::SessionID& session_id, DecodeLegacy decode) {

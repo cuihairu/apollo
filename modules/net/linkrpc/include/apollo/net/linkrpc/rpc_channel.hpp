@@ -1,21 +1,30 @@
 #pragma once
 
-// Link RPC 关联原语（P4-4 批⓪：nng 迁移底座）。
+// Link RPC correlation primitives (P4-4 batch 0: the nng migration base).
 //
-// modules/net/rpc 与 protocol::RpcClient/RepSocket 是 nng 旧栈（桩传输，
-// 摸底批结论：五处消费面全部死面），本层是 link M1 之上的最小请求/响应
-// 关联件：契约 940/941 关联信封 + corr_id 关联 + 同步等待桥。载荷不透明
-// ——body = MessageCodec 全帧字节（header+body），业务语义归各进程
-// handler（login 准入、manager 控制面等），本层不解释业务字段。
+// modules/net/rpc and protocol::RpcClient/RepSocket are the legacy nng stack
+// (stub transport; the survey batch concluded all five consumer faces are
+// dead), and this layer is the minimal request/response correlation piece on
+// top of link M1: contract 940/941 correlation envelopes + corr_id
+// correlation + a synchronous wait bridge. The payload is opaque — body =
+// the full MessageCodec frame bytes (header+body); business semantics belong
+// to each process's handler (login admission, manager control plane, etc.),
+// and this layer does not interpret business fields.
 //
-// 线程纪律：响应到达与请求受理都在宿主 pump 线程回调——handler 不得
-// 阻塞；wait()/call() 阻塞等响应，禁止在 pump 线程调用（自等自达 =
-// 死锁）。单线程测试与泵一体化宿主用 call_async + poll 全确定性走。
+// Thread discipline: response arrival and request acceptance both call back
+// on the host pump thread — handlers must not block. wait()/call() block on
+// the response and must not be called on the pump thread (self-wait,
+// self-deliver = deadlock). Single-threaded tests and pump-integrated hosts
+// go fully deterministic via call_async + poll.
 //
-// 可靠语义：请求/响应均 kReliable（断连排队、重连补投、seq 去重）；但
-// call_async 仅链路 kUp 时受理（断连 = 立即失败，调用方降级——排队的
-// 请求等到重连才上 wire，同步等待方早已超时，纯浪费）；响应发送不挑
-// 链路态（kDown 排队待补投）。迟到响应（等待方已超时摘表）= 弃 + 计数。
+// Reliability semantics: both requests and responses use kReliable (queue on
+// disconnect, catch-up delivery on reconnect, seq dedup); but call_async only
+// accepts while the link is kUp (disconnected = immediate failure, the caller
+// degrades — a queued request would only reach the wire after reconnect, by
+// which point the synchronous waiter has long timed out: pure waste).
+// Response sending ignores link state (kDown queues for catch-up delivery).
+// A late response (the waiter already timed out and removed the entry) =
+// dropped + counted.
 
 #include "apollo/net/link/interserver_link.hpp"
 #include "apollo/net/wire/contract_wire.hpp"
@@ -32,28 +41,32 @@
 
 namespace apollo::net::linkrpc {
 
-// 契约关联信封 id（生成头枚举转值——契约变更自动跟随）。
+// Contract correlation envelope ids (cast from generated header enum values —
+// follows contract changes automatically).
 constexpr std::uint16_t kRpcRequestMsg =
     static_cast<std::uint16_t>(apollo::contract::gen::MsgId::rpc_request);
 constexpr std::uint16_t kRpcResponseMsg =
     static_cast<std::uint16_t>(apollo::contract::gen::MsgId::rpc_response);
 
-// 请求受理函数：入参 = 请求 body（信封 Bytes 字段原样），返回 = 响应
-// body（原样回带，可空）。在泵线程回调——不得阻塞。
+// Request handler: argument = the request body (the envelope Bytes field
+// verbatim); return = the response body (echoed back verbatim, may be empty).
+// Invoked on the pump thread — must not block.
 using RpcHandler = std::function<std::vector<std::uint8_t>(const std::uint8_t* body,
                                                            std::size_t size)>;
 
-// 服务端受理面：rpc_request → handler → rpc_response（同 corr_id 回带）。
-// install 在 peer_listener 内调用（fan-out 每对端一挂，同 logger serve
-// 模式）；本对象须活过 peer 的分发期。
+// Server receive face: rpc_request → handler → rpc_response (echoed back
+// with the same corr_id). install is called inside peer_listener (fan-out,
+// one installation per peer, same pattern as logger serve); this object must
+// outlive the peer's dispatch period.
 class RpcServer {
 public:
     struct Stats {
-        std::uint64_t requests = 0;        // 受理并应答数
-        std::uint64_t decode_failures = 0; // 信封编解码失败（字段级非法）
+        std::uint64_t requests = 0;        // Requests accepted and answered
+        std::uint64_t decode_failures = 0; // Envelope codec failures (field-level invalidity)
     };
 
-    // 挂 rpc_request handler 到 peer 分发器（同 id 重挂 = 覆盖）。
+    // Mount the rpc_request handler on the peer dispatcher (remounting the
+    // same id = replacement).
     void install(apollo::net::link::InterServerLink& peer, RpcHandler handler);
     const Stats& stats() const { return stats_; }
 
@@ -62,18 +75,20 @@ private:
                     std::size_t size);
 
     RpcHandler handler_;
-    Stats stats_;  // 泵线程单写者（handler 链内），内核 Stats 同口径
+    Stats stats_;  // Single writer on the pump thread (inside the handler chain); same contract as kernel Stats
 };
 
-// 客户端关联面：corr_id 单调分配（0 保留 = 失败哨）+ pending 表 + 等待桥。
-// 本对象须活过 peer 的分发期（析构摘响应 handler； orderly shutdown 由
-// 宿主保证——先停泵再析构客户端）。
+// Client correlation face: monotonically allocated corr_ids (0 reserved as
+// the failure sentinel) + pending table + wait bridge. This object must
+// outlive the peer's dispatch period (destruction detaches the response
+// handler; orderly shutdown is the host's responsibility — stop the pump
+// before destroying the client).
 class RpcClient {
 public:
     struct Stats {
-        std::uint64_t responses = 0;       // 响应到达数（含迟到）
-        std::uint64_t late_replies = 0;    // 迟到（无等待者/重复）弃数
-        std::uint64_t decode_failures = 0; // 响应信封解码失败
+        std::uint64_t responses = 0;       // Responses arrived (including late ones)
+        std::uint64_t late_replies = 0;    // Late (no waiter/duplicate) replies dropped
+        std::uint64_t decode_failures = 0; // Response envelope decode failures
     };
 
     explicit RpcClient(apollo::net::link::InterServerLink& peer);
@@ -82,17 +97,21 @@ public:
     RpcClient(const RpcClient&) = delete;
     RpcClient& operator=(const RpcClient&) = delete;
 
-    // 非阻塞发起。返回关联号（0 = 失败：链路非 kUp / 背压拒收 / 编码失败）。
+    // Non-blocking initiation. Returns the correlation id (0 = failure: link
+    // not kUp / rejected by backpressure / encoding failed).
     std::uint64_t call_async(const std::vector<std::uint8_t>& body);
 
-    // 非阻塞查收：响应已达 = 取走（摘表）；未达 = nullopt（表项保留）。
+    // Non-blocking poll: response arrived = take it (remove the table entry);
+    // not arrived = nullopt (entry retained).
     std::optional<std::vector<std::uint8_t>> poll(std::uint64_t corr_id);
 
-    // 阻塞等待（禁 pump 线程）：超时 = 摘表（后续迟到响应弃 + 计数）。
+    // Blocking wait (forbidden on the pump thread): timeout = remove the table
+    // entry (subsequent late responses are dropped + counted).
     std::optional<std::vector<std::uint8_t>> wait(std::uint64_t corr_id,
                                                   std::chrono::milliseconds timeout);
 
-    // 便捷封装：发起 + 等待（coroutines 前的最省事同步口）。
+    // Convenience wrapper: initiate + wait (the simplest synchronous entry
+    // point until coroutines arrive).
     std::optional<std::vector<std::uint8_t>> call(const std::vector<std::uint8_t>& body,
                                                   std::chrono::milliseconds timeout);
 
@@ -111,10 +130,11 @@ private:
     apollo::net::link::InterServerLink& peer_;
     std::mutex mutex_;
     std::condition_variable cv_;
-    // corr → 响应体（nullopt = 未达）。std::map 迭代器跨他项增删稳定。
+    // corr → response body (nullopt = not arrived). std::map iterators stay
+    // stable across insertion/removal of other entries.
     std::map<std::uint64_t, std::optional<std::vector<std::uint8_t>>> pending_;
-    std::uint64_t next_corr_ = 1;  // mutex 内
-    Stats stats_;                  // 泵线程单写者（响应链内）
+    std::uint64_t next_corr_ = 1;  // guarded by mutex_
+    Stats stats_;                  // single writer on the pump thread (inside the response chain)
     std::function<void(std::uint64_t,
                        const std::optional<std::vector<std::uint8_t>>&)> responseObserver_;
 };

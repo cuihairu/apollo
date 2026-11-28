@@ -13,29 +13,29 @@ namespace apollo {
 namespace protocol {
 
 //==============================================================================
-// 消息编解码器
+// Message codec
 //==============================================================================
 
 class MessageCodec {
 public:
     //==========================================================================
-    // 编码
+    // Encoding
     //==========================================================================
 
-    // 编码消息头
+    // Encode the message header
     static std::vector<uint8_t> encodeHeader(const MessageHeader& header) {
         std::vector<uint8_t> buffer(sizeof(MessageHeader));
         std::memcpy(buffer.data(), &header, sizeof(MessageHeader));
         return buffer;
     }
 
-    // 编码消息（自动添加头）
+    // Encode a message (header added automatically)
     template<typename T>
     static std::vector<uint8_t> encode(const T& msg, SessionID sessionId = 0) {
-        // 序列化消息体
+        // Serialize the message body
         auto body = encodeBody(msg);
 
-        // 构建消息头
+        // Build the message header
         MessageHeader header;
         header.magic = MessageHeader::MAGIC;
         header.version = MessageHeader::CURRENT_VERSION;
@@ -44,7 +44,7 @@ public:
         header.sequence = nextSequence();
         header.sessionId = sessionId;
 
-        // 合并头和体
+        // Combine header and body
         std::vector<uint8_t> result;
         result.reserve(sizeof(MessageHeader) + body.size());
         auto headerData = encodeHeader(header);
@@ -54,7 +54,7 @@ public:
         return result;
     }
 
-    // 编码消息体
+    // Encode the message body
     static std::vector<uint8_t> encodeBody(const LoginRequest& msg);
     static std::vector<uint8_t> encodeBody(const LoginResponse& msg);
     static std::vector<uint8_t> encodeBody(const GatewayAssignRequest& msg);
@@ -95,10 +95,10 @@ public:
     static std::vector<uint8_t> encodeBody(const SquadState& msg);
 
     //==========================================================================
-    // 解码
+    // Decoding
     //==========================================================================
 
-    // 解析消息头
+    // Parse the message header
     static MessageHeader parseHeader(const std::vector<uint8_t>& data) {
         if (data.size() < sizeof(MessageHeader)) {
             throw std::runtime_error("message header truncated");
@@ -111,7 +111,7 @@ public:
         return header;
     }
 
-    // 解析消息头（指针）
+    // Parse the message header (pointer)
     static MessageHeader parseHeader(const uint8_t* data, size_t size) {
         if (size < sizeof(MessageHeader)) {
             throw std::runtime_error("message header truncated");
@@ -124,7 +124,7 @@ public:
         return header;
     }
 
-    // 解码消息体
+    // Decode the message body
     template<typename T>
     static T decodeBody(const std::vector<uint8_t>& data) {
         T msg;
@@ -132,7 +132,7 @@ public:
         return msg;
     }
 
-    // 解码消息体（引用）
+    // Decode the message body (by reference)
     static void decodeBody(const std::vector<uint8_t>& data, LoginRequest& msg);
     static void decodeBody(const std::vector<uint8_t>& data, LoginResponse& msg);
     static void decodeBody(const std::vector<uint8_t>& data, GatewayAssignRequest& msg);
@@ -172,7 +172,7 @@ public:
     static void decodeBody(const std::vector<uint8_t>& data, SquadState& msg);
 
     //==========================================================================
-    // 辅助
+    // Helpers
     //==========================================================================
 
     static uint64_t nextSequence() {
@@ -181,7 +181,7 @@ public:
     }
 
 private:
-    // 字符串编码
+    // String encoding
     static std::vector<uint8_t> encodeString(const std::string& str) {
         uint32_t len = static_cast<uint32_t>(str.size());
         std::vector<uint8_t> result(sizeof(uint32_t) + len);
@@ -192,7 +192,7 @@ private:
         return result;
     }
 
-    // 字符串解码
+    // String decoding
     static std::string decodeString(const uint8_t*& ptr, const uint8_t* end) {
         if (ptr + sizeof(uint32_t) > end) {
             throw std::runtime_error("string length truncated");
@@ -212,7 +212,7 @@ private:
 };
 
 //==============================================================================
-// 便捷宏
+// Convenience macros
 //==============================================================================
 
 #define BW_ENCODE_REQUEST(Type, msg, sessionId) \

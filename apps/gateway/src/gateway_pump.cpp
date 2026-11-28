@@ -4,20 +4,23 @@
 #include <thread>
 
 //==============================================================================
-// 宿主泵面（gateway_server 拆分单元：泵循环/metrics 推进/排空状态机）
+// Host pump surface (gateway_server split unit: pump loop / metrics
+// advancement / drain state machine)
 //==============================================================================
 
 namespace gateway {
 
 namespace {
 
-// 库面日志出口（server_detail 单定义，本单元转发——定义在 gateway_server.cpp）
+// Library-side log outlet (single definition in server_detail, forwarded by
+// this unit — definition lives in gateway_server.cpp)
 apollo::core::log::Logger& glog() {
     return server_detail::glog();
 }
 
-// 单调毫秒（排空期限钟——受理点（handleDrainRequest）与推进（drain_pump）
-// 都在泵线程，同钟无竞）。
+// Monotone milliseconds (the drain-deadline clock — both the accept point
+// (handleDrainRequest) and the advancement (drain_pump) run on the pump
+// thread, so both read the same clock with no race).
 std::uint64_t steady_now_ms() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -27,8 +30,10 @@ std::uint64_t steady_now_ms() {
 } // namespace
 
 void GatewayServer::acceptNewConnections() {
-    // 宿主泵循环（net M1 缝纪律：机制零内部线程）：accept/收帧/发帧/M1 出口
-    // 推进全在此线程过拍，经 ingress 投递队列与 send/close 跨线程面解耦。
+    // Host pump loop (net M1 seam discipline: mechanism has zero internal
+    // threads): accept / frame read / frame write / M1 egress advancement all
+    // pass on this thread by ticks, decoupled from the cross-thread send/close
+    // surface via the ingress handoff queue.
     while (running_) {
         const auto now_ms = steady_now_ms();
         ingressServer_->pump();
@@ -51,10 +56,12 @@ void GatewayServer::recordMetrics() {
     registry.gauge("gateway_sessions")
         .store(static_cast<std::int64_t>(sessionManager_->getSessionCount()));
     if (auto* egress = messageRouter_->egress(); egress != nullptr) {
-        // pending 关联账面仅限宿主泵线程读（m1_egress 线程纪律）——本拍合法
+        // The pending correlation ledger is host-pump-thread read only
+        // (m1_egress thread discipline) — legal on this tick.
         registry.gauge("gateway_pending_acks")
             .store(static_cast<std::int64_t>(egress->pendingAcks()));
-        // 出口计数为进程期只增原子——增量推进（Prometheus rate() 消费面）
+        // Egress counters are process-lifetime monotonic atomics — advanced
+        // incrementally (for Prometheus rate() consumption).
         counter_advance_to(gatewayIntentsSentTotal_, lastIntentsSent_,
                            egress->sentIntents());
         counter_advance_to(gatewayIntentsAckedTotal_, lastIntentsAcked_,
@@ -72,7 +79,7 @@ void GatewayServer::recordMetrics() {
 
 DrainStatus GatewayServer::handleDrainRequest(const DrainControlRequest& request) {
     switch (request.op) {
-        case 1: {  // begin：关监听停新连接 + 起期限（幂等：已排水期重入只收紧期限）
+        case 1: {  // begin: close the listener to stop new connections + start a deadline (idempotent: re-entry while draining only tightens the deadline)
             if (drain_state_.load(std::memory_order_acquire) == kDrainServing) {
                 ingressServer_->beginDrain();
                 drain_state_.store(kDrainDraining, std::memory_order_release);
@@ -90,7 +97,7 @@ DrainStatus GatewayServer::handleDrainRequest(const DrainControlRequest& request
             break;
         }
         case 2:
-            break;  // status：直落快照
+            break;  // status: land the snapshot directly
         default:
             return DrainStatus{false, drainState(), 0,
                                "unknown op " + std::to_string(request.op)};
@@ -119,9 +126,12 @@ void GatewayServer::drain_pump(std::uint64_t now_ms) {
         return;
     }
     if (drain_deadline_ms_ != 0 && now_ms >= drain_deadline_ms_) {
-        // 强停：期限到仍在线——全量收线（close 经投递队列，泵线程落 socket）
-        // 后落终态。强停结果 = 在途客户端工作丢弃，客户端按断线重连面恢复；
-        // 数量显形在日志与 status detail（不静默）。
+        // Forced stop: still online at the deadline — close every line
+        // (close goes through the handoff queue and the pump thread lands it
+        // on the socket) then enter the terminal state. Forced stop means
+        // in-flight client work is dropped and the client recovers via the
+        // disconnect-reconnect surface; the count is made visible in the log
+        // and status detail (never silent).
         const auto ids = ingressServer_->connectionIds();
         for (const auto id : ids) {
             ingressServer_->close(id, DisconnectReason::NormalClose);

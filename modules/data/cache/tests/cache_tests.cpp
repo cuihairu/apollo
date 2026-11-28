@@ -18,7 +18,7 @@ bool test_primitive_cache_set_get_roundtrip() {
         return false;
     }
 
-    // 同键覆盖：后写胜
+    // Overwriting the same key: the later write wins
     cache.set("k1", "v2", 0);
     return cache.get("k1", value) && value == "v2";
 }
@@ -49,8 +49,8 @@ bool test_primitive_cache_remove_and_exists() {
 bool test_primitive_cache_ttl_expiry() {
     apollo::data::cache::PrimitiveCache cache;
 
-    cache.set("temp", "t", 1);   // 1 秒后过期
-    cache.set("perm", "p", 0);   // 永不过期
+    cache.set("temp", "t", 1);   // expires after 1 second
+    cache.set("perm", "p", 0);   // never expires
     if (!cache.exists("temp")) {
         return false;
     }
@@ -58,7 +58,7 @@ bool test_primitive_cache_ttl_expiry() {
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
     std::string value;
-    // 过期键：get/exists 均拒且惰性清除
+    // Expired key: both get and exists reject it and it is lazily evicted
     if (cache.get("temp", value) || cache.exists("temp")) {
         return false;
     }
@@ -69,7 +69,7 @@ bool test_primitive_cache_ttl_reset_on_overwrite() {
     apollo::data::cache::PrimitiveCache cache;
 
     cache.set("k", "v1", 1);
-    // 0 ttl 覆盖：has_expiry 复位，键转永不过期
+    // Overwrite with ttl 0: has_expiry is reset and the key never expires
     cache.set("k", "v2", 0);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
@@ -96,9 +96,9 @@ bool test_primitive_cache_cleanup_expired() {
 
 bool test_cache_manager_without_provider() {
     auto& manager = apollo::data::cache::CacheManager::instance();
-    manager.set_provider(nullptr);  // 单例跨用例复位，保序独立
+    manager.set_provider(nullptr);  // Reset the singleton between cases so order is preserved and cases are independent
 
-    // 无 provider：读恒 false，写为无操作（不崩溃）
+    // No provider: reads always return false and writes are no-ops (no crash)
     std::string value;
     if (manager.get("k", value) || manager.exists("k")) {
         return false;
@@ -121,7 +121,7 @@ bool test_cache_manager_with_provider() {
     manager.remove("session");
     ok = ok && !manager.exists("session") && !manager.get("session", value);
 
-    // 复原单例 provider，避免污染其他进程内用例
+    // Restore the singleton provider to avoid polluting other in-process cases
     manager.set_provider(nullptr);
     return ok;
 }

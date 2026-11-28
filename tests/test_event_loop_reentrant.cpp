@@ -1,6 +1,6 @@
-// CR-06 回归：event_loop 持锁回调导致回调重入本组件（addTimer/
-// registerHeartbeat/removeReconnect）自锁死锁。修复后回调在出锁后触发，
-// 以下用例在原实现下会死锁（本测试带超时护栏，超时即失败）。
+// CR-06 regression: event_loop invoked callbacks while holding a lock, so a callback could reenter this component (addTimer/
+// registerHeartbeat/removeReconnect) and deadlock on itself. After the fix, callbacks fire after the lock is released;
+// the cases below deadlock with the old implementation (this test has a timeout guard; a timeout fails the test).
 #include "apollo/net/event_loop.h"
 #include <iostream>
 #include <atomic>
@@ -16,8 +16,8 @@
 
 namespace {
 
-// Windows 无 ::pipe/::close，用 Win32 socketpair 语义建一对可读 fd（唤醒/
-// 心跳观测面只要求可读句柄）；返回 true = 已建，失败 = 测试断言失败。
+// Windows has no ::pipe/::close, so use Win32 socketpair semantics to create a pair of readable fds (wakeup/
+// the heartbeat observation surface only needs a readable handle); returns true = created, failure = test assertion failure.
 bool make_read_pair(socket_t& readEnd, socket_t& writeEnd) {
 #ifdef _WIN32
     SOCKET a = INVALID_SOCKET, b = INVALID_SOCKET;
@@ -58,16 +58,16 @@ bool test_timer_callback_reentrant() {
     TEST_ASSERT(loop.runInThread(), "loop run in thread");
 
     std::atomic<int> fires{0};
-    // 一次性定时器回调内重入 addTimer/removeTimer（原实现持 timerMutex_ 调
-    // fire()，重入 addTimer 即自锁死锁）。
+    // Reenter addTimer/removeTimer from a one-shot timer callback (the old implementation called
+    // fire() while holding timerMutex_; reentering addTimer deadlocked on itself).
     const auto self = loop.addTimer(10, [&]() {
         (void)loop.addTimer(10, [&]() { fires.fetch_add(1); });
         fires.fetch_add(1);
     });
     (void)self;
 
-    // HeartbeatManager 内部检查定时器固定 1000ms，两次心跳需约 2s；放宽到 3s
-    // 避免与 2s 护栏竞争（原实现下死锁仍会在护栏内超时失败）。
+    // HeartbeatManager's internal check timer is fixed at 1000ms and two heartbeats take about 2s; relax to 3s
+    // to avoid racing the 2s guard (with the old implementation the deadlock still times out inside the guard).
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (fires.load() < 2 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -87,8 +87,8 @@ bool test_heartbeat_callback_reentrant() {
     socket_t readEnd = static_cast<socket_t>(-1);
     socket_t writeEnd = static_cast<socket_t>(-1);
     TEST_ASSERT(make_read_pair(readEnd, writeEnd), "read pair");
-    // 回调内重入 updateHeartbeat/addHeartbeat（原实现持 mutex_ 调 callback，
-    // 重入 addHeartbeat 即自锁死锁）。
+    // Reenter updateHeartbeat/addHeartbeat from a callback (the old implementation invoked the callback while holding mutex_,
+    // so reentering addHeartbeat deadlocked on itself).
     hb.addHeartbeat(readEnd, 500, [&](socket_t) {
         beats.fetch_add(1);
         hb.updateHeartbeat(readEnd);
@@ -119,8 +119,8 @@ bool test_reconnect_callback_reentrant() {
 
     apollo::net::ReconnectManager rc(&loop);
     std::atomic<int> attempts{0};
-    // 回调内重入 removeReconnect（原实现持 mutex_ 调 callback，重入
-    // removeReconnect 即自锁死锁）。
+    // Reenter removeReconnect from a callback (the old implementation invoked the callback while holding mutex_; reentry
+    // into removeReconnect deadlocked on itself).
     static uint64_t reid = 0;
     reid = rc.addReconnect("127.0.0.1", 1, 10, 3, [&]() {
         attempts.fetch_add(1);

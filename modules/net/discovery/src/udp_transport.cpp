@@ -21,7 +21,7 @@ namespace apollo::net::discovery {
 
 namespace {
 
-// Winsock 生命周期（进程级一次；POSIX 下为空——与 net/tcp net_common.cpp 同惯例）
+// Winsock lifecycle (once per process; empty on POSIX -- same convention as net/tcp net_common.cpp)
 #ifdef _WIN32
 struct WinSockInitializer {
     WinSockInitializer() {
@@ -35,16 +35,16 @@ struct WinSockInitializer {
 const WinSockInitializer g_wsInit{};
 #endif
 
-using sock_t = std::intptr_t;   // 存储面句柄（POSIX fd / Windows SOCKET 统一收口）
+using sock_t = std::intptr_t;   // Storage-layer handle (POSIX fd / Windows SOCKET unified)
 #ifdef _WIN32
-using sock_api_t = SOCKET;      // API 调用面原生类型
+using sock_api_t = SOCKET;      // Native type used at the API call surface
 #else
 using sock_api_t = int;
 #endif
 
 sock_t open_udp_socket() {
 #ifdef _WIN32
-    (void)g_wsInit;  // 静态初始化器已随链接生效（防优化裁剪的显式引用）
+    (void)g_wsInit;  // Static initializer already in effect via linking (explicit reference to defeat optimizer stripping)
     SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     return (s == INVALID_SOCKET) ? -1 : static_cast<sock_t>(s);
 #else
@@ -64,7 +64,7 @@ void sock_close(sock_t h) noexcept {
 #endif
 }
 
-// 点分 IPv4 → 网络序地址（骨架期仅字面量；主机名解析归部署配置层）
+// Dotted IPv4 -> network-order address (literals only in the skeleton phase; hostname resolution belongs to the deployment-config layer)
 bool parse_ipv4(const std::string& host, std::uint32_t& out_net_order) {
     in_addr addr{};
     if (inet_pton(AF_INET, host.c_str(), &addr) != 1) {
@@ -123,7 +123,7 @@ UdpBeaconTransport::~UdpBeaconTransport() {
 
 bool UdpBeaconTransport::open() {
     if (is_open()) {
-        return true;  // 幂等
+        return true;  // Idempotent
     }
     handle_ = open_udp_socket();
     return is_open();
@@ -178,7 +178,7 @@ UdpFeed::~UdpFeed() {
 
 bool UdpFeed::open(std::uint16_t bind_port, const std::string& bind_host) {
     if (is_open()) {
-        return true;  // 幂等
+        return true;  // Idempotent
     }
     std::uint32_t net_addr = 0;
     if (!parse_ipv4(bind_host, net_addr)) {
@@ -190,7 +190,7 @@ bool UdpFeed::open(std::uint16_t bind_port, const std::string& bind_host) {
         return false;
     }
     const std::uint16_t actual = sock_bound_port(s);
-    if (actual == 0) {  // getsockname 失败——句柄不可用，回收
+    if (actual == 0) {  // getsockname failed -- handle unusable, reclaim it
         sock_close(s);
         return false;
     }
@@ -217,7 +217,7 @@ bool UdpFeed::try_receive(std::uint8_t (&buf)[kWireSize], std::string& sender_ho
     if (!is_open()) {
         return false;
     }
-    // 多读 1 字节侦测超长报文（≠32B 一律丢——非本协议）
+    // Read 1 extra byte to detect oversized datagrams (anything != 32B dropped -- not this protocol)
     std::uint8_t tmp[kWireSize + 1];
     sockaddr_in src{};
 #ifdef _WIN32
@@ -229,7 +229,7 @@ bool UdpFeed::try_receive(std::uint8_t (&buf)[kWireSize], std::string& sender_ho
                             reinterpret_cast<char*>(tmp), static_cast<int>(sizeof(tmp)),
                             0, reinterpret_cast<sockaddr*>(&src), &src_len);
     if (n != static_cast<int>(kWireSize)) {
-        return false;  // EWOULDBLOCK / 长度不符 同路静默
+        return false;  // EWOULDBLOCK / length mismatch: silent on the same path
     }
     std::memcpy(buf, tmp, kWireSize);
     char ip[INET_ADDRSTRLEN] = {};
@@ -251,8 +251,9 @@ bool UdpFeed::try_receive(std::uint8_t* buf, std::size_t cap, std::size_t& len_o
     if (!is_open() || buf == nullptr || cap == 0) {
         return false;
     }
-    // 多读 1 字节侦测超长报文（≥cap 一律按疑似截断丢弃——调用方缓冲须大于
-    // 本方协议最大报文；超长静默丢不污染后续收包）
+    // Read 1 extra byte to detect oversized datagrams (>= cap dropped as suspected
+    // truncation -- the caller's buffer must be larger than this protocol's maximum
+    // datagram; silent oversize drops don't pollute later receives)
     std::vector<std::uint8_t> tmp(cap + 1);
     sockaddr_in src{};
 #ifdef _WIN32
@@ -265,7 +266,7 @@ bool UdpFeed::try_receive(std::uint8_t* buf, std::size_t cap, std::size_t& len_o
                             static_cast<int>(tmp.size()), 0,
                             reinterpret_cast<sockaddr*>(&src), &src_len);
     if (n <= 0 || static_cast<std::size_t>(n) > cap) {
-        return false;  // EWOULDBLOCK / 疑似截断 同路静默
+        return false;  // EWOULDBLOCK / suspected truncation: silent on the same path
     }
     std::memcpy(buf, tmp.data(), static_cast<std::size_t>(n));
     len_out = static_cast<std::size_t>(n);

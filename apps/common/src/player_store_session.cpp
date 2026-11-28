@@ -20,7 +20,7 @@ namespace player_store {
 
 namespace {
 
-// 库面日志出口（detail 单定义，本单元转发——定义在 player_store.cpp）
+// Library-side log outlet (single definition in detail; this unit forwards - defined in player_store.cpp)
 apollo::core::log::Logger& blog() {
     return store_detail::blog();
 }
@@ -28,23 +28,26 @@ apollo::core::log::Logger& blog() {
 } // namespace
 
 std::shared_ptr<apollo::game::base::Avatar> PlayerStore::activatePlayer(PlayerID playerId) {
-    // 存档串行化：fresh 判定、播种、清脏同一临界区——并发激活不得双播种
+    // Save serialization: fresh check, seeding and dirty clearing share one critical section - concurrent activations must not double-seed
     std::lock_guard<std::mutex> lock(storeMutex_);
     PlayerData data;
     if (!database_->loadPlayer(playerId, data)) {
         return nullptr;
     }
 
-    // 写端代次账播种（L64 Base 半）：首载档案代次（重启续代）；已有账
-    // 取大不回退（重激活不降代次）
+    // Write-side generation ledger seeding (L64 Base half): on first profile load take the
+    // profile generation (generations continue across restarts); with an existing entry take
+    // the max and never regress (re-activation never lowers the generation)
     if (const auto gen = writeGens_.find(playerId); gen != writeGens_.end()) {
         gen->second = std::max(gen->second, data.writeGen);
     } else {
         writeGens_.emplace(playerId, data.writeGen);
     }
 
-    // 长期态播种（真实奖励持久化）：exp 以 Avatar 为持久真源——新锚点按
-    // 现档播种，flush 收集覆盖写回；仅新锚点播种（既存锚点重复加值即双记）。
+    // Long-term state seeding (real reward persistence): exp treats the Avatar as the
+    // durable source of truth - a new anchor is seeded from the current profile and the
+    // flush collection writes back with overwrite; seed only new anchors (adding to an
+    // existing anchor again would double-count).
     const bool fresh = avatarManager_->find(playerId) == nullptr;
     auto avatar = activateAvatar(playerId);
     if (!avatar) {
@@ -53,8 +56,9 @@ std::shared_ptr<apollo::game::base::Avatar> PlayerStore::activatePlayer(PlayerID
     if (fresh) {
         avatar->add_progress(apollo::game::base::AvatarRewardSink::kExpKey,
                              data.exp);
-        // 原区服读档播种（L118）：档案即原区服真源（flush 回写面），新锚点
-        // 恢复分配；0 = 未分配保持（迁移接权路径由 adoptPlayer 显式落）
+        // Home-zone load seeding (L118): the profile is the home-zone source of truth
+        // (written back by flush), restoring the assignment on a new anchor; 0 = unassigned,
+        // kept as-is (the migration takeover path lands it explicitly via adoptPlayer)
         if (data.homeZoneId != 0) {
             avatar->set_home_zone_id(data.homeZoneId);
         }
@@ -74,8 +78,9 @@ bool PlayerStore::bindSession(
     const apollo::game::base::SessionBinding& binding
 ) {
     if (!avatarManager_->find(playerId)) {
-        // 未激活先激活（activatePlayer 自持串行点）；拒绝路径的态判定在
-        // 下方临界区内复核——find 与锁间窗口内冻结可能落位
+        // Not yet activated, so activate first (activatePlayer holds its own serialization
+        // point); the state check on the rejection path is re-evaluated inside the critical
+        // section below - freezing may land in the window between find and the lock
         if (!activatePlayer(playerId)) {
             blog().warning("Player " + std::to_string(playerId)
                            + " bind rejected (no profile)");
@@ -83,9 +88,10 @@ bool PlayerStore::bindSession(
         }
     }
 
-    // 冻结锚点拒绑（P3-6 迟到输入）：写权已交新进程（§9.2 ①），迟到
-    // 重绑/重连不得把 Transferring 翻回 Online（否则源域重获写权 + 重回
-    // 在册集，双写不变量破口）
+    // Frozen anchors reject binding (P3-6 late input): write authority has already been
+    // handed to the new process (§9.2 (1)); a late rebind/reconnect must not flip
+    // Transferring back to Online (otherwise the source domain regains write authority and
+    // re-enters the roster set - a breach in the double-write invariant)
     std::lock_guard<std::mutex> lock(storeMutex_);
     auto avatar = avatarManager_->find(playerId);
     if (!avatar) {
@@ -97,12 +103,16 @@ bool PlayerStore::bindSession(
         return false;
     }
 
-    // 旧会话迟到输入拒（D07 §3.2）：同 session 线内低代次重绑 = 超会话旧代
-    //（网关重连重绑 bindGeneration +1 的旧代次迟到）——覆写会把绑定回卷
-    // 至失效态，拒。只按同 session_id 线内裁决：bindGeneration 是网关
-    // per-session 内存计数（重启归 1），跨 session_id（重启后新会话/新登录）
-    // 是新线新代次，照常受理——严格跨线单调会误杀正常重登录。0 = 旧端未
-    // 声明（wire 缺字段解码缺省），照收不推演。
+    // Stale-session late input rejected (D07 §3.2): a lower-generation rebind within the
+    // same session line means an older generation that outlived its session (a gateway
+    // reconnect with bindGeneration +1 arriving late) - overwriting it would roll the
+    // binding back to an invalid state, so reject. Adjudicate only within the same
+    // session_id line: bindGeneration is a gateway per-session in-memory counter (reset
+    // to 1 on restart), so across session_ids (a new session after restart / a fresh
+    // login) it is a new line with a new generation and is accepted as usual - strict
+    // cross-line monotonicity would wrongly kill normal re-logins. 0 = the old endpoint
+    // never declared it (wire decode default for a missing field), accepted as-is without
+    // inference.
     const auto& current = avatar->session_binding();
     if (binding.session_id == current.session_id
         && binding.session_version != 0 && current.session_version != 0
@@ -118,8 +128,9 @@ bool PlayerStore::bindSession(
     avatar->set_state(apollo::game::base::AvatarState::Online);
     sessionLocator_->bind(playerId, binding);
 
-    // 目录事件源①（P1-2）：会话建立上报 SessionUp 同形事件（权威目录在
-    // manager 域；sink 缺省静默，跨进程总线上报随 P3）
+    // Directory event source (1) (P1-2): session establishment reports a same-shaped
+    // SessionUp event (the authoritative directory lives in the manager domain; an absent
+    // sink stays silent, cross-process bus reporting comes with P3)
     if (directoryEventSink_) {
         apollo::game::session::PlayerDirectory::Event event;
         event.kind = apollo::game::session::PlayerDirectory::Event::Kind::SessionUp;
@@ -149,7 +160,7 @@ bool PlayerStore::unbindSession(protocol::SessionID sessionId) {
 
     sessionLocator_->unbind_session(sessionId);
 
-    // 目录事件源①（P1-2）：会话消亡上报 SessionDown 同形事件
+    // Directory event source (1) (P1-2): session teardown reports a same-shaped SessionDown event
     if (directoryEventSink_) {
         apollo::game::session::PlayerDirectory::Event event;
         event.kind = apollo::game::session::PlayerDirectory::Event::Kind::SessionDown;
@@ -175,7 +186,7 @@ std::vector<apollo::game::session::MirrorEntry> collect_mirror_entries(
     if (!avatars) {
         return sessions;
     }
-    // 承载域口径与冻结锚点过滤语义见头注（collect_mirror_entries）。
+    // See the header comment (collect_mirror_entries) for the hosting-domain contract and the frozen-anchor filtering semantics.
     sessions.reserve(avatars->avatar_count());
     for (const auto& avatar : avatars->snapshot()) {
         if (!avatar || avatar->player_id() == 0) {

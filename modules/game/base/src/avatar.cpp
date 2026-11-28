@@ -87,7 +87,8 @@ const std::vector<std::string>& Avatar::dirty_reasons() const noexcept {
     return dirty_reasons_;
 }
 
-// ---- 长期态字段模型（P2-4）：四域变更一律 mark_dirty（长期态变更即脏）----
+// ---- Long-lived state field model (P2-4): all four-domain changes call
+// mark_dirty (any long-lived state change is dirty) ----
 
 const std::vector<ItemStack>& Avatar::inventory() const noexcept {
     return inventory_;
@@ -116,7 +117,7 @@ bool Avatar::remove_item(std::uint64_t item_id, std::uint64_t count) {
     for (auto it = inventory_.begin(); it != inventory_.end(); ++it) {
         if (it->item_id == item_id) {
             if (it->count < count) {
-                return false;  // 不足整体拒绝（无部分扣减）
+                return false;  // insufficient: reject whole request (no partial deduction)
             }
             it->count -= count;
             if (it->count == 0) {
@@ -126,7 +127,7 @@ bool Avatar::remove_item(std::uint64_t item_id, std::uint64_t count) {
             return true;
         }
     }
-    return false;  // 无此物品
+    return false;  // no such item
 }
 
 std::uint64_t Avatar::equipment_at(std::size_t slot) const noexcept {
@@ -144,7 +145,7 @@ bool Avatar::equip(std::size_t slot, std::uint64_t item_id) {
 
 bool Avatar::unequip(std::size_t slot) {
     if (slot >= kEquipSlotCount || equipment_[slot] == 0) {
-        return false;  // 空槽无需卸下
+        return false;  // empty slot: nothing to unequip
     }
     equipment_[slot] = 0;
     mark_dirty("equipment_change");
@@ -169,9 +170,11 @@ const std::unordered_map<std::uint64_t, std::uint64_t>& Avatar::quests() const n
 }
 
 void Avatar::add_progress(std::string_view key, std::int64_t delta) {
-    // 冻结只读（P3-6 迟到输入）：Transferring = 写权已交新进程（§9.2 ①）
-    // ——迟到业务写（含结算 exp）不进内存账（防脏）也不标脏（autoSave 冻
-    // 结跳过等于静默丢单；调用面按 SettlementLedger 挂账口径处置）。
+    // Frozen read-only (P3-6 late input): Transferring = write authority already
+    // handed to the new process (§9.2 (1)) — late business writes (settlement exp
+    // included) neither enter the in-memory ledger (keeping it clean) nor mark it
+    // dirty (an autoSave freeze that skipped saving would equal silently dropping
+    // entries; the caller disposes per the SettlementLedger pending-entry contract).
     if (state_ == AvatarState::Transferring) {
         return;
     }
@@ -203,14 +206,14 @@ void Avatar::set_guild_id(std::uint64_t guild_id) {
     mark_dirty("guild_change");
 }
 
-// ---- 已结算去重环（L132 结算幂等）----
+// ---- Settled-ID dedup ring (L132 settlement idempotency) ----
 
 void Avatar::mark_settled(std::uint64_t settlement_id, std::int64_t score) {
     if (settlement_id == 0) {
-        return;  // 0 = 未启用（旧口径不记重放）
+        return;  // 0 = disabled (legacy contract: replay not tracked)
     }
     if (settled_scores_.count(settlement_id) != 0) {
-        return;  // 已记（重放路径不会走到 mark；幂等防卫）
+        return;  // already recorded (the replay path never reaches mark; idempotency guard)
     }
     settled_scores_[settlement_id] = score;
     settled_order_.push_back(settlement_id);
@@ -240,7 +243,7 @@ void Avatar::restore_settled(const std::vector<std::uint64_t>& settlement_ids) {
         if (id == 0 || settled_scores_.count(id) != 0) {
             continue;
         }
-        settled_scores_[id] = 0;  // 分值仅内存面；读档播种只带 ID
+        settled_scores_[id] = 0;  // score is in-memory only; load seeding carries IDs only
         settled_order_.push_back(id);
     }
     while (settled_order_.size() > kMaxSettledIds) {
@@ -248,7 +251,8 @@ void Avatar::restore_settled(const std::vector<std::uint64_t>& settlement_ids) {
         settled_order_.pop_front();
         settled_scores_.erase(evicted);
     }
-    // 不标脏：档案即真源（调用方随后 clear_dirty）
+    // No dirty mark: the profile is the source of truth (the caller calls
+    // clear_dirty afterwards)
 }
 
 } // namespace apollo::game::base

@@ -1,17 +1,17 @@
 /**
  * @file matching.h
- * @brief 玩家匹配算法
+ * @brief Player matching algorithm
  *
- * 适用场景：
- * - PVP 匹配（竞技场、排位赛）
- * - 组队匹配（副本、活动）
- * - 跨服匹配
+ * Typical use cases:
+ * - PVP matchmaking (arena, ranked matches)
+ * - Team matchmaking (dungeons, events)
+ * - Cross-server matchmaking
  *
- * 特性：
- * - 基于 ELO 值的匹配
- * - 基于等待时间的动态放宽
- * - 支持多种匹配模式（1v1, 3v3, 5v5, 组队）
- * - 支持优先级队列（VIP 玩家优先匹配）
+ * Features:
+ * - ELO-based matching
+ * - Dynamic widening based on wait time
+ * - Multiple match modes (1v1, 3v3, 5v5, teams)
+ * - Priority queue support (VIP players matched first)
  */
 
 #pragma once
@@ -30,35 +30,35 @@ namespace apollo {
 namespace algorithm {
 
 //==============================================================================
-// 匹配配置
+// Match configuration
 //==============================================================================
 
 /**
- * @brief 匹配模式
+ * @brief Match mode
  */
 enum class MatchMode {
     OneVOne,       // 1v1
     ThreeVThree,   // 3v3
     FiveVFive,     // 5v5
-    Custom         // 自定义
+    Custom         // Custom
 };
 
 /**
- * @brief 匹配请求
+ * @brief Match request
  */
 struct MatchRequest {
-    uint64_t playerId;       // 玩家 ID
-    uint32_t teamId;         // 队伍 ID（0 表示单人）
-    int32_t rating;          // ELO/积分
-    int32_t minRating;       // 最低接受对手积分
-    int32_t maxRating;       // 最高接受对手积分
-    int64_t waitTimeMs;      // 已等待时间
-    int64_t requestTime;     // 请求时间戳
+    uint64_t playerId;       // Player ID
+    uint32_t teamId;         // Team ID (0 means solo)
+    int32_t rating;          // ELO / rating
+    int32_t minRating;       // Lowest accepted opponent rating
+    int32_t maxRating;       // Highest accepted opponent rating
+    int64_t waitTimeMs;      // Time waited so far
+    int64_t requestTime;     // Request timestamp
 
-    // 优先级（VIP 等级等）
+    // Priority (VIP tier, etc.)
     int32_t priority = 0;
 
-    // 扩展数据（用于自定义匹配逻辑）
+    // Extension data (for custom matching logic)
     void* userData = nullptr;
 
     MatchRequest() : playerId(0), teamId(0), rating(0),
@@ -72,68 +72,68 @@ struct MatchRequest {
 };
 
 /**
- * @brief 匹配结果
+ * @brief Match result
  */
 struct MatchResult {
-    std::vector<uint64_t> team1;  // 队伍 1 玩家 IDs
-    std::vector<uint64_t> team2;  // 队伍 2 玩家 IDs
-    int32_t avgRatingDiff;        // 平均积分差
+    std::vector<uint64_t> team1;  // Player IDs on team 1
+    std::vector<uint64_t> team2;  // Player IDs on team 2
+    int32_t avgRatingDiff;        // Average rating difference
 
-    // 扩展数据
+    // Extension data
     void* userData = nullptr;
 };
 
 //==============================================================================
-// 匹配器配置
+// Matcher configuration
 //==============================================================================
 
 /**
- * @brief 匹配器配置
+ * @brief Matcher configuration
  */
 struct MatcherConfig {
     MatchMode mode = MatchMode::FiveVFive;
 
-    int32_t initialRatingTolerance = 100;  // 初始积分容忍度
-    int32_t maxRatingTolerance = 500;      // 最大积分容忍度
-    int64_t toleranceExpandTimeMs = 30000; // 容忍度扩展时间（30秒）
+    int32_t initialRatingTolerance = 100;  // Initial rating tolerance
+    int32_t maxRatingTolerance = 500;      // Maximum rating tolerance
+    int64_t toleranceExpandTimeMs = 30000; // Tolerance expansion time (30 seconds)
 
-    int32_t teamSize = 5;                 // 每队人数
-    size_t maxWaitTimeMs = 300000;         // 最大等待时间（5分钟）
+    int32_t teamSize = 5;                 // Players per team
+    size_t maxWaitTimeMs = 300000;         // Maximum wait time (5 minutes)
 
-    bool enablePriority = true;            // 启用优先级匹配
-    bool enableFastMatch = false;          // 启用快速匹配（降低要求）
+    bool enablePriority = true;            // Enable priority-based matching
+    bool enableFastMatch = false;          // Enable fast matching (relaxed requirements)
 };
 
 //==============================================================================
-// ELO 评分系统
+// ELO rating system
 //==============================================================================
 
 /**
- * @brief ELO 评分计算
+ * @brief ELO rating calculation
  *
- * 用于：
- * - 计算匹配后的积分变化
- * - 预测胜率
+ * Used for:
+ * - Computing rating changes after a match
+ * - Predicting win rates
  */
 class EloRating {
 public:
     /**
-     * @brief 计算预期胜率
-     * @param playerRating 玩家积分
-     * @param opponentRating 对手积分
-     * @return 预期胜率（0.0 - 1.0）
+     * @brief Calculate the expected win rate
+     * @param playerRating Player rating
+     * @param opponentRating Opponent rating
+     * @return Expected win rate (0.0 - 1.0)
      */
     static double expectedScore(double playerRating, double opponentRating) {
         return 1.0 / (1.0 + std::pow(10.0, (opponentRating - playerRating) / 400.0));
     }
 
     /**
-     * @brief 计算新积分
-     * @param playerRating 玩家积分
-     * @param expectedScore 预期得分
-     * @param actualScore 实际得分（1=胜, 0.5=平, 0=负）
-     * @param kFactor K因子（默认 32）
-     * @return 新积分
+     * @brief Calculate the new rating
+     * @param playerRating Player rating
+     * @param expectedScore Expected score
+     * @param actualScore Actual score (1=win, 0.5=draw, 0=loss)
+     * @param kFactor K-factor (default 32)
+     * @return New rating
      */
     static double calculateNewRating(double playerRating,
                                       double expectedScore,
@@ -143,7 +143,7 @@ public:
     }
 
     /**
-     * @brief 批量计算新积分（用于多人比赛）
+     * @brief Calculate new ratings in bulk (for multiplayer matches)
      */
     static std::vector<double> calculateNewRatings(
             const std::vector<double>& ratings,
@@ -156,7 +156,7 @@ public:
         for (size_t i = 0; i < ratings.size(); ++i) {
             double expected = 0.0;
 
-            // 计算预期得分
+            // Calculate the expected score
             for (size_t j = 0; j < ratings.size(); ++j) {
                 if (i != j) {
                     expected += expectedScore(ratings[i], ratings[j]) /
@@ -178,28 +178,28 @@ private:
 };
 
 //==============================================================================
-// 匹配队列（优先级队列）
+// Match queue (priority queue)
 //==============================================================================
 
 /**
- * @brief 匹配队列（按优先级排序）
+ * @brief Match queue (ordered by priority)
  */
 class MatchQueue {
 public:
     /**
-     * @brief 比较器（优先级高、等待时间长的优先）
+     * @brief Comparator (higher priority first, then longer wait time)
      */
     struct Compare {
         bool operator()(const MatchRequest& a, const MatchRequest& b) const {
             if (a.priority != b.priority) {
-                return a.priority < b.priority;  // 优先级大的在前
+                return a.priority < b.priority;  // Higher priority first
             }
-            return a.waitTimeMs < b.waitTimeMs;  // 等待时间长的在前
+            return a.waitTimeMs < b.waitTimeMs;  // Longer wait first
         }
     };
 
     /**
-     * @brief 添加请求
+     * @brief Add a request
      */
     void push(const MatchRequest& request) {
         std::lock_guard lock(mutex_);
@@ -208,7 +208,7 @@ public:
     }
 
     /**
-     * @brief 弹出请求
+     * @brief Pop a request
      */
     bool pop(MatchRequest& request, int64_t timeoutMs = 100) {
         std::unique_lock lock(mutex_);
@@ -227,12 +227,12 @@ public:
     }
 
     /**
-     * @brief 移除请求
+     * @brief Remove a request
      */
     bool remove(uint64_t playerId) {
         std::lock_guard lock(mutex_);
 
-        // 由于优先队列不支持随机删除，需要重建
+        // A priority queue has no random removal, so rebuild it
         std::vector<MatchRequest> temp;
         bool found = false;
 
@@ -254,7 +254,7 @@ public:
     }
 
     /**
-     * @brief 更新等待时间
+     * @brief Update wait times
      */
     void updateWaitTimes(int64_t deltaMs) {
         std::lock_guard lock(mutex_);
@@ -289,11 +289,11 @@ private:
 };
 
 //==============================================================================
-// 匹配器
+// Matcher
 //==============================================================================
 
 /**
- * @brief 玩家匹配器
+ * @brief Player matcher
  */
 class PlayerMatcher {
 public:
@@ -301,14 +301,14 @@ public:
     using TimeoutCallback = std::function<void(uint64_t)>;
 
     /**
-     * @brief 构造函数
+     * @brief Constructor
      */
     explicit PlayerMatcher(const MatcherConfig& config = MatcherConfig{})
         : config_(config)
         , running_(false)
         , nextMatchId_(1) {
 
-        // 根据模式设置队伍大小
+        // Set the team size according to the mode
         switch (config_.mode) {
             case MatchMode::OneVOne:
                 config_.teamSize = 1;
@@ -329,15 +329,15 @@ public:
     }
 
     //==========================================================================
-    // 匹配控制
+    // Match control
     //==========================================================================
 
     /**
-     * @brief 启动匹配器
+     * @brief Start the matcher
      */
     bool start() {
         if (running_.exchange(true)) {
-            return true;  // 已启动
+            return true;  // Already started
         }
 
         workerThread_ = std::thread([this]() { matchLoop(); });
@@ -345,7 +345,7 @@ public:
     }
 
     /**
-     * @brief 停止匹配器
+     * @brief Stop the matcher
      */
     void stop() {
         running_.store(false);
@@ -355,14 +355,14 @@ public:
     }
 
     //==========================================================================
-    // 匹配请求
+    // Match requests
     //==========================================================================
 
     /**
-     * @brief 添加匹配请求
-     * @param playerId 玩家 ID
-     * @param rating 积分
-     * @return 匹配 ID
+     * @brief Add a match request
+     * @param playerId Player ID
+     * @param rating Rating
+     * @return Match ID
      */
     uint64_t addPlayer(uint64_t playerId, int32_t rating) {
         MatchRequest request(playerId, rating);
@@ -375,7 +375,7 @@ public:
     }
 
     /**
-     * @brief 取消匹配
+     * @brief Cancel matchmaking
      */
     bool cancel(uint64_t playerId) {
         std::lock_guard lock(pendingMutex_);
@@ -389,18 +389,18 @@ public:
     }
 
     //==========================================================================
-    // 回调设置
+    // Callback setup
     //==========================================================================
 
     /**
-     * @brief 设置匹配成功回调
+     * @brief Set the match-success callback
      */
     void setMatchCallback(MatchCallback callback) {
         matchCallback_ = std::move(callback);
     }
 
     /**
-     * @brief 设置超时回调
+     * @brief Set the timeout callback
      */
     void void setTimeoutCallback(TimeoutCallback callback) {
         timeoutCallback_ = std::move(callback);
@@ -408,26 +408,26 @@ public:
 
 private:
     //==========================================================================
-    // 匹配循环
+    // Match loop
     //==========================================================================
 
     void matchLoop() {
         auto lastUpdateTime = std::chrono::steady_clock::now();
 
         while (running_.load()) {
-            // 尝试匹配
+            // Try to make a match
             tryMatch();
 
-            // 更新等待时间
+            // Update wait times
             auto now = std::chrono::steady_clock::now();
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                 now - lastUpdateTime).count();
 
-            if (elapsed >= 1000) {  // 每秒更新一次
+            if (elapsed >= 1000) {  // Update once per second
                 matchQueue_.updateWaitTimes(elapsed);
                 lastUpdateTime = now;
 
-                // 检查超时
+                // Check for timeouts
                 checkTimeouts();
             }
 
@@ -436,16 +436,16 @@ private:
     }
 
     /**
-     * @brief 尝试匹配
+     * @brief Try to make a match
      */
     void tryMatch() {
-        // 收集待匹配玩家
+        // Collect candidate players
         std::vector<MatchRequest> candidates;
 
         {
             std::lock_guard lock(pendingMutex_);
             if (pending_.size() < config_.teamSize * 2) {
-                return;  // 人数不够
+                return;  // Not enough players
             }
 
             candidates.reserve(pending_.size());
@@ -454,15 +454,15 @@ private:
             }
         }
 
-        // 计算当前容忍度
+        // Compute the current tolerance
         int64_t avgWaitTime = calculateAverageWaitTime(candidates);
         int32_t tolerance = calculateTolerance(avgWaitTime);
 
-        // 尝试分组
+        // Try to form teams
         auto match = tryFindMatch(candidates, tolerance);
 
         if (match) {
-            // 从待匹配列表中移除已匹配的玩家
+            // Remove matched players from the pending list
             {
                 std::lock_guard lock(pendingMutex_);
                 for (uint64_t pid : match->team1) {
@@ -475,7 +475,7 @@ private:
                 }
             }
 
-            // 触发回调
+            // Fire the callback
             if (matchCallback_) {
                 matchCallback_(*match);
             }
@@ -483,7 +483,7 @@ private:
     }
 
     /**
-     * @brief 查找匹配
+     * @brief Find a match
      */
     std::optional<MatchResult> tryFindMatch(
             const std::vector<MatchRequest>& candidates,
@@ -493,14 +493,14 @@ private:
             return std::nullopt;
         }
 
-        // 简化实现：按积分排序后分组
+        // Simplified approach: sort by rating, then form teams
         std::vector<MatchRequest> sorted = candidates;
         std::sort(sorted.begin(), sorted.end(),
             [](const MatchRequest& a, const MatchRequest& b) {
                 return a.rating > b.rating;
             });
 
-        // 找到积分最接近的两个队伍
+        // Find the two teams with the closest ratings
         for (size_t i = 0; i + config_.teamSize * 2 <= sorted.size(); ++i) {
             int32_t team1Avg = 0;
             int32_t team2Avg = 0;
@@ -516,7 +516,7 @@ private:
             int32_t diff = std::abs(team1Avg - team2Avg);
 
             if (diff <= tolerance) {
-                // 找到匹配
+                // Match found
                 MatchResult result;
                 result.avgRatingDiff = diff;
 
@@ -533,12 +533,12 @@ private:
     }
 
     /**
-     * @brief 计算当前容忍度
+     * @brief Calculate the current tolerance
      */
     int32_t calculateTolerance(int64_t avgWaitTime) const {
         int32_t tolerance = config_.initialRatingTolerance;
 
-        // 随等待时间线性增加
+        // Grows linearly with wait time
         tolerance += static_cast<int32_t>(
             (config_.maxRatingTolerance - config_.initialRatingTolerance) *
             static_cast<double>(avgWaitTime) / config_.toleranceExpandTimeMs
@@ -548,7 +548,7 @@ private:
     }
 
     /**
-     * @brief 计算平均等待时间
+     * @brief Calculate the average wait time
      */
     int64_t calculateAverageWaitTime(const std::vector<MatchRequest>& candidates) const {
         if (candidates.empty()) {
@@ -564,7 +564,7 @@ private:
     }
 
     /**
-     * @brief 检查超时
+     * @brief Check for timeouts
      */
     void checkTimeouts() {
         std::lock_guard lock(pendingMutex_);
@@ -609,23 +609,23 @@ private:
 };
 
 //==============================================================================
-// 快速匹配（简化版）
+// Quick match (simplified version)
 //==============================================================================
 
 /**
- * @brief 快速匹配器（单次匹配，无队列）
+ * @brief Quick matcher (single match, no queue)
  *
- * 适用于需要立即匹配的场景。
+ * Intended for scenarios that need an immediate match.
  */
 class QuickMatcher {
 public:
     /**
-     * @brief 从候选列表中创建对战
+     * @brief Create a match from a candidate list
      *
-     * @param candidates 候选玩家列表
-     * @param teamSize 每队人数
-     * @param tolerance 积分容忍度
-     * @return 匹配结果
+     * @param candidates Candidate player list
+     * @param teamSize Players per team
+     * @param tolerance Rating tolerance
+     * @return Match result
      */
     static std::optional<MatchResult> match(
             const std::vector<MatchRequest>& candidates,
@@ -636,7 +636,7 @@ public:
             return std::nullopt;
         }
 
-        // 按积分排序
+        // Sort by rating
         std::vector<size_t> indices(candidates.size());
         for (size_t i = 0; i < candidates.size(); ++i) {
             indices[i] = i;
@@ -647,7 +647,7 @@ public:
                 return candidates[a].rating > candidates[b].rating;
             });
 
-        // 尝试创建最接近的对战
+        // Try to create the closest match
         for (size_t i = 0; i + teamSize * 2 <= indices.size(); ++i) {
             int32_t team1Rating = 0;
             int32_t team2Rating = 0;
@@ -676,7 +676,7 @@ public:
     }
 
     /**
-     * @brief 多场对战生成（锦标赛用）
+     * @brief Generate multiple matches (for tournaments)
      */
     static std::vector<MatchResult> createMatches(
             const std::vector<MatchRequest>& candidates,

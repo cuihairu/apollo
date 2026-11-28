@@ -4,7 +4,7 @@ namespace apollo::game::battle::offload {
 
 namespace {
 
-// ---- 写端（逐字节小端，纪律同 discovery wire）----
+// ---- Write side (byte-identical little-endian, discipline same as discovery wire) ----
 
 void put_u16(std::vector<std::uint8_t>& b, std::uint16_t v) {
     b.push_back(static_cast<std::uint8_t>(v & 0xFF));
@@ -52,7 +52,7 @@ void put_i64_list(std::vector<std::uint8_t>& b, const std::vector<std::int64_t>&
     }
 }
 
-// ---- 读端（严格定长截取：越界即拒）----
+// ---- Read side (strict fixed-length extraction: out of bounds is rejected) ----
 
 class Reader {
 public:

@@ -66,7 +66,7 @@ bool test_buffer_read_write_semantics() {
         return false;
     }
 
-    // Peek 不推进读取位
+    // Peek does not advance the read position
     if (std::memcmp(buf.Peek(), "hello", 5) != 0 || buf.GetReadableSize() != 5) {
         return false;
     }
@@ -75,14 +75,14 @@ bool test_buffer_read_write_semantics() {
     if (buf.Read(out, 8) != 5 || std::memcmp(out, "hello", 5) != 0) {
         return false;
     }
-    // 读尽后指针复位，再读得 0
+    // After draining, the pointers are reset and a further read yields 0
     if (buf.Read(out, 1) != 0 || buf.GetReadableSize() != 0) {
         return false;
     }
 
-    // Discard + Compact：保留未读段
+    // Discard + Compact: keep the unread segment
     buf.Write("abcdef", 6);
-    buf.Discard(2);                 // 丢 "ab"，剩 "cdef"
+    buf.Discard(2);                 // drop "ab", leaving "cdef"
     buf.Compact();
     if (buf.GetReadableSize() != 4 || std::memcmp(buf.Peek(), "cdef", 4) != 0) {
         return false;
@@ -93,7 +93,7 @@ bool test_buffer_read_write_semantics() {
         return false;
     }
 
-    // EnsureWritable 扩容
+    // EnsureWritable grows the capacity
     buf.EnsureWritable(1024);
     return buf.GetWritableSize() >= 1024;
 }
@@ -103,7 +103,7 @@ bool test_tcp_echo_loopback() {
     if (!listener.CreateTCP() || !listener.SetReuseAddr(true)) {
         return false;
     }
-    // 端口 0：由内核分配，经 GetLocalAddress 取回
+    // Port 0: assigned by the kernel, retrieved via GetLocalAddress
     if (!listener.Bind(NetAddress("127.0.0.1", 0)) || !listener.Listen(8)) {
         return false;
     }
@@ -169,7 +169,8 @@ bool test_receive_after_peer_close() {
         server.join();
         return false;
     }
-    // 对端非阻塞轮询，避免依赖阻塞语义的死等
+    // Non-blocking polling on the peer side, to avoid an indefinite wait that
+    // would depend on blocking semantics
     server.join();
     if (!conn) {
         return false;
@@ -177,9 +178,10 @@ bool test_receive_after_peer_close() {
     conn->SetNonBlocking(true);
 
     client.SendAll("x", 1);
-    client.Close();   // 发完即关：数据先达，随后 EOF
+    client.Close();   // close right after sending: data arrives first, then EOF
 
-    // TCP 流序保证：先收到 1 字节，再读到关闭（EOF → SOCKET_CLOSED）
+    // TCP stream ordering guarantees: the 1 byte arrives first, then the close
+    // is observed (EOF → SOCKET_CLOSED)
     char byte = 0;
     size_t got = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -203,14 +205,17 @@ bool test_receive_after_peer_close() {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    // 关闭后读返回 SOCKET_CLOSED（或非 SUCCESS 非 WOULDBLOCK）
+    // After close, read returns SOCKET_CLOSED (or, more loosely, anything
+    // other than SUCCESS or WOULDBLOCK)
     return closed == NetError::SOCKET_CLOSED ||
            (closed != NetError::SUCCESS && closed != NetError::WOULDBLOCK);
 }
 
-// audit C3：对端关闭后的写必须返回错误（EPIPE 面）而非 SIGPIPE 杀进程——
-// 本套件不忽略 SIGPIPE（main 无 signal 设置），若 Send 未设防，写拍到断管
-// 信号进程即死，用例到不了断言
+// audit C3: a write after the peer closes must return an error (EPIPE
+// surface) rather than raising SIGPIPE and killing the process — this suite
+// does not ignore SIGPIPE (main installs no signal handler), so if Send were
+// unguarded, hitting a broken pipe would kill the process before the test
+// could reach its assertion
 bool test_send_after_peer_close_no_sigpipe() {
     Socket listener;
     if (!listener.CreateTCP() || !listener.SetReuseAddr(true) ||
@@ -232,11 +237,14 @@ bool test_send_after_peer_close_no_sigpipe() {
         return false;
     }
 
-    client.Close();  // 客户端先关：对端写必落断管路径
+    client.Close();  // client closes first: the peer's write must hit the
+                     // broken-pipe path
     conn->SetNonBlocking(true);
 
-    // 首写可能被 TCP 缓冲吸收（FIN 只是半关，RST 未达前 SUCCESS），持续写
-    // 直到非 SUCCESS；无 MSG_NOSIGNAL/SO_NOSIGPIPE 时此循环内进程已死
+    // The first write may be absorbed by the TCP buffer (FIN is only a
+    // half-close; writes succeed until the RST arrives), so keep writing
+    // until a non-SUCCESS result; without MSG_NOSIGNAL/SO_NOSIGPIPE the
+    // process would already have died inside this loop
     char junk[64] = {};
     size_t sent = 0;
     NetError err = NetError::WOULDBLOCK;

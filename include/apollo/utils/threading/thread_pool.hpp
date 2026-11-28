@@ -13,47 +13,47 @@
 
 namespace apollo {
 
-/// 线程池
+/// Thread pool
 class ThreadPool {
 public:
-    /// 构造线程池
-    /// @param numThreads 线程数量，0表示使用硬件线程数
+    /// Construct a thread pool
+    /// @param numThreads thread count; 0 means use the hardware thread count
     explicit ThreadPool(size_t numThreads = 0);
 
-    /// 析构函数，等待所有任务完成
+    /// Destructor; waits for all tasks to complete
     ~ThreadPool();
 
-    /// 禁止拷贝
+    /// Copying forbidden
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
-    /// 提交任务
+    /// Submit a task
     template<typename F, typename... Args>
     auto Submit(F&& f, Args&&... args)
         -> std::future<std::invoke_result_t<F, Args...>>;
 
-    /// 获取线程数量
+    /// Thread count
     size_t GetThreadCount() const { return threads_.size(); }
 
-    /// 获取待处理任务数
+    /// Pending task count
     size_t GetPendingTaskCount() const;
 
-    /// 等待所有任务完成
+    /// Wait for all tasks to complete
     void WaitForAllTasks();
 
-    /// 停止线程池（立即返回，不等待任务完成）
+    /// Stop the pool (returns immediately, without waiting for tasks to finish)
     void Stop();
 
 private:
     void WorkerThread();
 
-    std::vector<std::thread> threads_;                   // 工作线程
-    std::queue<std::function<void()>> tasks_;           // 任务队列
-    mutable std::mutex queueMutex_;                   // 任务队列互斥锁
-    std::condition_variable condition_;                 // 条件变量
-    std::atomic<bool> stop_{false};                    // 停止标志
-    std::atomic<size_t> activeThreads_{0};              // 活跃线程数
-    std::condition_variable finished_;                  // 任务完成条件变量
+    std::vector<std::thread> threads_;                   // worker threads
+    std::queue<std::function<void()>> tasks_;           // task queue
+    mutable std::mutex queueMutex_;                     // queue mutex
+    std::condition_variable condition_;                 // condition variable
+    std::atomic<bool> stop_{false};                     // stop flag
+    std::atomic<size_t> activeThreads_{0};              // active thread count
+    std::condition_variable finished_;                  // task-finished condition variable
 };
 
 template<typename F, typename... Args>

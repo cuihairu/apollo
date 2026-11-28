@@ -1,20 +1,24 @@
 #pragma once
 
-// 结算幂等账本（P2-4「结算通过既有奖励/持久化接口幂等落账」）：
-// battle 结算段（IRewardSink 单向口）的副本落点——逐玩家分值经返回业务请求
-// （BusinessSink，契约 958/959）交所属 Base 锚点长期态入账。本域不持锚点
-// 指针（todo L84：禁止跨界使用本地 Anchor 指针修改资料）——长期写权在 Base，
-// 结算只受理不裁决归属。
+// Settlement idempotency ledger (P2-4 "settlements post idempotently through the existing reward/persistence
+// interfaces"): the copy-side landing point for the battle settlement phase (one-way IRewardSink port) --
+// per-player scores are handed to the owning Base anchor's long-lived state through a business request
+// (BusinessSink, contracts 958/959). This domain holds no anchor pointer (todo L84: cross-domain use of a
+// local Anchor pointer to modify profiles is forbidden) -- long-lived write authority stays with Base;
+// settlement only accepts entries, it never decides ownership.
 //
-// 幂等口径：(instance, player) 一条账——applied 后重复 apply / 重试 / 恢复
-// 重放一律拒绝，不双记；业务面暂不可受理（离线/迁移中/传输不可达）则挂账
-// 不落，重试只补未落条目；restore 供宿主重启后按持久化痕迹回填已落标记
-// （防重放双记）。
+// Idempotency contract: one account per (instance, player) -- after applied, repeated apply / retry / recovery
+// replay is always rejected, no double posting; while the business side cannot accept (offline / migrating /
+// transport unreachable) the entry stays pending and unposted, retries only refill unposted entries; restore
+// lets the host backfill posted markers from persisted traces after a restart (guarding against replay double
+// posting).
 //
-// 凭据口径（真实奖励持久化）：配了 CredentialSink 时每条落账先经其持久提交
-// 凭据再提业务请求——未提交 = 挂账待补，绝不无凭据入账（重试同路径重提，
-// 凭据提交须幂等）。凭据已提交而受理未确认即崩溃的窗口内重放一律拒绝：至多
-// 一次，不双记（与「已发未确认请求不跨代次自动重放」同口径）。
+// Credential contract (real reward persistence): with a CredentialSink configured, every posting first
+// durably commits its credential and only then submits the business request -- no posting without a committed
+// credential (a retry re-submits along the same path; credential commits must be idempotent). Replays in the
+// window where the credential was committed but acceptance was never confirmed are always rejected: at most
+// once, never twice (same contract as "unconfirmed sent requests are not automatically replayed across
+// generations").
 
 #include "apollo/game/battle/battle_runtime.hpp"
 
@@ -30,85 +34,92 @@ class SettlementLedger : public apollo::game::battle::IRewardSink {
 public:
     enum class ApplyError : std::uint32_t {
         Ok = 0,
-        UnknownPlayer,     // 非结算名册成员
-        AlreadyApplied,    // 已落账（幂等拒绝）
-        AvatarUnavailable, // 业务面暂不可受理（挂账，待重试）
+        UnknownPlayer,     // not a member of the settlement roster
+        AlreadyApplied,    // already posted (idempotent rejection)
+        AvatarUnavailable, // business side temporarily cannot accept (pending, awaiting retry)
     };
 
     struct Snapshot {
         std::size_t roster_size = 0;
         std::size_t applied = 0;
-        std::size_t pending = 0;  // 曾尝试未落（挂账待补）
+        std::size_t pending = 0;  // attempted but not posted (pending refill)
         bool complete = false;
     };
 
-    // 开账：结算名册 = 受理快照成员（全序由调用面保证 = 名册顺序）。
-    // settlement_id = 稳定玩法/结算 ID（L132 结算幂等键：同副本同玩家重试/
-    // 回执丢失重放不变，随每次 apply/retry 传入业务受理面）；0 = 未启用
-    // （旧口径不回放判定，测试桩兼容）。
+    // Open the ledger: settlement roster = accepted snapshot members (total order guaranteed by the caller =
+    // roster order).
+    // settlement_id = stable gameplay/settlement ID (L132 settlement idempotency key: unchanged across retries
+    // and receipt-loss replays for the same instance and player, passed to the business acceptance side on
+    // every apply/retry); 0 = disabled (legacy contract does not gate on replay, kept for test stubs).
     void begin(std::vector<std::uint64_t> roster, std::uint64_t settlement_id = 0);
 
-    // 凭据出口（真实奖励持久化）：落账前先经此持久提交 (player, score)
-    // 凭据，返回 false = 未持久提交（挂账待补）——绝不无凭据落账。重试同
-    // 路径重提，提交方须幂等。须在 begin 之后、结算流之前设置；未设置
-    // （测试桩兼容）= 无凭据面，落账照旧。
+    // Credential outlet (real reward persistence): before posting, durably commit the (player, score)
+    // credential here; false = not durably committed (pending refill) -- never post without a credential.
+    // Retries re-submit along the same path; the committer must be idempotent. Must be set after begin and
+    // before the settlement flow; unset (test-stub compatibility) = no credential side, posting proceeds as
+    // before.
     using CredentialSink = std::function<bool(std::uint64_t player_id,
                                               std::int64_t score)>;
     void set_credential_sink(CredentialSink sink);
 
-    // 业务受理出口（P1 结算迁入；返回业务请求面）：长期写权在 Base，落账
-    // 唯一路径 = 分值经 958/959 受理 wire 入 Base 锚点长期态（本域不解析
-    // 本地锚点——todo L84 跨界纪律）。未装配 = 无业务面，全部挂账待补。
-    // 返回 Ok = 已受理（applied 收口）；其余 = 挂账待补（分值保留，retry
-    // 同路径重提）。settlement_id = 本账稳定玩法/结算 ID（幂等键，重试不变）
-    // 须在 begin 之后、结算流之前设置。
+    // Business acceptance outlet (P1 settlement migration; returns the business request surface): long-lived
+    // write authority stays with Base; the only posting path is the score entering Base anchor long-lived state
+    // over the 958/959 acceptance wire (no local anchor resolution here -- todo L84 cross-domain discipline).
+    // Unconfigured = no business side, everything stays pending. Ok = accepted (applied closed out); any other
+    // value = pending refill (score retained, retry re-submits along the same path). settlement_id = this
+    // ledger's stable gameplay/settlement ID (idempotency key, unchanged across retries) and must be set after
+    // begin and before the settlement flow.
     using BusinessSink = std::function<ApplyError(std::uint64_t player_id,
                                                   std::int64_t score,
                                                   std::uint64_t settlement_id)>;
     void set_business_sink(BusinessSink sink);
 
-    // 落账确认出口（D13 恢复记录：逐玩家持久确认观察面）：每条 apply 收口
-    // （业务面已受理）后同步回调——调用面据此把该玩家的确认位写入持久恢复
-    // 记录（唯一记录按 D13 §2.1 只在全部确认完成才删）。须在 begin 之后、
-    // 结算流之前设置；未设置（测试桩兼容）= 无确认面。
+    // Posting confirmation outlet (D13 recovery record: per-player persisted-confirmation observer): invoked
+    // synchronously after each apply closes out (business side accepted) -- the caller writes that player's
+    // confirmation bit into a persistent recovery record (the sole record is deleted only when all
+    // confirmations are complete, per D13 §2.1). Must be set after begin and before the settlement flow;
+    // unset (test-stub compatibility) = no confirmation side.
     using ConfirmationSink = std::function<void(std::uint64_t player_id,
                                                std::int64_t score)>;
     void set_confirmation_sink(ConfirmationSink sink);
 
-    // 意图出口（D13 pending 自动重驱动：已定分值观察面）：每条 apply 起始
-    // （分值刚定，与业务面是否受理无关）同步回调——调用面据此把该玩家的
-    // 已定分值写入持久恢复记录（重启后未确认成员据此重驱动）。须在 begin
-    // 之后、结算流之前设置；未设置（测试桩兼容）= 无意图面。
+    // Intent outlet (D13 automatic pending re-drive: decided-score observer): invoked synchronously at the
+    // start of every apply (score just decided, regardless of business acceptance) -- the caller writes that
+    // player's decided score into the persistent recovery record (after a restart, unconfirmed members are
+    // re-driven from it). Must be set after begin and before the settlement flow; unset (test-stub
+    // compatibility) = no intent side.
     using IntentSink = std::function<void(std::uint64_t player_id,
                                           std::int64_t score)>;
     void set_intent_sink(IntentSink sink);
 
-    // 单条落账：名册校验 → 凭据提交 → 业务受理（958/959）→ 标记已落。
-    // applied 后重复调用返回 AlreadyApplied（幂等核心）。
+    // Single posting: roster check -> credential commit -> business acceptance (958/959) -> mark posted.
+    // Repeated calls after applied return AlreadyApplied (the core of idempotency).
     ApplyError apply(std::uint64_t player_id, std::int64_t score);
 
-    // 补账：重试挂账条目（曾尝试落账但业务面未受理），返回本次补账人数；
-    // 已落与从未受理的条目不动。
+    // Refill: retry pending entries (posting attempted but not accepted by the business side); returns the
+    // number of players refilled this time; already-posted and never-attempted entries are left untouched.
     std::size_t retry();
 
-    // 恢复面：宿主按持久化痕迹回填已落标记，后续重放一律幂等拒绝。
+    // Recovery surface: the host backfills posted markers from persisted traces; all subsequent replays are
+    // rejected idempotently.
     void restore(const std::vector<std::uint64_t>& applied_players);
 
     [[nodiscard]] bool settled(std::uint64_t player_id) const noexcept;
     [[nodiscard]] Snapshot snapshot() const noexcept;
 
-    // IRewardSink：battle 结算段逐玩家回调（奖励单向，不回写 battle）。
+    // IRewardSink: per-player callback from the battle settlement phase (rewards are one-way, no write-back
+    // to battle).
     void on_reward(std::uint64_t player_id, std::int64_t score) override;
 
 private:
     struct Entry {
-        std::int64_t score = 0;  // 挂账分值（业务面可受理时落账）
-        bool attempted = false;  // 曾受理（含挂账失败）
+        std::int64_t score = 0;  // pending score (posted once the business side can accept)
+        bool attempted = false;  // acceptance attempted (including failed pending posts)
         bool applied = false;
     };
     std::unordered_map<std::uint64_t, Entry> entries_;
     std::vector<std::uint64_t> roster_;
-    std::uint64_t settlement_id_ = 0;  // 稳定玩法/结算 ID（begin 定，重试不变）
+    std::uint64_t settlement_id_ = 0;  // stable gameplay/settlement ID (set by begin, unchanged on retry)
     CredentialSink credential_sink_;
     BusinessSink business_sink_;
     ConfirmationSink confirmation_sink_;

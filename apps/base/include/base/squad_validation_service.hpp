@@ -1,21 +1,32 @@
 #pragma once
 
-// Base 侧小队资格盖章与凭证签发编排（D11 issuer=Base 批③，04 §4.3）：
-// WorldSquadClient（批①哑管道）之上的宿主裁决层——入向 972 资格校验请求
-// 逐成员盖资格章（档案存在 + 未冻结，最小口径不发明门槛）回 973；全员
-// 合格即发 974 容量预留申请（槽数=成员数）；入向 975 grant 且预留窗未过
-// 逐成员签发 976 凭证帧（issuer=base:<id>，967 每条目一帧）。
+// Base-side squad eligibility stamping and credential issuance orchestration
+// (D11 issuer=Base batch ③, 04 §4.3): the host adjudication layer above
+// WorldSquadClient (batch ① dumb pipe) — inbound 972 eligibility validation
+// requests get per-member eligibility stamps (profile exists + not frozen,
+// the minimal contract invents no extra gates) and reply 973; all members
+// eligible sends 974 capacity reservation request (slots = member count);
+// inbound 975 grant with the reservation window unelapsed issues 976
+// credential frames per member (issuer=base:<id>, the 967
+// one-frame-per-entry convention).
 //
-// 资格规则（04 §4.3 资格规则最小口径）：成员在原 Base 档案存在 + 未冻结
-// （迁移冻结标记在册，即 PlayerStore 锚点 Transferring）即合格；缺档与
-// 冻结并存时报缺档码（1），failed_members 带命中码类别的成员清单。
+// Eligibility rule (04 §4.3 minimal eligibility contract): a member whose
+// profile exists in the original Base and is not frozen (the migration
+// freeze marker is on the books, i.e. the PlayerStore anchor Transferring)
+// is eligible; when missing profiles and frozen members coexist, report the
+// missing-profile code (1), with failed_members carrying the member list of
+// the hit code category.
 //
-// 名册权威仍在 cell 侧 PartyManager；Base 只对送来的名册快照盖章，不记账
-// 不重试（哑管道纪律——973/974/976 发送失败只计数，重试语义另批）。
+// Roster authority stays on the cell side (PartyManager); Base only stamps
+// the roster snapshot it is handed, keeping no ledger and no retries (dumb
+// pipe discipline — 973/974/976 send failures only count; retry semantics
+// belong to a later batch).
 //
-// 线程契约：与 WorldSquadClient 同缝——回调在其 pump() 内同步触发，本类
-// 全部状态归属该 pump 上下文单线程；计数账面 mutex 守供宿主/测试跨线程读。
-// 回调内可直接调 send_*（同泵上下文），不得重入 link.pump()。
+// Thread contract: same seam as WorldSquadClient — callbacks fire
+// synchronously inside its pump(); all state of this class belongs to that
+// pump-context single thread; the counter ledger is mutex-guarded for
+// cross-thread host/test reads. Inside a callback, send_* may be called
+// directly (same pump context); link.pump() must never be re-entered.
 
 #include "base/world_squad_client.hpp"
 
@@ -28,8 +39,8 @@
 
 namespace base {
 
-// 资格视图 seam：生产适配 PlayerStore（锚点在册 = 档案存在；Transferring
-// = 冻结），测试可编程注入。
+// Eligibility view seam: production adapts PlayerStore (anchor on the books
+// = profile exists; Transferring = frozen), tests inject programmatically.
 class SquadEligibilityView {
 public:
     virtual ~SquadEligibilityView() = default;
@@ -37,31 +48,36 @@ public:
     [[nodiscard]] virtual bool member_frozen(std::uint64_t player_id) const = 0;
 };
 
-// 编排骨面快照（泵上下文写，宿主/测试跨线程读——mutex 守）。计数是累计面。
+// Orchestration face snapshot (written in pump context, read cross-thread by
+// the host/tests — mutex-guarded). Counters are cumulative.
 struct SquadValidationCounters {
-    std::uint64_t validations_in = 0;      // 收 972
-    std::uint64_t accepted_out = 0;        // 发 973 accepted=1
-    std::uint64_t rejections_out = 0;      // 发 973 accepted=0
-    std::uint64_t capacity_requests_out = 0;  // 发 974
-    std::uint64_t grants_in = 0;           // 收 975
-    std::uint64_t credentials_out = 0;     // 发 976 逐成员帧
-    std::uint64_t grants_rejected = 0;     // 975 granted=0（容量/实例/排空）
-    std::uint64_t grants_expired = 0;      // 975 granted 但签发时窗已过
-    std::uint64_t grants_unknown = 0;      // 975 无在册申请（重放/未知号）
-    std::uint64_t send_failures = 0;       // 链路未 up 拒发累计
-    std::uint64_t bad_rosters = 0;         // 972 名册空/解析非法（code 3）
+    std::uint64_t validations_in = 0;      // received 972
+    std::uint64_t accepted_out = 0;        // sent 973 accepted=1
+    std::uint64_t rejections_out = 0;      // sent 973 accepted=0
+    std::uint64_t capacity_requests_out = 0;  // sent 974
+    std::uint64_t grants_in = 0;           // received 975
+    std::uint64_t credentials_out = 0;     // sent 976 per-member frames
+    std::uint64_t grants_rejected = 0;     // 975 granted=0 (capacity/instance/draining)
+    std::uint64_t grants_expired = 0;      // 975 granted but window already past at issue time
+    std::uint64_t grants_unknown = 0;      // 975 with no application on the books (replay/unknown id)
+    std::uint64_t send_failures = 0;       // cumulative refusals while the link is not up
+    std::uint64_t bad_rosters = 0;         // 972 roster empty/malformed (code 3)
 };
 
-// 973 code（契约口径）：0=全员合格；1=有成员档案缺席；2=有成员冻结；
-// 3=名册空/非法；4=Base 不受理（本服务不判归属，World 路由面职责）。
+// 973 code (contract semantics): 0=all eligible; 1=some member profile
+// missing; 2=some member frozen; 3=roster empty/malformed; 4=Base declines
+// (this service never judges ownership — that is the World routing face's
+// job).
 struct SquadValidationServiceConfig {
-    std::uint64_t base_id = 0;  // issuer 铸 "base:<id>"
+    std::uint64_t base_id = 0;  // issuer mints "base:<id>"
 };
 
 class SquadValidationService {
 public:
-    // 装配即接管 link 的两条入向回调（972/975）；view 生命周期由宿主管
-    // （引用持有，须活过本服务）。clock 缺省取 steady 挂钟毫秒（测试注入）。
+    // Assembly takes over the link's two inbound callbacks (972/975); the
+    // view's lifetime is the host's responsibility (held by reference, must
+    // outlive this service). clock defaults to steady wall-clock ms
+    // (tests inject).
     SquadValidationService(WorldSquadClient& link,
                            const SquadEligibilityView& view,
                            SquadValidationServiceConfig config,
@@ -69,7 +85,8 @@ public:
 
     [[nodiscard]] SquadValidationCounters counters() const;
 
-    // 在册容量预留申请条数（974 已发待 975 裁决；观测面）。
+    // Capacity reservation applications on the books (974 sent, awaiting the
+    // 975 verdict; observation face).
     [[nodiscard]] std::size_t pending_capacity() const;
 
 private:
@@ -94,8 +111,8 @@ private:
     mutable std::mutex mutex_;
     SquadValidationCounters counters_;
     std::unordered_map<std::uint64_t, PendingCapacity> pending_;
-    std::uint64_t next_request_id_ = 1;      // 974 关联键（0 保留）
-    std::uint64_t next_credential_id_ = 1;   // 976 凭证号（签发方分配）
+    std::uint64_t next_request_id_ = 1;      // 974 correlation key (0 reserved)
+    std::uint64_t next_credential_id_ = 1;   // 976 credential id (issuer-assigned)
 };
 
 }  // namespace base

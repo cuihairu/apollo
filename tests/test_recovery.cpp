@@ -1,11 +1,12 @@
-// Recovery 测试（P1-5；lifecycle §3 矩阵 + 任务书 §20）。
+// Recovery tests (P1-5; lifecycle §3 matrix + task book §20).
 //
-// 覆盖：
-//   1. 三档清单：六恢复对象逐项分级（必须持久化/可重算/可丢）；
-//   2. RecoveryCoordinator 启动序列 restore→admission→ready（失败路径）；
-//   3. restore_avatars：锚点重建置 Offline（档案在、会话无）；
-//   4. 端到端：journal write-ahead → 「崩溃」→ coordinator replay → 档案
-//      恢复可读（恢复位点语义）。
+// Coverage:
+//   1. three-tier manifest: six recovery objects each classified (must-persist / recomputable /
+//      lossy);
+//   2. RecoveryCoordinator startup sequence restore→admission→ready (failure paths);
+//   3. restore_avatars: anchors rebuilt as Offline (profile present, session absent);
+//   4. end-to-end: journal write-ahead → "crash" → coordinator replay → profile recoverable
+//      and readable (recovery-point semantics).
 
 #include "apollo/game/base/avatar_manager.hpp"
 #include "apollo/game/base/recovery.hpp"
@@ -63,7 +64,7 @@ bool test_manifest_three_tiers() {
     TEST_ASSERT(recomputable == 3, "可重算三档（scene/会话/拓扑）");
     TEST_ASSERT(lossy == 1, "可丢一档（战斗中间态）");
 
-    // 关键行核对
+    // check key manifest rows
     TEST_ASSERT(std::string(manifest[0].object) == "player_avatar_state" &&
                     manifest[0].tier == RecoveryTier::MustPersist,
                 "玩家长期态必须持久化");
@@ -101,7 +102,7 @@ bool test_coordinator_happy_path() {
 }
 
 bool test_coordinator_failure_paths() {
-    // restore 失败 → Failed，拒绝服务
+    // restore failure → Failed, service denied
     RecoveryCoordinator restore_fail(
         "test-restore", []() -> std::size_t { throw std::runtime_error("corrupt"); },
         []() { return true; });
@@ -109,13 +110,13 @@ bool test_coordinator_failure_paths() {
     TEST_ASSERT(restore_fail.phase() == RecoveryPhase::Failed, "落 Failed");
     TEST_ASSERT(!restore_fail.ready(), "未就绪");
 
-    // admission 拒绝 → Failed
+    // admission rejection → Failed
     RecoveryCoordinator admit_fail("test-admit", []() -> std::size_t { return 0; },
                                    []() { return false; });
     TEST_ASSERT(!admit_fail.run(), "admission 拒绝序列中止");
     TEST_ASSERT(admit_fail.phase() == RecoveryPhase::Failed, "落 Failed");
 
-    // 失败后不可复跑（状态机单向）
+    // no re-run after failure (one-way state machine)
     TEST_ASSERT(!restore_fail.restore(), "Failed 后 restore 拒绝");
     return true;
 }
@@ -145,7 +146,7 @@ bool test_crash_replay_recovers_profile() {
     player_store::PlayerStoreConfig config;
     config.dataDir = data_dir.string();
 
-    // 进程一：档案尚未落盘（保存只走了 write-ahead），「崩溃」
+    // process one: profile not yet flushed to disk (save only did write-ahead), then "crash"
     {
         player_store::DatabaseService db(config);
         TEST_ASSERT(db.initialize(), "db init");
@@ -160,7 +161,8 @@ bool test_crash_replay_recovers_profile() {
         TEST_ASSERT(journal.append("77", pending.toJson(), 12345), "write-ahead 落 journal");
     }
 
-    // 进程二：启动序列 restore→admission→ready，replay 把位点压成档案
+    // process two: startup sequence restore→admission→ready, replay flattens the journal point
+    // into the profile
     {
         player_store::DatabaseService db(config);
         TEST_ASSERT(db.initialize(), "db init");

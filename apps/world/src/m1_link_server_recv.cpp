@@ -1,6 +1,6 @@
-// m1_link_server 拆分单元（LAY-008）：裸帧受理面——12 个 handle_*_frame 契约
-// 解码 + 宿主回调投递（944/952/956/960/963/967 上行命令与 945/953/957/929
-// cell 回程、939 client_deliver 回程、932 信封帧受理含原始 envelope 转发缝）。
+// m1_link_server split unit (LAY-008): raw-frame admission face - 12 handle_*_frame contracts
+// decode + host callback delivery (944/952/956/960/963/967 upstream commands and 945/953/957/929
+// cell return path, 939 client_deliver return path, 932 envelope-frame admission incl. raw envelope forward seam).
 #include "m1_link_server_impl.hpp"
 
 #if !defined(_WIN32)
@@ -80,14 +80,16 @@ void M1LinkServerImpl::handle_cell_register_frame(const std::string& peer, const
         ++rejected_;
         return;
     }
-    // 960 线格式向后兼容（L109 认证凭据面收口）：新版帧 11 字段（第 11 =
-    // credential）。旧版 cell 以 10 字段旧格式（无 credential 字段）注册
-    // 时，decode 层按旧字段数剥离——credential 视为未自证（空），由
-    // 受理面按 registerToken 配置裁决（配置非空即拒 code 6）。因此旧帧
-    // 受理仅在认证关（registerToken 空）时成立；认证开时旧帧在凭据裁决
-    // 处被 code 6 拒，到不了兼容白名单路径（world_app.cpp 凭据先判）。
-    // 混编期间认证关下显式声明白名单投影的旧 cell 才能通过兼容裁决
-    // （见 config.hpp compatWhitelist），不因旧格式静默丢弃。
+    // 960 wire format backward compatibility (L109 auth-credential close out): new frames carry
+    // 11 fields (the 11th = credential). When an old cell registers with the 10-field legacy
+    // format (no credential), the decode layer strips by the old field count: the credential is
+    // treated as unproven (empty), and the admission face adjudicates per registerToken config
+    // (nonempty config = reject with code 6). Thus legacy frames are admitted only with auth off
+    // (empty registerToken); with auth on, they are rejected at credential adjudication with code 6
+    // and never reach the compat-whitelist path (world_app.cpp checks credentials first).
+    // During mixed rollout with auth off, only legacy cells that explicitly declare a whitelist
+    // projection pass the compat gate (see config.hpp compatWhitelist); they are not silently
+    // discarded merely for using the old format.
     const bool full = wire::decode_payload(
         id_of(MsgId::cell_register_request), data, size, fields);
     const bool ok = full ? true
@@ -271,8 +273,8 @@ void M1LinkServerImpl::handle_envelope_frame(const std::string& peer,
         ++rejected_;
         return;
     }
-    // 内层载荷自识（u16 LE id + 契约载荷）；非五族意图内层 = 拒收
-    // 计数——本接收面只装意图族（RouteControl 等内型归各自接线批）。
+    // Inner payload is self-identifying (u16 LE id + contract payload); non-intent-family inner = rejected
+    // count - this face admits only the intent family (inner types such as RouteControl belong to their own wiring batch).
     std::uint16_t inner_id = 0;
     const std::uint8_t* body = nullptr;
     std::size_t body_size = 0;
@@ -290,17 +292,17 @@ void M1LinkServerImpl::handle_envelope_frame(const std::string& peer,
         ++rejected_;
         return;
     }
-    // 多网关 peer 路由（L125 case 1）：入站意图按对端自报名记 会话/请求 →
-    // 网关 peer（下行/回执按所属网关转发）。
+    // Multi-gateway peer routing (L125 case 1): ingress intent records session/request -> gateway peer
+    // by peer self-name (downstream/acks are forwarded via the owning gateway).
     record_intent_peer(intent.session_id, intent.request_id, peer);
     if (env.trace.has_trace()) {
-        intent.trace = env.trace;  // 旗标随信封传播，下游不再重采
+        intent.trace = env.trace;  // flags propagate with the envelope; downstream does not re-sample
     }
     intent.received_ms = trace::now_ms();
     ++received_;
     if (on_intent_raw_) {
-        // 切片2 意图族转发缝：原始 932 packed envelope 原样交给宿主
-        //（World 无内嵌内核时转发到注册 cell；内嵌形态不走此面）。
+        // Slice 2 intent-family forward seam: hand the raw 932 packed envelope to the host
+        // (forwarded to the registered cell when World has no embedded kernel; embedded form does not use this face).
         on_intent_raw_(std::vector<std::uint8_t>(data, data + size));
     }
     if (on_intent_) {

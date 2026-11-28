@@ -12,17 +12,20 @@
 #endif
 
 //------------------------------------------------------------------------------
-// /api/state 快照渲染（gateway 维度 dashboard；调用线程 = 宿主泵线程——
-// dashboard 旁路 pump 面挂在本泵上，会话面走管理器锁，计数面全原子）。
+// /api/state snapshot rendering (gateway-dimension dashboard; calling thread
+// = the host pump thread — the dashboard's side pump face hangs off this
+// pump, the session face goes through the manager lock, and the counter face
+// is all atomic).
 //------------------------------------------------------------------------------
 
-// （gateway_server 拆分单元：dashboard 序列化 + /proc 读取助手）
+// (gateway_server split unit: dashboard serialization + /proc read helpers)
 
 namespace gateway {
 
 namespace {
 
-// JSON 字符串转义（drain_detail 等自由文本进 JSON 时防损坏）。
+// JSON string escaping (prevents corruption when free text such as
+// drain_detail goes into JSON).
 std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -47,7 +50,7 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
-// /proc/self 读取（同 world dashboard_data 口径；读失败返回 0）。
+// /proc/self read (same terms as world dashboard_data; returns 0 on read failure).
 std::uint64_t read_proc_u64(const std::string& path, std::size_t skip_fields) {
     std::ifstream in(path);
     if (!in) {
@@ -65,7 +68,7 @@ std::uint64_t read_proc_u64(const std::string& path, std::size_t skip_fields) {
 }
 
 std::uint64_t proc_rss_kb() {
-    return read_proc_u64("/proc/self/statm", 1) * 4;  // 页数 × 4KB→KB(4096/1024)
+    return read_proc_u64("/proc/self/statm", 1) * 4;  // page count × 4KB → KB (4096/1024)
 }
 
 std::uint64_t proc_threads() {
@@ -99,7 +102,7 @@ const char* drain_state_label(std::int32_t state) {
 } // namespace
 
 std::string GatewayServer::dashboardJson() const {
-    // 会话面（管理器锁内取全量，按状态分桶）
+    // Session face (read everything under the manager lock, bucketed by state)
     std::uint64_t online = 0;
     std::uint64_t authenticated = 0;
     std::uint64_t retained = 0;
@@ -112,7 +115,7 @@ std::string GatewayServer::dashboardJson() const {
         }
     }
 
-    // 进程期 uptime（wall 钟构造点起算）
+    // Process-lifetime uptime (measured from the wall-clock construction point)
     const std::uint64_t uptime_ms = wall_now_ms() - startedWallMs_;
     const std::uint64_t ticks = pumpTicks_.load(std::memory_order_relaxed);
     const double pump_hz = uptime_ms > 0 ? static_cast<double>(ticks) * 1000.0 /

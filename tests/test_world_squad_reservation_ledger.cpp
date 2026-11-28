@@ -1,7 +1,7 @@
-// 小队容量预留账本单测（D11 issuer=Base 批②验收，04 §4.3 分批表）：
-// 预留记账四路径——无容量(1) / 排空(3) / 过期回收(sweep+validate 窗已过) /
-// 消费释放(consume 逐槽销账)，外加实例未知(2)与 hold 抵扣超卖拒绝。
-// 直编 squad_reservation_ledger.cpp（自包含纯组件，无 net 依赖，两态可编译）。
+// Squad capacity reservation ledger unit test (D11 issuer=Base batch 2 acceptance, 04 §4.3 staged table):
+// Four reservation accounting paths -- no capacity(1) / draining(3) / expired reclaim (sweep + validate window elapsed) /
+// consume release (consume releases per slot), plus unknown instance(2) and hold-deduction oversell rejection.
+// Directly compiles squad_reservation_ledger.cpp (self-contained pure component, no net dependency, compiles in both states).
 #include "world_app/squad_reservation_ledger.hpp"
 
 #include <cstdint>
@@ -29,11 +29,11 @@ int g_failures = 0;
         }                                                                          \
     } while (0)
 
-// 可编程容量视图：测试事实源（instance 已知/排空/余量逐例注入）。
+// Programmable capacity view: test source of truth (instance known/draining/free injected per case).
 struct FakeCapacityView final : SquadCapacityView {
     std::vector<std::uint64_t> known;
     std::vector<std::uint64_t> draining;
-    std::vector<std::pair<std::uint64_t, std::int32_t>> free;  // cell → 余量
+    std::vector<std::pair<std::uint64_t, std::int32_t>> free;  // cell -> free slots
 
     bool instance_known(std::uint64_t instance_id) const override {
         for (const auto id : known) {
@@ -74,12 +74,12 @@ SquadCapacityRequest make_request(std::uint64_t request_id, std::uint64_t party_
     return req;
 }
 
-// 正路径 + hold 抵扣：视图余量不因预留变，有效余量 = 原值 − hold。
+// Positive path + hold deduction: view free slots don't change on reservation, effective free = raw - hold.
 bool test_grant_and_hold_deduction() {
     FakeCapacityView view;
     view.known = {42};
     view.free = {{7, 5}};
-    SquadReservationLedger ledger(view, 1000);  // 窗 1000ms
+    SquadReservationLedger ledger(view, 1000);  // window 1000ms
 
     const auto g1 = ledger.request(make_request(1, 100, 42, 7, 3), 100);
     TEST_ASSERT(g1.granted && g1.code == 0, "余量充足应 grant");
@@ -95,7 +95,7 @@ bool test_grant_and_hold_deduction() {
     TEST_ASSERT(snap.roster_hash == "hash-100", "roster_hash 透传");
     TEST_ASSERT(snap.slots == 3 && snap.held == 3, "原始槽数与未消费余槽");
 
-    // 视图余量仍 5，有效余量 = 5 − 3 = 2：申请 3 拒，申请 2 过。
+    // View free still 5, effective free = 5 - 3 = 2: request 3 rejected, request 2 granted.
     const auto g2 = ledger.request(make_request(2, 101, 42, 7, 3), 110);
     TEST_ASSERT(!g2.granted && g2.code == 1, "hold 抵扣后不足应拒 code 1");
     const auto g3 = ledger.request(make_request(3, 102, 42, 7, 2), 120);
@@ -105,7 +105,7 @@ bool test_grant_and_hold_deduction() {
     return true;
 }
 
-// 实例未知（code 2）：不记账不铸造。
+// Instance unknown (code 2): no accounting, no id minted.
 bool test_unknown_instance_rejected() {
     FakeCapacityView view;
     view.known = {42};
@@ -120,7 +120,7 @@ bool test_unknown_instance_rejected() {
     return true;
 }
 
-// 排空（code 3）：优先于容量裁决（design：排空中明确码回传）。
+// Draining (code 3): takes precedence over capacity adjudication (design: explicit code returned while draining).
 bool test_draining_instance_rejected() {
     FakeCapacityView view;
     view.known = {42};
@@ -134,7 +134,7 @@ bool test_draining_instance_rejected() {
     return true;
 }
 
-// 无容量（code 1）：余量不足与非法槽数都不记账。
+// No capacity (code 1): insufficient free slots and illegal slot counts are both not accounted.
 bool test_no_capacity_rejected() {
     FakeCapacityView view;
     view.known = {42};
@@ -149,7 +149,7 @@ bool test_no_capacity_rejected() {
     return true;
 }
 
-// 消费释放：逐凭证 consume 每张放一槽，hold 清零即销账；重复消费 false。
+// Consume release: consume releases one slot per voucher, hold reaching zero closes the account; repeated consume = false.
 bool test_consume_releases_slots() {
     FakeCapacityView view;
     view.known = {42};
@@ -171,19 +171,19 @@ bool test_consume_releases_slots() {
     TEST_ASSERT(!ledger.consume("sq-1", 180), "销账后消费 false");
     TEST_ASSERT(ledger.find("sq-1", snap) == false, "销账不可读");
 
-    // 释放后容量可复用：同余量再 grant 过。
+    // Capacity reusable after release: another grant with the same free amount succeeds.
     const auto g2 = ledger.request(make_request(2, 200, 42, 7, 3), 190);
     TEST_ASSERT(g2.granted, "消费释放后容量复用");
     return true;
 }
 
-// 过期回收：sweep 整批回收放 hold；validate 窗已过 false（签发面 code 4 依据）；
-// 过期触达 consume false 且即回收。
+// Expired reclaim: sweep reclaims a whole batch and releases hold; validate false once window elapsed (basis for issuer-face code 4);
+// expired-then-consume returns false and reclaims immediately.
 bool test_expiry_sweep_and_validate() {
     FakeCapacityView view;
     view.known = {42};
     view.free = {{7, 4}};
-    SquadReservationLedger ledger(view, 100);  // 窗 100ms
+    SquadReservationLedger ledger(view, 100);  // window 100ms
 
     const auto g = ledger.request(make_request(1, 100, 42, 7, 4), 100);
     TEST_ASSERT(g.granted && g.expires_at == 200, "窗 100ms grant");
@@ -197,12 +197,12 @@ bool test_expiry_sweep_and_validate() {
     TEST_ASSERT(ledger.live_count() == 0 && ledger.held_slots(7) == 0,
                 "回收放 hold");
 
-    // 回收后容量复用。
+    // Capacity reused after reclaim.
     const auto g2 = ledger.request(make_request(2, 200, 42, 7, 4), 210);
     TEST_ASSERT(g2.granted, "回收后容量复用");
 
-    // 先消费一张释放一槽（有效余量 4−3=1 可再 grant）；过期触达 consume：
-    // false 且即回收（该条 hold 整条放）。
+    // Consume one first to release a slot (effective free 4-3=1 allows another grant); consume after expiry:
+    // false and reclaims immediately (that entry's hold released in full).
     TEST_ASSERT(ledger.consume("sq-2", 215), "消费一槽释放 hold");
     const auto g3 = ledger.request(make_request(3, 300, 42, 7, 1), 220);
     TEST_ASSERT(g3.granted, "释放后余量可 grant");

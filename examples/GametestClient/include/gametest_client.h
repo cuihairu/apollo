@@ -30,58 +30,58 @@ public:
     GametestClient();
     ~GametestClient();
 
-    // 连接管理
+    // Connection management
     bool connect(const std::string& host, int port);
     void disconnect();
     ClientState getState() const { return state_; }
 
-    // 认证
+    // Authentication
     bool login(const std::string& username, const std::string& password);
     bool autoLogin(const std::string& configFile = "config/login.json");
     void saveLoginConfig(const std::string& username, const std::string& password,
                         const std::string& configFile = "config/login.json");
 
-    // 消息处理
+    // Message handling
     void sendMessage(const json& message);
     void setMessageHandler(MessageHandler handler) { messageHandler_ = handler; }
     void setLogHandler(LogHandler handler) { logHandler_ = handler; }
 
-    // 运行循环
+    // Run loop
     void run();
     void stop();
 
-    // 获取服务器信息
+    // Get server info
     json getServerInfo() const { return serverInfo_; }
 
 private:
-    // 网络线程函数
+    // Network thread function
     void networkThread();
     void processMessage(const std::string& message);
 
-    // 日志输出
+    // Log output
     void log(const std::string& message);
     void logError(const std::string& error);
 
-    // 成员变量
+    // Member variables
     std::string host_;
     int port_;
     ClientState state_;
     std::atomic<bool> running_;
     std::unique_ptr<std::thread> networkThread_;
 
-    // 消息队列
+    // Message queue
     std::queue<json> messageQueue_;
     std::mutex queueMutex_;
     std::condition_variable queueCondition_;
 
-    // 处理器
+    // Handlers
     MessageHandler messageHandler_;
     LogHandler logHandler_;
 
-    // 服务器信息
+    // Server info
     json serverInfo_;
 
-    // 认证信息
+    // Authentication info
     std::string authToken_;
     std::string username_;
 };

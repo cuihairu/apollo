@@ -1,22 +1,29 @@
 #pragma once
 
-// Machined 监督面（P3-1 批 F——term-contract §1.3「拉起/重启」半边；§7 口径：
-// 进程本身拉起归 machined，重启策略 = 编队配置，mgr 只消费事件不做进程管理）。
+// Machined supervision face (P3-1 batch F -- the "spawn/restart" half of term-contract
+// §1.3; §7 contract: process spawning belongs to machined, restart policy = formation
+// configuration, the mgr only consumes events and does no process management).
 //
-// 最小闭环：roster 花名册（name | component_id | command args...）→ 启动期
-// 全量拉起 → 主循环 WNOHANG 收割死亡 → 按上限+线性退避自动重启（超限放弃
-// 并记录）。死亡/重生事件以行文本落日志；死亡事件跨进程上报（DeathNotify，
-// G-1 收尾批增量①）由主循环合流——component_id 非零者上 wire，零 = 未入
-// 编队仅落日志。
+// Minimal closed loop: roster (name | component_id | command args...) -> spawn all
+// during startup -> main loop reaps deaths with WNOHANG -> automatic restart with
+// cap + linear backoff (give up and record once over the limit). Death/respawn
+// events are logged as line text; cross-process death reporting (DeathNotify,
+// G-1 closeout batch increment (1)) is merged by the main loop -- entries with a
+// non-zero component_id go on the wire, zero = not in a formation, logged only.
 //
-// 平台口径：POSIX only（fork/execvp/waitpid）——部署目标是 Linux 服务器；
-// Windows 下本文件编译为空转（roster 载入即告警放弃，进程发现面照常）。
-// roster 口径：每行 `name | component_id | zone_id | command args...`
-// （component_id 列可省 = 0 未入编队；zone_id 列再可省 = 0 未分配 Zone——
-// 判据 = 第三字段纯数字才认作 zone 列，否则原样归命令，兼容两列旧格式），
-// # 注释、空行跳过；不支持引号转义（骨架期，命令面从简）。
-// zone 列消费面（§6 死亡行窗口处置）：死亡事件携带 zone_id，manager 域按
-// Zone 行反查进保活窗口（baseappmgr --suspend-window-ticks）。
+// Platform contract: POSIX only (fork/execvp/waitpid) -- the deployment target is
+// Linux servers; on Windows this file compiles to a no-op (warn and give up at
+// roster load, the process-discovery face works as usual).
+// Roster contract: one entry per line, `name | component_id | zone_id | command args...`
+// (the component_id column may be omitted = 0, not in a formation; the zone_id column
+// may additionally be omitted = 0, no Zone assigned -- the test is: the third field
+// counts as the zone column only if it is purely numeric, otherwise it stays part of
+// the command, keeping the old two-column format compatible),
+// `#` comments and blank lines skipped; no quote escaping (skeleton stage, keep the
+// command face simple).
+// Zone-column consumer (§6 death-row window handling): death events carry zone_id,
+// and the manager domain looks up the Zone row to enter the keep-alive window
+// (baseappmgr --suspend-window-ticks).
 
 #include <cstdint>
 #include <string>
@@ -26,48 +33,50 @@ namespace machined {
 
 struct RosterEntry {
     std::string name;
-    std::uint64_t component_id = 0;   // 编队组件号（0 = 未入编队，死亡不上 wire）
-    std::uint32_t zone_id = 0;        // 宿主 Zone（0 = 未分配；死亡上报携带）
-    std::string command;              // 原始命令串（日志/重组用）
-    std::vector<std::string> args;    // 空白切分后的 argv
+    std::uint64_t component_id = 0;   // formation component number (0 = not in a formation, death not put on the wire)
+    std::uint32_t zone_id = 0;        // hosting Zone (0 = unassigned; carried by death reports)
+    std::string command;              // raw command string (for logs / re-assembly)
+    std::vector<std::string> args;    // argv after whitespace splitting
 };
 
-// 载入 roster 文件；false = 文件不可读（空文件合法 = 空表）
+// Load the roster file; false = file unreadable (an empty file is legal = empty table)
 [[nodiscard]] bool load_roster(const std::string& path, std::vector<RosterEntry>& out);
 
 struct SupervisorEvent {
     enum class Kind {
-        Born,      // 拉起成功
-        Died,      // 子进程退出（含退出码）
-        Restarted, // 退避后重启
-        GivenUp,   // 重启超限放弃
+        Born,      // spawned successfully
+        Died,      // child process exited (with exit code)
+        Restarted, // restarted after backoff
+        GivenUp,   // restarts exceeded the limit, given up
     };
     Kind kind;
     std::string name;
-    std::uint64_t component_id = 0;  // 编队组件号（roster 声明；0 = 未入编队）
-    std::uint32_t zone_id = 0;       // 宿主 Zone（roster 声明；0 = 未分配）
-    int exit_code = 0;        // Died：waitpid 状态转出的退出码
-    int restart_count = 0;    // 已重启次数（Restarted/GivenUp 语义）
+    std::uint64_t component_id = 0;  // formation component number (declared in roster; 0 = not in a formation)
+    std::uint32_t zone_id = 0;       // hosting Zone (declared in roster; 0 = unassigned)
+    int exit_code = 0;        // Died: exit code translated from the waitpid status
+    int restart_count = 0;    // restarts so far (Restarted/GivenUp semantics)
 };
 
 class Supervisor {
 public:
-    // roster：花名册（拷贝入监督表，启动期 spawn_all 全量拉起）；
-    // restart_limit：单条目重启上限（超限放弃）；backoff_base_ms：线性退避
-    // 基数（第 n 次重启延迟 = n × backoff_base_ms）
-    // run_dir：落 `.run/<name>.pid` 文件面（dashboard 编队块读取；空 = 不落）。
+    // roster: the roster (copied into the supervision table; spawn_all spawns everything at startup);
+    // restart_limit: per-entry restart cap (give up once over); backoff_base_ms: linear-backoff
+    // base (delay before the n-th restart = n x backoff_base_ms)
+    // run_dir: where `.run/<name>.pid` files are written (read by the dashboard formation
+    // block; empty = write nothing).
     explicit Supervisor(const std::vector<RosterEntry>& roster, int restart_limit = 5,
                         std::uint32_t backoff_base_ms = 1000,
                         std::string run_dir = {});
 
-    // 拉起全部花名册条目（append 事件到 out）。已有存活子进程时幂等跳过
+    // Spawn every roster entry (append events to out). Idempotently skips when live children already exist
     void spawn_all(std::uint64_t now_ms, std::vector<SupervisorEvent>& out);
 
-    // 主循环收割：非阻塞轮询全部子进程；死亡即按策略重启（退避期不重启，
-    // 到点自动重生）。调用方以 ~50ms 节拍喂入（与主循环同源）
+    // Main-loop reaping: non-blocking poll of all children; a death triggers a policy restart
+    // (no restart during backoff, automatic respawn when due). The caller feeds ticks at a
+    // ~50ms cadence (same source as the main loop)
     void poll(std::uint64_t now_ms, std::vector<SupervisorEvent>& out);
 
-    // 关停面：向全部存活子进程发 SIGTERM（不等待——骨架口径）
+    // Shutdown face: send SIGTERM to every live child (no waiting -- skeleton contract)
     void terminate_all() noexcept;
 
     [[nodiscard]] std::size_t alive_count() const noexcept;
@@ -78,7 +87,7 @@ private:
         bool alive = false;
         int pid = -1;
         int restart_count = 0;
-        std::uint64_t respawn_at_ms = 0;  // 退避到期时刻（0 = 未排程重试）
+        std::uint64_t respawn_at_ms = 0;  // backoff deadline (0 = no retry scheduled)
     };
 
     void spawn_one(Child& c, std::uint64_t now_ms,
@@ -87,7 +96,7 @@ private:
     std::vector<Child> children_;
     int restart_limit_;
     std::uint32_t backoff_base_ms_;
-    std::string run_dir_;  // `.run/<name>.pid` 落盘目录（空 = 不落）
+    std::string run_dir_;  // directory for `.run/<name>.pid` files (empty = write nothing)
 };
 
 } // namespace machined

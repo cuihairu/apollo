@@ -1,6 +1,6 @@
 /**
  * @file crypto_cipher.cpp
- * @brief SimpleCipher 对称简化加密与 HMAC-SHA256
+ * @brief SimpleCipher simplified symmetric encryption and HMAC-SHA256
  */
 
 #include "apollo/utils/crypto.h"
@@ -12,7 +12,7 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// SimpleCipher 实现
+// SimpleCipher implementation
 //==============================================================================
 
 void SimpleCipher::xorCipher(const void* input, void* output, size_t size,
@@ -129,11 +129,11 @@ std::string SimpleCipher::substitutionDecipher(const std::string& input,
 }
 
 //==============================================================================
-// HMAC 实现
+// HMAC implementation
 //==============================================================================
 
 std::string HMAC::md5(const std::string& key, const void* data, size_t size) {
-    // 简化实现：使用 SHA-256 替代
+    // Simplified implementation: use SHA-256 as a substitute
     return sha256(key, data, size);
 }
 

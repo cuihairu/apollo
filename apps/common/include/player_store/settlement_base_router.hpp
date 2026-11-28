@@ -1,24 +1,28 @@
 #pragma once
 
-// D12 逐 Base 结算选路（同区多 Base 部分成功切片）：cell 结算面按玩家解析
-// 归属 Base 端点（917/918 目录解析面回带的 base_host/base_port——登录实拨
-// 端点随落点成行），逐玩家拨 958 送分。目录面未配 / 解析失败 / 端点未声明
-// = 单 Base 配置兜底（现状语义零回归）。
+// D12 per-Base settlement routing (partial-success slice across multiple Bases in one zone): the cell's
+// settlement side resolves each player's owning Base endpoint (the base_host/base_port returned by the 917/918
+// directory resolution surface -- the actually dialed login endpoint follows the landing), then dials 958 per
+// player to deliver the score. Directory not configured / resolution failed / endpoint undeclared = the
+// single-Base backstop (zero regression to current semantics).
 //
-// 选路面（header-only 直编习语，同 store_dial.hpp）：
-//   - player → 端点缓存：目录显式给出的端点即入缓存（= 兜底端点者亦然
-//     ——目录显式归属是事实，不因恰为兜底而区别）；命中不重解析。失败
-//     清条目——传输失败（无回包/回包畸形）与业务级失配（accepted=false，
-//     锚点已迁走等）都清：下次重解析拿新端点（挂账重试自愈）。目录解析
-//     失败/未声明的兜底落法不入缓存——目录面缺席不当作玩家归属。
-//   - 端点 → StoreDial 懒装配：每端点一拨（同进程多 LinkManager 实例互
-//     不相扰）；传输失败随条目一并拆除（下次重拨新链，不留死链）。兜底
-//     端点复用宿主借用拨（config.default_dial = baseBusinessDial_，不重复
-//     拨同端点）。
-//   - 首拨前 waitUp（RpcClient::call_async 链路非 kUp 即败——懒装配后立即
-//     调用会假败；waitUp 有界 3s 自带超时）。
+// Routing surface (header-only direct-compile idiom, same as store_dial.hpp):
+//   - player -> endpoint cache: endpoints explicitly given by the directory enter the cache (including those
+//     that equal the backstop endpoint -- an explicit directory attribution is a fact, not treated differently
+//     for coincidentally being the backstop); a hit skips re-resolution. Failures clear the entry -- both
+//     transport failures (no reply / malformed reply) and business-level mismatches (accepted=false, e.g. the
+//     anchor has migrated away) clear it: the next re-resolution fetches a fresh endpoint (pending retries
+//     self-heal). The backstop landing used when directory resolution fails or the endpoint is undeclared does
+//     not enter the cache -- a missing directory side is not treated as player attribution.
+//   - endpoint -> StoreDial lazy wiring: one dial per endpoint (multiple LinkManager instances in the same
+//     process do not interfere); a transport failure tears the dial down along with the entry (the next call
+//     dials a fresh link, no dead links left behind). The backstop endpoint reuses the host's borrowed dial
+//     (config.default_dial = baseBusinessDial_, no duplicate dial to the same endpoint).
+//   - waitUp before the first call (RpcClient::call_async fails unless the link is kUp -- calling right after
+//     lazy wiring would produce a spurious failure; waitUp has a built-in bounded 3s timeout).
 //
-// 线程纪律：send 只在内核线程结算段调用（同 businessSeq_ 独占域），不带锁。
+// Threading discipline: send is only called in the settlement phase of the kernel thread (the same exclusive
+// domain as businessSeq_), with no locks.
 
 #include "player_store/business_wire.hpp"
 #include "player_store/store_dial.hpp"
@@ -40,13 +44,15 @@ public:
     struct Config {
         std::string route_json;
         std::string self_name = "world";
-        // 单 Base 兜底端点（宿主 baseBusiness 配置同源；port 0 = 面关——
-        // send 恒败挂账）。
+        // Single-Base backstop endpoint (same source as the host's baseBusiness config; port 0 = surface
+        // closed -- send always fails and the entry stays pending).
         std::string default_host;
         std::uint16_t default_port = 0;
-        // 兜底端点的借用拨（宿主 baseBusinessDial_；null = 兜底端点自装配）。
+        // Borrowed dial for the backstop endpoint (the host's baseBusinessDial_; null = the backstop endpoint
+        // wires itself up).
         StoreDial* default_dial = nullptr;
-        // 目录解析面（917/918；port 0 = 不解析——恒走单 Base 兜底）。
+        // Directory resolution surface (917/918; port 0 = do not resolve -- always go to the single-Base
+        // backstop).
         std::string directory_host;
         std::uint16_t directory_port = 0;
     };
@@ -73,43 +79,46 @@ public:
         }
     };
 
-    // 结算落账：按玩家解析归属 Base（918 base_host/base_port；未声明 =
-    // 单 Base 兜底），拨 958 送分。返回 Base 是否受理（accepted）——传输
-    // 不可达/回包畸形/受理拒绝 = false（调用面挂账语义）。
+    // Settlement posting: resolve the owning Base per player (918 base_host/base_port; undeclared =
+    // single-Base backstop), dial 958 and deliver the score. Returns whether Base accepted (accepted) --
+    // transport unreachable / malformed reply / acceptance refused = false (the caller keeps the entry
+    // pending).
     bool send(std::uint64_t player_id, const business::ScoreCreditRequest& request) {
         Endpoint ep;
         if (!cached_endpoint(player_id, ep)) {
             ep = resolve_via_directory(player_id);
             if (!ep.declared()) {
-                ep = default_endpoint();  // 未声明：兜底（不固化——目录缺席不当作归属）
+                ep = default_endpoint();  // undeclared: backstop (not persisted -- directory absence is not treated as attribution)
             } else {
-                remember(player_id, ep);  // 目录显式端点：缓存（= 兜底者亦然）
+                remember(player_id, ep);  // explicit directory endpoint: cached (even if it equals the backstop)
             }
         }
         auto* dial = dial_for(ep);
         if (dial == nullptr) {
-            forget(player_id);  // 兜底也面关：条目不粘毒
+            forget(player_id);  // even the backstop is closed: the entry is not left poisoned
             return false;
         }
         const auto reply = dial->call(business::encodeFrame(request));
         business::ScoreCreditReply rep;
         apollo::protocol::SessionID sid = 0;
         if (!reply || !business::decodeFrame(*reply, rep, sid)) {
-            // 传输域失效：清缓存 + 拆拨——补齐重试重解析（迁移后新端点）
+            // Transport-domain failure: clear cache + tear down the dial -- the refill retry re-resolves
+            // (fresh endpoint after migration)
             forget(player_id);
             drop_dial(ep);
             return false;
         }
         if (!rep.accepted) {
-            // 业务级失配（锚点已迁走/离线/迁移中）：清缓存——挂账重试重
-            // 解析（真实端点已随目录行更新），不粘旧端点
+            // Business-level mismatch (anchor migrated away / offline / migrating): clear the cache -- the
+            // pending retry re-resolves (the real endpoint has already been updated with the directory row),
+            // no stale endpoint kept
             forget(player_id);
             return false;
         }
         return true;
     }
 
-    // 观测面（测试用）：目录解析次数 / 缓存命中次数。
+    // Observers (for tests): directory resolution count / cache hit count.
     std::uint64_t resolve_count() const { return resolve_count_; }
     std::uint64_t cache_hit_count() const { return cache_hit_count_; }
 
@@ -132,11 +141,12 @@ private:
 
     void forget(std::uint64_t player_id) { endpoints_.erase(player_id); }
 
-    // 目录解析（917 问 → 918 回带 base_host/base_port）。目录面未配/解析
-    // 失败/端点未声明 = 返回未声明端点（调用面落兜底）。解析拨常驻（链路
-    // 断开由泵自愈重连）；首拨前 waitUp（懒装配后立即调用会假败——call_
-    // async 链路非 kUp 即败），首次连通后断开 = 快速失败（重试/补齐路径
-    // 自愈，不逐次拖 3s 等待窗）。
+    // Directory resolution (917 query -> 918 reply carrying base_host/base_port). Directory not configured /
+    // resolution failed / endpoint undeclared = return an undeclared endpoint (the caller falls back to the
+    // backstop). The resolution dial is long-lived (link breaks are reconnected by the pump's self-healing);
+    // waitUp before the first call (calling right after lazy wiring would produce a spurious failure --
+    // call_async fails unless the link is kUp); a disconnect after the first success = fast failure
+    // (self-healing on the retry/refill path, without dragging out a 3s wait window on every call).
     Endpoint resolve_via_directory(std::uint64_t player_id) {
         ++resolve_count_;
         if (config_.directory_port == 0) {
@@ -200,7 +210,7 @@ private:
         auto dial = std::make_unique<StoreDial>(config_.route_json, config_.self_name,
                                                 "base", ep.host, ep.port);
         if (!dial->ready() || !dial->waitUp()) {
-            return nullptr;  // 装配/首拨不成：不留半拨（下次重装配）
+            return nullptr;  // wiring/first dial failed: no half-dial left behind (wired again next time)
         }
         dials_[key] = std::move(dial);
         return dials_[key].get();
@@ -210,7 +220,7 @@ private:
         const std::string key = ep.host + ":" + std::to_string(ep.port);
         const auto it = dials_.find(key);
         if (it == dials_.end()) {
-            return;  // 借用拨归宿主管，不拆
+            return;  // the borrowed dial belongs to its owner, not torn down here
         }
         it->second->shutdown();
         dials_.erase(it);

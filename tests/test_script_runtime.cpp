@@ -1,13 +1,13 @@
-// ScriptRuntime 沙盒宿主测试（scripting-lua.md §2/§4/§6）。
+// ScriptRuntime sandbox host tests (scripting-lua.md §2/§4/§6).
 //
-// 覆盖：
-//   - 标准库白名单（base/string/table/math/utf8/coroutine 可用）
-//   - 沙盒缺省（io/os/debug/dofile/loadfile/collectgarbage 不可见）
-//   - load 只收文本（二进制 chunk 拒绝）
-//   - 指令预算中断（死循环中止、状态可恢复）
-//   - 内存上限（超限 error，不 OOM 进程）
-//   - pcall 隔离（运行时错误不崩进程，计数入 fault）
-//   - 具名模块注入（§4.1 启动期注入唯一通道）
+// Coverage:
+//   - Standard library whitelist (base/string/table/math/utf8/coroutine available)
+//   - Sandbox defaults (io/os/debug/dofile/loadfile/collectgarbage not visible)
+//   - load accepts text only (binary chunks rejected)
+//   - Instruction budget interruption (infinite loop aborted, state recoverable)
+//   - Memory cap (error on exceed, no process OOM)
+//   - pcall isolation (runtime errors do not crash the process, counted as faults)
+//   - Named module injection (§4.1, the sole startup-time injection channel)
 
 #include <cstdint>
 #include <fstream>
@@ -26,14 +26,14 @@ namespace {
 
 ScriptConfig make_config() {
     ScriptConfig cfg;
-    cfg.instruction_budget = 100000;  // 死循环必超
+    cfg.instruction_budget = 100000;  // infinite loop must exceed it
     cfg.memory_limit_bytes = 1 << 20;
     return cfg;
 }
 
 }  // namespace
 
-// ── 白名单库 ──────────────────────────────────────────────
+// ── Whitelist libraries ──────────────────────────────────
 
 TEST(ScriptRuntime, WhitelistLibrariesAvailable) {
     ScriptRuntime rt(make_config());
@@ -55,20 +55,21 @@ result = os == nil and io == nil and debug == nil
 
 TEST(ScriptRuntime, LoadRejectsBytecode) {
     ScriptRuntime rt(make_config());
-    // 二进制 chunk 签名（\x1bLua）——load 只收文本（§2：一切字节串按源码处理；
-    // 预编译产物走 §3.5 缓存装载面（manifest 三元组校验），不经 `load`）
+    // Binary chunk signature (\x1bLua) — load accepts text only (§2: every
+    // byte string is treated as source; precompiled artifacts go through the
+    // §3.5 cache load face with manifest triple validation, never `load`)
     const std::string chunk = std::string("\x1bLua garbage-not-real-bytecode", 28);
     EXPECT_FALSE(rt.call_string("b", chunk));
     EXPECT_EQ(rt.stats().fault_syntax, 1u);
 }
 
-// ── 指令预算 ──────────────────────────────────────────────
+// ── Instruction budget ───────────────────────────────────
 
 TEST(ScriptRuntime, InstructionBudgetInterruptsLoop) {
     ScriptRuntime rt(make_config());
     EXPECT_FALSE(rt.call_string("loop", "while true do end"));
     EXPECT_EQ(rt.stats().fault_budget, 1u);
-    // 中断后状态可恢复（错误隔离，不崩进程）
+    // state recoverable after the interrupt (fault isolation, no process crash)
     rt.reset_budget();
     EXPECT_TRUE(rt.call_string("ok", "result = 1"));
     EXPECT_EQ(rt.get_global_string("result"), "1");
@@ -76,34 +77,34 @@ TEST(ScriptRuntime, InstructionBudgetInterruptsLoop) {
 
 TEST(ScriptRuntime, BudgetRechargesPerCall) {
     ScriptRuntime rt(make_config());
-    // 死循环两次调用各自独立耗尽预算
+    // each of the two infinite-loop calls burns its own budget independently
     EXPECT_FALSE(rt.call_string("l1", "while true do end"));
     EXPECT_FALSE(rt.call_string("l2", "while true do end"));
     EXPECT_EQ(rt.stats().fault_budget, 2u);
 }
 
-// ── 内存上限 ──────────────────────────────────────────────
+// ── Memory cap ───────────────────────────────────────────
 
 TEST(ScriptRuntime, MemoryLimitEnforced) {
     ScriptRuntime rt(make_config());
-    // 1MB 上限下灌 100 万条 100 字节串必然超限
+    // one million 100-byte strings under a 1MB cap must exceed it
     EXPECT_FALSE(rt.call_string("oom",
         "local t = {} for i = 1, 1000000 do t[i] = string.rep('x', 100) end"));
-    // 超限后 Lua 会继续重试分配（含错误消息本身），计数 ≥1 而非精确 1
+    // after the cap Lua keeps retrying allocations (error message included), so the count is ≥1 rather than exactly 1
     EXPECT_GE(rt.stats().fault_memory, 1u);
-    // 超限后状态可继续（后续小调用正常）
+    // state continues past the cap (subsequent small calls work)
     rt.reset_budget();
     EXPECT_TRUE(rt.call_string("ok", "result = 2"));
     EXPECT_EQ(rt.get_global_string("result"), "2");
 }
 
-// ── 错误隔离 ──────────────────────────────────────────────
+// ── Fault isolation ──────────────────────────────────────
 
 TEST(ScriptRuntime, PcallIsolatesRuntimeError) {
     ScriptRuntime rt(make_config());
     EXPECT_FALSE(rt.call_string("bad", "error('boom')"));
     EXPECT_EQ(rt.stats().fault_runtime, 1u);
-    // 之后状态健康可继续
+    // state stays healthy and keeps working afterwards
     EXPECT_TRUE(rt.call_string("ok", "result = 3"));
     EXPECT_EQ(rt.get_global_string("result"), "3");
 }
@@ -119,7 +120,7 @@ TEST(ScriptRuntime, FaultSinkReceivesEvents) {
     EXPECT_NE(events[0].message.find("boom"), std::string::npos);
 }
 
-// ── 具名模块注入（§4.1） ──────────────────────────────────
+// ── Named module injection (§4.1) ────────────────────────
 
 namespace {
 
@@ -142,7 +143,7 @@ TEST(ScriptRuntime, RegisterModuleExposesApi) {
     EXPECT_EQ(rt.get_global_string("result"), "42");
 }
 
-// ── 模块热替换（§3.2 原子性与回滚） ──────────────────────
+// ── Module hot swap (§3.2 atomicity and rollback) ────────
 
 TEST(ScriptRuntime, SwapModuleAtomic) {
     ScriptRuntime rt(make_config());
@@ -157,7 +158,7 @@ TEST(ScriptRuntime, SwapModuleFailureKeepsOld) {
     ScriptRuntime rt(make_config());
     rt.swap_module({"quest", 41, {}}, "return { version = 41 }");
     EXPECT_FALSE(rt.swap_module({"quest", 42, {}}, "error('broken patch')"));
-    // 旧表未被替换（冻结区语义：编译/冒烟失败不触活跃引用）
+    // old table not replaced (frozen-zone semantics: compile/smoke failure never touches live references)
     EXPECT_TRUE(rt.call_string("t", "result = quest.version"));
     EXPECT_EQ(rt.get_global_string("result"), "41");
 }
@@ -199,7 +200,7 @@ TEST(ScriptRuntime, RollbackRestoresFrozen) {
     EXPECT_TRUE(rt.rollback_module("m"));
     EXPECT_TRUE(rt.call_string("t", "result = m.version"));
     EXPECT_EQ(rt.get_global_string("result"), "1");
-    // 再回滚一次 → 冷冻区已空，失败
+    // rolling back again → frozen zone already empty, fails
     EXPECT_FALSE(rt.rollback_module("m"));
 }
 
@@ -215,7 +216,7 @@ TEST(ScriptRuntime, ReloadListenerFires) {
     EXPECT_EQ(events[0], "m:7");
 }
 
-// ── 属性钩子窗口（§5.1/§5.2） ─────────────────────────────
+// ── Attribute hook window (§5.1/§5.2) ────────────────────
 
 namespace {
 std::vector<ScriptRuntime::AttrChange> make_changes() {
@@ -243,8 +244,8 @@ TEST(ScriptRuntime, AttrHookOutOfWhitelistSkipped) {
     rt.call_string("hook", "function onAttrChanged(e, a, o, n) return n + 100 end");
     ASSERT_TRUE(rt.set_attr_hook("onAttrChanged"));
     auto changes = make_changes();
-    rt.run_attr_hook_window(changes, {7}, 1000000);  // 只有 attr 7 在白名单
-    EXPECT_EQ(changes[0].new_value, 20);  // 白名单外原值不动
+    rt.run_attr_hook_window(changes, {7}, 1000000);  // only attr 7 is whitelisted
+    EXPECT_EQ(changes[0].new_value, 20);  // out-of-whitelist value untouched
     EXPECT_EQ(changes[2].new_value, 102);
     EXPECT_GE(rt.stats().attr_hook_skipped_whitelist, 2u);
 }
@@ -255,10 +256,10 @@ TEST(ScriptRuntime, AttrHookErrorKeepsOriginal) {
     ASSERT_TRUE(rt.set_attr_hook("onAttrChanged"));
     auto changes = make_changes();
     rt.run_attr_hook_window(changes, {3}, 1000000);
-    EXPECT_EQ(changes[0].new_value, 20);  // 错误 → 原值
+    EXPECT_EQ(changes[0].new_value, 20);  // error → original value
     EXPECT_EQ(changes[1].new_value, 6);
-    EXPECT_EQ(rt.stats().attr_hook_faults, 2u);  // 两个 attr 3 条目均出错
-    // 状态可继续
+    EXPECT_EQ(rt.stats().attr_hook_faults, 2u);  // both attr 3 entries faulted
+    // state can continue
     EXPECT_TRUE(rt.call_string("ok", "result = 1"));
 }
 
@@ -267,10 +268,10 @@ TEST(ScriptRuntime, AttrHookBudgetSkipsRest) {
     rt.call_string("hook", "function onAttrChanged(e, a, o, n) return n + 1 end");
     ASSERT_TRUE(rt.set_attr_hook("onAttrChanged"));
     auto changes = make_changes();
-    rt.run_attr_hook_window(changes, {3, 7}, 0);  // 预算 0 → 全部跳过
+    rt.run_attr_hook_window(changes, {3, 7}, 0);  // budget 0 → everything skipped
     EXPECT_EQ(changes[0].new_value, 20);
     EXPECT_EQ(rt.stats().attr_hook_skipped_budget, 3u);
-    // 下一帧恢复（§5.2）
+    // recovers next frame (§5.2)
     rt.reset_attr_frame();
     auto changes2 = make_changes();
     rt.run_attr_hook_window(changes2, {3, 7}, 1000000);
@@ -283,19 +284,19 @@ TEST(ScriptRuntime, AttrHookNilReturnsOriginal) {
     ASSERT_TRUE(rt.set_attr_hook("onAttrChanged"));
     auto changes = make_changes();
     rt.run_attr_hook_window(changes, {3}, 1000000);
-    EXPECT_EQ(changes[0].new_value, 20);  // nil 返回 = 不修饰
+    EXPECT_EQ(changes[0].new_value, 20);  // nil return = no modification
 }
 
 TEST(ScriptRuntime, AttrHookAbsentFunctionSafe) {
     ScriptRuntime rt(make_config());
     EXPECT_FALSE(rt.set_attr_hook("no_such_fn"));
     auto changes = make_changes();
-    rt.run_attr_hook_window(changes, {3, 7}, 1000000);  // 无钩子 → 空窗口
+    rt.run_attr_hook_window(changes, {3, 7}, 1000000);  // no hook → empty window
     EXPECT_EQ(changes[0].new_value, 20);
     EXPECT_EQ(rt.stats().attr_hook_calls, 0u);
 }
 
-// ── 模块熔断（§6.1） ──────────────────────────────────────
+// ── Module circuit breaker (§6.1) ────────────────────────
 
 namespace {
 ScriptConfig breaker_config() {
@@ -322,7 +323,7 @@ TEST(ScriptRuntime, BreakerTripsAfterThreeFaults) {
     EXPECT_FALSE(rt.call_module("m", "boom"));
     EXPECT_TRUE(rt.is_quarantined("m"));
     EXPECT_EQ(rt.quarantine_remaining("m"), 600u);
-    // 隔离期短路：不再进 Lua（handler 副作用不发生）
+    // short-circuit during quarantine: never enters Lua (handler side effects do not happen)
     EXPECT_FALSE(rt.call_module("m", "ok"));
     EXPECT_FALSE(rt.get_global_bool("worked"));
     EXPECT_EQ(rt.stats().circuit_rejects, 1u);
@@ -333,8 +334,8 @@ TEST(ScriptRuntime, BreakerWindowSlides) {
     rt.swap_module({"m", 1, {}}, kBreakerModule);
     rt.call_module("m", "boom");
     rt.call_module("m", "boom");
-    rt.set_tick(1001);  // 滑窗滑过：tick 0 的 FAULT 到期（0+W ≤ 1001）
-    rt.call_module("m", "boom");  // 总第 3 次，但窗内仅 1 次
+    rt.set_tick(1001);  // window slid past: tick 0 FAULT expired (0+W ≤ 1001)
+    rt.call_module("m", "boom");  // 3rd overall, but only 1 inside the window
     EXPECT_FALSE(rt.is_quarantined("m"));
 }
 
@@ -345,11 +346,11 @@ TEST(ScriptRuntime, BreakerHalfOpenRecovers) {
         rt.call_module("m", "boom");
     }
     ASSERT_TRUE(rt.is_quarantined("m"));
-    rt.set_tick(600);  // 隔离期满
+    rt.set_tick(600);  // quarantine expired
     EXPECT_FALSE(rt.is_quarantined("m"));
-    EXPECT_TRUE(rt.call_module("m", "ok"));  // 半开放行一次，探针成功
+    EXPECT_TRUE(rt.call_module("m", "ok"));  // half-open lets one probe through, and it succeeds
     EXPECT_TRUE(rt.get_global_bool("worked"));
-    EXPECT_FALSE(rt.is_quarantined("m"));    // 销账解除
+    EXPECT_FALSE(rt.is_quarantined("m"));    // breaker account cleared
 }
 
 TEST(ScriptRuntime, BreakerHalfOpenFaultDoublesQuarantine) {
@@ -359,7 +360,7 @@ TEST(ScriptRuntime, BreakerHalfOpenFaultDoublesQuarantine) {
         rt.call_module("m", "boom");  // trip → until 600
     }
     rt.set_tick(600);
-    rt.call_module("m", "boom");  // 半开探针再 FAULT → span 翻倍
+    rt.call_module("m", "boom");  // half-open probe faults again → span doubles
     EXPECT_TRUE(rt.is_quarantined("m"));
     EXPECT_EQ(rt.quarantine_remaining("m"), 1200u);
 }
@@ -373,13 +374,13 @@ TEST(ScriptRuntime, BreakerHotSwapClears) {
     ASSERT_TRUE(rt.is_quarantined("m"));
     EXPECT_TRUE(rt.swap_module({"m", 2, {}},
                                "return { version = 2, ok = function() return true end }"));
-    EXPECT_FALSE(rt.is_quarantined("m"));    // 热更自动清零
-    EXPECT_TRUE(rt.call_module("m", "ok"));  // 新版本直接可用
+    EXPECT_FALSE(rt.is_quarantined("m"));    // hot swap clears it automatically
+    EXPECT_TRUE(rt.call_module("m", "ok"));  // new version usable right away
 }
 
 TEST(ScriptRuntime, BreakerConfigurableLimit) {
     ScriptConfig cfg = breaker_config();
-    cfg.breaker_fault_limit = 1;  // M=1：单次 FAULT 即熔断
+    cfg.breaker_fault_limit = 1;  // M=1: a single FAULT trips the breaker
     ScriptRuntime rt(cfg);
     rt.swap_module({"m", 1, {}}, kBreakerModule);
     EXPECT_FALSE(rt.call_module("m", "boom"));
@@ -400,10 +401,10 @@ TEST(ScriptRuntime, CallModuleMissingHandlerFaults) {
     EXPECT_EQ(rt.stats().fault_runtime, 1u);
 }
 
-// ── 契约表装载（§3.4） ────────────────────────────────────
+// ── Contract table loading (§3.4) ────────────────────────
 
 namespace {
-// 契约依赖的 handler 面：全局 onChat + quest.onStart。
+// Handler face the contract depends on: global onChat + quest.onStart.
 const char* kContractEnv = R"(
 function onChat() routed_chat = true end
 quest = { onStart = function() routed_start = true end }
@@ -431,19 +432,19 @@ return {
 TEST(ScriptRuntime, LoadContractRejectsMissingHandler) {
     ScriptRuntime rt(make_config());
     ASSERT_TRUE(rt.call_string("env", kContractEnv));
-    // bin 里有而 Lua 无 handler → 一致性闸拒换（sdk-contract §10.6）
+    // handler present in the bin but missing in Lua → consistency gate rejects the swap (sdk-contract §10.6)
     EXPECT_FALSE(rt.load_contract("return { routes = { [1001] = 'no_such_fn' } }"));
-    EXPECT_EQ(rt.contract_version(), 0u);  // 旧数据面不动
+    EXPECT_EQ(rt.contract_version(), 0u);  // old data face untouched
     EXPECT_TRUE(rt.contract_routes().empty());
 }
 
 TEST(ScriptRuntime, LoadContractRejectsBadStructure) {
     ScriptRuntime rt(make_config());
     ASSERT_TRUE(rt.call_string("env", kContractEnv));
-    EXPECT_FALSE(rt.load_contract("return 42"));                       // 非表
-    EXPECT_FALSE(rt.load_contract("return { write_whitelist = {1} }")); // 缺 routes
-    EXPECT_FALSE(rt.load_contract("return { routes = 'x' }"));          // routes 非表
-    EXPECT_FALSE(rt.load_contract("error('boom')"));                    // 编译/执行错误
+    EXPECT_FALSE(rt.load_contract("return 42"));                       // not a table
+    EXPECT_FALSE(rt.load_contract("return { write_whitelist = {1} }")); // missing routes
+    EXPECT_FALSE(rt.load_contract("return { routes = 'x' }"));          // routes not a table
+    EXPECT_FALSE(rt.load_contract("error('boom')"));                    // compile/execution error
 }
 
 TEST(ScriptRuntime, LoadContractAtomicKeepsOldOnReject) {
@@ -467,7 +468,7 @@ TEST(ScriptRuntime, CallRouteDispatches) {
     EXPECT_TRUE(rt.get_global_bool("routed_chat"));
     EXPECT_TRUE(rt.call_route(1002));
     EXPECT_TRUE(rt.get_global_bool("routed_start"));
-    EXPECT_FALSE(rt.call_route(9999));  // 未注册 id
+    EXPECT_FALSE(rt.call_route(9999));  // unregistered id
 }
 
 TEST(ScriptRuntime, ContractWhitelistFeedsAttrHook) {
@@ -479,13 +480,15 @@ TEST(ScriptRuntime, ContractWhitelistFeedsAttrHook) {
     ASSERT_TRUE(rt.set_attr_hook("onAttrChanged"));
     auto changes = make_changes();  // attrs 3,3,7
     rt.run_attr_hook_window(changes, rt.contract_write_whitelist(), 1000000);
-    EXPECT_EQ(changes[0].new_value, 21);  // 白名单内修订
-    EXPECT_EQ(changes[2].new_value, 2);   // 白名单外（7 ∉ {3}）原值
+    EXPECT_EQ(changes[0].new_value, 21);  // whitelisted: modified
+    EXPECT_EQ(changes[2].new_value, 2);   // outside the whitelist (7 ∉ {3}): original value
 }
 
-// ── 生成器产物装载面（§3.4 + sdk-contract §10.6） ─────────
-// contract.lua 由 apollo_gen 同批吐（golden 入库）；装载器消费的形态锚在
-// 本组集成用例——「改契约/改 writer 忘形态」即红。
+// ── Generator artifact load face (§3.4 + sdk-contract §10.6) ──
+// contract.lua is emitted in the same batch by apollo_gen (golden checked
+// in); the shape the loader consumes is anchored by this group of
+// integration tests — changing the contract/writer and forgetting the
+// shape goes red.
 
 namespace {
 std::string read_generated_contract_lua() {
@@ -499,14 +502,19 @@ std::string read_generated_contract_lua() {
 
 TEST(ScriptRuntime, GeneratedContractLuaLoads) {
     const std::string src = read_generated_contract_lua();
-    ASSERT_FALSE(src.empty());  // 产物随仓提交（golden 纪律）
+    ASSERT_FALSE(src.empty());  // artifact committed with the repo (golden discipline)
     ScriptRuntime rt(make_config());
-    // 探针：包一层函数执行产物取回 M，先验形态再装载——routes 平表必备、
-    // write_whitelist 全整数（attr id）、version 为数。golden 是内容锚不是语义锚
-    // （改 writer 重吐提交后仍绿），故此处再锚语义：routes 与 M.msgs 的 reflect
-    // 条目双向对齐（sdk-contract §10.6 装载期闸的静态前提）、白名单 id 存在且
-    // predict 含 client_predicted（sdk-contract §5）。handler 面按 routes 逐条
-    // 注册空函数（装载闸只验存在性；真实 handler 面随玩法 Lua 批）。
+    // Probe: wrap the artifact in a function, run it to get M back, and
+    // validate the shape before loading — routes must be a flat table,
+    // write_whitelist all integers (attr ids), version a number. The golden
+    // file is a content anchor, not a semantic anchor (re-emitting after a
+    // writer change and committing stays green), so semantic anchors are
+    // re-asserted here: routes and the reflect entries of M.msgs align both
+    // ways (static precondition of the sdk-contract §10.6 load-time gate),
+    // whitelist ids exist, and predict includes client_predicted
+    // (sdk-contract §5). Handler face: an empty function registered per
+    // routes entry (the load gate only checks existence; the real handler
+    // face ships with the gameplay Lua batch).
     ASSERT_TRUE(rt.call_string("probe",
         "local M = (function()\n" + src + "\nend)()\n"
         "assert(type(M.routes) == 'table', 'routes must be a table')\n"
@@ -541,11 +549,11 @@ TEST(ScriptRuntime, GeneratedContractLuaLoads) {
         "__probe_version = tostring(M.version)\n"
         "__probe_wl = table.concat(wl, ',')\n"
         "__probe_stubs = table.concat(stubs, '\\n')\n"));
-    // 现存契约必有 ≥1 reflect 业务消息（routes 非空才轮到装载面语义）。
+    // The current contract has ≥1 reflect business message (routes must be non-empty before load-face semantics come into play).
     const std::string stubs = rt.get_global_string("__probe_stubs");
     ASSERT_FALSE(stubs.empty());
     ASSERT_TRUE(rt.call_string("stubs", stubs));
-    // 全装载路径：闸逐条过 → 数据面（routes/version/白名单 id）与探针同值。
+    // Full load path: the gate passes per entry → data face (routes/version/whitelist ids) matches the probe values.
     ASSERT_TRUE(rt.load_contract(src));
     const auto routes = rt.contract_routes();
     EXPECT_EQ(routes.size(),
@@ -565,8 +573,9 @@ TEST(ScriptRuntime, GeneratedContractLuaLoads) {
 }
 
 TEST(ScriptRuntime, GeneratedContractGateRejectsMissingHandler) {
-    // 无 handler 面直接装载 → 一致性闸拒载（bin 有而 Lua 无，sdk-contract
-    // §10.6）——生成器产物不是装载免检票。
+    // Loading the artifact with no handler face in place → the consistency
+    // gate rejects the load (handler in the bin but missing in Lua,
+    // sdk-contract §10.6) — generator artifacts are not a free pass.
     const std::string src = read_generated_contract_lua();
     ASSERT_FALSE(src.empty());
     ScriptRuntime rt(make_config());
@@ -578,11 +587,12 @@ TEST(ScriptRuntime, GeneratedContractGateRejectsMissingHandler) {
     EXPECT_EQ(rt.stats().fault_runtime, 1u);
 }
 
-// ── §6.1 事件面：WARN 去抖 + TRIP/RECOVER + 结构化字段 ────
+// ── §6.1 event face: WARN debounce + TRIP/RECOVER + structured fields ──
 
 namespace {
-// 预算 12000：一拍 hook（10k 步进）即 ≥80%（9600），两拍（20k）必超限。
-// 空 for 循环每迭代 ≥1 条 VM 指令 → 12000 次迭代恰好落 [10k, 20k) 一拍区间。
+// Budget 12000: a single hook beat (10k step) is already ≥80% (9600); two
+// beats (20k) must exceed. An empty for loop costs ≥1 VM instruction per
+// iteration → 12000 iterations land exactly in the one-beat range [10k, 20k).
 ScriptConfig warn_config() {
     ScriptConfig cfg = make_config();
     cfg.instruction_budget = 12000;
@@ -596,13 +606,13 @@ TEST(ScriptRuntime, WarnFiresAt80PercentBudget) {
     rt.set_fault_sink([&](const ScriptFaultEvent& e) { events.push_back(e); });
     rt.swap_module({"m", 1, {}},
                    "return { spin = function() for i = 1, 12000 do end end }");
-    EXPECT_TRUE(rt.call_module("m", "spin"));  // 成功执行（未超限）
+    EXPECT_TRUE(rt.call_module("m", "spin"));  // executes successfully (under the cap)
     ASSERT_EQ(events.size(), 1u);
     EXPECT_EQ(events[0].kind, ScriptFaultEvent::Kind::kWarnBudget);
     EXPECT_EQ(events[0].consumed, 10000u);
     EXPECT_EQ(events[0].budget, 12000u);
     EXPECT_EQ(rt.stats().budget_warns, 1u);
-    EXPECT_EQ(rt.stats().faults, 0u);  // WARN 不计 fault
+    EXPECT_EQ(rt.stats().faults, 0u);  // WARN does not count as a fault
 }
 
 TEST(ScriptRuntime, WarnDebouncedWithin256Ticks) {
@@ -613,7 +623,7 @@ TEST(ScriptRuntime, WarnDebouncedWithin256Ticks) {
                    "return { spin = function() for i = 1, 12000 do end end }");
     rt.call_module("m", "spin");
     rt.call_module("m", "spin");
-    EXPECT_EQ(events.size(), 1u);  // 同 (module,handler) 256 tick 内去抖
+    EXPECT_EQ(events.size(), 1u);  // debounced for the same (module,handler) within 256 ticks
     rt.set_tick(256);
     rt.call_module("m", "spin");
     EXPECT_EQ(events.size(), 2u);
@@ -641,7 +651,7 @@ TEST(ScriptRuntime, TripAndRecoverEventsFire) {
     ASSERT_EQ(events.size(), 4u);
     EXPECT_EQ(events[3].kind, ScriptFaultEvent::Kind::kCircuitTripped);
     rt.set_tick(600);
-    EXPECT_TRUE(rt.call_module("m", "ok"));  // 半开探针成功
+    EXPECT_TRUE(rt.call_module("m", "ok"));  // half-open probe succeeds
     ASSERT_EQ(events.size(), 5u);
     EXPECT_EQ(events[4].kind, ScriptFaultEvent::Kind::kCircuitRecovered);
 }
@@ -671,7 +681,7 @@ TEST(ScriptRuntime, FaultEventCarriesStructuredFields) {
     EXPECT_GT(events[0].ts_wall_ms, 0u);
 }
 
-// ── §7.1 attach eval（tick 边界沙盒执行；admin 通道面留宿主批） ──
+// ── §7.1 attach eval (sandboxed execution at tick boundary; admin channel face belongs to the host batch) ──
 
 TEST(ScriptRuntime, EvalDebugReturnsExpression) {
     ScriptRuntime rt(make_config());
@@ -686,7 +696,7 @@ TEST(ScriptRuntime, EvalDebugExecutesStatement) {
     ScriptRuntime rt(make_config());
     std::string out;
     EXPECT_TRUE(rt.eval_debug("dbg = 7", out));
-    EXPECT_TRUE(out.empty());  // 语句路径无返回值
+    EXPECT_TRUE(out.empty());  // statement path yields no return value
     EXPECT_EQ(rt.get_global_string("dbg"), "7");
 }
 
@@ -695,9 +705,9 @@ TEST(ScriptRuntime, EvalDebugFaultIsolated) {
     std::string out;
     EXPECT_FALSE(rt.eval_debug("error('nope')", out));
     EXPECT_EQ(rt.stats().fault_runtime, 1u);
-    // 失败面 result = 错误原文（回执面消费；含 lua 报错原文）
+    // failure face: result = the error text verbatim (consumed by the receipt face; includes the Lua error text)
     EXPECT_NE(out.find("nope"), std::string::npos);
-    // 状态可继续
+    // state can continue
     EXPECT_TRUE(rt.eval_debug("2 * 2", out));
     EXPECT_EQ(out, "4");
 }
@@ -705,7 +715,7 @@ TEST(ScriptRuntime, EvalDebugFaultIsolated) {
 TEST(ScriptRuntime, EvalDebugBudgetGoverned) {
     ScriptRuntime rt(make_config());
     std::string out;
-    EXPECT_FALSE(rt.eval_debug("while true do end", out));  // 预算管辖 eval
+    EXPECT_FALSE(rt.eval_debug("while true do end", out));  // budget governs eval
     EXPECT_EQ(rt.stats().fault_budget, 1u);
     EXPECT_TRUE(rt.eval_debug("1", out));
 }
@@ -714,22 +724,22 @@ TEST(ScriptRuntime, EvalDebugResultCapped) {
     ScriptRuntime rt(make_config());
     std::string out;
     EXPECT_TRUE(rt.eval_debug("string.rep('x', 100000)", out));
-    EXPECT_EQ(out.size(), 4096u);  // 结果大小上限
+    EXPECT_EQ(out.size(), 4096u);  // result size cap
 }
 
 TEST(ScriptRuntime, EvalDebugRateLimitedPerTick) {
     ScriptRuntime rt(make_config());
     std::string out;
     for (int i = 0; i < 8; ++i) {
-        EXPECT_TRUE(rt.eval_debug("1", out));  // 默认每 tick 上限 8
+        EXPECT_TRUE(rt.eval_debug("1", out));  // default per-tick cap of 8
     }
-    EXPECT_FALSE(rt.eval_debug("1", out));  // 第 9 次拒
-    EXPECT_EQ(out, "rate limited");  // 失败面 result = 错误原文
-    rt.set_tick(1);  // 下一 tick 恢复
+    EXPECT_FALSE(rt.eval_debug("1", out));  // 9th call rejected
+    EXPECT_EQ(out, "rate limited");  // failure face: result = the error text
+    rt.set_tick(1);  // recovers on the next tick
     EXPECT_TRUE(rt.eval_debug("1", out));
 }
 
-// ── 熔断状态持久化（§6.1 防坏版本崩溃循环） ─────────────────
+// ── Breaker state persistence (§6.1 guards against bad-version crash loops) ──
 
 TEST(ScriptRuntime, BreakerStateRoundtripRestoresQuarantine) {
     ScriptRuntime rt(breaker_config());
@@ -746,10 +756,10 @@ TEST(ScriptRuntime, BreakerStateRoundtripRestoresQuarantine) {
     ScriptRuntime rt2(breaker_config());
     rt2.set_tick(5000);
     ASSERT_TRUE(rt2.import_breaker_state(blob));
-    // 隔离随状态恢复：重启后坏模块仍隔离（崩溃循环防护）
+    // quarantine restored with the state: the bad module stays quarantined across restart (crash-loop protection)
     EXPECT_TRUE(rt2.is_quarantined("m"));
     EXPECT_EQ(rt2.quarantine_remaining("m"), 600u);
-    EXPECT_FALSE(rt2.call_module("m", "ok"));  // 短路不进 Lua
+    EXPECT_FALSE(rt2.call_module("m", "ok"));  // short-circuited, never enters Lua
     EXPECT_FALSE(rt2.get_global_bool("worked"));
     EXPECT_EQ(rt2.stats().circuit_rejects, 1u);
 }
@@ -763,7 +773,7 @@ TEST(ScriptRuntime, BreakerQuarantineSurvivesTickAdvance) {
     rt.call_module("m", "boom");
     const auto blob = rt.export_breaker_state();
 
-    // 重启落在更晚 tick：剩余隔离期按绝对 tick 折算
+    // restart lands on a later tick: remaining quarantine converted against absolute ticks
     ScriptRuntime rt2(breaker_config());
     rt2.set_tick(5200);
     ASSERT_TRUE(rt2.import_breaker_state(blob));
@@ -775,7 +785,7 @@ TEST(ScriptRuntime, BreakerOnlyQuarantinedEntriesPersisted) {
     ScriptRuntime rt(breaker_config());
     rt.swap_module({"m", 1, {}}, kBreakerModule);
     rt.swap_module({"n", 1, {}}, kBreakerModule);
-    rt.call_module("m", "boom");  // 单次 fault，未达 M 不隔离
+    rt.call_module("m", "boom");  // single fault, below M so no quarantine
     const auto blob = rt.export_breaker_state();
 
     ScriptRuntime rt2(breaker_config());
@@ -797,31 +807,31 @@ TEST(ScriptRuntime, WarnDebounceStampSurvivesRestart) {
     ScriptRuntime rt2(warn_config());
     std::vector<ScriptFaultEvent> events2;
     rt2.set_fault_sink([&](const ScriptFaultEvent& e) { events2.push_back(e); });
-    rt2.set_tick(150);  // 距 stamp 不足 256
+    rt2.set_tick(150);  // fewer than 256 ticks since the stamp
     ASSERT_TRUE(rt2.import_breaker_state(blob));
     rt2.swap_module({"m", 1, {}},
                     "return { spin = function() for i = 1, 12000 do end end }");
     rt2.call_module("m", "spin");
-    EXPECT_TRUE(events2.empty());  // 去抖窗口跨重启连续（防重启告警风暴）
+    EXPECT_TRUE(events2.empty());  // debounce window spans the restart (prevents a restart alarm storm)
     EXPECT_EQ(rt2.stats().budget_warns, 0u);
 }
 
 TEST(ScriptRuntime, BreakerImportRejectsBadBlob) {
     ScriptRuntime rt(breaker_config());
     rt.set_tick(10);
-    EXPECT_FALSE(rt.import_breaker_state({}));                   // 空
-    EXPECT_FALSE(rt.import_breaker_state({'A', 'P', 'L', 'B', 9}));  // 版本未知
-    EXPECT_FALSE(rt.import_breaker_state({'X', 'P', 'L', 'B', 1}));  // 魔数不符
-    // 状态不受污染
+    EXPECT_FALSE(rt.import_breaker_state({}));                   // empty
+    EXPECT_FALSE(rt.import_breaker_state({'A', 'P', 'L', 'B', 9}));  // unknown version
+    EXPECT_FALSE(rt.import_breaker_state({'X', 'P', 'L', 'B', 1}));  // magic mismatch
+    // state stays unpolluted
     EXPECT_TRUE(rt.quarantined_modules().empty());
     EXPECT_TRUE(rt.is_quarantined("m") == false);
 }
 
-// ── WARN 阈值可配（§6.1） ─────────────────────────────────
+// ── WARN threshold configurable (§6.1) ───────────────────
 
 TEST(ScriptRuntime, WarnThresholdHigherSilences) {
     ScriptConfig cfg = warn_config();
-    cfg.warn_threshold_percent = 90;  // spin 83% < 90%：静默
+    cfg.warn_threshold_percent = 90;  // spin 83% < 90%: silent
     ScriptRuntime rt(cfg);
     std::vector<ScriptFaultEvent> events;
     rt.set_fault_sink([&](const ScriptFaultEvent& e) { events.push_back(e); });
@@ -834,7 +844,7 @@ TEST(ScriptRuntime, WarnThresholdHigherSilences) {
 
 TEST(ScriptRuntime, WarnThresholdLowerFires) {
     ScriptConfig cfg = warn_config();
-    cfg.warn_threshold_percent = 50;  // spin 83% ≥ 50%：触发
+    cfg.warn_threshold_percent = 50;  // spin 83% ≥ 50%: fires
     ScriptRuntime rt(cfg);
     std::vector<ScriptFaultEvent> events;
     rt.set_fault_sink([&](const ScriptFaultEvent& e) { events.push_back(e); });
@@ -848,7 +858,7 @@ TEST(ScriptRuntime, WarnThresholdLowerFires) {
 
 TEST(ScriptRuntime, WarnThresholdZeroDisables) {
     ScriptConfig cfg = warn_config();
-    cfg.warn_threshold_percent = 0;  // 0 = 关闭
+    cfg.warn_threshold_percent = 0;  // 0 = disabled
     ScriptRuntime rt(cfg);
     std::vector<ScriptFaultEvent> events;
     rt.set_fault_sink([&](const ScriptFaultEvent& e) { events.push_back(e); });

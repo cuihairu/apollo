@@ -1,16 +1,18 @@
 /**
  * @file test_contract.cpp
- * @brief 契约解析/校验/生成测试（docs/36 第一批任务 5）。
+ * @brief Contract parsing/validation/generation tests (docs/36 first-batch task 5).
  *
- * 覆盖：
- *  - XSD 错误用例的解析器等价实现：错拼标签/属性、重复 key、非法枚举、
- *    悬垂 parent（xs:keyref）、SYNC_DB 拒绝（决策 #5）
- *  - 语义规则：ID 分段、默认值类型、别名、继承环、错误码分区
- *  - 聚合报错（不遇错即停）
- *  - 解析往返 + 规范序列化不动点
- *  - schema_hash：SHA-256 已知向量 + 排版不变性 + 语义敏感性
- *  - 继承矩阵（祖先链展开）
- *  - 随仓契约目录（sdks/contract）必须零错误通过
+ * Coverage:
+ *  - Parser-equivalent implementations of the XSD error cases: misspelled
+ *    tag/attribute, duplicate keys, invalid enums, dangling parent (xs:keyref),
+ *    SYNC_DB rejection (decision #5)
+ *  - Semantic rules: ID partitions, default value types, aliases, inheritance
+ *    cycles, error code partitions
+ *  - Aggregated diagnostics (never stop at the first error)
+ *  - Parse round-trip + canonical serialization fixed point
+ *  - schema_hash: SHA-256 known vectors + layout invariance + semantic sensitivity
+ *  - Inheritance matrix (ancestor chain expansion)
+ *  - The in-repo contract directory (sdks/contract) must pass with zero errors
  */
 
 #include "apollo/contract/contract_hash.hpp"
@@ -50,7 +52,7 @@ size_t issuesContaining(const ParseResult& r, const std::string& needle) {
 
 ParseResult parseExpectingError(const std::string& xml, const std::string& file,
                                 const std::string& needle) {
-    // 按根元素分派到对应单文件解析器（结构层错误必须出自正确的 root 校验）
+    // Dispatch by root element to the matching single-file parser (structural-layer errors must come from the correct root validation)
     ParseResult r = xml.find("<messages") != std::string::npos
                         ? parseMessagesXml(xml, file)
                         : parseAttrsXml(xml, file);
@@ -60,9 +62,11 @@ ParseResult parseExpectingError(const std::string& xml, const std::string& file,
     return r;
 }
 
-/// 单文件解析 + 全量语义校验（四层漏斗：结构层(wrapper) + 语义层 ②）。
-/// 语义断言（重复 key/分段/别名/默认值/继承/错误分区）都必须走这里——
-/// parseAttrsXml 只做结构层，跨元素规则按设计留在 validateAndResolve。
+/// Single-file parsing + full semantic validation (four-layer funnel: structural
+/// layer (wrapper) + semantic layer ②). Semantic assertions (duplicate keys /
+/// partitions / aliases / defaults / inheritance / error partitions) must all go
+/// through here -- parseAttrsXml does only the structural layer; cross-element
+/// rules by design stay in validateAndResolve.
 ParseResult parseAttrsFull(const std::string& xml, const std::string& file = "attrs.xml") {
     ParseResult r = parseAttrsXml(xml, file);
     r.contract = validateAndResolve(std::move(r.contract), r.issues);
@@ -103,10 +107,11 @@ std::string readFileOrEmpty(const std::string& path) {
     return ss.str();
 }
 
-// ------------------------------------------------------------------ 结构层
+// ------------------------------------------------------------------ structural layer
 
 void testMisspelledElementRejected() {
-    // 错拼标签必须报错（决策 #3：对照 KBE/BW 只解析无校验的静默缺省）
+    // Misspelled tags must be an error (decision #3: contrast with KBE/BW's
+    // parse-without-validation silent defaults)
     parseExpectingError(
         R"(<?xml version="1.0"?><attrs version="1">
 <atr id="1" name="hp" type="int64"/>
@@ -115,7 +120,7 @@ void testMisspelledElementRejected() {
 }
 
 void testMisspelledAttributeRejected() {
-    // 持久化词汇（persist）不在白名单——结构上不可能进契约（决策 #5）
+    // Persistence vocabulary (persist) is not in the whitelist -- structurally it cannot enter the contract (decision #5)
     ParseResult r = parseExpectingError(
         R"(<?xml version="1.0"?><attrs version="1">
 <attr id="1" name="hp" type="int64" persist="true"/>
@@ -175,7 +180,7 @@ void testIllegalEnumsRejected() {
 }
 
 void testSyncDbRejected() {
-    // 决策 #5 落点：SYNC_DB 是存储语义，契约里显式拒绝并指路 storage.xml
+    // Decision #5 landing point: SYNC_DB is storage semantics; the contract rejects it explicitly and points at storage.xml
     parseExpectingError(
         R"(<?xml version="1.0"?><attrs version="1">
 <attr id="1" name="hp" type="int64" sync="PROP DB"/>
@@ -191,7 +196,7 @@ void testWrongRootRejected() {
 }
 
 void testAggregatedErrors() {
-    // 一份坏文件应一次报全，不遇错即停（xml-generation §4 产物 3）
+    // One bad file should report everything at once, never stopping at the first error (xml-generation §4 deliverable 3)
     ParseResult r = parseAttrsFull(
         R"(<?xml version="1.0"?><attrs version="1">
 <attr id="1" name="hp" type="int64" sync="NOPE"/>
@@ -201,7 +206,7 @@ void testAggregatedErrors() {
     CHECK(r.errorCount() >= 3, "聚合报错应 >= 3 条，实际 " + std::to_string(r.errorCount()));
 }
 
-// ------------------------------------------------------------------ 语义层
+// ------------------------------------------------------------------ semantic layer
 
 void testIdSegmentRule() {
     expectSemanticError(
@@ -222,7 +227,7 @@ void testDefaultValueTypeCheck() {
 <attr id="1" name="online" type="bool" default="yes"/>
 </attrs>)",
         "与类型");
-    // 合法默认值不应报错
+    // Valid default values must not produce errors
     ParseResult ok = parseAttrsFull(
         R"(<?xml version="1.0"?><attrs version="1">
 <attr id="1" name="hp" type="int64" default="-5"/>
@@ -232,26 +237,26 @@ void testDefaultValueTypeCheck() {
 }
 
 void testAliasRules() {
-    // 别名套别名拒绝
+    // alias-on-alias is rejected
     expectSemanticError(
         R"(<?xml version="1.0"?><attrs version="1">
 <alias name="percent" type="int64"/>
 <alias name="ratio" type="percent"/>
 </attrs>)",
         "别名套别名");
-    // 未知 underlying 拒绝
+    // unknown underlying is rejected
     expectSemanticError(
         R"(<?xml version="1.0"?><attrs version="1">
 <alias name="percent" type="vec7"/>
 </attrs>)",
         "别名套别名");
-    // 遮蔽基元名拒绝
+    // shadowing a primitive name is rejected
     expectSemanticError(
         R"(<?xml version="1.0"?><attrs version="1">
 <alias name="int64" type="int32"/>
 </attrs>)",
         "不得遮蔽基元");
-    // 合法别名可用于 attr.type
+    // A valid alias can be used in attr.type
     ParseResult ok = parseAttrsFull(
         R"(<?xml version="1.0"?><attrs version="1">
 <alias name="percent" type="int64"/>
@@ -282,7 +287,7 @@ void testErrorCodeRanges() {
     CHECK(issuesContaining(r, "超出分区") > 0, "应提示错误码分区（docs/19 §4.3）");
 }
 
-// ------------------------------------------------------------ slice 容器声明面（attribute-sync §2.2 批 10 点名）----
+// ------------------------------------------------------------ slice container declaration surface (named in attribute-sync §2.2 batch 10)----
 
 void testSliceDeclaration() {
     ParseResult ok = parseAttrsFull(
@@ -295,14 +300,14 @@ void testSliceDeclaration() {
     CHECK(ok.contract.attrs[0].sliceType == "int64", "slice_type 应解析为元素类型名");
     CHECK(ok.contract.attrs[0].type == WireType::Int32, "容器 type = 长度格语义，独立于元素类型");
 
-    // 往返保真：XML 规范输出须回吐两字段（不动点断言依赖）
+    // Round-trip fidelity: the canonical XML output must re-emit both fields (the fixed-point assertion depends on it)
     std::string canonical = writeAttrsXml(ok.contract);
     ParseResult rt = parseAttrsFull(canonical);
     CHECK(rt.ok(), "slice 声明规范输出必须可回读:\n" + rt.report());
     CHECK(rt.contract.attrs == ok.contract.attrs, "slice 声明往返后属性表应相等");
     CHECK(writeAttrsXml(rt.contract) == canonical, "slice 声明规范序列化应为不动点");
 
-    // 成对性：只给一半即报错
+    // Paired declaration: giving only one half is an error
     expectSemanticError(
         R"(<?xml version="1.0"?><attrs version="1">
 <attr id="7" name="bag_slots" type="int32" slice_count="16"/>
@@ -314,7 +319,7 @@ void testSliceDeclaration() {
 </attrs>)",
         "slice_count 与 slice_type 必须成对声明");
 
-    // 下界与类型可解析性
+    // Lower bound and type resolvability
     expectSemanticError(
         R"(<?xml version="1.0"?><attrs version="1">
 <attr id="7" name="bag_slots" type="int32" slice_count="0" slice_type="int64"/>
@@ -327,10 +332,10 @@ void testSliceDeclaration() {
         "slice_type 必须是基元或已声明别名");
 }
 
-// ------------------------------------------------------------ 分域与绑定
+// ------------------------------------------------------------ domains and binding
 
 void testMsgDomainRules() {
-    // domain 必填（§11.3：内外分域是硬规则，不许静默缺省）
+    // domain is required (§11.3: client/internal partitioning is a hard rule, never silently defaulted)
     ParseResult r = parseMessagesXml(
         R"(<?xml version="1.0"?><messages version="1">
 <msg id="10" name="move" dir="C2S" channel="movement"/>
@@ -338,7 +343,7 @@ void testMsgDomainRules() {
         "messages.xml");
     CHECK(issuesContaining(r, "缺少必填属性 'domain'") > 0, "缺 domain 应报必填错误");
 
-    // 非法域值拒绝
+    // invalid domain values are rejected
     r = parseMessagesXml(
         R"(<?xml version="1.0"?><messages version="1">
 <msg id="10" name="move" dir="C2S" channel="movement" domain="both"/>
@@ -346,7 +351,7 @@ void testMsgDomainRules() {
         "messages.xml");
     CHECK(issuesContaining(r, "domain 非法值") > 0, "非法 domain 应报错");
 
-    // 非法绑定值拒绝
+    // invalid binding values are rejected
     r = parseMessagesXml(
         R"(<?xml version="1.0"?><messages version="1">
 <msg id="10" name="move" dir="C2S" channel="movement" domain="client" binding="hybrid"/>
@@ -354,7 +359,7 @@ void testMsgDomainRules() {
         "messages.xml");
     CHECK(issuesContaining(r, "binding 非法值") > 0, "非法 binding 应报错");
 
-    // 域分段（§11.3 ①：client 1-899 / internal 900+）
+    // Domain partition ranges (§11.3 ①: client 1-899 / internal 900+)
     r = parseMessagesFull(
         R"(<?xml version="1.0"?><messages version="1">
 <msg id="900" name="leak" dir="C2S" channel="control" domain="client"/>
@@ -367,7 +372,7 @@ void testMsgDomainRules() {
 </messages>)");
     CHECK(issuesContaining(r, "超出 internal 域分段") > 0, "internal 域 id <900 应报分段错误");
 
-    // 合法分域零报错（段内自由增删）
+    // Valid domain assignments produce no errors (free add/delete within a range)
     r = parseMessagesFull(
         R"(<?xml version="1.0"?><messages version="1">
 <msg id="899" name="edge_client" dir="S2C" channel="control" domain="client"/>
@@ -377,7 +382,7 @@ void testMsgDomainRules() {
 }
 
 void testBindingDefaultByChannel() {
-    // 缺省按通道（§10.6 v3）：events=reflect，movement/attributes/control=native
+    // Defaults by channel (§10.6 v3): events=reflect, movement/attributes/control=native
     ParseResult r = parseMessagesFull(
         R"(<?xml version="1.0"?><messages version="1">
 <msg id="10" name="move" dir="C2S" channel="movement" domain="client"/>
@@ -389,7 +394,7 @@ void testBindingDefaultByChannel() {
     CHECK(r.contract.msgs[1].binding == MsgBinding::Reflect, "events 缺省 reflect");
     CHECK(r.contract.msgs[2].binding == MsgBinding::Reflect, "internal events 同样缺省 reflect");
 
-    // 显式声明可覆盖缺省（框架族例外走显式 binding，评审把好关）
+    // An explicit declaration overrides the default (framework-family exceptions use explicit binding, vetted in review)
     r = parseMessagesFull(
         R"(<?xml version="1.0"?><messages version="1">
 <msg id="100" name="big_event" dir="C2S" channel="events" domain="client" binding="native"/>
@@ -399,7 +404,8 @@ void testBindingDefaultByChannel() {
 }
 
 void testCrossDomainReferenceRejected() {
-    // §11.3 ④：client 域消息引用 internal 域消息名 → 专属禁令诊断（非泛化未知类型）
+    // §11.3 ④: a client-domain message referencing an internal-domain message
+    // name -> dedicated ban diagnostic (not a generic unknown-type error)
     ParseResult r = parseMessagesFull(
         R"(<?xml version="1.0"?><messages version="1">
 <msg id="900" name="session_blob" dir="P2P" channel="events" domain="internal"/>
@@ -412,11 +418,13 @@ void testCrossDomainReferenceRejected() {
 }
 
 void testDomainHashes() {
-    // §11.3 ②：双域 hash——输入按域过滤，internal-only 变更不改 client_hash
-    // （握手稳定/客户端包字节不变），client 域变更不改 internal_hash。
-    // bundle 划分：client 面 = client 域消息 + attrs + errors；
-    // internal 面 = internal 域消息 + entities；手工 version 不进域 bundle
-    // （全量身份含 version 仍由 schema_hash 锚定）。
+    // §11.3 ②: dual-domain hash -- input is filtered by domain; internal-only
+    // changes do not move client_hash (stable handshake / byte-identical client
+    // package), and client-domain changes do not move internal_hash.
+    // Bundle split: client surface = client-domain messages + attrs + errors;
+    // internal surface = internal-domain messages + entities; the manual version
+    // does not enter domain bundles (the full identity including version is still
+    // anchored by schema_hash).
     std::string shippedAttrs = readFileOrEmpty(std::string(APOLLO_CONTRACT_DIR) + "/attrs.xml");
     ParseResult pa = parseAttrsXml(shippedAttrs, "attrs.xml");
     CHECK(pa.errorCount() == 0, "域 hash 测试的 attrs 基线应零错误");
@@ -456,12 +464,12 @@ void testDomainHashes() {
         R"(<?xml version="1.0"?><entities version="2"><entity id="Region"/></entities>)";
 
     Contract c1 = build(msgsBase, entitiesEmpty);
-    Contract c2 = build(msgsMoreInternal, entitiesEmpty);  // +internal 消息
-    Contract c3 = build(msgsMoreClient, entitiesEmpty);    // +client 消息
-    Contract c4 = c1;                                      // attr 语义变更
+    Contract c2 = build(msgsMoreInternal, entitiesEmpty);  // +internal message
+    Contract c3 = build(msgsMoreClient, entitiesEmpty);    // +client message
+    Contract c4 = c1;                                      // attr semantic change
     c4.attrs[0].defaultValue = "2000";
     Contract c5 = build(msgsBase, entitiesOne);            // +entity
-    Contract c6 = c1;                                      // 仅手工版本号
+    Contract c6 = c1;                                      // manual version only
     c6.version = 3;
 
     const std::string ver = "apollo-gen 0.2.0";
@@ -491,9 +499,11 @@ void testDomainHashes() {
 }
 
 void testIncludeAggregation() {
-    // §11.4 include 聚合：读取层展开为零一棵文档树——XSD 校验与 schema_hash
-    // 一律对聚合后整体（物理分文件不影响 hash 稳定性）。关键性质：分文件目录
-    // 与单文件目录解析出的模型与 schema_hash 完全相等。
+    // §11.4 include aggregation: the read layer expands everything into a single
+    // document tree -- XSD validation and schema_hash always run on the aggregated
+    // whole (physical file splitting does not affect hash stability). Key property:
+    // a split-file directory and a single-file directory produce exactly equal
+    // models and schema_hash values.
     namespace fs = std::filesystem;
     fs::path tmp = fs::temp_directory_path() / "apollo_contract_include";
     fs::remove_all(tmp);
@@ -518,7 +528,7 @@ void testIncludeAggregation() {
         "domain=\"internal\"/>";
     const std::string hdr = "<?xml version=\"1.0\"?>";
 
-    // ---- 等价性：单文件 vs 分文件（hash 必须相等）----
+    // ---- Equivalence: single file vs split files (hash must be equal)----
     writeBase(hdr + "<messages version=\"2\">\n" + msgMove + "\n" + msgZone + "\n</messages>\n");
     ParseResult mono = parseContractDirectory(tmp.string());
     CHECK(mono.ok(), "单文件基线应零错误:\n" + mono.report());
@@ -533,7 +543,7 @@ void testIncludeAggregation() {
               computeSchemaHash(mono.contract, "apollo-gen 0.2.0"),
           "物理分文件不得改变 schema_hash（§11.4：hash 对聚合后整体）");
 
-    // 纯 include 根（分域组织的自然形态）也应等价
+    // A pure-include root (the natural shape for domain-based organization) must also be equivalent
     writeBase(hdr + "<messages version=\"2\">\n"
               "<include href=\"messages_client.xml\"/>\n"
               "<include href=\"messages_internal.xml\"/>\n</messages>\n");
@@ -542,30 +552,30 @@ void testIncludeAggregation() {
     CHECK(byDomain.ok(), "纯 include 根应零错误:\n" + byDomain.report());
     CHECK(byDomain.contract.msgs == mono.contract.msgs, "双分片聚合应与单文件相等");
 
-    // ---- 错误族 ----
+    // ---- Error family ----
     auto expectDirError = [&](const std::string& needle) {
         ParseResult r = parseContractDirectory(tmp.string());
         CHECK(issuesContaining(r, needle) > 0,
               "目录解析应报 \"" + needle + "\"，实际:\n" + r.report());
     };
-    // 环
+    // cycle
     writeBase(hdr + "<messages version=\"2\">\n<include href=\"a.xml\"/>\n</messages>\n");
     write("a.xml", hdr + "<messages version=\"2\">\n<include href=\"b.xml\"/>\n</messages>\n");
     write("b.xml", hdr + "<messages version=\"2\">\n<include href=\"a.xml\"/>\n</messages>\n");
     expectDirError("include 环");
-    // 缺文件
+    // missing file
     writeBase(hdr + "<messages version=\"2\">\n<include href=\"ghost.xml\"/>\n</messages>\n");
     expectDirError("无法读取/解析 include 文件");
-    // 根元素不匹配
+    // root element mismatch
     writeBase(hdr + "<messages version=\"2\">\n<include href=\"wrong_root.xml\"/>\n</messages>\n");
     write("wrong_root.xml",
           hdr + "<attrs version=\"2\">\n<attr id=\"1\" name=\"hp\" type=\"int64\"/>\n</attrs>\n");
     expectDirError("include 根元素不匹配");
-    // version 不一致
+    // version mismatch
     writeBase(hdr + "<messages version=\"2\">\n<include href=\"v3.xml\"/>\n</messages>\n");
     write("v3.xml", hdr + "<messages version=\"3\">\n" + msgZone + "\n</messages>\n");
     expectDirError("include version 不一致");
-    // 深层 include 不展开（由 strictWalk 白名单拦）
+    // Deep include is not expanded (blocked by the strictWalk whitelist)
     writeBase(hdr + "<messages version=\"2\">\n" + msgMove +
               "\n<include href=\"messages_internal.xml\"/>\n</messages>\n");
     write("messages_internal.xml",
@@ -574,22 +584,22 @@ void testIncludeAggregation() {
           "<include href=\"messages_client.xml\"/>\n</msg>\n</messages>\n");
     write("messages_client.xml", hdr + "<messages version=\"2\"/>\n");
     expectDirError("未知元素");
-    // 重复 include：拼接两份 → 重复 key 由既有规则拦
+    // Repeated include: two copies are concatenated -> the duplicate key is caught by the existing rules
     writeBase(hdr + "<messages version=\"2\">\n<include href=\"dup.xml\"/>\n"
               "<include href=\"dup.xml\"/>\n</messages>\n");
     write("dup.xml", hdr + "<messages version=\"2\">\n" + msgZone + "\n</messages>\n");
     expectDirError("重复 msg id");
-    // 缺 href
+    // missing href
     writeBase(hdr + "<messages version=\"2\">\n<include/>\n</messages>\n");
     expectDirError("include 缺少必填属性 'href'");
-    // include 携带未知属性
+    // include carrying an unknown attribute
     writeBase(hdr + "<messages version=\"2\">\n<include href=\"dup.xml\" src=\"x\"/>\n</messages>\n");
     expectDirError("include 未知属性");
 
     fs::remove_all(tmp);
 }
 
-// ------------------------------------------------------------------ 继承矩阵
+// ------------------------------------------------------------------ inheritance matrix
 
 void testInheritanceMatrix() {
     ParseResult r = parseEntitiesFull(
@@ -634,9 +644,10 @@ void testInheritanceDanglingParentRejected() {
     CHECK(issuesContaining(r, "不存在") > 0, "应提示 parent 不存在");
 }
 
-// ------------------------------------------------------------ G-6 属性展开
+// ------------------------------------------------------------ G-6 attribute expansion
 
-/// 实体 + 属性合并解析（目录级口径的单文件测试形态：属性引用裁决需要 attrs 表）
+/// Combined entity + attribute parsing (a single-file test form of the directory-level
+/// contract: attribute reference adjudication needs the attrs table)
 ParseResult parseEntitiesWithAttrs(const std::string& entitiesXml,
                                    const std::string& attrsXml) {
     ParseResult ra = parseAttrsXml(attrsXml, "attrs.xml");
@@ -666,7 +677,8 @@ void testEntityAttrExpansion() {
             if (e.name == n) return &e;
         return nullptr;
     };
-    // 本体声明保留声明序；展开集按 id 升序（声明序乱序输入不进展开序）
+    // Own declarations preserve declaration order; the expanded set is ascending
+    // by id (out-of-order declaration input does not leak into the expansion order)
     const EntityDef* m = find("Monster");
     CHECK(m->ownAttrs.size() == 2 && m->ownAttrs[0] == "level" && m->ownAttrs[1] == "hp",
           "Monster 本体声明保留声明序");
@@ -693,7 +705,8 @@ void testEntityAttrDanglingRejected() {
 </entities>)", attrs);
     CHECK(r.errorCount() > 0, "悬垂属性引用必须报错");
     CHECK(issuesContaining(r, "不存在") > 0, "应提示属性名不存在");
-    // 单文件路径无属性表同样按悬空报错（带声明的实体必须合并属性表解析）
+    // On the single-file path, with no attribute table, dangling is likewise
+    // reported (entities with declarations must be parsed with a merged attribute table)
     ParseResult solo = parseEntitiesFull(
         R"(<?xml version="1.0"?><entities version="1">
 <entity id="A"><attr name="hp"/></entity>
@@ -742,7 +755,7 @@ void testEntitiesRoundTripAndFixpoint() {
     CHECK(writeEntitiesXml(p2.contract) == canonical, "规范序列化应为不动点");
 }
 
-// ------------------------------------------------------------ 往返与 hash
+// ------------------------------------------------------------ round-trip and hash
 
 void testRoundTripAndFixpoint() {
     std::string shipped = readFileOrEmpty(std::string(APOLLO_CONTRACT_DIR) + "/attrs.xml");
@@ -757,10 +770,11 @@ void testRoundTripAndFixpoint() {
     CHECK(p2.contract.aliases == p1.contract.aliases, "往返后别名表应相等");
     CHECK(p2.contract.version == p1.contract.version, "往返后 version 应相等");
 
-    // 不动点：write(parse(write(c))) == write(c)
+    // Fixed point: write(parse(write(c))) == write(c)
     CHECK(writeAttrsXml(p2.contract) == canonical, "规范序列化应为不动点");
 
-    // 打乱排版（换行/注释/乱序）后重解析 → 语义等价（hash 与往返一致）
+    // Re-parse after shuffling the layout (newlines / comments / reordering) ->
+    // semantic equivalence (consistent with hash and round-trip)
     std::string shuffled =
         R"(<?xml version="1.0"?><attrs version="1">
 <!-- 注释与空白差异不应影响语义 -->
@@ -775,8 +789,9 @@ void testRoundTripAndFixpoint() {
 }
 
 void testMessagesRoundTripAndFixpoint() {
-    // 单文件解析不带 attrs.xml 的别名表——先取随仓 aliases 注入再全量校验
-    // （heartbeat.client_ms 用了 alias timestamp；目录级解析天然无此问题）
+    // Single-file parsing does not carry the attrs.xml alias table -- fetch and
+    // inject the shipped aliases before full validation (heartbeat.client_ms uses
+    // the alias timestamp; directory-level parsing does not have this problem)
     std::string shippedAttrs = readFileOrEmpty(std::string(APOLLO_CONTRACT_DIR) + "/attrs.xml");
     ParseResult pa = parseAttrsXml(shippedAttrs, "attrs.xml");
     auto parseMsgsWithAliases = [&](const std::string& xml) {
@@ -795,10 +810,11 @@ void testMessagesRoundTripAndFixpoint() {
     ParseResult p2 = parseMsgsWithAliases(canonical);
     CHECK(p2.ok(), "规范输出必须可回读:\n" + p2.report());
     CHECK(p2.contract.msgs == p1.contract.msgs, "往返后消息表应相等（含 domain/binding）");
-    // 不动点：write(parse(write(c))) == write(c)——binding 写解析后值的前提
+    // Fixed point: write(parse(write(c))) == write(c) -- the premise that binding writes the resolved value
     CHECK(writeMessagesXml(p2.contract) == canonical, "规范序列化应为不动点");
 
-    // 显式 binding 输入与缺省 binding 输入规范形态一致（缺省展开后同型）
+    // Explicit binding input and default binding input have the same canonical
+    // form (identical after default expansion)
     ParseResult p3 = parseMsgsWithAliases(
         R"(<?xml version="1.0"?><messages version="1">
 <msg id="10" name="move" dir="C2S" channel="movement" domain="client" binding="native"/>
@@ -818,7 +834,7 @@ void testSha256KnownVector() {
     CHECK(Sha256::hex("") ==
               "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "SHA-256(\"\") 已知向量");
-    // 跨块边界（>64 字节）
+    // Crossing a block boundary (>64 bytes)
     std::string long_input(200, 'x');
     CHECK(Sha256::hex(long_input).size() == 64, "长输入仍产出 64 位十六进制");
 }
@@ -828,24 +844,24 @@ void testSchemaHashStability() {
     ParseResult p1 = parseAttrsFull(shipped);
     std::string h1 = computeSchemaHash(p1.contract, "apollo-gen 0.1.0");
 
-    // 排版变化不改 hash（规范化内容为输入）
+    // Layout changes do not affect the hash (canonical content is the input)
     ParseResult p2 = parseAttrsFull(writeAttrsXml(p1.contract));
     std::string h2 = computeSchemaHash(p2.contract, "apollo-gen 0.1.0");
     CHECK(h1 == h2, "排版变化不应改变 schema_hash");
     CHECK(h1.size() == 64, "hash 应为 64 位十六进制");
 
-    // 语义变化必改 hash（哪怕手工版本号没动）
+    // Semantic changes must change the hash (even if the manual version was not bumped)
     Contract mutated = p1.contract;
     mutated.attrs[0].defaultValue = "2000";
     std::string h3 = computeSchemaHash(mutated, "apollo-gen 0.1.0");
     CHECK(h1 != h3, "语义变化必须改变 schema_hash（防漏改版本号）");
 
-    // 生成器版本参与 hash
+    // Generator version participates in the hash
     std::string h4 = computeSchemaHash(p1.contract, "apollo-gen 0.2.0");
     CHECK(h1 != h4, "生成器版本变化应反映在 hash");
 }
 
-// ------------------------------------------------------------ 随仓契约目录
+// ------------------------------------------------------------ in-repo contract directory
 
 void testShippedContractDirectory() {
     ParseResult r = parseContractDirectory(APOLLO_CONTRACT_DIR);
@@ -864,10 +880,12 @@ void testShippedContractDirectory() {
           "服务目录注册族 2 + cell 缩容命令族 2 + 对账自报 1 + 位置投影 1 + "
           "销毁回执 1 + 动态创建分配族 2 + 准入凭证族 5）");
     CHECK(r.contract.errors.size() >= 6, "随仓错误码应 >= 6 条");
-    // 分域分段核验（§11.3）：client 1-899 全 client 域，internal 900+ 全
-    // internal 域；binding 按通道缺省（§10.6：control/movement/attributes=
-    // native，events=reflect）——client 面为框架固定消息族（native），P1-2
-    // 目录事件族走 events 通道（reflect，进程内事件面，P3 才上总线）
+    // Domain partition sanity check (§11.3): all client 1-899 are client-domain,
+    // all internal 900+ are internal-domain; binding defaults by channel
+    // (§10.6: control/movement/attributes=native, events=reflect) -- the client
+    // surface is the framework fixed message family (native), and P1-2 directory
+    // event families ride the events channel (reflect, the in-process event
+    // surface; the bus comes only in P3)
     for (const auto& m : r.contract.msgs) {
         const bool internal = m.id >= 900;
         CHECK((m.domain == MsgDomain::Internal) == internal,
@@ -884,13 +902,15 @@ void testShippedContractDirectory() {
         CHECK((a.syncMask & kSyncDbBanned) == 0,
               "任何属性都不得携带 SYNC_DB 位（决策 #5）: " + a.name);
     }
-    // 决策 #5 的机器可验形态：模型本身无持久化成员——此处按名字再核一道
+    // Machine-checkable form of decision #5: the model has no persistence members --
+    // cross-check once more here by name
     for (const auto& a : r.contract.attrs) {
         CHECK(a.name.find("persist") == std::string::npos &&
                   a.name.find("storage") == std::string::npos,
               "属性名不得携带存储词汇: " + a.name);
     }
-    // G-6 展开面：展开集升序无重复；NPC 纯继承展开集 = Monster 集
+    // G-6 expansion surface: expanded set is ascending with no duplicates; an NPC's
+    // pure-inheritance expanded set == the Monster set
     const EntityDef* monsterDef = nullptr;
     const EntityDef* npcDef = nullptr;
     for (const auto& e : r.contract.entities) {
@@ -912,13 +932,13 @@ void testContractDirectoryErrors() {
     namespace fs = std::filesystem;
     fs::path tmp = fs::temp_directory_path() / "apollo_contract_test_dir";
     fs::create_directories(tmp);
-    // 缺文件场景
+    // missing-file scenario
     {
         ParseResult r = parseContractDirectory(tmp.string());
         CHECK(r.errorCount() > 0, "缺文件必须报错");
         CHECK(issuesContaining(r, "无法读取") >= 1, "应点名无法读取");
     }
-    // version 不一致场景
+    // version-mismatch scenario
     {
         std::ofstream(tmp / "version") << "2\n";
         std::ofstream(tmp / "attrs.xml")
@@ -929,7 +949,7 @@ void testContractDirectoryErrors() {
                                       "attrs.xml");
         CHECK(v.errorCount() == 0, "单文件 version=9 本身合法");
     }
-    // version 文件坏值
+    // version file with a bad value
     {
         std::ofstream(tmp / "version") << "abc\n";
         std::ofstream(tmp / "attrs.xml") << "<?xml version=\"1.0\"?><attrs version=\"1\"/>";

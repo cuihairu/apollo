@@ -1,22 +1,29 @@
 #pragma once
 
-// Base/World 侧服务注册拨号客户端（L123 拨号次切片，契约 964/965）：服务
-// 进程主动拨 loginServer 服务注册受理面（m1_service_register_server），
-// 发 964 service_register_request、收 965 记账。
+// Base/World-side service-registration dialer (L123 dialer slice, contracts
+// 964/965): the service process actively dials loginServer's service-registration
+// acceptance face (m1_service_register_server), sends 964
+// service_register_request and receives 965 accounting.
 //
-// 与 cell_register_client（cell→World 960/961）同缝纪律：宿主泵驱动，机制
-// 零内部线程——pump() 由宿主 tick 钩子调用；线程契约 = start/stop/pump 归
-// 宿主单线程，state()/set_ready 任意线程（账面 mutex 守，不跨 manager_
-// pump() 持锁——965 handler 在 pump 内同步回调，重入取锁即死锁）。
+// Same seam discipline as cell_register_client (cell->World 960/961): driven by
+// the host pump, with no internal threads of its own -- pump() is called from a
+// host tick hook; the threading contract is start/stop/pump on the host's single
+// thread, state()/set_ready from any thread (guarded by a mutex; the mutex is
+// never held across manager_ pump() -- the 965 handler calls back synchronously
+// inside pump, so re-locking would deadlock).
 //
-// 生命周期（注册即幂等，重发无害）：链路 kUp 跃迁（首连与断链重连）各发
-// 一次 964；up 期间 heartbeat_ms 周期重发——幂等刷新 login 侧 last-heard
-// （registry.registered_at_ms），兼作 965 回执丢失的重试。裁决只在受理面：
-// 本类原样记录 code（1/2/3/4），不重裁、不重试风暴、不停机自裁——旧代次
-// 被拒（code 3）由宿主读 state() 决策（服务被替换，本端不再权威）。
+// Lifecycle (registration is idempotent, resends are harmless): each link kUp
+// transition (first connect and reconnect) sends one 964; while up, heartbeat_ms
+// periodically resends -- idempotently refreshing login's last-heard
+// (registry.registered_at_ms) and doubling as a retry for lost 965 replies.
+// Adjudication lives only on the acceptance face: this class records the code
+// verbatim (1/2/3/4), does not re-adjudicate, does not retry-storm and does not
+// retire itself -- rejection of a stale generation (code 3) is decided by the
+// host reading state() (the service has been replaced, this end is no longer
+// authoritative).
 //
-// POSIX 真实实现 / Windows null 桩由工厂收口（start false = 不注册），
-// 消费面不被 #if 污染。
+// POSIX real implementation / Windows null stub are closed over by the factory
+// (start false = no registration), so consumers are not polluted with #if.
 
 #include "login/service_registry.hpp"
 
@@ -27,41 +34,54 @@
 namespace login {
 
 struct M1ServiceRegisterClientConfig {
-    // login 服务注册受理地址；host 空 / port 0 = 不注册（缺省单服形态）。
+    // login service-registration acceptance address; empty host / port 0 = no
+    // registration (default single-server form).
     std::string login_host;
     std::uint16_t login_port = 0;
-    // 逻辑身份（964）：kind 限 kServiceKindBase/kServiceKindWorld（受理面
-    // 驳未知值）；logical_id = Base 区服号 / World 世界号（0 = 装配显形拒绝）。
+    // Logical identity (964): kind is limited to kServiceKindBase /
+    // kServiceKindWorld (the acceptance face rejects unknown values);
+    // logical_id = Base zone id / World id (0 = misconfiguration, surfaced as a
+    // rejection).
     std::int32_t service_kind = kServiceKindBase;
     std::uint64_t logical_id = 0;
-    // 进程代次（0 = 自铸：构造时刻 steady 毫秒——CLOCK_MONOTONIC 同机单调，
-    // 重启必增，旧代次不可覆盖新代次的裁决由此成立；跨机部署须显式配）。
+    // Process incarnation (0 = self-minted: steady-clock milliseconds at
+    // construction -- CLOCK_MONOTONIC is monotonic per machine, always advances
+    // across restarts, which is what makes "a stale incarnation cannot override
+    // a newer one" hold; cross-machine deployments must configure this
+    // explicitly).
     std::uint64_t incarnation = 0;
-    // 自报管理/服务面地址（964 host/port；受理面记录不回连）。
+    // Self-reported management/service-plane address (964 host/port; recorded
+    // by the acceptance face, never dialed back).
     std::string advertise_host;
     std::uint16_t advertise_port = 0;
-    // 兼容事实投影（记录不裁决——受理面同口径）。
+    // Legacy compatibility fact projection (recorded, not adjudicated -- same
+    // contract on the acceptance face).
     std::int64_t compat = 0;
-    // 契约路由表 JSON（空路径 = 装配失败显形，不带隐式回退）。
+    // Contract route-table JSON (empty path = misconfiguration surfaces; no
+    // implicit fallback).
     std::string route_json;
-    // 周期心跳间隔毫秒：链路 up 期间每间隔重发一次 964。0 = 关（仅 kUp
-    // 跃迁单发——注册即幂等，重发无害）。
+    // Periodic heartbeat interval in milliseconds: while the link is up, one
+    // 964 is resent per interval. 0 = off (only a single send on the kUp
+    // transition -- registration is idempotent, resends are harmless).
     std::uint64_t heartbeat_ms = 5000;
-    // 链路自报名（回执按名寻路；空 = "svc-<kind>-<logical_id>" 自铸）。
+    // Link self-reported name (replies are routed by name; empty = self-minted
+    // "svc-<kind>-<logical_id>").
     std::string self_name;
 };
 
-// 注册账快照（泵上下文写，宿主/测试跨线程读——mutex 守）。
+// Registration ledger snapshot (written in pump context, read cross-thread by
+// the host/tests -- mutex guarded).
 struct M1ServiceRegisterState {
-    bool sent = false;     // 至少发出过一次 964
-    bool replied = false;  // 收到过 965
-    bool accepted = false; // 最近一次回执 accepted
-    std::int32_t code = 0;  // 最近一次裁决码（受理面原样记录）
-    std::int32_t service_kind = 0;  // 回带确认身份
+    bool sent = false;     // at least one 964 has been sent
+    bool replied = false;  // at least one 965 has been received
+    bool accepted = false; // most recent reply was accepted
+    std::int32_t code = 0;  // most recent verdict code (recorded verbatim from
+                           // the acceptance face)
+    std::int32_t service_kind = 0;  // echoed confirmed identity
     std::uint64_t logical_id = 0;
-    std::string detail;    // 受理面回执明细
-    std::uint64_t attempts = 0;  // 964 发送次数（kUp 跃迁 + 心跳累计）
-    std::uint64_t replies = 0;   // 965 回执次数
+    std::string detail;    // acceptance-face reply detail
+    std::uint64_t attempts = 0;  // 964 sends (kUp transitions + heartbeats)
+    std::uint64_t replies = 0;   // 965 replies received
 };
 
 class M1ServiceRegisterClient {
@@ -71,19 +91,22 @@ public:
     virtual bool start() = 0;
     virtual void stop() = 0;
 
-    // 宿主泵：链路推进 + kUp 跃迁/心跳 964 发送 + 965 记账（handler 在本
-    // 调用内同步回调）。
+    // Host pump: advances the link + sends 964 on kUp transitions/heartbeats +
+    // accounts for 965 (the handler calls back synchronously within this call).
     virtual void pump(std::uint64_t now_ms) = 0;
 
     virtual bool linkUp() const = 0;
     virtual M1ServiceRegisterState state() const = 0;
 
-    // 就绪面变化上报：置位即生效，下一次发送（kUp 跃迁或心跳拍）携带；
-    // 不打断节奏——注册纪律里就绪不是新事件而是自报面字段。
+    // Readiness-face change report: takes effect as soon as set, carried by the
+    // next send (kUp transition or heartbeat tick); it does not disturb the
+    // cadence -- in the registration discipline readiness is not a new event but
+    // a self-reported field.
     virtual void set_ready(bool ready) = 0;
 };
 
-// 工厂：POSIX 真实现 / Windows null 桩（start false = 不注册）。
+// Factory: POSIX real implementation / Windows null stub (start false = no
+// registration).
 std::unique_ptr<M1ServiceRegisterClient> makeM1ServiceRegisterClient(
     M1ServiceRegisterClientConfig config);
 

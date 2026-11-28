@@ -24,7 +24,7 @@ namespace {
         } \
     } while (0)
 
-// 隔离数据目录护栏：预清残留
+// Isolated data directory guard: pre-clears stale residue
 struct MigrationDir {
     std::string path;
     explicit MigrationDir(std::string p) : path(std::move(p)) {
@@ -38,19 +38,19 @@ struct MigrationDir {
     }
 };
 
-// baseapp（数据面）锚点生命周期测试。
-// 落点裁决/目录查询（assignWorld/ResolveRoute 族）已拆至 apps/baseappmgr，
-// 见 test_baseappmgr.cpp。
+// baseapp (data plane) anchor lifecycle tests.
+// Landing adjudication / directory lookup (assignWorld/ResolveRoute family) now live in apps/baseappmgr;
+// see test_baseappmgr.cpp.
 bool test_base_server_avatar_lifecycle() {
     std::cout << "Running: test_base_server_avatar_lifecycle..." << std::endl;
 
     player_store::PlayerStoreConfig config;
     config.workerThreads = 1;
     config.autoSaveIntervalMs = 10;
-    config.dataDir = "base_avatar_test_data";  // 隔离落盘目录
-    const MigrationDir dataGuard(config.dataDir);  // 预清残留 + 退出回收（失败路径不泄漏）
+    config.dataDir = "base_avatar_test_data";  // isolated on-disk directory
+    const MigrationDir dataGuard(config.dataDir);  // pre-clears residue + reclaims on exit (no leak on failure paths)
 
-    // P1-4 口径：loadPlayer 只读已存在档案，不再凭空 bootstrap——先播种档案
+    // P1-4 contract: loadPlayer only reads an existing archive, no more bootstrapping out of thin air — seed the archive first
     player_store::PlayerData seed;
     seed.playerId = 1001;
     seed.username = "avatar-test";
@@ -90,8 +90,8 @@ bool test_base_server_avatar_lifecycle() {
     return true;
 }
 
-// G-3 优雅停机（attribute-sync §10.2）：维护闸 + stop 幂等。stub 传输树
-// 无真实 REP 面——受理语义经公开的 dispatchRequest 直测。
+// G-3 graceful shutdown (attribute-sync §10.2): maintenance gate + idempotent stop. The stub
+// transport tree has no real REP face, so accept semantics are tested directly via public dispatchRequest.
 bool test_shutdown_maintenance_gate() {
     std::cout << "Running: test_shutdown_maintenance_gate..." << std::endl;
 
@@ -99,7 +99,7 @@ bool test_shutdown_maintenance_gate() {
     config.workerThreads = 1;
     config.autoSaveIntervalMs = 10;
     config.host = "127.0.0.1";
-    config.port = 39002;  // 高位端口：stub 树 start() 无传输面，nng 复活也避撞
+    config.port = 39002;  // high port: stub-tree start() has no transport face; avoids collisions even if nng comes back
     config.dataDir = "base_avatar_test_gate_data/players";
     config.journalPath = "base_avatar_test_gate_data/journal/persist.log";
     config.shutdownFlushTimeoutMs = 2000;
@@ -122,21 +122,21 @@ bool test_shutdown_maintenance_gate() {
     TEST_ASSERT(server.is_shutting_down(), "shutting-down flag set");
     TEST_ASSERT(!server.isRunning(), "no longer running");
 
-    // §10.2-①：停机后新请求一律维护中应答（错误回包，会话号保留）
+    // §10.2-①: after shutdown every new request gets the under-maintenance reply (ERROR envelope, session id preserved)
     auto gateHeader = apollo::protocol::MessageCodec::parseHeader(server.dispatchRequest(request));
     TEST_ASSERT(gateHeader.type == static_cast<uint16_t>(apollo::protocol::MessageType::ERROR),
                 "shut-down server answers ERROR (maintenance gate)");
     TEST_ASSERT(gateHeader.sessionId == 7, "maintenance reply preserves session id");
 
-    server.stop();  // 幂等：二次 stop（信号 + 析构双调用路径）不重复关停
+    server.stop();  // idempotent: a second stop (signal + destructor call paths) does not shut down twice
     std::cout << "  PASSED" << std::endl;
 
     std::filesystem::remove_all("base_avatar_test_gate_data");
     return true;
 }
 
-// G-3 优雅停机：脏锚点最后一轮 flush + journal 追平（§10.2-②③）——
-// 干净停机后 journal 零回放、档案可重读。
+// G-3 graceful shutdown: last flush for dirty anchors + journal caught up (§10.2-②③) —
+// after a clean shutdown the journal replays nothing and the archive is readable again.
 bool test_shutdown_flushes_journal_and_archive() {
     std::cout << "Running: test_shutdown_flushes_journal_and_archive..." << std::endl;
 
@@ -152,7 +152,7 @@ bool test_shutdown_flushes_journal_and_archive() {
     std::filesystem::create_directories(
         config.journalPath.substr(0, config.journalPath.find_last_of('/')));
 
-    // P1-4 口径：先播种档案（load 不再凭空 bootstrap）
+    // P1-4 contract: seed the archive first (load no longer bootstraps out of thin air)
     player_store::PlayerData seed;
     seed.playerId = 1002;
     seed.username = "shutdown-test";
@@ -170,12 +170,12 @@ bool test_shutdown_flushes_journal_and_archive() {
 
     server.stop();
 
-    // §10.2-③：journal 文件面追平——重开计 pending 必须为 0（干净停机零回放）
+    // §10.2-③: journal file face fully caught up — pending after reopen must be 0 (clean shutdown, zero replay)
     apollo::data::journal::PersistJournal journal(config.journalPath);
     TEST_ASSERT(journal.open(), "journal reopened after shutdown");
     TEST_ASSERT(journal.pending() == 0, "journal drained to empty on clean shutdown");
 
-    // §10.2-②：脏锚点 flush 的载荷已落档（fresh 实例无缓存，读的是盘）
+    // §10.2-②: the payload flushed from dirty anchors has landed in the archive (a fresh instance has no cache and reads from disk)
     {
         player_store::DatabaseService reloader(config);
         player_store::PlayerData loaded;
@@ -190,9 +190,10 @@ bool test_shutdown_flushes_journal_and_archive() {
     return true;
 }
 
-// ---- 真实奖励持久化（P2-4）：奖励落 Avatar 长期态，flush 载荷收集自
-// Avatar（exp 覆盖写回）而非仅重写旧档案；重启播种不双记；冻结迁移
-// 路径同样收集。----
+// ---- Real reward persistence (P2-4): rewards land in the Avatar's long-term state, and the
+// flush payload is collected from the Avatar (exp written back as an override) rather than merely
+// rewriting the old archive; restart seeding does not double count; the freeze/migration
+// path collects it too. ----
 
 bool test_reward_collect_persists_profile() {
     std::cout << "Running: test_reward_collect_persists_profile..." << std::endl;
@@ -224,7 +225,7 @@ bool test_reward_collect_persists_profile() {
 
         auto avatar = server.activatePlayer(1003);
         TEST_ASSERT(avatar != nullptr, "avatar activated");
-        // 结算奖励正路径：AvatarRewardSink 语义（exp 键 + mark_dirty）
+        // Reward settlement happy path: AvatarRewardSink semantics (exp key + mark_dirty)
         apollo::game::base::AvatarRewardSink sink(*avatar);
         sink.on_reward(1003, 50);
         TEST_ASSERT(avatar->needs_save(), "reward marks avatar dirty");
@@ -235,8 +236,8 @@ bool test_reward_collect_persists_profile() {
         server.stop();
     }
 
-    // flush 载荷收集自 Avatar：档案 exp = 播种 100 + 奖励 50（旧路径只
-    // 重写旧档案——奖励随进程消亡）
+    // The flush payload is collected from the Avatar: archive exp = seeded 100 + reward 50
+    // (the old path only rewrote the old archive — the reward died with the process)
     {
         player_store::DatabaseService reloader(config);
         player_store::PlayerData loaded;
@@ -274,7 +275,7 @@ bool test_reward_survives_restart_no_double_count() {
         TEST_ASSERT(seeder.savePlayer(seed), "seed archive written");
     }
 
-    // 代次一：+50 落档 150
+    // Generation 1: +50 lands in the archive as 150
     {
         player_store::PlayerStore server(config);
         server.start();
@@ -290,7 +291,7 @@ bool test_reward_survives_restart_no_double_count() {
                     "gen1 flush collected reward");
     }
 
-    // 代次二：重启播种（avatar exp = 档案 150）再 +30 → 落档 180
+    // Generation 2: restart seeding (avatar exp = archive 150) then +30 → archive 180
     {
         player_store::PlayerStore server(config);
         server.start();
@@ -309,7 +310,7 @@ bool test_reward_survives_restart_no_double_count() {
                     "gen2 adds on seeded baseline");
     }
 
-    // 代次三：再激活再停——覆写幂等（不因重复 flush/播种加出 210）
+    // Generation 3: reactivate and stop again — overwrite is idempotent (repeated flush/seeding does not add up to 210)
     {
         player_store::PlayerStore server(config);
         server.start();
@@ -338,7 +339,7 @@ bool test_freeze_collects_pending_reward() {
     const std::string root = "base_avatar_test_freeze_data";
     player_store::PlayerStoreConfig config;
     config.workerThreads = 1;
-    config.autoSaveIntervalMs = 60000;  // 冻结前不触发自动保存——增量只经冻结收口
+    config.autoSaveIntervalMs = 60000;  // no autosave before freeze — the delta is closed out only via freeze
     config.host = "127.0.0.1";
     config.port = 39006;
     config.dataDir = root + "/players";
@@ -363,7 +364,8 @@ bool test_freeze_collects_pending_reward() {
     TEST_ASSERT(avatar != nullptr, "avatar activated");
     apollo::game::base::AvatarRewardSink(*avatar).on_reward(1005, 50);
 
-    // 冻结段同步排平：未 flush 的奖励增量随冻结落档（否则迁移快照丢奖励）
+    // Freeze segment drained synchronously: unflushed reward deltas land in the archive with the freeze
+    // (otherwise the migration snapshot would lose the reward)
     TEST_ASSERT(server.freezePlayer(1005), "player frozen");
     {
         player_store::DatabaseService reloader(config);
@@ -376,7 +378,8 @@ bool test_freeze_collects_pending_reward() {
     TEST_ASSERT(snapshot.profile_json.find("150") != std::string::npos,
                 "snapshot carries collected exp");
 
-    // 目标侧接权播种：adopt 后锚点 exp = 快照档案值（真源随档走）
+    // Target-side write-authority seeding: after adopt the anchor's exp equals the snapshot archive value
+    // (the source of truth travels with the archive)
     TEST_ASSERT(server.adoptPlayer(1006, snapshot.profile_json, 9002, 3, 5),
                 "adopted with write authority");
     auto adopted = server.findAvatar(1006);
@@ -391,12 +394,13 @@ bool test_freeze_collects_pending_reward() {
     return true;
 }
 
-// ---- 玩家迁移受理面（P0-2 路 2 第一步，backup-revive §9.2 五步 zone 侧；
-// wire = 契约 933-938，migration_wire 全帧经 dispatchRequest 分流）----
+// ---- Player migration accept face (P0-2 route 2 step 1, backup-revive §9.2 five-step zone side;
+// wire = contracts 933-938, all migration_wire frames routed via dispatchRequest) ----
 
-// 未知/未受理消息型契约（L69 兼容面）：新增代次消息型（如 squad 族后续
-// 迭代）到达未升级受理面 = 结构化 ERROR 回包（非崩溃、非断链），会话号
-// 保留，且后续已知类型受理不受污染——增量协议演进的受理面底线。
+// Unknown/unaccepted message-type contract (L69 compatibility face): a new-generation
+// message type (e.g. later squad-family iterations) arriving at an unupgraded accept face yields a
+// structured ERROR reply (no crash, no dropped link), with the session id preserved and later
+// known-type acceptance unaffected — the accept-face hard line for incremental protocol evolution.
 bool test_dispatch_unknown_type_contract() {
     std::cout << "Running: test_dispatch_unknown_type_contract..." << std::endl;
 
@@ -404,7 +408,7 @@ bool test_dispatch_unknown_type_contract() {
     config.workerThreads = 1;
     config.autoSaveIntervalMs = 60000;
     config.host = "127.0.0.1";
-    config.port = 39008;  // 高位端口：stub 树 start() 无传输面，避撞
+    config.port = 39008;  // high port: stub-tree start() has no transport face; avoid collisions
     config.dataDir = "base_avatar_test_unknown_data/players";
     config.journalPath = "base_avatar_test_unknown_data/journal/persist.log";
     std::filesystem::create_directories(config.dataDir);
@@ -414,7 +418,7 @@ bool test_dispatch_unknown_type_contract() {
     player_store::PlayerStore server(config);
     server.start();
 
-    // 两类「新代型」：未受理的既有枚举成员 + 枚举之外的裸值
+    // Two kinds of "new-generation type": an existing enum member not accepted + a raw value outside the enum
     const uint16_t unknown_types[] = {
         static_cast<uint16_t>(apollo::protocol::MessageType::SQUAD_LAUNCH),
         0x07FF,
@@ -443,7 +447,7 @@ bool test_dispatch_unknown_type_contract() {
         TEST_ASSERT(!err.message.empty(), "unknown type error carries reason");
     }
 
-    // 受理面未被污染：已知类型照常受理
+    // Accept face not polluted: known types are still served as usual
     apollo::protocol::Ping ping;
     ping.timestamp = 7;
     const auto alive =
@@ -458,10 +462,11 @@ bool test_dispatch_unknown_type_contract() {
     return true;
 }
 
-// L69 解码兼容面：合法帧头下的新旧/畸形消息体结构化边界。未升级客户端的
-// 旧形消息体（缺字段 → 默认值容忍）、携未知未来字段的档案载荷（忽略不污染
-// 已知字段）都不得炸受理面；畸形 body（非 JSON）必须结构化 ERROR 回包
-// （会话号保留），绝不向泵线程抛异常。
+// L69 decode compatibility face: structured boundaries for old/new/malformed bodies under a valid
+// frame header. An unupgraded client's legacy body (missing fields → defaults tolerated) and archive
+// payloads with unknown future fields (ignored without polluting known fields) must not blow up the
+// accept face; a malformed body (non-JSON) must get a structured ERROR reply (session id preserved),
+// never throwing into the pump thread.
 bool test_decode_compat_structured_faces() {
     std::cout << "Running: test_decode_compat_structured_faces..." << std::endl;
     namespace protocol = apollo::protocol;
@@ -469,7 +474,7 @@ bool test_decode_compat_structured_faces() {
     config.workerThreads = 1;
     config.autoSaveIntervalMs = 60000;
     config.host = "127.0.0.1";
-    config.port = 39009;  // 高位端口：stub 树 start() 无传输面，避撞
+    config.port = 39009;  // high port: stub-tree start() has no transport face; avoid collisions
     config.dataDir = "base_avatar_test_compat_data/players";
     config.journalPath = "base_avatar_test_compat_data/journal/persist.log";
     std::filesystem::create_directories(config.dataDir);
@@ -478,7 +483,7 @@ bool test_decode_compat_structured_faces() {
     player_store::PlayerStore server(config);
     server.start();
 
-    // ① 畸形 body（非 JSON）：结构化 ERROR 回包，会话号保留，不向泵抛异常
+    // ① malformed body (non-JSON): structured ERROR reply, session id preserved, no exception into the pump
     {
         protocol::MessageHeader header{};
         header.magic = protocol::MessageHeader::MAGIC;
@@ -502,7 +507,7 @@ bool test_decode_compat_structured_faces() {
         TEST_ASSERT(!err.message.empty(), "malformed body error carries reason");
     }
 
-    // ② 旧形消息体（缺字段 → 默认值容忍）：结构化响应而非异常
+    // ② legacy body (missing fields → defaults tolerated): structured response rather than an exception
     {
         protocol::DbLoadRequest legacy{};
         const auto reply =
@@ -516,7 +521,7 @@ bool test_decode_compat_structured_faces() {
         TEST_ASSERT(!resp.success, "playerId 0 load rejected structurally");
     }
 
-    // ③ 档案载荷前后兼容：未知字段忽略不污染、缺字段默认不炸
+    // ③ forward/backward archive compatibility: unknown fields ignored without pollution, missing fields defaulted without crashing
     {
         player_store::PlayerData data = player_store::PlayerData::fromJson(
             R"({"playerId":31,"username":"compat","futureField":123,"futureStr":"x"})");
@@ -556,7 +561,7 @@ bool test_player_migration_faces() {
     std::filesystem::create_directories(newCfg.dataDir);
     std::filesystem::create_directories(newDir.path + "/journal");
 
-    // 老 zone：播种档案 + 激活锚点 + 会话（脏锚——freeze 要排其 journal 段）
+    // Old zone: seed archive + activate anchor + session (dirty anchor — freeze must drain its journal segment)
     {
         player_store::PlayerData seed;
         seed.playerId = 42;
@@ -580,7 +585,7 @@ bool test_player_migration_faces() {
         TEST_ASSERT(avatar->needs_save(), "old side avatar dirty before freeze");
     }
 
-    // ① 停写（933 → 934 accepted；Transferring + journal 段排平）
+    // ① stop writes (933 → 934 accepted; Transferring + journal segment drained)
     {
         auto frame = migration::encodeFrame(migration::FreezeRequest{42, 1});
         auto reply = oldServer.dispatchRequest(frame);
@@ -595,7 +600,7 @@ bool test_player_migration_faces() {
                     "avatar read-only after freeze");
         TEST_ASSERT(!avatar->needs_save(), "journal segment drained (not dirty)");
     }
-    // 未知玩家拒
+    // Unknown player rejected
     {
         auto frame = migration::encodeFrame(migration::FreezeRequest{999, 2});
         auto reply = oldServer.dispatchRequest(frame);
@@ -605,7 +610,7 @@ bool test_player_migration_faces() {
                     "freeze unknown player rejected");
     }
 
-    // ② 快照（935 → 936；未冻结拒 + 冻结后字段齐）
+    // ② snapshot (935 → 936; unfrozen rejected + all fields present after freeze)
     {
         auto frame = migration::encodeFrame(migration::SnapshotRequest{42, 3});
         auto reply = oldServer.dispatchRequest(frame);
@@ -621,7 +626,7 @@ bool test_player_migration_faces() {
                     "avatar metadata carried");
     }
     {
-        // 未冻结玩家（43 无档案无锚）快照拒
+        // Unfrozen player (43: no archive, no anchor) rejected for snapshot
         auto frame = migration::encodeFrame(migration::SnapshotRequest{43, 4});
         auto reply = oldServer.dispatchRequest(frame);
         protocol::SessionID session = 0;
@@ -630,10 +635,10 @@ bool test_player_migration_faces() {
                     "snapshot of unfrozen player rejected");
     }
 
-    // 新 zone：②' 快照落位 → ③ 接权（937 → 938 accepted）
+    // New zone: ②' snapshot stored → ③ write authority handed over (937 → 938 accepted)
     player_store::PlayerStore newServer(newCfg);
     {
-        // 未落快照先要接权 = 拒（五步序 ②→③ 不可跳）
+        // Handoff before a snapshot is stored = rejected (five-step order ②→③ must not be skipped)
         auto early = migration::encodeFrame(
             migration::HandoffRequest{42, 5, 8, 777, 3});
         auto reply = newServer.dispatchRequest(early);
@@ -667,7 +672,7 @@ bool test_player_migration_faces() {
                     "binding restored on new side");
         TEST_ASSERT(avatar->home_zone_id() == 2, "home zone from snapshot");
 
-        // 档案真落新目录（loadPlayer 校验内容一致）
+        // Archive really landed in the new directory (loadPlayer cross-checks the content)
         player_store::PlayerData migrated;
         player_store::DatabaseService reader(newCfg);
         TEST_ASSERT(reader.loadPlayer(42, migrated) && migrated.level == 5
@@ -675,10 +680,10 @@ bool test_player_migration_faces() {
                     "profile landed on new side");
     }
 
-    // 坏帧：非迁移 type / 截断 body → ErrorMessage（Unknown 同族惯例）
+    // Bad frame: non-migration type / truncated body → ErrorMessage (same convention as the Unknown family)
     {
         auto frame = migration::encodeFrame(migration::FreezeRequest{42, 7});
-        frame.resize(frame.size() - 4);  // 截 body
+        frame.resize(frame.size() - 4);  // truncate the body
         auto reply = oldServer.dispatchRequest(frame);
         auto header = protocol::MessageCodec::parseHeader(reply);
         TEST_ASSERT(header.type
@@ -686,7 +691,7 @@ bool test_player_migration_faces() {
                     "truncated freeze request answered with error frame");
     }
 
-    // 937 全字段 roundtrip（source 双员——新 zone 自主拉取的拨入地址）
+    // 937 full-field roundtrip (both source members — the dial-in address the new zone pulls autonomously)
     {
         migration::HandoffRequest full{42, 8, 9, 777, 3, "127.0.0.1", 19610};
         auto frame = migration::encodeFrame(full);
@@ -700,8 +705,9 @@ bool test_player_migration_faces() {
                     "937 roundtrip carries source address");
     }
 
-    // 942/943 全字段 roundtrip（编排命令族：ops/fleetctl ↔ manager；耗时
-    // 三员 i64 按位经 u64 通道——负值不会出现在正常耗时，位型保真即可）
+    // 942/943 full-field roundtrip (orchestration command family: ops/fleetctl ↔ manager; the
+    // three duration members are i64 carried bitwise over the u64 channel — negative values never
+    // appear in real durations, so bit-pattern fidelity is enough)
     {
         migration::MigrateRequest full{
             7001, 42, "10.0.0.1", 19610, "10.0.0.2", 19611, 5};
@@ -733,12 +739,14 @@ bool test_player_migration_faces() {
     return true;
 }
 
-// 真链路 ②：937 带源地址 → 新 zone 现场拨老 zone 拉 936（五步② wire 落
-// 地：MigrationPuller active 拨 M1 passive，老的已先 flush 再发）。
-// Windows 桩树 M1 面缺席（start false）——护栏跳过（tcp 测试同款）。
-// 存档串行化 + 故障重启（P2 存档竞争清账验收）：「自动保存、RPC 保存、
-// 保存回调」三线并跑——同玩家不并发落盘、旧快照不回卷新数据、exp 以锚点
-// 为真源；停机五阶段排平后重启读回 level/exp 恒定，journal 追平不残留。
+// Real-link ②: 937 carries the source address → the new zone dials the old zone on the spot and
+// pulls 936 (five-step ② wire realized: MigrationPuller active dials M1 passive, and the old side
+// flushes before sending).
+// The Windows stub tree has no M1 face (start returns false) — the guard skips it (same as the tcp tests).
+// Archive serialization + fault restart (P2 archive-race acceptance close-out): "autosave, RPC save,
+// save callback" run on three threads concurrently — the same player is never persisted concurrently,
+// stale snapshots never roll back newer data, exp treats the anchor as the source of truth; after the
+// five shutdown stages drain, a restart reads back constant level/exp and the journal is caught up with no residue.
 bool test_save_race_and_restart_persistence() {
     std::cout << "Running: test_save_race_and_restart_persistence..." << std::endl;
 
@@ -773,7 +781,7 @@ bool test_save_race_and_restart_persistence() {
     avatar->add_progress(apollo::game::base::AvatarRewardSink::kExpKey, 150);
     avatar->mark_dirty("race_seed");
 
-    // 线①（模拟权威）：奖励单向落锚点——exp 真源的唯一写者
+    // Thread ① (simulated authority): rewards land one-way in the anchor — the sole writer of exp truth
     std::atomic<bool> done{false};
     std::thread sim([&] {
         for (int i = 0; i < 20; ++i) {
@@ -784,8 +792,9 @@ bool test_save_race_and_restart_persistence() {
         done.store(true);
     });
 
-    // 线②（RPC 受理面）：载荷带 level=7 与旧 exp=9999——旧 exp 回放必须被
-    // 锚点真源挡下，level 字段必须不被 flush 旧基线回卷
+    // Thread ② (RPC accept face): payload carries level=7 and a stale exp=9999 — the stale exp
+    // replay must be blocked by the anchor's source of truth, and level must not be rolled back by
+    // the stale flushed baseline
     std::thread rpc([&] {
         for (int i = 0; i < 20; ++i) {
             player_store::PlayerData payload = seed;
@@ -803,7 +812,7 @@ bool test_save_race_and_restart_persistence() {
     sim.join();
     rpc.join();
 
-    // 停机五阶段：flush → 队列排干 → journal 追平（故障重启的优雅面）
+    // Five shutdown stages: flush → queue drained → journal caught up (the graceful face of fault restart)
     server.stop();
 
     const std::int64_t expectedExp = 100 + 150 + 20 * 10;
@@ -816,7 +825,7 @@ bool test_save_race_and_restart_persistence() {
                     "avatar-truth exp survived (stale replay blocked, no loss/no dup)");
     }
 
-    // 重启播种一致：新代次锚点 exp == 档案 exp（不叠加、不丢）
+    // Restart seeding is consistent: the new generation's anchor exp == archive exp (no stacking, no loss)
     player_store::PlayerStore next(config);
     const auto reactivated = next.activatePlayer(9001);
     TEST_ASSERT(reactivated != nullptr, "reactivated after restart");
@@ -836,7 +845,7 @@ bool test_player_migration_pull_on_handoff() {
     namespace protocol = apollo::protocol;
     namespace link = apollo::net::link;
 
-    // 空闲端口探针（拿完即关——重用窗口内 M1 面接手）
+    // Free-port probe (taken then closed immediately — the M1 face takes over within the reuse window)
     std::uint16_t m1Port = 0;
     {
         link::TcpListener probe;
@@ -851,7 +860,7 @@ bool test_player_migration_pull_on_handoff() {
     oldCfg.workerThreads = 1;
     oldCfg.autoSaveIntervalMs = 10;
     oldCfg.host = "127.0.0.1";
-    oldCfg.port = 39106;  // 旧 REP 面已退役，占位端口（stub 树惯例高位段）
+    oldCfg.port = 39106;  // the old REP face is retired; placeholder port (stub-tree convention, high range)
     oldCfg.dataDir = oldDir.path + "/players";
     oldCfg.journalPath = oldDir.path + "/journal/persist.log";
     oldCfg.m1Port = m1Port;
@@ -859,7 +868,7 @@ bool test_player_migration_pull_on_handoff() {
     std::filesystem::create_directories(oldCfg.dataDir);
     std::filesystem::create_directories(oldDir.path + "/journal");
 
-    // 老 zone：播种 + 激活（脏锚——② 先 flush 再发的供数）+ 起 M1 面
+    // Old zone: seed + activate (dirty anchor — supplies the payload that ② flushes before sending) + start the M1 face
     {
         player_store::PlayerData seed;
         seed.playerId = 42;
@@ -882,7 +891,7 @@ bool test_player_migration_pull_on_handoff() {
         avatar->set_home_zone_id(2);
         avatar->mark_dirty("pull_drill");
     }
-    // ① 停写先行（五步序：编排面先 933 再 937——snapshot 前置 Transferring）
+    // ① stop writes first (five-step order: the orchestration face sends 933 before 937 — Transferring precedes snapshot)
     {
         auto reply = oldServer.dispatchRequest(
             migration::encodeFrame(migration::FreezeRequest{42, 1}));
@@ -892,7 +901,7 @@ bool test_player_migration_pull_on_handoff() {
                     "old side frozen before pull");
     }
 
-    // 新 zone：不装 M1 面——937 带源地址，handler 现场拨老 zone 拉 936
+    // New zone: no M1 face installed — 937 carries the source address and the handler dials the old zone on the spot to pull 936
     player_store::PlayerStoreConfig newCfg = oldCfg;
     newCfg.dataDir = newDir.path + "/players";
     newCfg.journalPath = newDir.path + "/journal/persist.log";
@@ -924,7 +933,7 @@ bool test_player_migration_pull_on_handoff() {
                     "flushed profile landed on new side");
     }
 
-    // 源不可达：937 指黑洞端口 → 拒且 accepted=false（信封不炸）
+    // Unreachable source: 937 points at a black-hole port → rejected with accepted=false (the envelope does not blow up)
     {
         migration::HandoffRequest req{43, 10, 8, 0, 0, "127.0.0.1", 1};
         auto reply = newServer.dispatchRequest(migration::encodeFrame(req));

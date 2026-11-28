@@ -1,33 +1,47 @@
 #pragma once
 
-// apolloc init 模板内容源（P0.2 L37 模板 + L38 布局 + L39 就绪/回滚）：
-// 返回 相对路径 → 文件内容 的清单，cli.hpp 负责校验与落盘。纯函数，无文件
-// 系统副作用，可直接断言。
+// apolloc init template content source (P0.2 L37 templates + L38 layout +
+// L39 readiness/rollback): returns the relative-path → file-content manifest;
+// cli.hpp owns validation and writing. Pure function, no filesystem side
+// effects, directly assertable.
 //
-// 纪律（与本层职责绑定，改动前先看注释）：
-//   1. 只生成真实可跑的参数：每个 flag 都对应服务二进制的现有解析项，不发明
-//      配置键，不生成服务不读的文件。注意 --crash-dump-dir 只有
-//      login/world/gateway 受理（database 与 base 的参数循环严格拒未知项，
-//      而它们的 init_crash_capture 在循环之后才跑），故那两个角色不传该 flag。
-//   2. 不生成认证材料：无 key/证书/验签实现占位；结算凭据目录不生成
-//      （world --settlement-credential-dir 保持关闭），支付验签留待项目
-//      接入真实凭据提供方后再写。
-//   3. 就绪为真（L39）：ready_line 取自各服务真实启动行（database/base 的
-//      "ready port="、login/world/gateway 的 "Server is running."），
-//      wait_ready 有界轮询成员自身日志按秒 tick（READY_TIMEOUT_SECONDS 兜底），
-//      不是固定 sleep 冒充就绪；失败只回滚本次新启动成员（STARTED 面），
-//      已运行的实例不动。stop_one 集中在 lib.sh，start 回滚与 stop 共用。
-//   4. 全部 LF 行尾（落盘走 binary 流，Windows 不翻译 CRLF）。
-//   5. 脚本用 sh 调用（README 明示），不落可执行位——跨平台一致。
-//   6. 路径统一（L38）：ROOT、RUN_DIR、逐角色日志/资料/管理记录目录与
-//      引擎二进制定位集中在 scripts/lib.sh，start/stop/status 只消费不各自
-//      解析；cell 运行按编号给独立目录，不共写。
-//   7. 门禁单一实现（L40）：scripts/verify.sh 是 build/contract/test/docs
-//      四道门禁的唯一实现，CMakeLists.txt 的 verify-* 目标与
-//      .github/workflows/ci.yml 只封装不复制；引擎是预构建产物，生成项目
-//      CMake 不 add_subdirectory 引擎源码；模板与 CI 均不做发布、不动版本
-//      号（版本号只由用户给出）。契约生成基线 contract/generated/ 是提交
-//      物，不进 .gitignore；改契约 XML 不重新生成即被漂移门禁拦下。
+// Discipline (bound to this layer's responsibility — read before changing):
+//   1. Only generate parameters that really run: every flag maps to an
+//      existing parse item of the service binary; no invented config keys, no
+//      files the services never read. Note --crash-dump-dir is accepted only
+//      by login/world/gateway (database and base reject unknown items
+//      strictly in their arg loops, and their init_crash_capture runs after
+//      the loop), so those two roles do not get the flag.
+//   2. No auth material generated: no key/certificate/signature-verification
+//      placeholders; the settlement credential directory is not generated
+//      (world --settlement-credential-dir stays off); payment verification
+//      waits until the project wires a real credential provider.
+//   3. Readiness is real (L39): ready_line comes from each service's real
+//      startup line (database/base "ready port=", login/world/gateway
+//      "Server is running."); wait_ready polls the member's own log with a
+//      bounded per-second tick (READY_TIMEOUT_SECONDS backstop), never a
+//      fixed sleep pretending readiness; on failure only the members newly
+//      started this run are rolled back (the STARTED list), already-running
+//      instances untouched. stop_one is centralized in lib.sh; start's
+//      rollback and stop share it.
+//   4. All-LF line endings (writes go through binary streams; no CRLF
+//      translation on Windows).
+//   5. Scripts are invoked with sh (stated in the README) and carry no
+//      executable bit — cross-platform consistent.
+//   6. Unified paths (L38): ROOT, RUN_DIR, per-role log/data/admin record
+//      directories and engine binary resolution are centralized in
+//      scripts/lib.sh; start/stop/status only consume, never re-parse; cell
+//      runs get numbered private directories, never shared.
+//   7. Single gate implementation (L40): scripts/verify.sh is the sole
+//      implementation of the build/contract/test/docs gates; the
+//      CMakeLists.txt verify-* targets and .github/workflows/ci.yml only
+//      wrap it, never copy it; the engine is a prebuilt artifact, the
+//      generated project's CMake does not add_subdirectory engine sources;
+//      neither template nor CI publishes releases or touches version numbers
+//      (version numbers come from the user only). The contract generation
+//      baseline contract/generated/ is a committed artifact, not
+//      .gitignore'd; editing contract XML without regenerating is caught by
+//      the drift gate.
 
 #include <map>
 #include <string>
@@ -488,9 +502,11 @@ inline std::string contract_handlers_lua_template() {
         "-- contract/README.md for the generation flow.\n";
 }
 
-// L40 开发验证入口：四道门禁的唯一实现，CMake 目标与 CI 只封装这里。
-// 引擎输入必须显式给出（APOLLO_ENGINE_DIR 提供契约 schema，APOLLO_GEN 是
-// 引擎构建产物），缺了就报错退出——跑不了的门禁是失败，绝不静默放行。
+// L40 development verification entry: the sole implementation of the four
+// gates; CMake targets and CI only wrap it. Engine inputs must be explicit
+// (APOLLO_ENGINE_DIR provides the contract schema, APOLLO_GEN is an engine
+// build artifact); if missing, error out — a gate that cannot run is a
+// failure, never silently skipped.
 inline std::string verify_sh_template() {
     return "#!/bin/sh\n"
         "# Development verification entry: one command, four gates, fail-fast.\n"
@@ -613,8 +629,9 @@ inline std::string verify_sh_template() {
         "echo \"verify: requested gates passed\"\n";
 }
 
-// L40 可审查的 CMake 面：只暴露门禁目标（薄封装 verify.sh 阶段），不复制
-// 门禁逻辑，不 add_subdirectory 引擎源码，不含发布动作。
+// L40 reviewable CMake face: exposes only gate targets (thin wrappers over
+// verify.sh stages), no copied gate logic, no add_subdirectory of engine
+// sources, no release actions.
 inline std::string cmakelists_template(const std::string& project_name) {
     return "cmake_minimum_required(VERSION 3.20)\n"
         "\n"
@@ -711,8 +728,9 @@ inline std::string cmakelists_template(const std::string& project_name) {
         "    VERBATIM)\n";
 }
 
-// L40 CI 配置：仓库 workflow 走与本地同一验证入口，不在业务处理循环里跑
-// 门禁；自建 apollo_gen，不依赖本机路径；不做任何发布动作。
+// L40 CI configuration: the repo workflow runs the same verification entry
+// as local runs, never gates inside the business processing loop; builds its
+// own apollo_gen with no dependency on local paths; no release actions.
 inline std::string ci_workflow_template() {
     return "name: Project Verify\n"
         "\n"
@@ -795,8 +813,9 @@ inline std::string ci_workflow_template() {
         "        run: sh scripts/verify.sh\n";
 }
 
-// L40 starter 契约：version 文件 + 最小 errors 表，让门禁从第一天就有真实
-// 输入；扩展范围见注释（引擎口径 0 成功、1000-1999 客户端、2000+ 服务器）。
+// L40 starter contract: the version file plus a minimal errors table, so
+// the gates have real input from day one; extension ranges in the comments
+// (engine contract: 0 success, 1000-1999 client, 2000+ server).
 inline std::string contract_version_template() {
     return "1\n";
 }
@@ -817,8 +836,9 @@ inline std::string contract_errors_template() {
         "</errors>\n";
 }
 
-// 空根起步（apollo_gen 与 XSD 均受理空根，已实证）：给形状，不替项目作答。
-// 版本属性必须与 contract/version 一致，否则解析层报不一致。
+// Empty-root start (both apollo_gen and the XSD accept empty roots, proven):
+// gives the shape without answering for the project. The version attribute
+// must match contract/version, or the parse layer reports a mismatch.
 inline std::string contract_attrs_template() {
     return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!-- attrs.xml - entity attribute contract. Declare <attr> entries\n"
@@ -902,7 +922,7 @@ inline std::string keep_template() {
     return "# Keeps the per-role runtime root visible in version control.\n";
 }
 
-// 相对路径 → 内容；落盘顺序无关。
+// Relative path → content; write order is irrelevant.
 inline std::map<std::string, std::string> scaffold_files(
     const std::string& project_name) {
     std::map<std::string, std::string> files;

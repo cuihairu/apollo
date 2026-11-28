@@ -9,18 +9,22 @@ namespace apollo::contract::gen {
 
 inline constexpr uint16_t kContractVersion = 3;
 inline constexpr const char* kSchemaHash = "cae080551714d204b0c8e002501c65a93efeefd94704902236e5e53810499051";
-// 双域 hash（sdk-contract §11.3 ②）：握手发 kClientHash（客户端包指纹，
-// internal-only 变更不推动它——握手稳定、客户端包不重发）；kInternalHash
-// 服务端部署期同批断言；全量身份（含 version）仍是 kSchemaHash。
+// Dual-domain hash (sdk-contract §11.3 ②): the handshake sends
+// kClientHash (the client package fingerprint — internal-only changes do
+// not move it: the handshake stays stable and client packages are not
+// re-sent); kInternalHash is asserted server-side within the same
+// deployment batch; full identity (including version) remains
+// kSchemaHash.
 inline constexpr const char* kClientHash = "aeaed975e2f79043742d9af6b23a3d5784b9df70b9c78efb343c9ef430b613cd";
 inline constexpr const char* kInternalHash = "1e906a5b131a00d597980106b4ef74783eabae34519e1794cda45029ac6604e9";
 inline constexpr const char* kGeneratorVersion = "apollo-gen 0.2.0";
 
-// 同步可见域 8 位掩码（docs/05 §6.3）。SYNC_DB(0x04) 是存储语义，
-// 留在服务端私有 storage.xml —— 契约层拒绝该位（docs/36 决策 #5）。
+// 8-bit sync-visibility-domain mask (docs/05 §6.3). SYNC_DB(0x04) is
+// storage semantics kept in the server-private storage.xml — the
+// contract layer rejects that bit (docs/36 decision #5).
 inline constexpr uint8_t kSyncAppr      = 0x01;
 inline constexpr uint8_t kSyncProp      = 0x02;
-inline constexpr uint8_t kSyncDbBanned  = 0x04;  // 契约禁用位
+inline constexpr uint8_t kSyncDbBanned  = 0x04;  // contract-banned bit
 inline constexpr uint8_t kSyncSelf      = 0x08;
 inline constexpr uint8_t kSyncTeam      = 0x10;
 inline constexpr uint8_t kSyncGuild     = 0x20;
@@ -33,11 +37,13 @@ enum class WireType : uint8_t {
 
 enum class MsgDir : uint8_t { C2S = 0, S2C, P2P };
 
-// 内外分域（sdk-contract §11.3）：client 1-899 / internal 900+（分段校验在生成器）。
+// Internal/external domain split (sdk-contract §11.3): client 1-899 /
+// internal 900+ (range validation lives in the generator).
 enum class MsgDomain : uint8_t { Client = 0, Internal };
 
-// 绑定路线（§10.6 v3）：native=框架固定消息族（内建强类型守热路径）；
-// reflect=业务消息（bin 反射 + contract.lua 路由 → Lua handler）。
+// Binding routes (§10.6 v3): native = framework-fixed message family
+// (built-in strong typing guards the hot path); reflect = business
+// messages (bin reflection + contract.lua routing → Lua handler).
 enum class MsgBinding : uint8_t { Native = 0, Reflect };
 
 enum class AttrId : uint16_t {
@@ -180,8 +186,8 @@ struct AttrMeta {
     const char* predict;
     const char* defaultValue;
     const char* desc;
-    uint16_t sliceCount;   ///< >0 = slice 容器 base（attribute-sync §2.2）
-    const char* sliceType;  ///< slot 元素类型名（非容器 = ""）
+    uint16_t sliceCount;   ///< >0 = slice container base (attribute-sync §2.2)
+    const char* sliceType;  ///< slot element type name (non-container = "")
 };
 inline constexpr AttrMeta kAttrs[] = {
     {AttrId::hp, "hp", WireType::Int64, 0x02, "attributes", "", "1000", "生命值", 0, ""},
@@ -989,8 +995,10 @@ inline constexpr MsgMeta kMsgs[] = {
 };
 inline constexpr size_t kMsgCount = sizeof(kMsgs) / sizeof(kMsgs[0]);
 
-// 继承在生成期拍平（§16.7.2）：ancestors 根在前；attrs = 本体声明 ∪
-// 祖先链并集（G-6 展开批，按 attr id 升序无重复——子重声明在解析层拒绝）。
+// Inheritance is flattened at generation time (§16.7.2): ancestors are
+// root-first; attrs = own declarations ∪ the ancestor-chain union (G-6
+// expansion batch, ascending by attr id with no duplicates — a child
+// re-declaration is rejected at the parse layer).
 struct EntityMeta {
     const char* name;
     const char* parent;

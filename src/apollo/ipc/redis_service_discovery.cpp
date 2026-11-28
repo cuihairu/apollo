@@ -1,6 +1,6 @@
 /**
  * @file redis_service_discovery.cpp
- * @brief Redis 服务发现实现（基于 RedisTemplate）
+ * @brief Redis service discovery implementation (based on RedisTemplate)
  */
 
 #include "apollo/ipc/redis_service_discovery.h"
@@ -13,12 +13,12 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 辅助函数：JSON 序列化/反序列化
+// Helper functions: JSON serialization/deserialization
 //==============================================================================
 
 namespace {
 
-// 简单 JSON 转义
+// Simple JSON escaping
 std::string jsonEscape(const std::string& str) {
     std::string result;
     for (char c : str) {
@@ -56,13 +56,13 @@ std::string metadataToJson(const std::map<std::string, std::string>& metadata) {
     return oss.str();
 }
 
-// JSON -> metadata (简化版)
+// JSON -> metadata (simplified)
 std::map<std::string, std::string> jsonToMetadata(const std::string& json) {
     std::map<std::string, std::string> result;
     if (json.empty() || json == "{}") return result;
 
-    // 简化解析，生产环境应使用 nlohmann/json
-    // TODO: 完整 JSON 解析
+    // Simplified parser; production should use nlohmann/json
+    // TODO: full JSON parsing
     return result;
 }
 
@@ -90,17 +90,17 @@ std::string eventToJson(const DiscoveryEventInfo& event) {
     return oss.str();
 }
 
-// JSON -> DiscoveryEventInfo (简化版)
+// JSON -> DiscoveryEventInfo (simplified)
 DiscoveryEventInfo jsonToEvent(const std::string& json) {
     DiscoveryEventInfo info;
-    // TODO: 完整 JSON 解析
+    // TODO: full JSON parsing
     return info;
 }
 
 } // anonymous namespace
 
 //==============================================================================
-// RedisServiceDiscovery 实现
+// RedisServiceDiscovery implementation
 //==============================================================================
 
 RedisServiceDiscovery::RedisServiceDiscovery(apollo::net::redis::RedisTemplate redis)
@@ -109,7 +109,7 @@ RedisServiceDiscovery::RedisServiceDiscovery(apollo::net::redis::RedisTemplate r
 
 RedisServiceDiscovery::RedisServiceDiscovery(const ServiceDiscoveryConfig& config)
     : config_(config), ownsRedis_(true) {
-    // 内部创建 RedisTemplate
+    // Create the RedisTemplate internally
     redis_.connect(config_.redisHost, config_.redisPort,
                   config_.redisPassword, config_.redisDb);
 }
@@ -119,7 +119,7 @@ RedisServiceDiscovery::~RedisServiceDiscovery() {
 }
 
 //==============================================================================
-// 序列化/反序列化
+// Serialization/deserialization
 //==============================================================================
 
 std::map<std::string, std::string> RedisServiceDiscovery::endpointToHash(
@@ -178,7 +178,7 @@ DiscoveryEventInfo RedisServiceDiscovery::jsonToEvent(const std::string& json) c
 }
 
 //==============================================================================
-// 生命周期
+// Lifecycle
 //==============================================================================
 
 bool RedisServiceDiscovery::start() {
@@ -190,7 +190,7 @@ bool RedisServiceDiscovery::start() {
 
     running_.store(true);
 
-    // 启动心跳线程
+    // Start the heartbeat thread
     heartbeatThread_ = std::thread(&RedisServiceDiscovery::heartbeatThreadFunc, this);
 
     return true;
@@ -201,7 +201,7 @@ void RedisServiceDiscovery::stop() {
 
     running_.store(false);
 
-    // 停止所有 watcher
+    // Stop all watchers
     {
         std::lock_guard<std::mutex> lock(watchersMutex_);
         for (auto& [name, info] : watchers_) {
@@ -217,12 +217,12 @@ void RedisServiceDiscovery::stop() {
         watchers_.clear();
     }
 
-    // 等待心跳线程
+    // Wait for the heartbeat thread
     if (heartbeatThread_.joinable()) {
         heartbeatThread_.join();
     }
 
-    // 注销所有服务
+    // Deregister all services
     {
         std::lock_guard<std::mutex> lock(registeredMutex_);
         for (const auto& [serviceName, endpoint] : registeredServices_) {
@@ -231,14 +231,14 @@ void RedisServiceDiscovery::stop() {
         registeredServices_.clear();
     }
 
-    // 如果拥有 Redis，断开连接
+    // If we own Redis, disconnect
     if (ownsRedis_) {
         redis_.disconnect();
     }
 }
 
 //==============================================================================
-// 服务注册
+// Service registration
 //==============================================================================
 
 bool RedisServiceDiscovery::registerService(const std::string& serviceName,
@@ -253,7 +253,7 @@ bool RedisServiceDiscovery::registerService(const std::string& serviceName,
     ep.id = id;
     ep.lastHeartbeat = currentTimeMs();
 
-    // 记录注册的服务（用于心跳）
+    // Record the registered service (for heartbeat)
     {
         std::lock_guard<std::mutex> lock(registeredMutex_);
         registeredServices_[serviceName] = ep;
@@ -264,20 +264,20 @@ bool RedisServiceDiscovery::registerService(const std::string& serviceName,
     std::string hbKey = heartbeatKey(serviceName, id);
     std::string indexKey = servicesIndexKey();
 
-    // 1. 添加到服务列表
+    // 1. Add to the service list
     redis_.sAdd(listKey, id);
 
-    // 2. 设置服务详情
+    // 2. Set the service details
     redis_.hmSet(detailKey, endpointToHash(ep));
 
-    // 3. 设置心跳（带 TTL）
+    // 3. Set the heartbeat (with TTL)
     uint64_t ttlSec = (config_.heartbeatIntervalMs / 1000) + 5;
     redis_.pSetEx(hbKey, ttlSec * 1000, std::to_string(ep.lastHeartbeat));
 
-    // 4. 添加到服务名索引
+    // 4. Add to the service-name index
     redis_.sAdd(indexKey, serviceName);
 
-    // 5. 发布事件
+    // 5. Publish the event
     DiscoveryEventInfo event;
     event.type = DiscoveryEvent::Added;
     event.endpoint = ep;
@@ -296,15 +296,15 @@ bool RedisServiceDiscovery::deregister(const std::string& serviceName,
     std::string detailKey = serviceDetailKey(serviceName, id);
     std::string hbKey = heartbeatKey(serviceName, id);
 
-    // 批量删除
+    // Delete in bulk
     redis_.sRem(listKey, id);
     redis_.del(detailKey);
     redis_.del(hbKey);
 
-    // 检查服务是否还有实例
+    // Check whether the service still has instances
     auto members = redis_.sMembers(listKey);
     if (members.empty()) {
-        // 没有实例了，从索引中移除服务名
+        // No instances left: remove the service name from the index
         std::string indexKey = servicesIndexKey();
         redis_.sRem(indexKey, serviceName);
     }
@@ -332,11 +332,11 @@ bool RedisServiceDiscovery::heartbeat(const std::string& serviceName,
     std::string detailKey = serviceDetailKey(serviceName, id);
     std::string hbKey = heartbeatKey(serviceName, id);
 
-    // 更新详情
+    // Update the details
     redis_.hSet(detailKey, "lastHeartbeat", std::to_string(now));
     redis_.hSet(detailKey, "healthy", "1");
 
-    // 刷新心跳 TTL
+    // Refresh the heartbeat TTL
     uint64_t ttlSec = (config_.heartbeatIntervalMs / 1000) + 5;
     redis_.pSetEx(hbKey, ttlSec * 1000, std::to_string(now));
 
@@ -363,13 +363,13 @@ bool RedisServiceDiscovery::updateService(const std::string& serviceName,
 }
 
 //==============================================================================
-// 服务发现
+// Service discovery
 //==============================================================================
 
 std::vector<ServiceEndpoint> RedisServiceDiscovery::discover(const std::string& serviceName) {
     if (!redis_.isConnected()) return {};
 
-    // 检查缓存
+    // Check the cache
     if (config_.enableCache) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         auto it = cache_.find(serviceName);
@@ -381,31 +381,31 @@ std::vector<ServiceEndpoint> RedisServiceDiscovery::discover(const std::string& 
     std::vector<ServiceEndpoint> endpoints;
     std::string listKey = serviceListKey(serviceName);
 
-    // 获取所有服务 ID
+    // Get all service IDs
     auto ids = redis_.sMembers(listKey);
 
-    // 获取每个服务的详情
+    // Get the details of each service
     for (const auto& id : ids) {
         std::string detailKey = serviceDetailKey(serviceName, id);
 
-        // 检查心跳是否存在
+        // Check whether the heartbeat exists
         std::string hbKey = heartbeatKey(serviceName, id);
         if (!redis_.exists(hbKey)) {
-            continue;  // 心跳过期，跳过
+            continue;  // Heartbeat expired: skip
         }
 
-        // 获取服务详情
+        // Get the service details
         auto hash = redis_.hGetAll(detailKey);
         if (!hash.empty()) {
             auto ep = hashToEndpoint(hash);
-            // 只返回健康的服务
+            // Return only healthy services
             if (ep.healthy) {
                 endpoints.push_back(ep);
             }
         }
     }
 
-    // 更新缓存
+    // Update the cache
     if (config_.enableCache) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         CacheEntry entry;
@@ -428,7 +428,7 @@ ServiceEndpoint RedisServiceDiscovery::selectOne(const std::string& serviceName,
     auto endpoints = discover(serviceName);
     if (endpoints.empty()) return {};
 
-    // 获取或创建负载均衡器
+    // Get or create a load balancer
     std::lock_guard<std::mutex> lock(balancersMutex_);
 
     auto& state = balancers_[serviceName];
@@ -444,7 +444,7 @@ ServiceEndpoint RedisServiceDiscovery::selectOne(const std::string& serviceName,
 }
 
 //==============================================================================
-// Watch 订阅
+// Watch subscription
 //==============================================================================
 
 bool RedisServiceDiscovery::watch(const std::string& serviceName,
@@ -452,7 +452,7 @@ bool RedisServiceDiscovery::watch(const std::string& serviceName,
     std::lock_guard<std::mutex> lock(watchersMutex_);
 
     if (watchers_.find(serviceName) != watchers_.end()) {
-        return true;  // 已经订阅
+        return true;  // Already subscribed
     }
 
     auto info = std::make_unique<WatcherInfo>();
@@ -460,7 +460,7 @@ bool RedisServiceDiscovery::watch(const std::string& serviceName,
     info->active = true;
     info->serviceName = serviceName;
 
-    // 启动订阅线程
+    // Start the subscription thread
     info->subscribeThread = std::thread([this, serviceName, infoPtr = info.get()]() {
         std::string channel = changeChannel(serviceName);
 
@@ -468,7 +468,7 @@ bool RedisServiceDiscovery::watch(const std::string& serviceName,
                                                                 const std::string& msg) {
             if (!infoPtr->active.load() || ch != channel) return;
 
-            // 解析事件
+            // Parse the event
             auto event = jsonToEvent(msg);
 
             if (infoPtr->callback) {
@@ -499,11 +499,11 @@ void RedisServiceDiscovery::unwatch(const std::string& serviceName) {
 
 void RedisServiceDiscovery::subscribeThreadFunc(const std::string& serviceName,
                                                 ServiceChangeCallback callback) {
-    // 这个函数不再使用，逻辑移到 watch() 中
+    // This function is no longer used; the logic lives in watch()
 }
 
 //==============================================================================
-// 健康检查
+// Health checking
 //==============================================================================
 
 bool RedisServiceDiscovery::markUnhealthy(const std::string& serviceName,
@@ -523,7 +523,7 @@ bool RedisServiceDiscovery::markHealthy(const std::string& serviceName,
     std::string detailKey = serviceDetailKey(serviceName, id);
     redis_.hSet(detailKey, "healthy", "1");
 
-    // 刷新心跳
+    // Refresh the heartbeat
     int64_t now = currentTimeMs();
     std::string hbKey = heartbeatKey(serviceName, id);
     uint64_t ttlSec = (config_.heartbeatIntervalMs / 1000) + 5;
@@ -540,7 +540,7 @@ std::vector<std::string> RedisServiceDiscovery::getServiceNames() const {
 }
 
 //==============================================================================
-// 后台线程
+// Background thread
 //==============================================================================
 
 void RedisServiceDiscovery::heartbeatThreadFunc() {

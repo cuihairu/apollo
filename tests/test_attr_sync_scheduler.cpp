@@ -1,7 +1,7 @@
-// AttrSyncScheduler tests — attribute-sync §5 优先级与节流。
+// AttrSyncScheduler tests — attribute-sync §5 priority and throttling.
 //
-// 覆盖：token bucket 带宽预算（§5.1）、实体优先级排序（§5.2）、
-//       min_interval 节流分级（§5.3）、饥饿保护（§5.2）。
+// Coverage: token bucket bandwidth budget (§5.1), entity priority ordering (§5.2),
+//       min_interval throttling tiers (§5.3), starvation protection (§5.2).
 #include <cstdint>
 #include <vector>
 
@@ -22,11 +22,11 @@ AttrSyncManager make_manager() {
     AttrSyncManager mgr;
     mgr.register_entity(kEntityA);
     mgr.register_entity(kEntityB);
-    // 预设 attr 0（世界态存在后 viewer 进视野 → 后续变更走 delta 路径，
-    // 避免 acked==0 触发快照切换）
+    // Pre-seed attr 0 (after the world state exists, a viewer entering the field → subsequent changes
+    // take the delta path, avoiding acked==0 triggering a snapshot switch)
     mgr.set_attribute(kEntityA, 0, 0);
     mgr.set_attribute(kEntityB, 0, 0);
-    // viewer 进视野（collect 要求 viewer 态已建立）
+    // viewer enters the field (collect requires the viewer state to already exist)
     mgr.on_viewer_enter(kViewer, kEntityA);
     mgr.on_viewer_enter(kViewer, kEntityB);
     return mgr;
@@ -39,17 +39,17 @@ AttrSyncManager make_manager() {
 TEST(AttrSyncScheduler, TokenBucketRefillsPerTick) {
     auto mgr = make_manager();
     AttrSyncScheduler sched(mgr);
-    sched.set_bandwidth_budget(10);  // 单帧 ~9 字节：每拍只够 1 帧
+    sched.set_bandwidth_budget(10);  // a single frame is ~9 bytes: each tick only fits 1 frame
 
     mgr.set_attribute(kEntityA, 1, 100);
     mgr.set_attribute(kEntityB, 1, 200);
 
     auto t0 = sched.schedule(kViewer, {kEntityA, kEntityB});
-    EXPECT_EQ(t0.size(), 1u);  // 预算只够 1 帧
+    EXPECT_EQ(t0.size(), 1u);  // budget only fits 1 frame
 
     sched.advance_tick();
     auto t1 = sched.schedule(kViewer, {kEntityA, kEntityB});
-    EXPECT_EQ(t1.size(), 1u);  // 预算补充，第二帧下发
+    EXPECT_EQ(t1.size(), 1u);  // budget refills, the second frame is sent
 }
 
 TEST(AttrSyncScheduler, NoBudgetNoSend) {
@@ -67,25 +67,25 @@ TEST(AttrSyncScheduler, NoChangesNoFrame) {
     AttrSyncScheduler sched(mgr);
     sched.set_bandwidth_budget(1024);
 
-    // 实体无属性变更 → collect 返回空 → 调度器不产出帧
+    // no entity attribute changes → collect returns empty → the scheduler produces no frames
     auto frames = sched.schedule(kViewer, {kEntityA});
     EXPECT_TRUE(frames.empty());
 }
 
-// ── §5.2 实体优先级 ──────────────────────────────────────────────
+// ── §5.2 entity priority ──────────────────────────────────────────
 
 TEST(AttrSyncScheduler, PriorityOrdersImportanceFirst) {
     auto mgr = make_manager();
     AttrSyncScheduler sched(mgr);
-    sched.set_bandwidth_budget(1024);  // 两帧都装得下 → 检查顺序
-    sched.set_entity_importance(kEntityB, 200);  // B 重要性高于 A（默认 0）
+    sched.set_bandwidth_budget(1024);  // both frames fit → check order
+    sched.set_entity_importance(kEntityB, 200);  // B's importance is higher than A (default 0)
 
     mgr.set_attribute(kEntityA, 1, 100);
     mgr.set_attribute(kEntityB, 1, 200);
 
     auto frames = sched.schedule(kViewer, {kEntityA, kEntityB});
     ASSERT_EQ(frames.size(), 2u);
-    EXPECT_EQ(frames[0].entity_id, kEntityB);  // 高优先级先发
+    EXPECT_EQ(frames[0].entity_id, kEntityB);  // higher priority is sent first
     EXPECT_EQ(frames[1].entity_id, kEntityA);
 }
 
@@ -93,40 +93,40 @@ TEST(AttrSyncScheduler, HigherDirtyCountBreaksTie) {
     auto mgr = make_manager();
     AttrSyncScheduler sched(mgr);
     sched.set_bandwidth_budget(1024);
-    // 同重要性（默认 0），dirty 多者优先
+    // same importance (default 0), the one with more dirty attrs wins
     mgr.set_attribute(kEntityA, 1, 100);
     mgr.set_attribute(kEntityA, 2, 100);
     mgr.set_attribute(kEntityB, 1, 200);
 
     auto frames = sched.schedule(kViewer, {kEntityA, kEntityB});
     ASSERT_EQ(frames.size(), 2u);
-    EXPECT_EQ(frames[0].entity_id, kEntityA);  // A 有 2 个 dirty，B 有 1
+    EXPECT_EQ(frames[0].entity_id, kEntityA);  // A has 2 dirty, B has 1
     EXPECT_EQ(frames[1].entity_id, kEntityB);
 }
 
-// ── §5.3 min_interval 节流 ────────────────────────────────────────
+// ── §5.3 min_interval throttling ──────────────────────────────────
 
 TEST(AttrSyncScheduler, MinIntervalThrottlesLowFrequency) {
     auto mgr = make_manager();
     AttrSyncScheduler sched(mgr);
     sched.set_bandwidth_budget(1024);
-    sched.set_min_interval(kEntityA, 4);  // 每 4 拍最多发一次
+    sched.set_min_interval(kEntityA, 4);  // send at most once every 4 ticks
 
     mgr.set_attribute(kEntityA, 1, 100);
 
-    // 拍 0：首次发送（last_sent 从 -∞ 起，满足间隔）
+    // tick 0: first send (last_sent starts at -∞, so the interval is satisfied)
     auto t0 = sched.schedule(kViewer, {kEntityA});
     ASSERT_EQ(t0.size(), 1u);
 
-    // 拍 1-3：节流窗口内，不发
+    // ticks 1-3: still inside the throttle window, no send
     for (int i = 0; i < 3; ++i) {
         sched.advance_tick();
-        mgr.set_attribute(kEntityA, 1, 100 + i);  // 持续变更
+        mgr.set_attribute(kEntityA, 1, 100 + i);  // keep it changing
         auto frames = sched.schedule(kViewer, {kEntityA});
         EXPECT_TRUE(frames.empty());
     }
 
-    // 拍 4：窗口满，发送
+    // tick 4: window elapsed, send
     sched.advance_tick();
     auto t4 = sched.schedule(kViewer, {kEntityA});
     EXPECT_EQ(t4.size(), 1u);
@@ -136,42 +136,42 @@ TEST(AttrSyncScheduler, InstantBypassesMinInterval) {
     auto mgr = make_manager();
     AttrSyncScheduler sched(mgr);
     sched.set_bandwidth_budget(1024);
-    sched.set_min_interval(kEntityA, 0);  // INSTANT：每拍都发
+    sched.set_min_interval(kEntityA, 0);  // INSTANT: send every tick
 
     mgr.set_attribute(kEntityA, 1, 100);
     EXPECT_EQ(sched.schedule(kViewer, {kEntityA}).size(), 1u);
 
     sched.advance_tick();
     mgr.set_attribute(kEntityA, 1, 200);
-    EXPECT_EQ(sched.schedule(kViewer, {kEntityA}).size(), 1u);  // 无节流
+    EXPECT_EQ(sched.schedule(kViewer, {kEntityA}).size(), 1u);  // no throttling
 }
 
-// ── §5.2 饥饿保护 ─────────────────────────────────────────────────
+// ── §5.2 starvation protection ────────────────────────────────────
 
 TEST(AttrSyncScheduler, StarvationForcesSend) {
     auto mgr = make_manager();
     AttrSyncScheduler sched(mgr);
     sched.set_bandwidth_budget(1024);
-    sched.set_min_interval(kEntityA, 100);  // 强节流
-    sched.set_max_defer_ticks(3);            // 但最多推迟 3 拍
+    sched.set_min_interval(kEntityA, 100);  // heavy throttling
+    sched.set_max_defer_ticks(3);            // but deferred at most 3 ticks
 
     mgr.set_attribute(kEntityA, 1, 100);
-    EXPECT_EQ(sched.schedule(kViewer, {kEntityA}).size(), 1u);  // 首拍发
+    EXPECT_EQ(sched.schedule(kViewer, {kEntityA}).size(), 1u);  // sent on the first tick
 
-    // 拍 1-2：节流窗口内，推迟（未超饥饿阈值）
+    // ticks 1-2: inside the throttle window, deferred (starvation threshold not exceeded)
     for (int i = 0; i < 2; ++i) {
         sched.advance_tick();
         mgr.set_attribute(kEntityA, 1, 100 + i);
         EXPECT_TRUE(sched.schedule(kViewer, {kEntityA}).empty());
     }
 
-    // 拍 3：推迟已达 max_defer → 强制发送
+    // tick 3: defer reached max_defer → forced send
     sched.advance_tick();
     auto forced = sched.schedule(kViewer, {kEntityA});
     EXPECT_EQ(forced.size(), 1u);
 }
 
-// ── 合并语义 ──────────────────────────────────────────────────────
+// ── merge semantics ───────────────────────────────────────────────
 
 TEST(AttrSyncScheduler, LastWriteWinsMergesJitter) {
     auto mgr = make_manager();
@@ -179,7 +179,7 @@ TEST(AttrSyncScheduler, LastWriteWinsMergesJitter) {
     sched.set_bandwidth_budget(1024);
     sched.set_min_interval(kEntityA, 0);
 
-    // 同拍内多次变更 → collect 只产 1 帧（last-write-wins）
+    // multiple changes within one tick → collect produces only 1 frame (last-write-wins)
     mgr.set_attribute(kEntityA, 1, 100);
     mgr.set_attribute(kEntityA, 1, 150);
     mgr.set_attribute(kEntityA, 1, 200);
@@ -187,10 +187,10 @@ TEST(AttrSyncScheduler, LastWriteWinsMergesJitter) {
     auto frames = sched.schedule(kViewer, {kEntityA});
     ASSERT_EQ(frames.size(), 1u);
     ASSERT_EQ(frames[0].deltas.size(), 1u);
-    EXPECT_EQ(frames[0].deltas[0].value, 200);  // 最终值
+    EXPECT_EQ(frames[0].deltas[0].value, 200);  // final value
 }
 
-// ── 帧内容校验 ────────────────────────────────────────────────────
+// ── frame content checks ──────────────────────────────────────────
 
 TEST(AttrSyncScheduler, EmittedFrameCarriesDeltas) {
     auto mgr = make_manager();
@@ -217,13 +217,13 @@ TEST(AttrSyncScheduler, ScheduleTracksPerViewer) {
     mgr.on_viewer_enter(kViewer2, kEntityA);
     mgr.set_attribute(kEntityA, 1, 100);
 
-    // viewer 1 发送
+    // viewer 1 sends
     EXPECT_EQ(sched.schedule(kViewer, {kEntityA}).size(), 1u);
 
     sched.advance_tick();
-    // viewer 2 独立节流窗口：仍可发
+    // viewer 2 has an independent throttle window: still allowed to send
     EXPECT_EQ(sched.schedule(kViewer2, {kEntityA}).size(), 1u);
 
-    // viewer 1 仍在窗口内
+    // viewer 1 is still inside its window
     EXPECT_TRUE(sched.schedule(kViewer, {kEntityA}).empty());
 }

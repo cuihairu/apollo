@@ -1,15 +1,15 @@
-// gateway Base 激活面验收（L53 登录串联第三环：Base 经 database 激活）。
+// gateway Base activation surface acceptance (L53 login-chain third link: Base activation via database).
 //
-// authenticateSession 准入通过后经 Base PlayerStore M1 受理面两跳——
-// PlayerActivate（database 装载 Anchor）+ PlayerBindSession（会话号与网关
-// 身份写入 SessionBinding）：
-//   1. 播种档案 → 认证成 → 锚点落位（AvatarState Online）+ SessionBinding
-//      写入（session_id = 网关会话号、gateway_id = 进程身份）；
-//   2. 无档案玩家 → 认证拒（面在场 = 错误显形，无权威确认不放行），网关
-//      会话不绑玩家；
-//   3. 面关（baseM1Port = 0）→ 退容忍面：准入过即绑玩家（旧语义保持）；
-//   4. 面配置但不可达（死端口）→ 认证拒（传输缺席不放大成放行）。
-// Windows：link M1 底座不进批，用例本体空转。
+// After authenticateSession admission passes, two hops through the Base PlayerStore M1 acceptance surface -
+// PlayerActivate (database loads the Anchor) + PlayerBindSession (session id and gateway
+// identity written into SessionBinding):
+//   1. Seed a profile -> authentication succeeds -> anchor placed (AvatarState Online) + SessionBinding
+//      written (session_id = gateway session id, gateway_id = process identity);
+//   2. Player with no profile -> authentication rejected (surface present = error visible, no pass-through without authoritative confirmation), the gateway
+//      session is not bound to a player;
+//   3. Surface off (baseM1Port = 0) -> fallback tolerant surface: bind the player once admission passes (legacy semantics retained);
+//   4. Surface configured but unreachable (dead port) -> authentication rejected (absent transport does not escalate to permission).
+// Windows: the link M1 base is not part of the batch; the test body is a no-op.
 
 #include "gateway/gateway_server.hpp"
 #include "player_store/player_store.hpp"
@@ -45,7 +45,7 @@ namespace {
 
 #if !defined(_WIN32)
 
-// macOS CI 裸自旋必 flake：重试循环每拍 sleep ≥2ms。
+// Bare spinning always flakes on macOS CI: the retry loop sleeps >=2 ms per tick.
 const auto kTick = std::chrono::milliseconds(2);
 
 template <typename Pred>
@@ -59,7 +59,7 @@ bool wait_until(Pred pred, int timeout_ms) {
     return pred();
 }
 
-// 空闲端口探测（死端口用例需要一个确定无人监听的本地端口）。
+// Idle-port probe (the dead-port case needs a local port with no listener).
 std::uint16_t probe_free_port() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     std::uint16_t port = 0;
@@ -89,12 +89,12 @@ struct TemporaryDirectory {
     }
 };
 
-// Base 侧受理面宿主（StoreHost 纯 store 位——无报告面，同 business wire 面）。
+// Base-side acceptance surface host (StoreHost is store-only - no reporting surface, same business wire surface).
 player_store::PlayerStoreConfig base_store_config(const std::filesystem::path& dir) {
     player_store::PlayerStoreConfig config;
     config.host = "127.0.0.1";
     config.m1Enabled = true;
-    config.m1Port = 0;  // 内核分配（gateway 拨号面读回）
+    config.m1Port = 0;  // Kernel-assigned (read back via the gateway dial surface)
     config.m1SelfName = "base";
     config.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
     config.dataDir = (dir / "players").string();
@@ -105,12 +105,12 @@ player_store::PlayerStoreConfig base_store_config(const std::filesystem::path& d
 gateway::GatewayConfig gateway_config() {
     gateway::GatewayConfig config;
     config.host = "127.0.0.1";
-    config.port = 0;  // 客户端入口内核分配（本面不依赖客户端流量）
-    config.sessionTimeoutMs = 600000;      // 心跳超时不干扰
+    config.port = 0;  // Client ingress kernel-assigned (this surface does not depend on client traffic)
+    config.sessionTimeoutMs = 600000;      // Heartbeat timeout does not interfere
     config.heartbeatCheckIntervalMs = 50;
-    config.controlM1Port = 0;              // 排空控制面不开
+    config.controlM1Port = 0;              // Drain control surface disabled
     config.worldM1RouteJson = APOLLO_TEST_ROUTE_JSON;
-    config.gatewayId = 77;                 // 绑定上抛身份（断言面）
+    config.gatewayId = 77;                 // Identity raised on bind (assertion surface)
     return config;
 }
 
@@ -145,7 +145,7 @@ bool activate_and_bind_on_auth() {
     TEST_ASSERT(avatar->session_binding().gateway_id == config.gatewayId,
                 "binding carries gateway process id");
 
-    // 同会话重复认证（幂等重入）：重激活不降代次、重绑同号不炸。
+    // Repeated authentication for the same session (idempotent re-entry): reactivation does not lower the generation, rebinding the same id does not fail.
     TEST_ASSERT(server.authenticateSession(session_id, 7, "ticket"),
                 "re-auth on same session still accepted");
 
@@ -158,7 +158,7 @@ bool unknown_player_rejected() {
 
     StoreHost base(base_store_config(files.path), 0, 0, 0, 0);
     TEST_ASSERT(base.store->m1_listen_port() != 0, "base face did not listen");
-    // 播种 8 号玩家；999 号无档案——激活无档可载。
+    // Seed player 8; player 999 has no profile - nothing to load on activation.
 
     auto config = gateway_config();
     config.baseM1Host = "127.0.0.1";
@@ -173,12 +173,12 @@ bool unknown_player_rejected() {
     TEST_ASSERT(!server.authenticateSession(session_id, 999, "ticket"),
                 "auth without base profile must be rejected");
 
-    // 拒绝后会话不绑玩家（可走完整重试/换号路径）。
+    // After rejection the session is not bound to a player (the full retry/switch-id path remains available).
     const auto session = server.findClientEndpoint(session_id);
     (void)session;
     TEST_ASSERT(server.getSessionCount() == 1, "rejected session stays pending");
 
-    // 同一网关对在档玩家仍可认证（拒绝不污染面）。
+    // The same gateway can still authenticate a player with a profile (a rejection does not pollute the surface).
     TEST_ASSERT(base.store->adoptPlayer(8, "", 0, 0, 2), "seed player 8 profile");
     const auto second = server.createPendingSession("127.0.0.1", 40003);
     TEST_ASSERT(server.authenticateSession(second, 8, "ticket"),
@@ -195,7 +195,7 @@ bool face_off_degrades() {
     TEST_ASSERT(base.store->m1_listen_port() != 0, "base face did not listen");
     TEST_ASSERT(base.store->adoptPlayer(9, "", 0, 0, 2), "seed player 9 profile");
 
-    // baseM1Port = 0：面关（旧语义——准入过即绑玩家，无 Base 落地）。
+    // baseM1Port = 0: surface off (legacy semantics - bind the player once admission passes, no Base-side landing).
     auto config = gateway_config();
     config.baseM1Port = 0;
     gateway::GatewayServer server(config);
@@ -215,12 +215,12 @@ bool unreachable_face_failclosed() {
     const auto dead_port = probe_free_port();
     TEST_ASSERT(dead_port != 0, "dead port probe failed");
     config.baseM1Host = "127.0.0.1";
-    config.baseM1Port = dead_port;  // 确定无人监听：面在场但不可达
+    config.baseM1Port = dead_port;  // Confirmed no listener: surface present but unreachable
     gateway::GatewayServer server(config);
     server.start();
 
     const auto session_id = server.createPendingSession("127.0.0.1", 40005);
-    // 链路永不上 Up（退避重连中）——认证必须在同步等待上限内拒绝。
+    // The link never comes Up (backed-off reconnect in progress) - authentication must reject within the synchronous wait limit.
     TEST_ASSERT(!server.authenticateSession(session_id, 7, "ticket"),
                 "unreachable base face must fail closed");
 
@@ -228,12 +228,12 @@ bool unreachable_face_failclosed() {
     return true;
 }
 
-// audit M1 回归：Base 前递面所有权与 stop 排空。
-//   前半：绑定玩家后经 forwardToBaseApp 前递一帧（路由客户端共享持有落表，
-//   前递受理计数前进）；
-//   后半（咬点）：stop 必须摘除 Base 前递回调——停机后的 forwardToBaseApp
-//   惰性丢弃（face absent），不再进宿主受理面（修复前会新建路由客户端并把
-//   受理计数再推一格，客户端泵线程逃逸出停机排空）。
+// audit M1 regression: ownership of the Base forwarding surface and stop draining.
+//   First half: after binding a player, forward one frame via forwardToBaseApp (the routing client's shared ownership is recorded and the
+//   forwarding acceptance counter advances);
+//   Second half (the crux): stop must remove the Base forwarding callback - after shutdown, forwardToBaseApp
+//   drops lazily (face absent) and no longer enters the host acceptance surface (before the fix it would create a new routing client and push
+//   the acceptance counter one more step, letting the client pump thread escape shutdown draining).
 bool base_forward_stop_drains_callbacks() {
     TemporaryDirectory files;
 
@@ -253,7 +253,7 @@ bool base_forward_stop_drains_callbacks() {
     TEST_ASSERT(server.authenticateSession(session_id, 11, "ticket"),
                 "auth accepted with base activation leg");
 
-    // 解析面指向同一 Base 受理端点（前递走独立路由客户端面）。
+    // The resolution surface points to the same Base acceptance endpoint (forwarding uses a separate routing-client surface).
     const std::string endpoint =
         "127.0.0.1:" + std::to_string(base.store->m1_listen_port());
     server.setBaseResolver(
@@ -266,7 +266,7 @@ bool base_forward_stop_drains_callbacks() {
 
     server.stop();
 
-    // 停机后前递必须惰性：受理计数不得再前进（修复前此处 = 2）。
+    // Forwarding after shutdown must be lazy: the acceptance counter must not advance again (it was 2 here before the fix).
     server.messageRouter()->forwardToBaseApp(session_id, frame);
     TEST_ASSERT(server.baseForwardResolves() == 1,
                 "post-stop forward is inert (callback face drained)");
@@ -275,9 +275,9 @@ bool base_forward_stop_drains_callbacks() {
     return true;
 }
 
-// audit M1 回归：并发前递 × stop 排空不悬垂。前递线程持续走路由客户端
-// 面（裸指针时代锁外逃逸副本），主线程中途 stop——共享持有下对端清表
-// 不悬垂；san 树本用例即 UAF 探针。
+// audit M1 regression: concurrent forwarding x stop draining must not leave dangling references. The forwarding thread keeps using the routing-client
+// surface (an escaped copy from the raw-pointer era, outside the lock) while the main thread stops mid-flight - under shared ownership the peer's table teardown
+// leaves nothing dangling; the san build uses this case as a UAF probe.
 bool stop_racing_base_forward_stays_memory_safe() {
     TemporaryDirectory files;
 
@@ -304,7 +304,7 @@ bool stop_racing_base_forward_stays_memory_safe() {
 
     const std::vector<uint8_t> frame{'p', 'i', 'n', 'g'};
     std::thread forwarder([&server, &session_id, &frame]() {
-        // macOS CI 裸自旋必 flake：每拍 sleep ≥2ms。
+        // Bare spinning always flakes on macOS CI: sleep >=2 ms per tick.
         for (int i = 0; i < 150; ++i) {
             server.messageRouter()->forwardToBaseApp(session_id, frame);
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -312,7 +312,7 @@ bool stop_racing_base_forward_stays_memory_safe() {
     });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    server.stop();  // 与前递线程并发：清表 × 锁外使用同拍
+    server.stop();  // Concurrent with the forwarding thread: table teardown and out-of-lock use on the same tick
     forwarder.join();
 
     TEST_ASSERT(server.baseForwardResolves() >= 1, "forward face resolved before stop");

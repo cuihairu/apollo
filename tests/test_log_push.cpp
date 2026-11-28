@@ -1,13 +1,16 @@
-// L4 log push 通道测试（LogPushTests）。
+// L4 log push channel tests (LogPushTests).
 //
-// 覆盖（logging.md §5 collector 形态 + 断连降级主语义）：
-//   1. push_e2e：collector（LinkManager passive + 930 收集）↔ LogPushClient
-//      多行 round-trip（行内容保真）；
-//   2. disconnect_buffering：collector 缺席期推 N 行（有界队列缓冲），
-//      collector 上线后重连补投——「收集永不构成运行依赖」；
-//   3. queue_cap：缓冲顶格丢新 + 计数显形；
-//   4. push_appender：LogManagerConfig.pushSink 接线（结构化行出回 +
-//      proc 键注入 + 后建 logger 复制推面）。
+// Covers (logging.md §5 collector shape + the primary semantics of
+// degradation on disconnect):
+//   1. push_e2e: a collector (LinkManager passive + 930 collection) <-> a
+//      LogPushClient, multi-line round-trip (line contents byte-identical);
+//   2. disconnect_buffering: push N lines while the collector is absent
+//      (bounded-queue buffering), then reconnect and re-deliver when the
+//      collector comes up -- "collection is never a runtime dependency";
+//   3. queue_cap: when the buffer is full, new lines are dropped and the
+//      count is exposed;
+//   4. push_appender: LogManagerConfig.pushSink wiring (structured lines out
+//      + proc key injection + later-created loggers copy the push face).
 
 #include "apollo/net/logpush/log_push_client.hpp"
 #include "apollo/net/link/link_manager.hpp"
@@ -73,7 +76,7 @@ bool load_table(link::RouteTable& table) {
 #endif
 }
 
-// collector 侧受集体：passive 端点 + 930 handler 收行（原行保真记账）
+// Collector-side receiving body: passive endpoint + a 930 handler that takes lines (records the original lines byte-identically)
 struct Collector {
     link::RouteTable table;
     std::unique_ptr<link::LinkManager> manager;
@@ -137,7 +140,7 @@ struct Collector {
     }
 };
 
-// 双面泵到条件成立（10ms 拍，秒级预算）
+// Pump both faces until the condition holds (10ms beat, second-level budget)
 template <typename Pred>
 bool pump_until(Collector& collector, logpush::LogPushClient& client, Pred&& done,
                 int timeout_ms = 5000) {
@@ -188,7 +191,7 @@ bool test_push_e2e() {
 }
 
 bool test_disconnect_buffering() {
-    // collector#1 只用来占口拿端口，随即拆走（client 拨号期无人受理）
+    // collector#1 only occupies the port to obtain a port number, then is torn down (no one accepts while the client dials)
     std::uint16_t port = 0;
     {
         Collector placeholder;
@@ -205,8 +208,9 @@ bool test_disconnect_buffering() {
     logpush::LogPushClient client(cfg);
     TEST_ASSERT(client.start(), "client started (collector absent)");
 
-    // 缺席期推入：全部入队（本地文件真相源语义由上层 FileAppender 承担，
-    // 本面只证缓冲不丢账）
+    // Pushes during the absence window: everything is queued (the local-file
+    // source-of-truth semantics belong to the upper-layer FileAppender;
+    // this face only proves the buffer does not lose the ledger).
     TEST_ASSERT(client.push("ts=10 level=INFO proc=app_probe tick=0 cat=a msg=buffered1"),
                 "push while down 1");
     TEST_ASSERT(client.push("ts=11 level=INFO proc=app_probe tick=0 cat=a msg=buffered2"),
@@ -215,7 +219,7 @@ bool test_disconnect_buffering() {
                 "push while down 3");
     TEST_ASSERT(client.queued() == 3, "three buffered");
 
-    // collector 上线（同口显式 bind）→ client 退避重拨 → 补投
+    // Collector comes up (explicit bind on the same port) -> the client backs off and redials -> buffered lines re-delivered
     Collector collector;
     TEST_ASSERT(collector.start(port), "collector rebound on same port");
     TEST_ASSERT(pump_until(collector, client, [&] { return collector.count() == 3; }),
@@ -230,10 +234,11 @@ bool test_disconnect_buffering() {
 }
 
 bool test_queue_cap() {
-    // 不 start：顶格/丢新计数全在 push() 入队路径，无泵线程竞态
-    // （start 失败降级态 = 同一调用面，push 照常缓冲）
+    // No start: the full/drop counters live entirely in the push() enqueue path,
+    // with no pump-thread race
+    // (a failed-start degraded state is the same call face; push still buffers)
     logpush::LogPushClientConfig cfg;
-    cfg.port = 1;  // 无人受理（本面不触网）
+    cfg.port = 1;  // No one accepting (this face does not touch the network)
     cfg.route_json = APOLLO_CONTRACT_ROUTE_JSON;
     cfg.self_name = "app_probe";
     cfg.queue_cap = 2;
@@ -252,9 +257,10 @@ bool test_queue_cap() {
 #endif // !_WIN32
 
 bool test_push_appender() {
-    // LogManagerConfig.pushSink 接线：结构化行出回 + proc 注入；后建
-    // logger 经 appender 链复制随推面（ LogManager 全局单例——本二进制
-    // 一次初始化）。
+    // LogManagerConfig.pushSink wiring: structured lines out + proc injection;
+    // later-created
+    // loggers copy the push face through the appender chain ( LogManager is a
+    // process-wide singleton -- initialized once in this binary).
     auto& manager = apollo::core::log::global_log_manager();
     apollo::core::log::LogManagerConfig cfg;
     cfg.consoleEnabled = false;
@@ -274,7 +280,7 @@ bool test_push_appender() {
                                              std::string("hello push"),
                                              std::string("probe_cat")));
 
-    // push 走 appender 同步路径：此刻已可读
+    // push takes the appender synchronous path: readable at this point
     std::vector<std::string> got;
     {
         std::lock_guard<std::mutex> lock(lines_mutex);
@@ -294,7 +300,7 @@ bool test_push_appender() {
 
 int main() {
 #if defined(_WIN32)
-    // link TCP 底座 POSIX only：Windows 只跑 appender 接线面
+    // The link TCP base is POSIX only: Windows runs only the appender-wiring face
     if (!test_push_appender()) {
         return 1;
     }

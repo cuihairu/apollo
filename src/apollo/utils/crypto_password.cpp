@@ -1,6 +1,6 @@
 /**
  * @file crypto_password.cpp
- * @brief PasswordHash（PBKDF2-HMAC-SHA256 口令散列）
+ * @brief PasswordHash (PBKDF2-HMAC-SHA256 password hashing)
  */
 
 #include "apollo/utils/crypto.h"
@@ -11,7 +11,7 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// PasswordHash 实现（PBKDF2-HMAC-SHA256；存储格式：
+// PasswordHash implementation (PBKDF2-HMAC-SHA256; storage format:
 //   $pbkdf2-sha256$<iterations>$<salt-hex>$<hash-hex>
 //==============================================================================
 

@@ -1,6 +1,6 @@
 #include "world_app/world_app.hpp"
 #include "world_app_detail.hpp"
-// POSIX journal fsync（批A 决定收口）
+// POSIX journal fsync (batch A decision closed out)
 #include <fcntl.h>
 #include <fstream>
 #include <unistd.h>
@@ -11,12 +11,14 @@ namespace world_app {
 
 namespace {
 
-// 库面日志出口（detail 单定义，本单元转发——定义在 world_app.cpp）
+// Library-side log outlet (single definition lives in detail; this unit
+// forwards - defined in world_app.cpp)
 apollo::core::log::Logger& worldLog() {
     return detail::world_log();
 }
 
-// 分配池成员判定（SpaceSlot 表口径，pool 复用两处：装载终态重建 + 观测）。
+// Assignment-pool membership check (per the SpaceSlot table contract; pool is
+// reused in two places: load-time terminal-state rebuild + observation).
 bool pool_has(const WorldAppConfig& config, std::uint64_t space_id) {
     for (const auto& slot : config.assignSpaces) {
         if (slot.space_id == space_id) {
@@ -28,21 +30,29 @@ bool pool_has(const WorldAppConfig& config, std::uint64_t space_id) {
 } // namespace
 
 //==============================================================================
-// 管理日志（journal v2 装载回放 / 追加统一入口 / 代次墓碑水位）
+// Management journal (journal v2 load replay / unified append entry point /
+// epoch tombstone watermarks)
 //==============================================================================
 
 void WorldApp::loadWorldJournal() {
-    // 管理日志装载（启动窗，M1 链路开闸前——受理面未开，无并发写者）。
-    // v2 行型（world-reconciliation 设计稿 §2，前缀区型）：`[T] cell|epoch`
-    // 代次墓碑（T 前缀可省——v1 裸行直接升级不迁移）、`A space|cell|version`
-    // 认领转移、`R space` 释放（owner 归零版本不变）、`B epoch` 启动代次。
-    // 装载终态 = 每 space 最后一条 A/R + 每 cell 最大 T + 最大 B。0 号/非
-    // 数字/缺字段/多字段 = 损坏显式拒启（不静默部分回放——orders journal
-    // 同口径）；行尾 \r 剥除（Windows 落盘坑账防御）。文件缺省 = 首启，
-    // append 建档（空日志顶替禁令的判定随批C）。
-    // 动态铸造计数基准（L134 动态创建分配路径批）：先按池 id 对齐（journal
-    // 关/缺失路径提前返回也保持有效）；journal 在时，解析 D 行/A 行后抬升
-    // 至 max(池 ∪ D ∪ A) + 1——重启不重铸已铸 id。
+    // Management journal load (startup window, before the M1 link opens - the
+    // acceptance surface is not up, so there is no concurrent writer).
+    // v2 row types (world-reconciliation design draft §2, prefix-tagged):
+    // `[T] cell|epoch` epoch tombstone (the T prefix is optional - v1 bare rows
+    // are upgraded in place, no migration), `A space|cell|version` claim
+    // transfer, `R space` release (owner reset to zero, version unchanged),
+    // `B epoch` startup epoch. Terminal loaded state = last A/R per space + max
+    // T per cell + max B. Zero id / non-numeric / missing fields / extra fields
+    // = corruption, explicitly refuse startup (no silent partial replay - same
+    // contract as the orders journal); strip a trailing \r (defense against the
+    // Windows line-ending logging pitfall). Missing file = first boot, create it
+    // by appending (the ban on substituting an empty journal is ruled on in
+    // batch C).
+    // Dynamic-mint counter baseline (L134 dynamic-creation assignment path
+    // batch): first align with the pool ids (still valid on the journal-off /
+    // missing-file early-return paths); when a journal is present, after parsing
+    // D/A rows raise it to max(pool ∪ D ∪ A) + 1 - a restart must not re-mint an
+    // already minted id.
     for (const auto& slot : config_.assignSpaces) {
         nextDynamicSpaceId_ = std::max(nextDynamicSpaceId_, slot.space_id);
     }
@@ -52,9 +62,12 @@ void WorldApp::loadWorldJournal() {
     }
     std::ifstream in(config_.worldJournalPath, std::ios::binary);
     if (!in) {
-        // 空日志判定（world-reconciliation §2）分两步：启动时文件缺失先按
-        // 「无 cell 拨入的真空候选」放行；首个 961 拨入即证明曾存在旧管理
-        // 关系，转记录缺失并全池冻结。装载面 T 水位也可直接证明证据缺失。
+        // Empty-journal determination (world-reconciliation §2) has two steps:
+        // at startup, a missing file is first admitted as a "vacuum candidate
+        // with no cell dial-in"; the first 961 dial-in then proves an old
+        // management relationship existed, switching to recorded-missing and
+        // freezing the whole pool. A load-side T watermark can also prove the
+        // evidence is missing directly.
         journalMissingAtBoot_ = true;
         if (!cellEpochWatermarks_.empty()) {
             missingJournal_ = true;
@@ -64,7 +77,7 @@ void WorldApp::loadWorldJournal() {
                 + " (missing journal evidence frozen all assignments)");
             return;
         }
-        return;  // 无记录 = 首启候选，受理后按拨入证据裁决
+        return;  // no records = first-boot candidate; ruled by dial-in evidence after acceptance
     }
     const auto bad_line = [&](std::uint64_t line_no, const char* why) {
         throw std::runtime_error(std::string("world journal corrupt (") + why
@@ -121,7 +134,7 @@ void WorldApp::loadWorldJournal() {
             if (space_id == 0 || cell_id == 0 || version == 0) {
                 bad_line(line_no, "zero id or version");
             }
-            replay[space_id] = ReplaySpace{cell_id, version};  // 最后一条 A 为准
+            replay[space_id] = ReplaySpace{cell_id, version};  // last A row wins
             continue;
         }
         if (line.compare(0, 2, "R ") == 0) {
@@ -135,17 +148,21 @@ void WorldApp::loadWorldJournal() {
             }
             const auto it = replay.find(space_id);
             if (it != replay.end()) {
-                it->second.cell_id = 0;  // 终态 owner 归零（版本保留）
+                it->second.cell_id = 0;  // terminal state: owner zeroed (version kept)
             }
-            // 无 A 的 R = 无操作（释放等价于从未认领）
+            // R with no prior A = no-op (releasing equals never having claimed)
             continue;
         }
         if (line.compare(0, 2, "D ") == 0) {
-            // D 行（L134 动态创建分配路径批）：`D space_id` 动态铸造标记——
-            // 铸造是持久事实的首行（write-ahead 先于 A 行），装载凭它把池外
-            // 动态空间照常重建（静态池配置变更后的旧 A 行仍跳过，批B 对账
-            // 语义不破）；重复 D = 幂等（set 收敛）。无 A 的 D = 铸了未分配
-            //（落盘中断面）：只抬计数不建条目，空间留待重铸（计数已过）。
+            // D row (L134 dynamic-creation assignment path batch):
+            // `D space_id` dynamic-mint marker - minting is the first row of a
+            // durable fact (write-ahead before the A row); load uses it to
+            // rebuild off-pool dynamic spaces as usual (old A rows after a
+            // static pool-config change are still skipped, so batch B
+            // reconciliation semantics stay intact). Duplicate D = idempotent
+            // (set converges). D with no A = minted but never assigned (the
+            // persistence-interruption surface): only raise the counter, create
+            // no entry, leave the space for re-minting (the counter has passed).
             const std::string body = line.substr(2);
             if (body.find('|') != std::string::npos) {
                 bad_line(line_no, "extra field");
@@ -173,8 +190,9 @@ void WorldApp::loadWorldJournal() {
         if (line.compare(0, 2, "C ") == 0 || line.compare(0, 2, "S ") == 0) {
             continue;
         }
-        // T 行（可省前缀）：v2 带 `T ` 前缀或 v1 裸行，同解析；其余无管道
-        // 行型显式损坏（防新行型被 T 兼容面误吞）。
+        // T rows (optional prefix): v2 carries the `T ` prefix or a v1 bare row,
+        // same parsing; other pipe-less row types are explicitly corrupted (so a
+        // new row type is not swallowed by the T compatibility surface by mistake).
         if (line.compare(0, 2, "T ") != 0 && line.find('|') == std::string::npos) {
             bad_line(line_no, "unknown row type");
         }
@@ -201,11 +219,15 @@ void WorldApp::loadWorldJournal() {
             wm = epoch;
         }
     }
-    // B 行铸代次（设计稿 §5 步骤3）：重启 = 最大 B + 1；首启无 B 行 = 配置
-    // 代次即初始代次（写首个 B 行——先记后开受理面，本函数先于链路装配）。
-    // 自铸代次（配置 0）且无 B 行 = 无从记，沿用进程自铸（每启动自然不同）。
-    // 追加失败告警降级：内存代次已铸，两次启动可能同代次（loudly 可见；
-    // flush/fsync 持久级别随设计稿待拍板项）。
+    // B row casts the epoch (design draft §5 step 3): restart = max B + 1;
+    // first boot with no B row = the configured epoch is the initial one (write
+    // the first B row - record before opening the acceptance surface; this
+    // function runs before link assembly). Self-cast epoch (config 0) with no B
+    // row = nothing to record from, keep the process-self-cast value (naturally
+    // different each start). Append failure degrades to an alert: the in-memory
+    // epoch has already been cast, so two starts could share an epoch (loudly
+    // visible; the flush/fsync durability level follows the design draft's
+    // pending decision).
     if (config_.m1AuthorityEpoch != 0 || saw_boot_row) {
         if (saw_boot_row && max_boot_epoch == std::numeric_limits<std::uint64_t>::max()) {
             throw std::runtime_error("world journal epoch exhausted at "
@@ -218,18 +240,25 @@ void WorldApp::loadWorldJournal() {
                                + config_.worldJournalPath
                                + " (restart may reuse management epoch)");
         }
-        config_.m1AuthorityEpoch = cast;  // 受理面统一用铸后代次（961/962 透传）
+        config_.m1AuthorityEpoch = cast;  // acceptance surface uniformly uses the cast epoch (passed through 961/962)
     }
-    // 装载终态重建进池（批A）：仅池成员生效（非池行计数告警——池配置变更后
-    // 旧记录无权威落点，逐项对账随批B）；已释放（owner=0）条目照旧重建——
-    // 重认领版本 +1 依赖历史版本（新启 version 1 会倒退，ABA 回放面）。
-    // 有主的条目进 pending 过期窗（driveCellRegistry 驱动释放）。
+    // Terminal-state rebuild into the pool (batch A): pool members only (a
+    // non-pool row is counted and alerted - after a pool-config change an old
+    // record has no authoritative landing spot, item-by-item reconciliation
+    // follows batch B); released entries (owner=0) are still rebuilt - the
+    // reclaim +1 version bump depends on the historical version (restarting at
+    // version 1 would move backwards, opening an ABA replay surface). Owned
+    // entries enter the pending expiry window (release driven by
+    // driveCellRegistry).
     std::size_t seeded = 0;
     std::size_t skipped = 0;
     for (const auto& entry : replay) {
-        // 池外条目：仅动态铸造标记（D 行）照常重建——静态池配置变更后的旧
-        // 记录（无 D 行）仍跳过（批B 对账，无权威落点）；动态空间是 D 行铸
-        // 造事实的权威，重建保持其归属（cell 967 对账不误判未登记权威）。
+        // Off-pool entries: only those with a dynamic-mint marker (D row) are
+        // rebuilt as usual - old records after a static pool-config change
+        // (no D row) are still skipped (batch B reconciliation has no
+        // authoritative landing spot); a dynamic space is authoritative for the
+        // D-row minting fact, and rebuild keeps its ownership (so cell 967
+        // reconciliation does not misread it as unregistered authority).
         if (!pool_has(config_, entry.first) &&
             mintedDynamicSpaces_.count(entry.first) == 0) {
             ++skipped;
@@ -245,8 +274,10 @@ void WorldApp::loadWorldJournal() {
         }
         ++seeded;
     }
-    // 动态铸造计数抬升（L134 动态创建分配路径批）：max(池 ∪ D 行 ∪ A 行) + 1
-    // ——重启不重铸已铸 id（A 行含被跳过的池外旧记录，一并抬升防撞）。
+    // Dynamic-mint counter raise (L134 dynamic-creation assignment path batch):
+    // max(pool ∪ D rows ∪ A rows) + 1 - a restart must not re-mint an already
+    // minted id (A rows include skipped off-pool old records; raise past them
+    // too to avoid collisions).
     for (const auto& sid : mintedDynamicSpaces_) {
         nextDynamicSpaceId_ = std::max(nextDynamicSpaceId_, sid + 1);
     }
@@ -264,10 +295,13 @@ void WorldApp::loadWorldJournal() {
 }
 
 bool WorldApp::appendJournalRow(const std::string& row, bool durable) {
-    // journal v2 追加统一入口（批A；批C 巡检代决：A 行 fsync，write-ahead
-    // 决定必须先落介质；R/B/T 行 flush + 失败告警降级，沿可用性优先）。
-    // journal 关 = 纯内存语义恒成功（批㉚ 已代决沿用）。调用点全在内核线程
-    //（受理点/驱动钩子 = 注册表单写者上下文），无并发写者。
+    // Unified journal v2 append entry point (batch A; batch C inspection ruling:
+    // A rows fsync - a write-ahead decision must reach the medium first; R/B/T
+    // rows flush with failure degraded to an alert, following availability
+    // priority). Journal off = pure in-memory semantics, always succeeds
+    // (already ruled in batch 30, carried forward). All call sites are on the
+    // kernel thread (acceptance points / driver hooks = registry single-writer
+    // context), so there are no concurrent writers.
     if (config_.worldJournalPath.empty()) {
         return true;
     }
@@ -289,11 +323,15 @@ bool WorldApp::appendJournalRow(const std::string& row, bool durable) {
 }
 
 void WorldApp::recordEpochWatermark(std::uint64_t cell_id, std::uint64_t epoch) {
-    // 水位记录 + 墓碑追加（L101 管理日志切片）：仅水位真实前进才落盘——
-    // 同代次刷新/回拨不追加（行冗余无害但省 I/O；prev 已在日志或本进程
-    // 追加过）。v1 裸行格式保留（装载面直接升级，不迁移）。追加失败只告
-    // 警不拒受理：墓碑缺席时隔离退化回批㉗ 内存水位（可用性优先，loudly
-    // 可见）。调用点 = onCellRegister 受理点（内核线程泵上下文，单写者）。
+    // Watermark recording + tombstone append (L101 management journal slice):
+    // persist only when the watermark truly advances - an epoch refresh/rollback
+    // appends nothing (row redundancy is harmless but this saves I/O; prev is
+    // already in the journal or was appended by this process). The v1 bare-row
+    // format is kept (the load surface upgrades it in place, no migration). An
+    // append failure only warns, never rejects the acceptance: without a
+    // tombstone, isolation degrades to the batch-27 in-memory watermark
+    // (availability first, loudly visible). Call site = the onCellRegister
+    // acceptance point (kernel-thread pump context, single writer).
     const auto it = cellEpochWatermarks_.find(cell_id);
     const std::uint64_t prev = it != cellEpochWatermarks_.end() ? it->second : 0;
     cellEpochWatermarks_[cell_id] = std::max(prev, epoch);

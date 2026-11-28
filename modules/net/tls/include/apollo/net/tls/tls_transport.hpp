@@ -1,29 +1,38 @@
 #pragma once
 
-// TLS 底座（net M1 内核的底座替换件；transport.hpp 缝纪律同源——链路
-// 内核不含 socket，底座替换 = 换 ILinkTransport 实现。link 内核保持纯
-// std，OpenSSL 只进本目标）。
+// TLS base (a base-replacement piece for the net M1 core; seam discipline
+// shared with transport.hpp — the link core contains no sockets, so a base
+// replacement means swapping the ILinkTransport implementation. The link
+// core stays pure std; OpenSSL enters only this target).
 //
-// 三件机制，全部零内部线程（宿主泵驱动）：
-//   TlsServerContext  PEM 证书链 + 私钥装载（进程内共享；装载失败给人
-//                     可读原因——配置错误不是传输错误）
-//   TlsListener       bind/listen（复用 link detail 装配面）+ 非阻塞
-//                     accept；accept 出的传输在首次 I/O 前完成 SSL_accept
-//   TlsTransport      已连 fd 上的 TLS 记录层（ILinkTransport 实现）：
-//                     握手隐式步进——read/write 在握手未完时推进
-//                     SSL_accept（WANT_READ/WANT_WRITE → 返回 0，宿主
-//                     下个泵周期再来），完成后转 SSL_read/SSL_write
+// Three mechanisms, all with zero internal threads (host-pump driven):
+//   TlsServerContext  Loads a PEM certificate chain + private key (shared
+//                     process-wide; load failures give a human-readable
+//                     reason — a configuration error is not a transport error)
+//   TlsListener       bind/listen (reusing the link detail assembly surface)
+//                     + nonblocking accept; transports returned by accept
+//                     finish SSL_accept before the first I/O
+//   TlsTransport      TLS record layer over a connected fd (an
+//                     ILinkTransport implementation): the handshake steps
+//                     implicitly — read/write advance SSL_accept while the
+//                     handshake is unfinished (WANT_READ/WANT_WRITE →
+//                     return 0 and the host comes back next pump cycle),
+//                     then switch to SSL_read/SSL_write
 //
-// 缝语义严格对齐 transport.hpp：read → >0/0/-1；write → ≥0（可短写：
-// SSL_MODE_ENABLE_PARTIAL_WRITE + ACCEPT_MOVING_WRITE_BUFFER，与链路层
-// 余量重试相容）/ -1；对端 close_notify → -1（缝里对端关闭与错误同形）。
-// 握手带可选截止（steady_clock 内部计时，默认 10s，0 = 不限）：挂死的
-// 半开握手不占泵周期资源。fatal（截止/协议错/对端断）一律 -1 且连接
-// 立即作废。
+// Seam semantics strictly match transport.hpp: read → >0/0/-1; write → ≥0
+// (short writes allowed: SSL_MODE_ENABLE_PARTIAL_WRITE +
+// ACCEPT_MOVING_WRITE_BUFFER, compatible with the link layer's leftover
+// retry) / -1; peer close_notify → -1 (in this seam, peer close and error
+// look alike). The handshake carries an optional deadline (timed internally
+// with steady_clock, 10s by default, 0 = unlimited): a hung half-open
+// handshake does not consume pump-cycle resources. Fatals (deadline /
+// protocol error / peer drop) are always -1 and the connection is voided
+// immediately.
 //
-// M1 交付面：POSIX only（_WIN32 下本 TU 为空，TCP 底座同款纪律）。
-// 证书/密钥由部署供给，机制不生成、不内置任何凭据（§5.9 客户端安全：
-// 凭据与安全传输是显式部署集成）。
+// M1 delivery surface: POSIX only (this TU is empty under _WIN32, the same
+// discipline as the TCP base). Certificates/keys are supplied by deployment;
+// the mechanism generates and embeds no credentials (§5.9 client security:
+// credentials and secure transport are an explicit deployment integration).
 
 #include "apollo/net/link/transport.hpp"
 #include "apollo/net/link/link_manager.hpp"
@@ -39,15 +48,18 @@ namespace apollo::net::tls {
 
 class TlsServerContext;
 
-// link LinkManagerConfig.accept_factory 装配面（OpenSSL 不进 link 内核的
-// 注入缝——消费者把本工厂装进管理器，passive accept 出的裸 fd 即换 TLS
-// 服务端记录层，语义与 TlsListener::accept 完全一致）。工厂接管 fd 所有
-// 权（含失败路径的关闭责任）。上下文须活得比工厂与全部产出的传输久
-// （工厂捕获其地址——与 TlsListener start 捕获 ctx 同纪律）。
+// link LinkManagerConfig.accept_factory assembly surface (the injection seam
+// that keeps OpenSSL out of the link core — consumers install this factory
+// into the manager, and a bare fd from a passive accept is upgraded to the
+// TLS server record layer, with semantics exactly matching
+// TlsListener::accept). The factory takes ownership of the fd (including
+// closing it on failure paths). The context must outlive the factory and all
+// transports it produces (the factory captures its address — the same
+// discipline as TlsListener capturing ctx on start).
 std::function<std::unique_ptr<link::ILinkTransport>(int fd, const link::EndpointConfig&)>
 make_tls_accept_factory(TlsServerContext& ctx, std::uint32_t handshake_timeout_ms = 10000);
 
-// 服务端 TLS 上下文：装载一次、监听器共享。头不泄 OpenSSL 类型。
+// Server-side TLS context: loaded once, shared by listeners. The header leaks no OpenSSL types.
 class TlsServerContext {
 public:
     TlsServerContext();
@@ -58,10 +70,11 @@ public:
 
     struct LoadResult {
         bool ok = false;
-        std::string error;  // 失败原因（文件缺失/解析失败/钥证不匹配）
+        std::string error;  // failure reason (missing file / parse failure / key-certificate mismatch)
     };
 
-    // 装载 PEM 证书链与私钥。失败不动既有装载（幂等重装载语义）。
+    // Load the PEM certificate chain and private key. A failure leaves the
+    // existing load intact (idempotent reload semantics).
     LoadResult load(const std::string& cert_path, const std::string& key_path);
 
     bool loaded() const { return loaded_; }
@@ -70,12 +83,12 @@ private:
     friend class TlsListener;
     friend std::function<std::unique_ptr<link::ILinkTransport>(int, const link::EndpointConfig&)>
         make_tls_accept_factory(TlsServerContext&, std::uint32_t);
-    void* ctx_ = nullptr;  // SSL_CTX*（构造即建，凭据装载成功才可用）
-    bool loaded_ = false;  // 装载完成标志（ctx 存在 ≠ 凭据已装）
+    void* ctx_ = nullptr;  // SSL_CTX* (created on construction; usable only after credentials load successfully)
+    bool loaded_ = false;  // load-complete flag (ctx existing ≠ credentials loaded)
 };
 
-// TLS 底座监听器：bind/listen 语义同 TcpListener（port 0 = 内核分配，
-// start 后 port() 读实际端口）。
+// TLS base listener: bind/listen semantics match TcpListener (port 0 = kernel
+// assigns the port; read the actual port via port() after start).
 class TlsListener {
 public:
     TlsListener() = default;
@@ -84,13 +97,14 @@ public:
     TlsListener(const TlsListener&) = delete;
     TlsListener& operator=(const TlsListener&) = delete;
 
-    // 握手截止（毫秒；默认 10000，0 = 不限）。start 前设置生效。
+    // Handshake deadline in milliseconds (10000 by default, 0 = unlimited).
+    // Set before start to take effect.
     void setHandshakeTimeout(std::uint32_t ms) { handshake_timeout_ms_ = ms; }
 
-    // 上下文未装载即拒绝（false，监听器保持关闭）。
+    // Refused when the context is not loaded (false, the listener stays closed).
     bool start(TlsServerContext& ctx, const std::string& host, std::uint16_t port);
 
-    // 非阻塞 accept：暂无 → nullptr；每枚返回的传输自带握手状态。
+    // Nonblocking accept: nothing yet → nullptr; each returned transport carries its own handshake state.
     std::unique_ptr<link::ILinkTransport> accept();
 
     std::uint16_t port() const { return port_; }
@@ -100,7 +114,7 @@ public:
 private:
     int fd_ = -1;
     std::uint16_t port_ = 0;
-    void* ctx_ = nullptr;  // SSL_CTX*（start 时从上下文捕获）
+    void* ctx_ = nullptr;  // SSL_CTX* (captured from the context at start)
     std::uint32_t handshake_timeout_ms_ = 10000;
 };
 

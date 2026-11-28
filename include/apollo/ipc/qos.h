@@ -13,78 +13,78 @@
 #include <variant>
 #include <vector>
 
-// ChannelConfigEx/ChannelBuilderEx 引用 TransportType/ChannelMode/
-// BackpressureStrategy/Channel，均定义于 channel.h（此前未包含，qos.cpp
-// 单独编译从未成立）
+// ChannelConfigEx/ChannelBuilderEx reference TransportType/ChannelMode/
+// BackpressureStrategy/Channel, all defined in channel.h (not included
+// before; qos.cpp never compiled standalone)
 #include "apollo/ipc/channel.h"
 
 namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// QoS 策略
+// QoS policies
 //==============================================================================
 
-// 消息优先级
+// message priority
 enum class MessagePriority : uint8_t {
-    Critical = 0,      // 关键消息 (系统级)
-    High = 1,          // 高优先级 (游戏事件)
-    Normal = 2,        // 普通优先级 (聊天等)
-    Low = 3,           // 低优先级 (日志等)
-    Background = 4     // 后台任务
+    Critical = 0,      // critical messages (system level)
+    High = 1,          // high priority (game events)
+    Normal = 2,        // normal priority (chat etc.)
+    Low = 3,           // low priority (logs etc.)
+    Background = 4     // background tasks
 };
 
-// 可靠性级别
+// reliability levels
 enum class Reliability : uint8_t {
-    AtMostOnce,        // 至多一次 (允许丢失，最快)
-    AtLeastOnce,       // 至少一次 (可能重复)
-    ExactlyOnce        // 精确一次 (最慢，需确认)
+    AtMostOnce,        // at most once (loss allowed, fastest)
+    AtLeastOnce,       // at least once (duplicates possible)
+    ExactlyOnce        // exactly once (slowest, requires acks)
 };
 
-// 传递保证
+// delivery guarantees
 enum class DeliveryGuarantee : uint8_t {
-    Unordered,         // 无序 (最快)
-    FIFO,              // 先进先出
-    Priority           // 按优先级
+    Unordered,         // unordered (fastest)
+    FIFO,              // first in first out
+    Priority           // by priority
 };
 
-// QoS 策略组合
+// combined QoS policy
 struct QosPolicy {
     MessagePriority priority = MessagePriority::Normal;
     Reliability reliability = Reliability::AtLeastOnce;
     DeliveryGuarantee delivery = DeliveryGuarantee::FIFO;
 
-    uint32_t ttlMs = 0;              // 消息生存时间 (0 = 无限)
-    bool persist = false;             // 持久化
-    bool compress = false;            // 压缩
-    uint32_t maxRetries = 3;          // 最大重试次数
-    uint32_t retryDelayMs = 100;      // 重试延迟
+    uint32_t ttlMs = 0;              // message time to live (0 = unlimited)
+    bool persist = false;             // persist
+    bool compress = false;            // compress
+    uint32_t maxRetries = 3;          // max retry count
+    uint32_t retryDelayMs = 100;      // retry delay
 };
 
 //==============================================================================
-// 带优先级的消息
+// Prioritized message
 //==============================================================================
 
 struct PrioritizedMessage {
     QosPolicy qos;
-    uint64_t sequence;               // 序列号
-    uint64_t timestamp;              // 发送时间戳（毫秒，steady_clock epoch）
-    uint32_t retryCount;             // 重试次数
-    std::vector<uint8_t> data;       // 消息数据
+    uint64_t sequence;               // sequence number
+    uint64_t timestamp;              // send timestamp (ms, steady_clock epoch)
+    uint32_t retryCount;             // retry count
+    std::vector<uint8_t> data;       // message payload
 
-    // 优先级比较 (用于优先队列)
+    // priority comparison (for priority queues)
     bool operator>(const PrioritizedMessage& other) const {
         if (static_cast<uint8_t>(qos.priority) !=
             static_cast<uint8_t>(other.qos.priority)) {
             return static_cast<uint8_t>(qos.priority) <
                    static_cast<uint8_t>(other.qos.priority);
         }
-        return sequence > other.sequence;  // 相同优先级按序列号
+        return sequence > other.sequence;  // same priority: by sequence number
     }
 };
 
 //==============================================================================
-// QoS 管理器
+// QoS manager
 //==============================================================================
 
 class QosManager {
@@ -102,36 +102,36 @@ public:
     explicit QosManager(const QosPolicy& defaultPolicy);
 
     //======================================================================
-    // 发送路径
+    // Send path
     //======================================================================
 
-    // 发送消息 (应用 QoS)
+    // send a message (applying QoS)
     bool send(std::vector<uint8_t> data, const QosPolicy& qos);
 
-    // 重试消息
+    // retry a message
     bool retry(uint64_t sequence);
 
-    // 取消消息
+    // cancel a message
     bool cancel(uint64_t sequence);
 
     //======================================================================
-    // 接收路径
+    // Receive path
     //======================================================================
 
-    // 确认消息 (用于可靠性)
+    // acknowledge a message (for reliability)
     void acknowledge(uint64_t sequence);
 
-    // 拒绝消息
+    // reject a message
     void reject(uint64_t sequence);
 
-    // 获取下一个待发送消息
+    // get the next message to send
     bool getNext(PrioritizedMessage& msg);
 
-    // 检查是否有待发送消息
+    // check whether messages are pending
     bool hasPending() const;
 
     //======================================================================
-    // 配置
+    // Configuration
     //======================================================================
 
     void setDefaultPolicy(const QosPolicy& policy);
@@ -141,24 +141,24 @@ public:
     size_t getMaxPending() const;
 
     //======================================================================
-    // 统计
+    // Statistics
     //======================================================================
 
     Stats getStats() const;
     void resetStats();
 
     //======================================================================
-    // 维护
+    // Maintenance
     //======================================================================
 
-    // 清理过期消息
+    // clean up expired messages
     size_t cleanupExpired();
 
-    // 获取待发送队列大小 (按优先级)
+    // get the pending-queue size (by priority)
     size_t getQueueSize(MessagePriority priority) const;
 
 private:
-    // 优先队列 (每个优先级一个)
+    // priority queues (one per priority level)
     struct PriorityQueue {
         std::priority_queue<PrioritizedMessage,
                            std::vector<PrioritizedMessage>,
@@ -166,42 +166,44 @@ private:
         size_t maxSize = 1024;
     };
 
-    PriorityQueue queues_[5];  // 按 5 个优先级
+    PriorityQueue queues_[5];  // 5 priority levels
     QosPolicy defaultPolicy_;
     size_t maxPending_ = 10000;
     std::atomic<uint64_t> nextSequence_{1};
 
-    // 待确认消息 (用于 AtLeastOnce / ExactlyOnce)
+    // messages awaiting ack (for AtLeastOnce / ExactlyOnce)
     std::unordered_map<uint64_t, PrioritizedMessage> pendingAck_;
-    // mutable：hasPending/getStats 等 const 查询入口也须持锁（原非 mutable，
-    // const 方法锁非 mutable mutex 编译不过——休眠代码从未编译过）
+    // mutable: const query entry points such as hasPending/getStats must also
+    // take the lock (previously non-mutable — a const method locking a
+    // non-mutable mutex did not compile; the dormant code never compiled)
     mutable std::mutex mutex_;
 
     Stats stats_;
 };
 
 //==============================================================================
-// 流量控制 (Token Bucket 算法)
+// Traffic control (Token Bucket algorithm)
 //==============================================================================
 
 class TokenBucket {
 public:
     TokenBucket(size_t rate, size_t burst);
 
-    // 尝试消费 tokens
+    // try to consume tokens
     bool tryConsume(size_t tokens);
 
-    // 消费 tokens：timeoutMs==0 不等待，令牌不足立即失败（原实现 else
-    // 分支 refill+yield 无限自旋活锁占满核——audit P1#9）
+    // consume tokens: timeoutMs==0 does not wait and fails immediately when
+    // tokens are insufficient (the old else branch refill+yield spun forever
+    // in a livelock pinning the core — audit P1#9)
     bool consume(size_t tokens, uint32_t timeoutMs = 0);
 
-    // 获取当前可用 tokens
+    // get currently available tokens
     size_t available() const;
 
-    // 设置速率
+    // set the rate
     void setRate(size_t rate);
 
-    // 重置
+    // reset
     void reset();
 
 private:
@@ -214,56 +216,56 @@ private:
 };
 
 //==============================================================================
-// 消息限流器
+// Message rate limiter
 //==============================================================================
 
 class RateLimiter {
 public:
-    // 限流策略
+    // rate-limiting strategies
     enum class Algorithm {
-        TokenBucket,       // 令牌桶 (平滑流量)
-        LeakyBucket,       // 漏桶 (恒定速率)
-        SlidingWindow,     // 滑动窗口
-        FixedWindow        // 固定窗口
+        TokenBucket,       // token bucket (smoothed traffic)
+        LeakyBucket,       // leaky bucket (constant rate)
+        SlidingWindow,     // sliding window
+        FixedWindow        // fixed window
     };
 
     static std::unique_ptr<RateLimiter> create(
         Algorithm algo,
-        size_t rate,          // 每秒请求数
-        size_t burst = 0      // 突发容量
+        size_t rate,          // requests per second
+        size_t burst = 0      // burst capacity
     );
 
     virtual ~RateLimiter() = default;
 
-    // 尝试获取许可
+    // try to acquire a permit
     virtual bool tryAcquire(size_t permits = 1) = 0;
 
-    // 获取许可 (阻塞)
+    // acquire a permit (blocking)
     virtual bool acquire(size_t permits = 1, uint32_t timeoutMs = 0) = 0;
 
-    // 获取当前可用许可
+    // get currently available permits
     virtual size_t available() const = 0;
 
-    // 重置
+    // reset
     virtual void reset() = 0;
 };
 
 //==============================================================================
-// 优先级限流器 (确保高优先级消息不被限流)
+// Priority rate limiter (high-priority messages are never throttled)
 //==============================================================================
 
 class PriorityRateLimiter {
 public:
     PriorityRateLimiter();
 
-    // 为每个优先级设置速率
+    // set the rate per priority level
     void setRate(MessagePriority priority, size_t rate);
     void setBurst(MessagePriority priority, size_t burst);
 
-    // 尝试发送
+    // try to send
     bool tryAcquire(MessagePriority priority, size_t permits = 1);
 
-    // 获取各优先级可用数
+    // get the available count per priority
     size_t available(MessagePriority priority) const;
 
 private:
@@ -271,13 +273,14 @@ private:
 };
 
 //==============================================================================
-// 完整的 Channel 配置 (包含 QoS)
+// Full channel configuration (with QoS)
 //==============================================================================
 
 struct ChannelConfigEx {
-    // 基础配置
-    // 取值随 channel.h 实际枚举（原 TransportType::Auto/ChannelMode::
-    // Bidirectional 均不存在，休眠代码从未编译过）
+    // basic settings
+    // values follow the actual enums in channel.h (the original
+    // TransportType::Auto / ChannelMode::Bidirectional did not exist; the
+    // dormant code never compiled)
     TransportType transport = TransportType::Tcp;
     ChannelMode mode = ChannelMode::Client;
     std::string name;
@@ -285,12 +288,12 @@ struct ChannelConfigEx {
     uint16_t port = 0;
     std::string path;
 
-    // 缓冲区
+    // buffers
     size_t sendBufferSize = 64 * 1024;
     size_t recvBufferSize = 64 * 1024;
     size_t maxMessageSize = 4 * 1024 * 1024;
 
-    // 背压
+    // backpressure
     BackpressureStrategy backpressure = BackpressureStrategy::Buffer;
     size_t lowWatermark = 32 * 1024;
     size_t highWatermark = 128 * 1024;
@@ -300,36 +303,36 @@ struct ChannelConfigEx {
     bool enableQos = true;
     bool enablePriority = true;
 
-    // 流量控制
+    // traffic control
     bool enableRateLimit = false;
-    size_t rateLimit = 0;        // 0 = 不限制
+    size_t rateLimit = 0;        // 0 = unlimited
 
-    // 超时
+    // timeouts
     uint32_t connectTimeoutMs = 5000;
     uint32_t sendTimeoutMs = 3000;
     uint32_t recvTimeoutMs = 0;
 
-    // 性能
+    // performance
     bool enableNagle = true;
     bool enableKeepAlive = true;
 };
 
 //==============================================================================
-// ChannelBuilderEx (支持 QoS)
+// ChannelBuilderEx (with QoS support)
 //==============================================================================
 
 class ChannelBuilderEx {
 public:
     ChannelBuilderEx();
 
-    // 基础配置
+    // basic settings
     ChannelBuilderEx& name(const std::string& name);
     ChannelBuilderEx& transport(TransportType type);
     ChannelBuilderEx& mode(ChannelMode mode);
     ChannelBuilderEx& address(const std::string& host, uint16_t port);
     ChannelBuilderEx& path(const std::string& path);
 
-    // QoS 配置
+    // QoS settings
     ChannelBuilderEx& qos(const QosPolicy& policy);
     ChannelBuilderEx& priority(MessagePriority priority);
     ChannelBuilderEx& reliability(Reliability reliability);
@@ -339,18 +342,18 @@ public:
     ChannelBuilderEx& maxRetries(uint32_t count);
     ChannelBuilderEx& retryDelay(uint32_t delayMs);
 
-    // 启用/禁用 QoS
+    // enable/disable QoS
     ChannelBuilderEx& enableQos(bool enable);
     ChannelBuilderEx& enablePriority(bool enable);
 
-    // 流量控制
+    // traffic control
     ChannelBuilderEx& rateLimit(size_t ratePerSecond);
 
-    // 背压
+    // backpressure
     ChannelBuilderEx& backpressure(BackpressureStrategy strategy);
     ChannelBuilderEx& watermarks(size_t low, size_t high);
 
-    // 构建
+    // build
     std::unique_ptr<Channel> build();
     std::unique_ptr<Channel> connect();
 
@@ -359,10 +362,10 @@ private:
 };
 
 //==============================================================================
-// 便捷函数 - 创建带 QoS 的 Channel
+// Convenience functions - create a channel with QoS
 //==============================================================================
 
-// 创建高可靠 Channel
+// create a highly reliable channel
 inline std::unique_ptr<Channel> createReliableChannel(
     const std::string& name,
     Reliability reliability = Reliability::AtLeastOnce) {
@@ -376,7 +379,7 @@ inline std::unique_ptr<Channel> createReliableChannel(
     return builder.build();
 }
 
-// 创建低延迟 Channel (牺牲可靠性)
+// create a low-latency channel (trading away reliability)
 inline std::unique_ptr<Channel> createLowLatencyChannel(
     const std::string& name) {
 
@@ -390,7 +393,7 @@ inline std::unique_ptr<Channel> createLowLatencyChannel(
     return builder.build();
 }
 
-// 创建游戏服务器 Channel (平衡型)
+// create a game-server channel (balanced)
 inline std::unique_ptr<Channel> createGameServerChannel(
     const std::string& name,
     TransportType transport = TransportType::SharedMemory) {
@@ -402,7 +405,7 @@ inline std::unique_ptr<Channel> createGameServerChannel(
            .priority(MessagePriority::High)
            .reliability(Reliability::AtLeastOnce)
            .delivery(DeliveryGuarantee::FIFO)
-           .rateLimit(100000)        // 10万 msg/s
+           .rateLimit(100000)        // 100k msg/s
            .watermarks(64 * 1024, 512 * 1024)
            .maxRetries(3);
     return builder.build();

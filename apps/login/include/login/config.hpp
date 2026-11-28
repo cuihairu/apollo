@@ -16,79 +16,94 @@ struct LoginConfig {
     std::uint16_t directoryPort = 0;
     std::string directoryEpochPath;
 
-    // ---- 目录/恢复/死亡编队面（P3-1 re-home：baseappmgr 退场后目录 owner
-    //      = Login 进程；三面全 0 = 关，行为与旧进程壳一致）----
-    // 目录镜像 owner 面（增量②）：目录事件 → Delta + 周期全量快照
-    std::string mirrorHost = "127.0.0.1";  // 镜像消费方地址
-    std::uint16_t mirrorPort = 0;          // 0 = 镜像面关
+    // ---- Directory / recovery / death fleet faces (P3-1 re-home: with
+    //      baseappmgr retired the directory owner is the Login process; all
+    //      three faces at 0 = off, behavior identical to the old process shell)
+    //      ----
+    // Directory mirror owner face (increment 2): directory events -> Delta +
+    // periodic full snapshots
+    std::string mirrorHost = "127.0.0.1";  // mirror consumer address
+    std::uint16_t mirrorPort = 0;          // 0 = mirror face off
     std::uint32_t mirrorSnapshotMs = 10000;
-    // 编队恢复 intake 面（增量③）：收各 World/gateway 全量重报，恢复相位
-    // 排他（拒新）直至收敛（全报或超时）
-    std::uint16_t recoveryPort = 0;        // 0 = 恢复面关（0 端口绑定 = 内核分配）
+    // Fleet-recovery intake face (increment 3): receives full re-reports from
+    // every World/gateway; recovery-phase exclusive (rejects new entrants) until
+    // convergence (all reported or timeout)
+    std::uint16_t recoveryPort = 0;        // 0 = recovery face off (binding port
+                                           // 0 = kernel-assigned)
     std::uint32_t recoveryExpected = 0;
     std::uint32_t recoveryTimeoutMs = 5000;
-    // 死亡订阅面（machined → Login）：World/gateway 进程死亡 → 目录死亡行
-    // 窗口处置。machinedPort = 0 = 两面全关
+    // Death-subscription face (machined -> Login): World/gateway process death
+    // -> directory death-row window handling. machinedPort = 0 = both faces off
     std::string machinedHost = "127.0.0.1";
     std::uint16_t machinedPort = 0;
-    std::uint64_t machinedComponentId = 0;  // 订阅者身份（本进程组件号）
-    std::uint32_t suspendWindowTicks = 30;  // 保活窗口（主循环秒拍 tick）
-    // 死亡 wire 不带 gateway 身份：component → gateway 显式映射（骨架期桥接）
+    std::uint64_t machinedComponentId = 0;  // subscriber identity (this
+                                            // process's component id)
+    std::uint32_t suspendWindowTicks = 30;  // keepalive window (main-loop
+                                            // one-second ticks)
+    // Death wire frames carry no gateway identity: explicit component -> gateway
+    // mapping (bridging during the skeleton phase)
     std::map<std::uint64_t, std::uint32_t> gatewayByComponent;
 
-    // 监听配置
+    // Listening configuration
     std::string host = "0.0.0.0";
     uint16_t port = 9001;
 
-    // M1 准入受理面（P4-4 批①）：linkrpc 被动端点，gateway 准入 RPC 换装
-    // link M1 的受理侧；0 = 面关（非 M1 接线的本地构建面）
+    // M1 admission acceptance face (P4-4 batch item 1): linkrpc passive
+    // endpoint, the accept side of the gateway admission RPC re-equipped with
+    // link M1; 0 = face off (local build faces not wired to M1)
     uint16_t m1Port = 0;
     bool m1Enabled = false;
     std::string m1RouteJson = APOLLO_LOGIN_CONTRACT_ROUTE_JSON;
 
-    // M1 服务注册受理面（L123 服务目录首切片）：Base/World 裸 964 拨入登记
-    // 逻辑身份/进程代次/管理地址/兼容/就绪。显式 opt-in（CLI 传
-    // --service-register-port 即装配；不传 = 不装配）。port 0 = 内核分配
-    //（listenPort 读回实际端口），路由表共用 m1RouteJson。
+    // M1 service-registration acceptance face (L123 service-directory first
+    // slice): Base/World dial in with bare 964 to register logical identity /
+    // process incarnation / management address / compatibility / readiness.
+    // Explicit opt-in (assembled when the CLI passes --service-register-port;
+    // otherwise not assembled). port 0 = kernel-assigned (listenPort reads back
+    // the actual port); the route table is shared with m1RouteJson.
     uint16_t serviceRegisterPort = 0;
     bool serviceRegisterEnabled = false;
 
-    // 后端服务地址
+    // Backend service addresses
 
-    // M1 base 客户端面（P4-4 批③）：拨 base-app M1 受理面的链路侧；0 = 面关
-    // 0 = 不装配（RPC 面缺席 = 降级缝 throw）。路由表共用 m1RouteJson
+    // M1 base client face (P4-4 batch item 3): the link side dialing the
+    // base-app M1 acceptance face; 0 = face off
+    // 0 = not assembled (absent RPC face = degradation seam throw). The route
+    // table is shared with m1RouteJson
     uint16_t worldStoreM1Port = 0;
     std::string worldStoreM1Host = "127.0.0.1";
 
-    // M1 OnlineDirectory 客户端面（P4-4 批④）：拨 baseappmgr 控制面（AssignWorld 落点
-    // 裁决）；0 = 不装配（AssignWorld 缺席 = 降级缝 throw）
+    // M1 OnlineDirectory client face (P4-4 batch item 4): dials the baseappmgr
+    // control plane (AssignWorld landing adjudication); 0 = not assembled
+    // (AssignWorld absent = degradation seam throw)
     uint16_t m1OnlineDirectoryPort = 0;
     std::string m1OnlineDirectoryHost = "127.0.0.1";
 
-    // 默认进入世界
+    // Default world to enter
     uint32_t initialWorldId = 1;
     uint64_t initialMapId = 1;
     uint64_t initialInstanceId = 1;
     uint64_t initialSpaceId = 1;
 
-    // 网关配置
+    // Gateway configuration
     std::vector<std::string> gatewayUrls = {
         "tcp://127.0.0.1:8888"
     };
 
-    // 认证配置
+    // Authentication configuration
     int maxLoginAttempts = 5;
-    int lockoutDurationMs = 300000;  // 5分钟
+    int lockoutDurationMs = 300000;  // 5 minutes
 
-    // 测试用户装载门控：生产默认关，测试构建宏显式开
+    // Test-user load gating: off by default in production, explicitly enabled
+    // by a test-build macro
 #ifdef APOLLO_LOGIN_ENABLE_TEST_USERS
     bool enableTestUsers = true;
 #else
     bool enableTestUsers = false;
 #endif
 
-    // 会话配置
-    int sessionTimeoutMs = 300000;   // 5分钟
+    // Session configuration
+    int sessionTimeoutMs = 300000;   // 5 minutes
 
 };
 

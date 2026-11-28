@@ -1,8 +1,8 @@
 /**
  * @file benchmark.cpp
- * @brief Apollo 框架性能测试
+ * @brief Apollo framework performance benchmark
  *
- * 测试各模块的性能表现
+ * Measures the performance of each module
  */
 #include "benchmark_sections.h"
 
@@ -12,13 +12,15 @@ using namespace std;
 using namespace std::chrono;
 
 //==============================================================================
-// 主程序
+// Main program
 //==============================================================================
 
 int main(int argc, char** argv) {
-    // --models：只跑三模型场景段（微基准段全量约 10+ 分钟，选段供快速
-    // 验证与静时机复测）；--acceptance：只跑受理面段（校准复测走这条，
-    // 免等场景段——§5 环境纪律的对照基线复测口径）
+    // --models: only run the three-model scene segment (the full microbenchmark
+    // segment takes 10+ minutes; run a selected segment for quick validation and
+    // quiet-machine reruns); --acceptance: only run the acceptance-face segment
+    // (calibration reruns go through this one, skipping the scene segment -- the
+    // control-baseline rerun contract of the §5 environment discipline)
     const bool models_only =
         (argc > 1 && std::string(argv[1]) == "--models");
     if (models_only) {

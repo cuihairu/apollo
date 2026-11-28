@@ -1,19 +1,19 @@
 #pragma once
 //
-// DeltaBuilder — per-viewer delta 组装（attribute-sync §3.2/§3.3）。
+// DeltaBuilder — per-viewer delta assembly (attribute-sync §3.2/§3.3).
 //
-// 输入：EntityAttrs（属性存储 + ChangeHistory）+ ViewerAttrState（viewer 水位）
-// 输出：AttrSyncFrame（delta 批 or 快照；快照时 deltas 已填全量当前值）
+// Input: EntityAttrs (attribute storage + ChangeHistory) + ViewerAttrState (viewer watermark)
+// Output: AttrSyncFrame (a delta batch or a snapshot; for snapshots deltas already holds full current values)
 //
-// 快照切换条件（§3.3）：
-//   - world_seq == 0（实体无变更）
-//   - world_seq - acked_seq > history 容量（历史已覆盖不了对方进度）
-//   - delta 属性数 > 阈值（直接快照更省）
-//   - 首次进入视野（acked_seq == 0 且 world_seq > 0）
+// Snapshot switchover conditions (§3.3):
+//   - world_seq == 0 (entity has no changes)
+//   - world_seq - acked_seq > history capacity (history can no longer cover the peer's progress)
+//   - delta attr count > threshold (a direct snapshot is cheaper)
+//   - first time entering view (acked_seq == 0 and world_seq > 0)
 //
-// 域投影（§2.2）：快照与 delta 都按 viewer 可见域裁剪——
-//   kPublic/kWorld 恒可见；kSelf 仅 owner（viewer_id == entity_id）；
-//   kTeam/kGuild 经 group gate 判定（未设置 = 不可见）。
+// Domain projection (§2.2): both snapshots and deltas are pruned by the viewer's visible domain —
+//   kPublic/kWorld always visible; kSelf only the owner (viewer_id == entity_id);
+//   kTeam/kGuild decided by the group gate (unset = invisible).
 //
 
 #include <cstdint>
@@ -30,40 +30,40 @@ namespace apollo::game::attrsync {
 
 struct AttrSyncFrame {
     std::uint64_t entity_id = 0;
-    std::uint64_t base_seq = 0;       // 本批起点（history seq）
-    std::vector<AttrDelta> deltas;     // 差分条目；快照时含全量当前值
-    bool is_snapshot = false;          // true=快照模式（deltas 已填全量值）
-    std::uint32_t epoch = 0;           // 权威纪元（P3 预留）
+    std::uint64_t base_seq = 0;       // batch start point (history seq)
+    std::vector<AttrDelta> deltas;     // delta entries; holds full current values for snapshots
+    bool is_snapshot = false;          // true = snapshot mode (deltas already filled with full values)
+    std::uint32_t epoch = 0;           // authoritative epoch (reserved for P3)
 };
 
 class DeltaBuilder {
 public:
-    // 队/会域成员判定（宿主注入：same_team / same_guild）
+    // Team/guild domain membership check (host-injected: same_team / same_guild)
     using GroupGate = std::function<bool(std::uint64_t viewer,
                                          std::uint64_t entity,
                                          AttrDomain domain)>;
 
-    // 构造 delta 帧。viewer 水位由调用方通过 set_acked 预设。
-    // 快照路径：deltas 填全量当前值；两条路径都经域裁剪（§2.2）。
+    // Build a delta frame. The viewer watermark is preset by the caller via set_acked.
+    // Snapshot path: deltas filled with full current values; both paths go through domain pruning (§2.2).
     [[nodiscard]] AttrSyncFrame build(std::uint64_t entity_id,
                                       std::uint64_t viewer_id,
                                       const EntityAttrs& attrs,
                                       const ViewerAttrState& viewer) const;
 
-    // delta 属性数阈值（超过则直接快照）
+    // Delta attr count threshold (go straight to snapshot once exceeded)
     void set_delta_attr_threshold(std::uint32_t threshold) {
         delta_attr_threshold_ = threshold;
     }
 
-    // kTeam/kGuild 可见性判定（未设置 = 该两域不可见）
+    // kTeam/kGuild visibility check (unset = those two domains are invisible)
     void set_group_gate(GroupGate gate) { group_gate_ = std::move(gate); }
 
 private:
-    // 快照负载组装：deltas 填全量当前值（域裁剪后），base_seq 推到 world_seq
+    // Snapshot payload assembly: deltas filled with full current values (after domain pruning), base_seq pushed to world_seq
     void fill_snapshot(AttrSyncFrame& frame, std::uint64_t viewer_id,
                        std::uint64_t entity_id, const EntityAttrs& attrs) const;
 
-    // 域裁剪判定：该 viewer 是否可见该 attr
+    // Domain pruning check: whether this viewer can see this attr
     [[nodiscard]] bool visible(std::uint64_t viewer_id, std::uint64_t entity_id,
                                std::uint32_t attr_id, const EntityAttrs& attrs) const;
 

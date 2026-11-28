@@ -10,10 +10,11 @@ namespace apollo::admin {
 
 namespace {
 
-// 行首样本名：至 `{`（带标签）或空白（裸样本）为止；`#` 注释行不参与
-// 匹配。histogram 族段（`# TYPE <name> histogram` 起至下一 TYPE）整段
-// 跳过——后缀启发式（_bucket/_sum/_count）会误吞 _count 结尾的常规度
-// 量名，弃用
+// Sample name at line start: up to `{` (labeled) or whitespace (bare sample);
+// `#` comment lines do not take part in matching. Histogram family sections
+// (from `# TYPE <name> histogram` up to the next TYPE) are skipped entirely --
+// the suffix heuristic (_bucket/_sum/_count) would wrongly swallow ordinary
+// metric names ending in _count, so it was dropped
 bool type_declares_histogram(const std::string& line) {
     static const std::string kPrefix = "# TYPE ";
     if (line.rfind(kPrefix, 0) != 0) {
@@ -43,7 +44,7 @@ bool line_sample(const std::string& line, std::string& name, double& value) {
         return false;
     }
     name = line.substr(0, name_end);
-    // 值 = 行末空白后的末 token
+    // Value = the last token after trailing whitespace on the line
     std::size_t end = line.size();
     while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\r')) {
         --end;
@@ -81,7 +82,8 @@ void AlertNotifier::observe(const std::string& proc, const std::string& body,
     if (rules_.empty()) {
         return;
     }
-    // 本拍体逐行取样 → 规则命中判定（规则度量缺席 = 状态清零不挂陈值）
+    // Sample this tick's body line by line, then evaluate rule matches (a
+    // rule's metric being absent = clear its state, do not keep a stale value)
     std::vector<double> observed(rules_.size(), 0.0);
     std::vector<bool> present(rules_.size(), false);
     std::size_t begin = 0;
@@ -144,14 +146,16 @@ void AlertNotifier::observe(const std::string& proc, const std::string& body,
 void AlertNotifier::try_fire(const AlertRule& rule, ProcState& state,
                              const std::string& proc, double value,
                              std::uint64_t now_ms) {
-    // ②静默窗：fire-once，窗内不重火（fired_once 显式——last_fire_ms=0
-    // 与「未火过」不可辨，now_ms=0 首拍即火是合法时点）
+    // (2) Silence window: fire-once, no refire inside the window (fired_once
+    // is explicit -- last_fire_ms=0 is indistinguishable from "never fired",
+    // and firing on the first tick at now_ms=0 is a legitimate point)
     if (state.fired_once &&
         now_ms - state.last_fire_ms < rule.silence_ms) {
         return;
     }
-    // ③全局速率上限（固定窗）：窗口翻转先于限额判定——被弃火不更新
-    // 静默窗（state.last_fire_ms），窗口翻转后同 breach 可再火
+    // (3) Global rate cap (fixed window): window rollover is checked before
+    // the cap -- a dropped fire does not update the silence window
+    // (state.last_fire_ms), so the same breach may fire again after rollover
     if (!window_open_ ||
         now_ms - window_start_ms_ >= config_.rate_window_ms) {
         window_open_ = true;
@@ -178,33 +182,37 @@ void AlertNotifier::try_fire(const AlertRule& rule, ProcState& state,
         try {
             sink_(event);
         } catch (...) {
-            // 观测面三禁同源：出口抛异常吞掉不外溢
+            // Same three-prohibition rule as the observability surface:
+            // swallow exceptions at the exit boundary, let none escape
         }
         return;
     }
-    // 缺省出口：cat=alert 结构化行（本地留证，§5.2）
+    // Default exit: cat=alert structured line (local evidence trail, §5.2)
     std::cerr << alert_log_line(event) << std::endl;
 }
 
-// proc 存活告警（apollo_proc_up<1，L8）：up 态由 hub 出口面同源判据
-// （proc_states）逐拍喂入；独立账 liveness_（set_rules/observe 不碰），
-// 静默/速率上限与规则面共用 try_fire。
+// Proc liveness alert (apollo_proc_up<1, L8): the up state is fed in per tick
+// by the hub's export-surface judgment (proc_states), sharing the same
+// criteria; a separate ledger liveness_ (untouched by set_rules/observe) is
+// used, while the silence/rate cap shares try_fire with the rule surface.
 AlertRule proc_up_rule() {
     AlertRule rule;
     rule.name = "apollo_proc_up";
     rule.metric = "apollo_proc_up";
     rule.threshold = 1.0;
-    rule.greater = false;  // < 1 = 出口面墓碑值（0）
-    rule.sustain_ms = 0;   // 持续窗在 hub 陈旧判据里，down 即可持续判
-    return rule;           // silence 取默认 60s
+    rule.greater = false;  // < 1 = export-surface tombstone value (0)
+    rule.sustain_ms = 0;   // The sustain window lives in the hub's stale
+                           // criterion; down alone suffices to judge sustained
+    return rule;           // silence uses the default 60s
 }
 
 void AlertNotifier::observe_liveness(const std::string& proc, bool up,
                                      std::uint64_t now_ms) {
     ProcState& state = liveness_[proc];
     if (up) {
-        // 恢复清零（不挂陈值）；fired_once/last_fire_ms 保留——静默窗
-        // 口径与规则面一致（恢复不清静默）
+        // Recovery clears the state (no stale value kept); fired_once and
+        // last_fire_ms are preserved -- the silence-window contract matches
+        // the rule surface (recovery does not clear silence)
         state.breach = false;
         state.breach_start_ms = 0;
         return;
@@ -213,7 +221,8 @@ void AlertNotifier::observe_liveness(const std::string& proc, bool up,
         state.breach = true;
         state.breach_start_ms = now_ms;
     }
-    // down 首拍即火（sustain=0），值恒 0 = 出口面墓碑口径
+    // Fires on the first down tick (sustain=0); the value is always 0 = the
+    // export-surface tombstone contract
     try_fire(proc_up_rule(), state, proc, 0.0, now_ms);
 }
 
@@ -236,7 +245,9 @@ bool exposition_lookup(const std::string& body, const std::string& metric,
             std::string name;
             double value = 0.0;
             if (line_sample(line, name, value) && name == metric) {
-                out = value;  // 取最后样本（同名多行 = 标签区分，规则面不辨）
+                out = value;  // Take the last sample (multiple lines with the
+                              // same name = distinguished by labels, which
+                              // the rule surface does not resolve)
                 found = true;
             }
         }

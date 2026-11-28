@@ -1,12 +1,15 @@
 #pragma once
 
-// AdminApp——指标 exporter 进程壳（metrics admin 通道；logging.md §5.1
-// 单一 exporter 定案）。v1 = serve 受面子命令：link passive "metrics"
-// 收 931 快照 → MetricsHub 聚合（last-wins + proc_up 陈旧判据）→ HTTP
-// /metrics 吐 Prometheus 文本。
+// AdminApp -- the metrics exporter process shell (metrics admin channel; the
+// single-exporter ruling in logging.md §5.1). v1 = the serve subcommand:
+// link passive "metrics" receives 931 snapshots -> MetricsHub aggregates
+// (last-wins + proc_up staleness criterion) -> HTTP /metrics serves the
+// Prometheus text.
 //
-// 告警 notifier 独立面（alert_notifier.hpp，L7）：不经 hub——931 受理点直调；webhook 出站面已交付（alert_webhook.hpp）；
-// admin 自身指标反向暴露（v1 不做）。
+// The alert notifier is a separate surface (alert_notifier.hpp, L7): it does
+// not go through the hub -- called directly at the 931 intake point; the
+// webhook egress surface has shipped (alert_webhook.hpp); admin exposing its
+// own metrics in reverse (not done in v1).
 
 #include <cstdint>
 

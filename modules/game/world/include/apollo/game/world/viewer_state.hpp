@@ -9,43 +9,50 @@
 
 namespace apollo::game::world {
 
-// ViewerState（P1-3，契约 viewer set 逐 viewer 水位）：
-//   每个观察者一份「当前可见主体集」；AOI 事件分发的差集基准——
-//   add 返回真 = 主体新进视野（ENTER），remove 返回真 = 主体出视野
-//   （LEAVE），visible 为真且非新进 = 位置更新（SYNC）。AOI 实现只负责
-//   算半径内集合，「谁看见什么」的权威账本在此。
+// ViewerState (P1-3, contract viewer set, per-viewer water level):
+//   One "currently visible subject set" per observer; the diff baseline for
+//   AOI event dispatch — add returning true = the subject newly entered the
+//   view (ENTER), remove returning true = the subject left the view (LEAVE),
+//   visible true and not newly entered = a position update (SYNC). The AOI
+//   implementation only computes the within-radius set; the authoritative
+//   ledger of "who sees what" lives here.
 //
-// 单写者约定：归 scene 线程（与 SceneAoi 同生命周期），无内锁。
+// Single-writer convention: owned by the scene thread (same lifetime as
+// SceneAoi), no internal locking.
 class ViewerState {
 public:
-    // 登记 observer（空视野起步；重复登记清空重置）
+    // Register an observer (starting with an empty view; re-registration
+    // clears and resets)
     void reset(apollo::game::core::EntityId observer);
 
-    // 注销 observer（连同其视野账本）
+    // Unregister an observer (along with its view ledger)
     void drop(apollo::game::core::EntityId observer);
 
-    // observer 是否登记在册
+    // Whether the observer is registered
     [[nodiscard]] bool tracked(apollo::game::core::EntityId observer) const noexcept;
 
-    // subject 当前是否在 observer 视野内（未登记 observer → false）
+    // Whether subject is currently in observer's view (unregistered observer -> false)
     [[nodiscard]] bool visible(apollo::game::core::EntityId observer,
                                apollo::game::core::EntityId subject) const noexcept;
 
-    // observer 视野内主体集快照
+    // Snapshot of the subjects in observer's view
     [[nodiscard]] std::vector<apollo::game::core::EntityId> visible_set(
         apollo::game::core::EntityId observer) const;
 
-    // subject 记入 observer 视野；返回 true = 原不可见（新进，ENTER）
+    // Record subject into observer's view; returns true = previously not
+    // visible (newly entered, ENTER)
     bool add(apollo::game::core::EntityId observer, apollo::game::core::EntityId subject);
 
-    // subject 移出 observer 视野；返回 true = 原可见（出视野，LEAVE）
+    // Remove subject from observer's view; returns true = previously visible
+    // (left the view, LEAVE)
     bool remove(apollo::game::core::EntityId observer, apollo::game::core::EntityId subject);
 
-    // subject 从全部 observer 视野移除；返回受影响 observer 列表（LEAVE 面）
+    // Remove subject from every observer's view; returns the affected
+    // observers (LEAVE face)
     std::vector<apollo::game::core::EntityId> remove_everywhere(
         apollo::game::core::EntityId subject);
 
-    // 在册 observer 数（可观察）
+    // Number of registered observers (observable)
     [[nodiscard]] std::size_t size() const noexcept { return views_.size(); }
 
 private:

@@ -1,5 +1,7 @@
-// §3.2 Phase C 灰度观察期原语：canary 提交后观察窗 + per-module fault 计数 +
-// 超阈判定。promote/rollback 归控制面驱动既有面（commit_module/rollback_module）。
+// §3.2 Phase C canary observation-period primitives: observation window after
+// canary commit + per-module fault counting + over-threshold verdict.
+// promote/rollback belongs to the control face driving existing faces
+// (commit_module/rollback_module).
 
 #include "apollo/script/module_canary.hpp"
 #include "apollo/script/script_runtime.hpp"
@@ -20,7 +22,8 @@ ScriptConfig canary_config() {
     return c;
 }
 
-// tick 推进 + 驱动观察（控制面每 tick 两个动作的测试镜像）。
+// Tick advance + drive observation (test mirror of the control face's two
+// per-tick actions).
 void drive_ticks(ScriptRuntime& rt, ModuleCanary& canary, std::uint64_t n) {
     for (std::uint64_t i = 0; i < n; ++i) {
         rt.set_tick(rt.current_tick() + 1);
@@ -35,7 +38,7 @@ TEST(ModuleCanary, HealthyModuleCompletesWindow) {
     ModuleCanary canary(rt, "math", CanaryParams{10, 0});
     canary.begin();
     drive_ticks(rt, canary, 5);
-    EXPECT_FALSE(canary.finished());  // 窗未满
+    EXPECT_FALSE(canary.finished());  // window not full yet
     drive_ticks(rt, canary, 5);
     EXPECT_TRUE(canary.finished());
     EXPECT_TRUE(canary.healthy());
@@ -49,9 +52,9 @@ TEST(ModuleCanary, FaultBeyondThresholdFailsEarly) {
     ModuleCanary canary(rt, "math", CanaryParams{100, 0});
     canary.begin();
     rt.set_tick(rt.current_tick() + 1);
-    EXPECT_FALSE(rt.call_module("math", "onTick2"));  // 缺 handler = 模块归因 fault
+    EXPECT_FALSE(rt.call_module("math", "onTick2"));  // missing handler = attributed fault on the module
     canary.tick();
-    EXPECT_TRUE(canary.finished());  // 超阈提前结束（不等窗满）
+    EXPECT_TRUE(canary.finished());  // ends early past the threshold (without waiting for a full window)
     EXPECT_FALSE(canary.healthy());
     EXPECT_EQ(canary.window_faults(), 1u);
 }
@@ -59,12 +62,12 @@ TEST(ModuleCanary, FaultBeyondThresholdFailsEarly) {
 TEST(ModuleCanary, FaultsBeforeBeginNotCounted) {
     ScriptRuntime rt(canary_config());
     ASSERT_TRUE(rt.swap_module({"math", 1, {}}, "return { smoke = function() return true end }"));
-    // begin 前的既有 fault（非本观察窗产生）不计数。
+    // Pre-existing faults from before begin (not produced in this window) are not counted.
     rt.set_tick(1);
     EXPECT_FALSE(rt.call_module("math", "ghost"));
-    rt.set_tick(2);  // 推进到下一拍再 begin——tick 1 的 fault 严格在窗前
+    rt.set_tick(2);  // advance to the next beat before begin — the tick 1 fault is strictly before the window
     ModuleCanary canary(rt, "math", CanaryParams{10, 0});
-    canary.begin();  // begin_tick = 2，tick 1 的 fault 不入窗
+    canary.begin();  // begin_tick = 2, so the tick 1 fault is outside the window
     drive_ticks(rt, canary, 10);
     EXPECT_TRUE(canary.healthy());
     EXPECT_EQ(canary.window_faults(), 0u);
@@ -77,7 +80,7 @@ TEST(ModuleCanary, OtherModuleFaultsNotAttributed) {
     ModuleCanary canary(rt, "math", CanaryParams{10, 0});
     canary.begin();
     rt.set_tick(rt.current_tick() + 1);
-    EXPECT_FALSE(rt.call_module("net", "ghost"));  // 归因 net，不归因 math
+    EXPECT_FALSE(rt.call_module("net", "ghost"));  // attributed to net, not math
     canary.tick();
     drive_ticks(rt, canary, 9);
     EXPECT_TRUE(canary.finished());
@@ -86,8 +89,9 @@ TEST(ModuleCanary, OtherModuleFaultsNotAttributed) {
 }
 
 TEST(ModuleCanary, UnhealthyCanaryLeadsToRollback) {
-    // Phase C 全回路：v1 健康 → 换 v2（onTick 判坏）→ canary 判 unhealthy →
-    // 控制面驱动 rollback → 版本回 1 且 handler 恢复正常。
+    // Full Phase C loop: v1 healthy → swap to v2 (onTick judged bad) → canary
+    // judges unhealthy → control face drives rollback → version back to 1
+    // and handler back to normal.
     ScriptRuntime rt(canary_config());
     const std::string good =
         "return { onTick = function() end, smoke = function() return true end }";
@@ -100,22 +104,23 @@ TEST(ModuleCanary, UnhealthyCanaryLeadsToRollback) {
     ModuleCanary canary(rt, "math", CanaryParams{600, 0});
     canary.begin();
     rt.set_tick(rt.current_tick() + 1);
-    EXPECT_FALSE(rt.call_module("math", "onTick"));  // v2 onTick 运行时错误
+    EXPECT_FALSE(rt.call_module("math", "onTick"));  // v2 onTick runtime error
     canary.tick();
     ASSERT_TRUE(canary.finished());
     ASSERT_FALSE(canary.healthy());
 
-    // 控制面按 verdict 驱动回滚（rollback_module 既有面）。
+    // Control face drives the rollback per verdict (using the existing
+    // rollback_module face).
     EXPECT_TRUE(rt.rollback_module("math"));
-    EXPECT_EQ(rt.active_modules()["math"], 1u);  // 活跃版本回 1
-    EXPECT_TRUE(rt.call_module("math", "onTick"));  // 恢复正常
+    EXPECT_EQ(rt.active_modules()["math"], 1u);  // active version back to 1
+    EXPECT_TRUE(rt.call_module("math", "onTick"));  // back to normal
 }
 
 TEST(ModuleCanary, PendingBeforeBeginNotFinished) {
     ScriptRuntime rt(canary_config());
     ASSERT_TRUE(rt.swap_module({"math", 1, {}}, "return { smoke = function() return true end }"));
     ModuleCanary canary(rt, "math", CanaryParams{10, 0});
-    EXPECT_FALSE(canary.finished());  // 未 begin 不判满
+    EXPECT_FALSE(canary.finished());  // not full before begin
     canary.begin();
     EXPECT_FALSE(canary.finished());
 }

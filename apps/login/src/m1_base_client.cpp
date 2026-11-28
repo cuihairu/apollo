@@ -16,10 +16,10 @@ namespace login {
 
 #if !defined(_WIN32)
 
-// base 客户端面真实现（POSIX）：InterServerLink active 端点 + linkrpc
-// RpcClient（批① gateway 准入链路面同型）。泵线程单写者——收发/关联
-// 回收全在泵拍；call 的同步等待发生在调用方线程（禁在本类泵线程上调）。
-// 命名空间开在平台分支外——Windows 桩分支同属 login（m1_egress 同款）。
+// base client face, real implementation (POSIX): InterServerLink active endpoint + linkrpc
+// RpcClient (same shape as the batch-1 gateway admission chain face). Single writer on the pump thread -- send/receive/association
+// reclamation all happen on the pump tick; the synchronous wait of call happens on the caller thread (never call from this class's pump thread).
+// The namespace opens outside the platform branch -- the Windows stub branch is also under login (same as m1_egress).
 
 namespace {
 
@@ -41,7 +41,7 @@ public:
         route_table_ = std::make_unique<link::RouteTable>();
         if (!load_route_table(*route_table_)) {
             route_table_.reset();
-            return false;  // 装配错误显形（空路径/坏 JSON = 拒起，不带隐式回退）
+            return false;  // Assembly errors surface explicitly (empty path/bad JSON = refuse to start, no implicit fallback)
         }
 
         link::LinkManagerConfig mc;
@@ -51,7 +51,7 @@ public:
         manager_ = std::make_unique<link::LinkManager>(mc);
 
         link::EndpointConfig ep;
-        ep.name = config_.peer_name;  // 对端 G-1 组件名（握手身份 = 其 Link self_name）
+        ep.name = config_.peer_name;  // Peer G-1 component name (handshake identity = its Link self_name)
         ep.host = config_.host;
         ep.port = config_.port;
         ep.role = link::EndpointRole::kActive;
@@ -61,13 +61,13 @@ public:
             return false;
         }
 
-        // 链路对象随 add_endpoint 即存在且跨重连稳定——路由表/白名单/
-        // 响应 handler 装配一次，重连不复装（rpc_channel.hpp 纪律；
-        // 装配必须在 RpcClient 构造前——漏装 = 响应帧 kUnknownId 落地，
-        // 调用方永等超时，批① 踩坑注记）。
+        // The link object exists as soon as add_endpoint is called and is stable across reconnects -- route table/whitelist/
+        // response handler are assembled once and not re-assembled on reconnect (rpc_channel.hpp discipline;
+        // assembly must precede RpcClient construction -- missing assembly = response frames land as kUnknownId,
+        // and the caller waits forever until timeout; batch-1 pitfall note).
         auto* peer = manager_->link(ep.name);
         peer->dispatcher().set_route_table(route_table_.get());
-        peer->dispatcher().allow_domain("internal");  // RPC 信封族入闸
+        peer->dispatcher().allow_domain("internal");  // Admit the RPC envelope family through the gate
         client_ = std::make_unique<apollo::net::linkrpc::RpcClient>(*peer);
 
         running_.store(true, std::memory_order_release);
@@ -87,8 +87,8 @@ public:
         if (pump_thread_.joinable()) {
             pump_thread_.join();
         }
-        // 先停泵再拆面：RpcClient 摘响应 handler 后链路随之析构（in-flight
-        // call 由调用方线程先于 stop 收口——宿主 stop 序保证）。
+        // Stop the pump before tearing down the face: after RpcClient removes the response handler the link is then destructed (in-flight
+        // calls are closed out by the caller thread before stop -- guaranteed by the host stop order).
         client_.reset();
         manager_.reset();
         route_table_.reset();
@@ -98,7 +98,7 @@ public:
         const std::vector<std::uint8_t>& frame,
         std::chrono::milliseconds timeout) override {
         if (client_ == nullptr) {
-            return std::nullopt;  // 面未起（Windows/装配降级）= 传输缺席
+            return std::nullopt;  // Face not up (Windows / assembly degraded) = transport absent
         }
         return client_->call(frame, timeout);
     }
@@ -151,7 +151,7 @@ private:
 std::unique_ptr<M1BaseClient> makeM1BaseClient(M1BaseClientConfig config) {
     auto client = std::make_unique<M1BaseClientImpl>(std::move(config));
     if (!client->start()) {
-        return nullptr;  // 装配缺位（路由表缺/Windows）= 调用方退桩传输
+        return nullptr;  // Assembly missing (route table missing / Windows) = caller falls back to stub transport
     }
     return client;
 }
@@ -174,8 +174,8 @@ public:
 } // namespace
 
 std::unique_ptr<M1BaseClient> makeM1BaseClient(M1BaseClientConfig /*config*/) {
-    // link TCP 底座不进本批（POSIX only）：Windows 退 null 桩（start false
-    // = 面关，LoginServer 装配面无 #if）。
+    // The link TCP substrate is not in this batch (POSIX only): Windows falls back to a null stub (start false
+    // = face off; LoginServer assembly face has no #if).
     return std::make_unique<NullBaseClient>();
 }
 

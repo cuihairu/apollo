@@ -1,6 +1,6 @@
 /**
  * @file benchmark_acceptance.cpp
- * @brief 受理面基准段（P3-2 批 D：受理/执行路径队列侧局部成本）
+ * @brief Acceptance-face benchmark segment (P3-2 batch D: queue-side local cost of the accept and execute paths)
  */
 
 #include "benchmark_sections.h"
@@ -32,22 +32,26 @@
 using namespace std;
 using namespace std::chrono;
 //==============================================================================
-// 受理面基准（P3-2 批 D；ADR-016 #3 tick 预算锚定 + capacity §2.1 同型Avatar）
+// Acceptance-face benchmark (P3-2 batch D; ADR-016 #3 tick budget anchoring + capacity §2.1 same-shape Avatar)
 //==============================================================================
-// 口径：受理面局部成本——受理路径（parseHeader + 信封构造 + 入队）与执行
-// 路径队列侧（出队 + parseHeader + decodeBody）。world 变更面（handler 全量
-// 语义：校验/变更/广播）不在本段，归 §2.1 scene 三模型Avatar；两段夹逼出受理
-// 面全量成本。三跑取 min（下界口径，负载噪声期均值守不可信，同 §2.1 纪律）。
+// Contract: acceptance-face local cost -- the accept path (parseHeader + envelope
+// construction + enqueue) and the queue side of the execute path (dequeue +
+// parseHeader + decodeBody). The world mutation face (full handler semantics:
+// validate/mutate/broadcast) is outside this segment and belongs to the §2.1
+// scene three-model Avatar; the two segments together bound the full
+// acceptance-face cost. Take min across three runs (lower-bound contract: mean
+// is untrustworthy under load noise, same discipline as §2.1).
 
 namespace {
 
 constexpr std::size_t kAcceptBurstSize = 1024;  // = AcceptanceQueue::kDefaultCap
 constexpr int kAcceptRuns = 3;
-constexpr double kMessageSegmentBudgetMs = 20.0; // capacity §2 消息段预算
-constexpr double kMsgPerPlayerPerSec = 5.0;      // capacity §1 上行画像
+constexpr double kMessageSegmentBudgetMs = 20.0; // capacity §2 message-segment budget
+constexpr double kMsgPerPlayerPerSec = 5.0;      // capacity §1 upstream profile
 constexpr double kFrameRateHz = 10.0;            // clock-and-time §4
 
-// 一条真实移动意图帧（与受理面变更类五型之一同型，头部+体全量编码）
+// One real movement-intent frame (same shape as one of the five mutation-kind
+// types on the acceptance face, header + body fully encoded)
 std::vector<uint8_t> makeMoveFrame(std::uint64_t entity_id, float dx) {
     apollo::protocol::CellEntityMove move;
     move.entityId = static_cast<apollo::protocol::EntityID>(entity_id);
@@ -61,7 +65,7 @@ double elapsedUs(std::chrono::steady_clock::time_point start,
     return std::chrono::duration<double, std::micro>(end - start).count();
 }
 
-// 受理路径（RPC worker 侧）：parseHeader + 信封构造[原始帧拷贝] + 入队
+// Accept path (RPC worker side): parseHeader + envelope construction [raw frame copy] + enqueue
 double measureAcceptNs(const std::vector<uint8_t>& frame,
                        std::uint64_t& checksum) {
     double best = 0;
@@ -74,7 +78,7 @@ double measureAcceptNs(const std::vector<uint8_t>& frame,
             auto header = apollo::protocol::MessageCodec::parseHeader(frame);
             world_app::IntentEnvelope intent;
             intent.type = static_cast<apollo::protocol::MessageType>(header.type);
-            intent.frame = frame;  // 信封承载原始帧（同 acceptRequest）
+            intent.frame = frame;  // the envelope carries the raw frame (same as acceptRequest)
             intent.session_id = header.sessionId;
             queue.push(std::move(intent));
             sink += header.length + i;
@@ -89,8 +93,8 @@ double measureAcceptNs(const std::vector<uint8_t>& frame,
     return best * 1000.0 / kAcceptBurstSize;
 }
 
-// 执行路径队列侧（gameThread tick 边界）：出队 + parseHeader + decodeBody
-// ——handleCellEntityMove 的解码前缀同型；world 变更/广播面不计
+// Execute-path queue side (gameThread tick boundary): dequeue + parseHeader + decodeBody
+// -- same shape as the decode prefix of handleCellEntityMove; world mutation/broadcast faces excluded
 double measureExecuteNs(const std::vector<uint8_t>& frame,
                         std::uint64_t& checksum) {
     double best = 0;
@@ -156,7 +160,7 @@ void benchmarkAcceptanceFace() {
          << right << setw(14) << setprecision(1) << total_ns
          << setw(14) << setprecision(3) << total_ns / 1000.0 << endl;
 
-    // cap 顶格突发全程 drain 预算对照（受理入队 + tick 边界执行 drain）
+    // Budget comparison for draining a full-cap burst end to end (accept enqueue + tick-boundary execute drain)
     const double cap_drain_ms = total_ns * kAcceptBurstSize / 1e6;
     cout << "\ntop-cap burst: " << kAcceptBurstSize << " intents drain = "
          << fixed << setprecision(2) << cap_drain_ms << " ms"
@@ -165,7 +169,7 @@ void benchmarkAcceptanceFace() {
          << (kMessageSegmentBudgetMs / cap_drain_ms) << "x)" << endl;
     cout << "(checksum=" << checksum << ", 防 DCE)" << endl;
 
-    // 上行画像 → 每拍意图量 → 队列顶格占用（capacity §1：5 条/s/玩家，10Hz）
+    // Upstream profile -> intents per tick -> queue cap occupancy (capacity §1: 5 msgs/s/player, 10Hz)
     const double per_player_per_tick = kMsgPerPlayerPerSec / kFrameRateHz;
     cout << "\n" << left << setw(22) << "规模档"
          << setw(12) << "意图/拍"

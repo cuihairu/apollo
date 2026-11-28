@@ -1,6 +1,6 @@
 /**
  * @file async_io.cpp
- * @brief 跨平台异步 I/O 实现 (IOCP / io_uring / epoll / kqueue)
+ * @brief Cross-platform async I/O implementation (IOCP / io_uring / epoll / kqueue)
  */
 
 #include "apollo/ipc/async_io.h"
@@ -16,7 +16,7 @@ namespace ipc {
 
 
 //==============================================================================
-// io_uring 实现 (Linux 5.1+)
+// io_uring implementation (Linux 5.1+)
 //==============================================================================
 
 #ifdef APOLLO_IO_URING
@@ -33,9 +33,9 @@ IoUringMultiplexer::IoUringMultiplexer(size_t queueDepth, size_t entries)
     struct io_uring_params params{};
     params.flags = 0;
 
-    // 尝试使用 IORING_SETUP_SQPOLL (内核轮询模式)
+    // Try to use IORING_SETUP_SQPOLL (kernel polling mode)
     if (io_uring_queue_init_params(queueDepth, &params, ring_.get()) < 0) {
-        // 失败则尝试普通模式
+        // If that fails, fall back to the ordinary mode
         if (io_uring_queue_init(queueDepth, ring_.get()) < 0) {
             throw std::runtime_error("Failed to initialize io_uring");
         }
@@ -56,7 +56,7 @@ void IoUringMultiplexer::stop() {
 }
 
 bool IoUringMultiplexer::registerFd(int fd, uint32_t events) {
-    // io_uring 不需要预先注册 fd
+    // io_uring does not require pre-registering fds
     (void)fd;
     (void)events;
     return true;
@@ -85,8 +85,8 @@ bool IoUringMultiplexer::postRead(int fd, void* buffer, size_t size,
     io_uring_prep_recv(sqe, fd, buffer, size, 0);
     io_uring_sqe_set_data(sqe, userData);
 
-    // 存储 callback (简化：使用全局映射)
-    // 实际实现中应该使用更复杂的内存管理
+    // Store the callback (simplified: use a global map)
+    // A real implementation should use more sophisticated memory management
 
     pendingOps_++;
     return io_uring_submit(ring_.get()) >= 0;
@@ -159,7 +159,7 @@ uint64_t IoUringMultiplexer::scheduleTimer(uint32_t delayMs, std::function<void(
     uint64_t timerId = nextTimerId_++;
     io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(timerId));
 
-    // 存储回调
+    // Store the callback
     {
         std::lock_guard<std::mutex> lock(timerMutex_);
         timers_[timerId] = std::move(callback);
@@ -180,7 +180,7 @@ void IoUringMultiplexer::runOnce(uint32_t timeoutMs) {
 
     int ret = io_uring_wait_cqe_nr(ring_.get(), &cqe, wait_nr);
     if (ret < 0) {
-        return;  // 错误
+        return;  // Error
     }
 
     if (cqe) {
@@ -189,7 +189,7 @@ void IoUringMultiplexer::runOnce(uint32_t timeoutMs) {
         event.result = cqe->res;
         event.error = cqe->res < 0 ? -cqe->res : 0;
 
-        // 处理完成队列
+        // Process the completion queue
         io_uring_cqe_seen(ring_.get(), cqe);
         processedOp_++;
         pendingOp_--;

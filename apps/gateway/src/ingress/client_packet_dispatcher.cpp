@@ -26,10 +26,12 @@ ClientPacketDispatchResult ClientPacketDispatcher::dispatch(std::span<const std:
         return {ClientPacketKind::Chat, messageType};
     }
 
-    // 客户端准入（登录串联入口帧）：客户端凭 login 签发的票据向 gateway
-    // 换取会话绑定（login-flow：login 端 LOGIN_REQUEST → 票据 → gateway 端
-    // GATEWAY_ASSIGN_REQUEST 准入）。LOGIN_REQUEST 归 login 进程——gateway
-    // 端显式 decline（不静默当 Base 帧落地），客户端可读原因。
+    // Client admission (login-flow entry frames): the client exchanges a
+    // login-issued ticket at the gateway for a session binding
+    // (login-flow: login side LOGIN_REQUEST → ticket → gateway side
+    // GATEWAY_ASSIGN_REQUEST admission). LOGIN_REQUEST belongs to the login
+    // process — the gateway side declines it explicitly (does not silently
+    // land it as a Base frame) so the client can read the reason.
     if (messageType == apollo::protocol::MessageType::GATEWAY_ASSIGN_REQUEST ||
         messageType == apollo::protocol::MessageType::LOGIN_REQUEST) {
         return {ClientPacketKind::Login, messageType};
@@ -57,7 +59,7 @@ bool ClientPacketDispatcher::isWorldMessage(apollo::protocol::MessageType messag
         case MessageType::COMBAT_DAMAGE:
         case MessageType::COMBAT_HEAL:
         case MessageType::COMBAT_DEATH:
-        // 队伍与小队副本族（P2 真实链路）：经 World 受理面执行。
+        // Party and squad instance family (P2 real path): executed via the World acceptance surface.
         case MessageType::PARTY_CREATE_REQUEST:
         case MessageType::PARTY_JOIN_REQUEST:
         case MessageType::SQUAD_LAUNCH:

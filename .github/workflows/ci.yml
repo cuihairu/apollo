@@ -80,15 +80,17 @@ jobs:
     - name: Install dependencies (Linux/macOS)
       if: matrix.os != 'windows-latest'
       run: |
-        # PORT-1（CI 修正二）：macos-latest 是 arm64 runner，x64-osx 三元组装
-        # 出 x86_64 静态库（pugixml/openssl/absl），链接 apollo_gen 时
-        # 「symbol(s) not found for architecture arm64」——按 runner 架构取三元组
+        # PORT-1 (CI fix 2): macos-latest is an arm64 runner; the x64-osx
+        # triplet builds x86_64 static libraries (pugixml/openssl/absl), and
+        # linking apollo_gen fails with "symbol(s) not found for architecture
+        # arm64" — pick the triplet by runner architecture.
         ./vcpkg/vcpkg install --triplet=${{ matrix.os == 'macos-latest' && (runner.arch == 'ARM64' && 'arm64-osx' || 'x64-osx') || 'x64-linux' }}
       shell: bash
 
-    # APPLOCAL-RACE 配套：applocal 关闭后依赖 DLL 不再拷到可执行文件旁，
-    # ctest 直跑 build/**/Release/*.exe 由 PATH 命中 vcpkg_installed/bin
-    # （加载器搜索序：exe 目录 → 系统目录 → PATH）。
+    # APPLOCAL-RACE companion: with applocal off, dependency DLLs are no
+    # longer copied next to the executables; ctest running
+    # build/**/Release/*.exe directly finds vcpkg_installed/bin via PATH
+    # (loader search order: exe directory → system directories → PATH).
     - name: Install dependencies (Windows)
       if: matrix.os == 'windows-latest'
       run: |
@@ -113,21 +115,25 @@ jobs:
       with:
         cmake-version: '3.20'
 
-    # PORT-1：windows 任务固定 MSVC 工具链——Ninja 生成器默认从 PATH 拾取
-    # MinGW g++（GNU 15.2），与仓库基线相悖：vcpkg x64-windows 三元组是
-    # MSVC ABI（MinGW 无法链接），/utf-8 亦是 MSVC 旗标。此步骤把 cl.exe
-    # 注入环境，CMake 在 windows 上稳定检出 MSVC。
+    # PORT-1: pin the MSVC toolchain for Windows jobs — the Ninja generator
+    # picks MinGW g++ (GNU 15.2) from PATH by default, contradicting the repo
+    # baseline: the vcpkg x64-windows triplet is MSVC ABI (MinGW cannot
+    # link it) and /utf-8 is an MSVC-only flag. This step injects cl.exe into
+    # the environment so CMake reliably detects MSVC on Windows.
     - name: Setup MSVC (Windows)
       if: matrix.os == 'windows-latest'
       uses: ilammy/msvc-dev-cmd@v1.13.0
 
-    # APPLOCAL-RACE（CI 修正三）：vcpkg applocal 在每个可执行文件链接边尾随
-    # z-applocal，把同一批依赖 DLL 并发拷进同目录——Ninja 并行链接下多条边
-    # 同时拷 abseil_dll/libprotobuf 等到 tests\Release，互踩文件锁
-    # （run 37997777791 avatar_tests.exe「The process cannot access the file
-    # because it is being used by another process」，链尾 applocal 无 LNK 码）。
-    # 关闭 applocal 消除竞态源，依赖 DLL 改由 PATH 供给（见 Install
-    # dependencies (Windows) 步）。该开关仅 Windows 生效。
+    # APPLOCAL-RACE (CI fix 3): vcpkg applocal tails every executable link
+    # edge with z-applocal, concurrently copying the same set of dependency
+    # DLLs into one directory — under Ninja parallel linking, several edges
+    # copy abseil_dll/libprotobuf etc. into tests\Release at the same time and
+    # stomp each other's file locks (run 37997777791 avatar_tests.exe "The
+    # process cannot access the file because it is being used by another
+    # process"; the tail-edge applocal produced no LNK code). Turning applocal
+    # off removes the race source; dependency DLLs now come from PATH (see
+    # the Install dependencies (Windows) step). The switch only affects
+    # Windows.
     - name: Configure CMake
       run: >
         cmake -B ${{ github.workspace }}/build
@@ -154,6 +160,10 @@ jobs:
         --timeout 600
         -C ${{ matrix.build_type }}
         --parallel
+
+    - name: Check no CJK comments
+      run: python3 scripts/ci/check_no_cjk_comments.py
+      shell: bash
 
     - name: Upload Test Results
       uses: actions/upload-artifact@v7.0.2
@@ -217,9 +227,11 @@ jobs:
       shell: bash
 
     - name: Configure CMake with Coverage
-      # 字面块（|）而非折叠（>）：折叠标量会把注释行折进同一物理行，
-      # bash 从 # 吞到行尾——coverage 旗标与 Ninja 生成器曾被注释整个吞掉，
-      # 导致 CI 五连红「geninfo: ERROR: no .gcda files found」。
+      # Literal block (|) instead of folded (>): a folded scalar folds
+      # comment lines into the same physical line, and bash eats from # to
+      # end of line — the coverage flags and the Ninja generator were once
+      # swallowed whole this way, causing five straight CI reds with
+      # "geninfo: ERROR: no .gcda files found".
       run: |
         cmake -B ${{ github.workspace }}/build \
           -DCMAKE_BUILD_TYPE=Debug \
@@ -250,16 +262,23 @@ jobs:
     - name: Generate Coverage Report
       run: |
         cd build
-        # runner 镜像的 lcov 2.4 与新版 GCC 的覆盖数据不兼容（函数末行编码漂移，
-        # 每次随机命中与改动无关的文件）：inconsistent/mismatch 类别抑制告警、
-        # check_data_consistency=0 跳过一致性硬校验（lcovrc(5) 专用开关）。这些
-        # 开关约束主进程；filter 并行子进程的一致性检查不受 --ignore-errors 约束，
-        # stop_on_error=0 也不改最终退出码。capture 之后的每条 --remove 会在合并
-        # info 上重跑一致性检查——数据先写盘（已见 "Writing data to coverage.info"
-        # + Summary 后）再报 inconsistent 退 1，属已知假红；在 set -e 的 run 块里
-        # 会中断整块，故 remove/list 步容忍（|| true），由末尾 genhtml 校验 .info
-        # 可解析做真门禁（capture 保持严格：真实采集失败必须显形）。同一组抑制
-        # 旗标应用到全部 lcov 命令（共享变量，word-split 展开为独立参数）。
+        # The runner image's lcov 2.4 is incompatible with coverage data from
+        # newer GCC (function last-line encoding drift; each run randomly
+        # flags files unrelated to the change): suppress the
+        # inconsistent/mismatch categories and skip the hard consistency
+        # check with check_data_consistency=0 (an lcovrc(5)-specific switch).
+        # These switches constrain the main process; the filter subprocess
+        # consistency checks are not bound by --ignore-errors, and
+        # stop_on_error=0 does not change the final exit code either. Every
+        # --remove after capture re-runs the consistency check on the merged
+        # info — the data is written to disk first ("Writing data to
+        # coverage.info" + Summary seen) before it reports inconsistent and
+        # exits 1: a known false red. Inside a set -e run block it would cut
+        # the whole block short, so remove/list steps tolerate it (|| true);
+        # the genhtml step at the end validates that the .info parses — that
+        # is the real gate (capture stays strict: a genuine capture failure
+        # must surface). The same suppression flags apply to every lcov
+        # command (shared variable, word-split into separate arguments).
         LCOV_SUPPRESS="--ignore-errors mismatch,inconsistent,unused --rc check_data_consistency=0 --rc stop_on_error=0"
         lcov --capture --directory . --output-file coverage.info $LCOV_SUPPRESS
         lcov --remove coverage.info '/usr/*' --output-file coverage.info $LCOV_SUPPRESS || true
@@ -268,9 +287,10 @@ jobs:
         lcov --remove coverage.info '*/vcpkg_installed/*' --output-file coverage.info $LCOV_SUPPRESS || true
         lcov --remove coverage.info '*/_deps/*' --output-file coverage.info $LCOV_SUPPRESS || true
         lcov --list coverage.info $LCOV_SUPPRESS || true
-        # genhtml 亦跑同一一致性检查，同样被该编码漂移假红（已知同类）——应用
-        # 同一组抑制；`corrupt` 类别保持严格（真实 trace 损坏必须显形），真门禁
-        # 语义不变。
+        # genhtml runs the same consistency check and hits the same
+        # encoding-drift false red (a known sibling) — apply the same
+        # suppression set; the `corrupt` category stays strict (genuine trace
+        # corruption must surface), so the real gate semantics are unchanged.
         genhtml -o coverage-html coverage.info $LCOV_SUPPRESS
 
     - name: Upload Coverage Artifact

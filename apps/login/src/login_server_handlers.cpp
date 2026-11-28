@@ -47,7 +47,7 @@ std::vector<uint8_t> LoginServer::handleLoginRequest(const std::vector<uint8_t>&
     response.sessionId = 0;
     response.playerId = 0;
 
-    // 认证
+    // Authenticate
     PlayerID playerId = 0;
     std::string errorMessage;
     if (authenticator_->authenticate(loginReq.username, loginReq.password, playerId, errorMessage)) {
@@ -104,9 +104,9 @@ std::vector<uint8_t> LoginServer::handleGatewayAssignRequest(const std::vector<u
     protocol::GatewayAssignResponse response;
     response.success = false;
 
-    // 准入跨端校验（L174）：gateway 会话号与 login 会话号分属两个编号空间，
-    // 以 ticket 反查 login 会话（会话号仅追踪用）；playerId 以反查结果为准
-    // （ticket 绑定玩家，防请求侧伪报 playerId）。
+    // Cross-end admission validation (L174): the gateway session id and the login session id belong to two numbering spaces;
+    // look up the login session by ticket (the session id is only for tracking); playerId comes from the lookup result
+    // (the ticket binds the player, preventing the request side from forging playerId).
     PlayerID playerId = 0;
     SessionID loginSessionId = 0;
     std::string gatewayUrl;

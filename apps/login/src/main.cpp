@@ -13,10 +13,10 @@
 
 using namespace login;
 
-// 全局服务器指针
+// Global server pointer
 static LoginServer* g_server = nullptr;
 
-// 信号处理（信号上下文保持直写 console——logger 面带锁，信号路径不进）
+// Signal handling (the signal context keeps writing straight to console -- the logger face takes locks, so signal paths do not enter it)
 void signalHandler(int signal) {
     if (g_server) {
         std::cout << "\nReceived signal " << signal << ", shutting down..." << std::endl;
@@ -24,8 +24,8 @@ void signalHandler(int signal) {
     }
 }
 
-// 日志接线（ADR-013 L1+L2）：console 人读 + 本地结构化文件真相源并行；
-// push 出口 = APOLLO_LOG_PUSH_ADDR 环境接线（logging.md §5；未设 = 关）。
+// Logging wiring (ADR-013 L1+L2): human-readable console and local structured file as source of truth in parallel;
+// push outlet = APOLLO_LOG_PUSH_ADDR env wiring (logging.md §5; unset = off).
 static apollo::core::log::LoggerPtr initLogging() {
     auto& logs = apollo::core::log::global_log_manager();
     apollo::core::log::LogManagerConfig config;
@@ -33,9 +33,9 @@ static apollo::core::log::LoggerPtr initLogging() {
     config.fileEnabled = true;
     config.fileConfig.directory = "log";
     config.fileConfig.baseName = "login";
-    config.fileConfig.structuredOutput = true;  // §5.1 结构化行（六键固定序）
-    // L4 push 出口（logging.md §5 双出口）：APOLLO_LOG_PUSH_ADDR 非空才接
-    // （collector 缺席 = 客户端有界队列缓冲，本地文件恒真相源）
+    config.fileConfig.structuredOutput = true;  // §5.1 structured lines (six keys in fixed order)
+    // L4 push outlet (logging.md §5 dual outlet): wired only when APOLLO_LOG_PUSH_ADDR is non-empty
+    // (collector absent = client-side bounded queue buffering; local file is always the source of truth)
     if (auto push_client = apollo::net::logpush::make_log_push_from_env("login")) {
         config.pushSink = [push_client](const std::string& line) {
             push_client->push(line);
@@ -45,7 +45,7 @@ static apollo::core::log::LoggerPtr initLogging() {
     return logs.createLogger("login");
 }
 
-// 加载配置
+// Load configuration
 LoginConfig loadConfig(int argc, char* argv[]) {
     LoginConfig config;
     config.directoryEnabled = true;
@@ -83,8 +83,8 @@ LoginConfig loadConfig(int argc, char* argv[]) {
         } else if (arg == "--directory-client-port" && i + 1 < argc) {
             config.m1OnlineDirectoryPort = static_cast<uint16_t>(std::atoi(argv[++i]));
         } else if (arg == "--enable-test-users") {
-            // 演练口径：显式装载内建测试用户（player1/pass1、player2/pass2）；
-            // 生产默认关（LoginConfig.enableTestUsers 缺省 false）。
+            // Drill contract: explicitly load built-in test users (player1/pass1, player2/pass2);
+            // off by default in production (LoginConfig.enableTestUsers defaults to false).
             config.enableTestUsers = true;
         } else if (arg == "--mirror-host" && i + 1 < argc) {
             config.mirrorHost = argv[++i];
@@ -101,7 +101,7 @@ LoginConfig loadConfig(int argc, char* argv[]) {
         } else if (arg == "--suspend-window-ticks" && i + 1 < argc) {
             config.suspendWindowTicks = static_cast<std::uint32_t>(std::atoi(argv[++i]));
         } else if (arg == "--gateway-component" && i + 1 < argc) {
-            // 死亡 wire 不带 gateway 身份：component → gateway 显式映射
+            // Death wire carries no gateway identity: explicit component -> gateway mapping
             const std::string spec = argv[++i];
             const auto colon = spec.find(':');
             if (colon != std::string::npos) {
@@ -145,8 +145,8 @@ LoginConfig loadConfig(int argc, char* argv[]) {
     return config;
 }
 
-// 编队成员注册（P3-4 收尾批）：--machined-port 0 = 关；service_port = 客户端
-// 入口端口（消费方拨号键）。
+// Fleet member registration (P3-4 close-out batch): --machined-port 0 = off; service_port = client
+// entry port (dial key for consumers).
 struct FleetOptions {
     std::string machined_host = "127.0.0.1";
     std::uint16_t machined_port = 0;
@@ -170,11 +170,11 @@ static FleetOptions loadFleetOptions(int argc, char* argv[]) {
 }
 
 int main(int argc, char* argv[]) {
-    // 先于 crash capture：write() 在未初始化时会惰性按默认配置建管理器（仅 console），
-    // 顺序颠倒会使本进程的文件面配置被默认初始化顶掉（initialize 幂等早退）
+    // Before crash capture: write() lazily creates the manager with default config (console only) when uninitialized,
+    // so reversing the order would let the default initialization override this process's file-face config (initialize exits early when idempotent)
     const auto logger = initLogging();
-    // L4 指标 push 出口（logging.md §5.1 采样流）：liveness-only（SessionManager
-    // 无计数 accessor——空快照保 proc_up 存活面）
+    // L4 metrics push outlet (logging.md §5.1 sampled stream): liveness-only (SessionManager
+    // has no counter accessor -- an empty snapshot keeps the proc_up liveness face)
     auto metrics_push = apollo::net::metricspush::make_metrics_push_from_env("login");
     (void)metrics_push;
     apollo::runtime::init_crash_capture(argc, argv, "login");
@@ -183,7 +183,7 @@ int main(int argc, char* argv[]) {
     std::cout << "======================================" << std::endl;
 
     auto config = loadConfig(argc, argv);
-    // 死亡订阅面身份（P3-1 re-home）：machined 地址复用编队注册的组件号口径
+    // Death subscription face identity (P3-1 re-home): the machined address reuses the fleet registration component-id contract
     const FleetOptions fleet = loadFleetOptions(argc, argv);
     config.machinedHost = fleet.machined_host;
     config.machinedPort = fleet.machined_port;
@@ -193,7 +193,7 @@ int main(int argc, char* argv[]) {
     logger->info("  Listen: " + config.host + ":" + std::to_string(config.port));
     logger->info("  Gateways: " + std::to_string(config.gatewayUrls.size()));
 
-    // 注册信号处理
+    // Register signal handlers
     std::signal(SIGINT, signalHandler);
     std::signal(SIGTERM, signalHandler);
 
@@ -210,8 +210,8 @@ int main(int argc, char* argv[]) {
         logger->info("Starting server...");
         server.start();
 
-        // 编队成员注册（P3-4 收尾批）：machined 在位才上 wire；beat 交给
-        // 主循环秒拍，退出路径优雅注销（TTL 兜底覆盖注销包丢失）
+        // Fleet member registration (P3-4 close-out batch): go on wire only when machined is present; heartbeat is driven
+        // by the main loop's one-second tick, and the exit path deregisters gracefully (TTL backstop covers lost deregistration packets)
         apollo::net::discovery::UdpBeaconTransport fleet_transport;
         std::unique_ptr<apollo::net::discovery::FleetMember> fleet_member;
         if (fleet.machined_port != 0) {

@@ -1,17 +1,23 @@
 #pragma once
 
-// apolloc——项目初始化 CLI 的唯一入口（P0.2 L36 入口，L37 模板）。init
-// 子命令在目标目录生成最小项目模板：配置、Lua 入口、契约入口、目录说明、
-// 忽略规则与启停脚本。模板内容由 templates.hpp 集中提供；本层只做校验、
-// 落盘与分派。不向每个服务复制初始化器：全仓只有这一个 init 实现，服务
-// 二进制只管自己的运行参数。
+// apolloc — the sole entry of the project-initialization CLI (P0.2 L36
+// entry, L37 templates). The init subcommand generates a minimal project
+// template in the target directory: configs, Lua entry, contract entry,
+// directory guide, ignore rules and start/stop scripts. Template content is
+// centralized in templates.hpp; this layer only validates, writes and
+// dispatches. No per-service initializer copies: the whole repo has this one
+// init implementation, and service binaries only manage their own runtime
+// parameters.
 //
-// 退出码对齐 fleetctl 三态口径：
-//   0 = 成功/help；1 = 用法错误（无参/未知子命令/init 缺或多参数）；
-//   2 = 目标拒绝（非空目录/已存在文件/空 path/目录穿越/非法项目名/文件系统失败）。
-// 目标已存在非空即拒收，绝不覆盖已有内容；目录穿越路径（含 .. 分量）在
-// 落盘前拒绝。文件一律 binary + LF（Windows 不做 CRLF 翻译，生成物跨平台
-// 字节一致）。
+// Exit codes follow fleetctl's three-state contract:
+//   0 = success/help; 1 = usage error (no args / unknown subcommand / init
+//   missing or extra arguments);
+//   2 = target rejected (non-empty directory / existing file / empty path /
+//   path traversal / unsafe project name / filesystem failure).
+// A target that already exists non-empty is refused — never overwrite
+// existing content; traversal paths (with .. components) are rejected
+// before any write. Files are always binary + LF (no CRLF translation on
+// Windows, so generated artifacts are byte-identical cross-platform).
 
 #include "apollo_cli/templates.hpp"
 
@@ -35,9 +41,10 @@ inline void print_usage(std::ostream& out) {
         << "CI belongs to the repository workflow, not to this tool.\n";
 }
 
-// 生成模板：五个目录占位（run/ 是逐角色运行根，L38）+ templates.hpp 清单
-// 里的全部文件。成功 true；失败 false 且 err 已填原因。调用方保证 target
-// 已通过校验。
+// Generate the template: five directory placeholders (run/ is the per-role
+// run root, L38) plus every file in the templates.hpp manifest. True on
+// success; false with err filled in on failure. The caller guarantees target
+// already passed validation.
 inline bool scaffold_project(const std::filesystem::path& target,
                              const std::string& project_name,
                              std::string& err) {
@@ -51,7 +58,8 @@ inline bool scaffold_project(const std::filesystem::path& target,
         }
     }
 
-    // 清单驱动落盘：模板内容与路径映射集中 templates.hpp，本层只管文件 IO。
+    // Manifest-driven writes: template content and path mapping are
+    // centralized in templates.hpp; this layer only does file IO.
     for (const auto& file : scaffold_files(project_name)) {
         const std::filesystem::path path = target / file.first;
         std::filesystem::create_directories(path.parent_path(), ec);
@@ -71,10 +79,12 @@ inline bool scaffold_project(const std::filesystem::path& target,
     return true;
 }
 
-// 项目名落进生成的 CMake project() 与文档首行，必须是安全标识符：字母或
-// 下划线开头，后续允许数字、下划线、连字符与点。空格会让 CMake 无法
-// configure，分号/引号可注入命令或字符串，数字/点开头不是合法标识符。
-// 不安全即拒收（退出 2），绝不生成坏文件。
+// The project name lands in the generated CMake project() and the doc's
+// first line, so it must be a safe identifier: starts with a letter or
+// underscore; digits, underscores, hyphens and dots afterwards. Spaces break
+// CMake configure; semicolons/quotes could inject commands or strings;
+// starting with a digit/dot is not a legal identifier. Unsafe = refused
+// (exit 2) — never generate broken files.
 inline bool is_safe_project_name(const std::string& name) {
     if (name.empty()) {
         return false;
@@ -96,15 +106,16 @@ inline bool is_safe_project_name(const std::string& name) {
     return true;
 }
 
-// 校验并受理 init 目标；通过时调用 scaffold_project。失败 false 且 err 已填。
+// Validate and accept the init target; on success calls scaffold_project.
+// False with err filled in on failure.
 inline bool init_project(const std::string& raw_target,
                          std::ostream& out, std::string& err) {
     if (raw_target.empty()) {
         err = "init: <path> must not be empty";
         return false;
     }
-    // 穿越检查在归一化之前做：lexically_normal 会把 "a/../b" 折叠成 "b"，
-    // 先查原始分量才能拦下越界意图。
+    // Traversal check runs before normalization: lexically_normal folds
+    // "a/../b" into "b", so only the raw components can catch the intent.
     for (const auto& part : std::filesystem::path(raw_target)) {
         if (part == "..") {
             err = "init: path must not contain '..' components: '" + raw_target + "'";
@@ -150,7 +161,8 @@ inline bool init_project(const std::string& raw_target,
     return true;
 }
 
-// 子命令分派（纯函数直测面；main 只做薄壳）。返回值即进程退出码。
+// Subcommand dispatch (pure-function directly-testable face; main is only a
+// thin shell). Return value is the process exit code.
 inline int run(int argc, char* argv[], std::ostream& out, std::ostream& err) {
     if (argc < 2) {
         print_usage(err);

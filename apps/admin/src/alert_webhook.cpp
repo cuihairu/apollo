@@ -22,7 +22,7 @@ using apollo::net::http::HttpResponse;
 using apollo::net::http::RestTemplate;
 using apollo::net::http::RestTemplateBuilder;
 
-// ---- 加签原语（OpenSSL 单一 crypto 源，§5.9）----
+// ---- Signing primitives (OpenSSL as the single crypto source, §5.9) ----
 
 std::string hmac_sha256_base64(const std::string& key, const std::string& data) {
     unsigned char md[EVP_MAX_MD_SIZE];
@@ -47,7 +47,8 @@ std::string append_query(const std::string& url, const std::string& query) {
     return url + (url.find('?') == std::string::npos ? '?' : '&') + query;
 }
 
-// 家族 code 面：显式非零 errcode/code 判失败（限频/凭证错），无字段视送达
+// Provider code surface: an explicit nonzero errcode/code means failure
+// (rate limit / bad credentials); absent fields count as delivered
 bool body_code_ok(const std::string& body) {
     try {
         const auto parsed = nlohmann::json::parse(body);
@@ -62,7 +63,8 @@ bool body_code_ok(const std::string& body) {
             }
         }
     } catch (...) {
-        // 非 JSON 体：家族外网关中转面——按 2xx 送达口径放行
+        // Non-JSON body: a gateway relay outside the provider family -- accept
+        // it under the 2xx-delivered contract
     }
     return true;
 }
@@ -79,8 +81,9 @@ std::uint64_t system_now_ms() {
 // ---- AlertWebhook ----
 
 AlertWebhook::AlertWebhook(AlertWebhookConfig config) : config_(std::move(config)) {
-    // ⑤白名单：目标 = 装配期唯一 URL 的 host，构建期封闭（§5.10 SSRF 同
-    // 纪律；hostOf 空 = 表空 = 全拒——fail closed）
+    // (5) Whitelist: the target is the host of the single URL fixed at
+    // assembly time, closed at build time (same discipline as §5.10 SSRF; an
+    // empty hostOf = an empty table = reject everything -- fail closed)
     client_ = std::make_unique<RestTemplate>(
         RestTemplateBuilder()
             .allowHost(RestTemplate::hostOf(config_.url))
@@ -123,7 +126,8 @@ void AlertWebhook::send(const AlertEvent& event) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (queue_.size() >= config_.max_queue) {
-            ++dropped_;  // ③限频留余量的兜底档：满则丢不积压
+            ++dropped_;  // (3) Backstop tier leaving headroom for rate limits:
+                         // drop when full instead of piling up
             return;
         }
         queue_.push_back(event);
@@ -144,7 +148,7 @@ void AlertWebhook::worker_loop() {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
             if (queue_.empty()) {
-                return;  // stopping_ 且排干
+                return;  // stopping_ and the queue is drained
             }
             event = std::move(queue_.front());
             queue_.pop_front();
@@ -167,11 +171,13 @@ bool AlertWebhook::post_once(const AlertEvent& event) {
 }
 
 void AlertWebhook::attempt_with_retries(const AlertEvent& event) {
-    for (int attempt = 0; attempt <= 3; ++attempt) {  // 首发 + 重试 ≤3（§5.2 ①）
+    for (int attempt = 0; attempt <= 3; ++attempt) {  // First send + at most 3
+                                                     // retries (§5.2 (1))
         if (attempt > 0) {
             if (!wait_stoppable(config_.retry_delay_ms[attempt - 1])) {
                 ++failed_;
-                run_fallback(event);  // stop 中弃重试不弃留证
+                run_fallback(event);  // Stopping: skip retries but keep the
+                                      // evidence trail
                 return;
             }
         }
@@ -187,7 +193,9 @@ void AlertWebhook::attempt_with_retries(const AlertEvent& event) {
 void AlertWebhook::run_fallback(const AlertEvent& event) {
     if (fallback_) {
         try {
-            fallback_(event);  // 观测面三禁同源：出口抛异常吞掉
+            fallback_(event);  // Same three-prohibition rule as the
+                               // observability surface: swallow exceptions at
+                               // the exit boundary
         } catch (...) {
         }
         return;
@@ -195,11 +203,12 @@ void AlertWebhook::run_fallback(const AlertEvent& event) {
     std::cerr << alert_log_line(event) << std::endl;
 }
 
-// ---- 纯函数面 ----
+// ---- Pure-function surface ----
 
 std::string render_webhook_body(const std::string& provider,
                                 const AlertEvent& event) {
-    // ⑥模板变量封闭集：正文恒为 alert_log_line（结构化行），信封按家族
+    // (6) Template-variable closed set: the body is always alert_log_line
+    // (the structured line); the envelope follows the provider family
     const std::string line = alert_log_line(event);
     nlohmann::json body;
     if (provider == "wecom") {
@@ -212,7 +221,7 @@ std::string render_webhook_body(const std::string& provider,
     } else if (provider == "feishu") {
         body["msg_type"] = "text";
         body["content"]["text"] = line;
-    } else {  // slack 与未知家族：通用 text 体
+    } else {  // Slack and unknown families: a generic text body
         body["text"] = line;
     }
     return body.dump();
@@ -224,8 +233,9 @@ std::string signed_webhook_url(const std::string& provider, const std::string& u
         return url;
     }
     if (provider == "dingtalk") {
-        // sign = base64(HMAC-SHA256(secret, "<ts>\n<ts>"))，ts = 毫秒；
-        // 签名进 query 需 url 编码（base64 含 +/=）
+        // sign = base64(HMAC-SHA256(secret, "<ts>\n<ts>")), with ts in
+        // milliseconds; the signature needs URL encoding in the query (base64
+        // contains +/=)
         const std::string ts = std::to_string(now_ms);
         const std::string sign =
             hmac_sha256_base64(secret, ts + "\n" + ts);
@@ -233,12 +243,14 @@ std::string signed_webhook_url(const std::string& provider, const std::string& u
                                      RestTemplate::encodeParam(sign));
     }
     if (provider == "feishu") {
-        // ts = 秒；sign 原样 base64（家族文档口径）
+        // ts is in seconds; sign is raw base64 (provider documentation
+        // contract)
         const std::string ts = std::to_string(now_ms / 1000);
         const std::string sign = hmac_sha256_base64(secret, ts + "\n" + ts);
         return append_query(url, "timestamp=" + ts + "&sign=" + sign);
     }
-    return url;  // 企业微信 key / Slack URL 即凭证——家族无签名
+    return url;  // WeCom key / Slack URL is itself the credential -- the
+                 // family has no signing
 }
 
 AlertWebhookConfig parse_webhook_config() {

@@ -12,21 +12,21 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// Redis 服务发现实现（基于 RedisTemplate）
+// Redis service discovery (based on RedisTemplate)
 //==============================================================================
 
 class RedisServiceDiscovery : public IServiceDiscovery {
 public:
-    // 构造函数：接受外部创建的 RedisTemplate
+    // constructor: takes an externally created RedisTemplate
     explicit RedisServiceDiscovery(apollo::net::redis::RedisTemplate redis);
 
-    // 构造函数：内部创建 RedisTemplate
+    // constructor: creates the RedisTemplate internally
     explicit RedisServiceDiscovery(const ServiceDiscoveryConfig& config = ServiceDiscoveryConfig{});
 
     ~RedisServiceDiscovery() override;
 
     //==========================================================================
-    // 客户端接口：服务发现
+    // Client interface: service discovery
     //==========================================================================
 
     std::vector<ServiceEndpoint> discover(const std::string& serviceName) override;
@@ -38,7 +38,7 @@ public:
                              LoadBalanceStrategy strategy = LoadBalanceStrategy::RoundRobin) override;
 
     //==========================================================================
-    // 服务端接口：服务注册
+    // Server interface: service registration
     //==========================================================================
 
     bool registerService(const std::string& serviceName,
@@ -52,7 +52,7 @@ public:
                       const std::map<std::string, std::string>& metadata) override;
 
     //==========================================================================
-    // 生命周期
+    // Lifecycle
     //==========================================================================
 
     bool start() override;
@@ -61,7 +61,7 @@ public:
     const ServiceDiscoveryConfig& getConfig() const override { return config_; }
 
     //==========================================================================
-    // 健康检查
+    // Health checks
     //==========================================================================
 
     bool markUnhealthy(const std::string& serviceName, const std::string& id) override;
@@ -69,87 +69,87 @@ public:
     std::vector<std::string> getServiceNames() const override;
 
     //==========================================================================
-    // Redis 特定方法
+    // Redis-specific methods
     //==========================================================================
 
-    // 获取 RedisTemplate 引用
+    // get a reference to the RedisTemplate
     apollo::net::redis::RedisTemplate& getRedis() { return redis_; }
 
-    // 设置键前缀
+    // set the key prefix
     void setKeyPrefix(const std::string& prefix) { keyPrefix_ = prefix; }
 
-    // 获取键前缀
+    // get the key prefix
     const std::string& getKeyPrefix() const { return keyPrefix_; }
 
 private:
     //==========================================================================
-    // Redis 键名生成
+    // Redis key generation
     //==========================================================================
 
-    // 服务列表: {prefix}:{service_name} -> SET
+    // service list: {prefix}:{service_name} -> SET
     std::string serviceListKey(const std::string& serviceName) const {
         return keyPrefix_ + ":" + serviceName;
     }
 
-    // 服务详情: {prefix}:{service_name}:{id} -> HASH
+    // service details: {prefix}:{service_name}:{id} -> HASH
     std::string serviceDetailKey(const std::string& serviceName, const std::string& id) const {
         return keyPrefix_ + ":" + serviceName + ":" + id;
     }
 
-    // 心跳: {prefix}:{service_name}:{id}:heartbeat -> STRING (with TTL)
+    // heartbeat: {prefix}:{service_name}:{id}:heartbeat -> STRING (with TTL)
     std::string heartbeatKey(const std::string& serviceName, const std::string& id) const {
         return keyPrefix_ + ":" + serviceName + ":" + id + ":heartbeat";
     }
 
-    // 变更通知: {prefix}:{service_name}:changes -> Pub/Sub Channel
+    // change notification: {prefix}:{service_name}:changes -> Pub/Sub Channel
     std::string changeChannel(const std::string& serviceName) const {
         return keyPrefix_ + ":" + serviceName + ":changes";
     }
 
-    // 服务名索引: {prefix}:__services__ -> SET (所有服务名)
+    // service-name index: {prefix}:__services__ -> SET (all service names)
     std::string servicesIndexKey() const {
         return keyPrefix_ + ":__services__";
     }
 
     //==========================================================================
-    // 序列化/反序列化
+    // Serialization / deserialization
     //==========================================================================
 
-    // 端点转 Hash (用于 HSET)
+    // endpoint to Hash (for HSET)
     std::map<std::string, std::string> endpointToHash(const ServiceEndpoint& ep) const;
 
-    // Hash 转端点 (用于 HGETALL)
+    // Hash to endpoint (for HGETALL)
     ServiceEndpoint hashToEndpoint(const std::map<std::string, std::string>& hash) const;
 
-    // 事件转 JSON
+    // event to JSON
     std::string eventToJson(const DiscoveryEventInfo& event) const;
 
-    // JSON 转事件
+    // JSON to event
     DiscoveryEventInfo jsonToEvent(const std::string& json) const;
 
     //==========================================================================
-    // 后台线程
+    // Background threads
     //==========================================================================
 
     void heartbeatThreadFunc();
     void subscribeThreadFunc(const std::string& serviceName, ServiceChangeCallback callback);
 
     //==========================================================================
-    // 成员变量
+    // Member variables
     //==========================================================================
 
     ServiceDiscoveryConfig config_;
     apollo::net::redis::RedisTemplate redis_;
     std::atomic<bool> running_{false};
     std::string keyPrefix_ = "apollo:services";
-    bool ownsRedis_ = false;  // 是否拥有 redis_ 的所有权
+    bool ownsRedis_ = false;  // whether we own redis_
 
-    // 心跳线程
+    // heartbeat thread
     std::thread heartbeatThread_;
     std::unordered_map<std::string, ServiceEndpoint> registeredServices_;
     std::mutex registeredMutex_;
 
-    // Watch 订阅
+    // watch subscriptions
     struct WatcherInfo {
         ServiceChangeCallback callback;
         std::thread subscribeThread;
@@ -159,7 +159,7 @@ private:
     std::unordered_map<std::string, std::unique_ptr<WatcherInfo>> watchers_;
     std::mutex watchersMutex_;
 
-    // 负载均衡器
+    // load balancers
     struct LoadBalancerState {
         std::unique_ptr<ILoadBalancer> balancer;
         std::vector<ServiceEndpoint> endpoints;
@@ -168,7 +168,7 @@ private:
     mutable std::unordered_map<std::string, LoadBalancerState> balancers_;
     mutable std::mutex balancersMutex_;
 
-    // 本地缓存
+    // local cache
     struct CacheEntry {
         std::vector<ServiceEndpoint> endpoints;
         int64_t expiryTime;
@@ -178,16 +178,16 @@ private:
 };
 
 //==============================================================================
-// Redis 数据结构设计
+// Redis data-structure design
 //==============================================================================
 /*
-   服务注册:
+   Service registration:
    --------------------------------------------------
    Key: apollo:services:{service_name}
    Type: SET
    Members: {service_id1, service_id2, ...}
 
-   服务详情:
+   Service details:
    --------------------------------------------------
    Key: apollo:services:{service_name}:{service_id}
    Type: HASH
@@ -201,20 +201,20 @@ private:
      - metadata: "{\"version\":\"1.0\"}"
      - lastHeartbeat: "1234567890"
 
-   心跳 (带 TTL):
+   Heartbeat (with TTL):
    --------------------------------------------------
    Key: apollo:services:{service_name}:{service_id}:heartbeat
    Type: STRING
    Value: timestamp
    TTL: heartbeatIntervalMs / 1000 + 5s
-   (心跳过期则服务视为不健康)
+   (when the heartbeat expires the service is considered unhealthy)
 
-   服务变更通知:
+   Service-change notification:
    --------------------------------------------------
    Channel: apollo:services:{service_name}:changes
    Message: JSON encoded DiscoveryEventInfo
 
-   服务名索引:
+   Service-name index:
    --------------------------------------------------
    Key: apollo:services:__services__
    Type: SET

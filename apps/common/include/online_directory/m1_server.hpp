@@ -1,18 +1,21 @@
 #pragma once
 
-// ManagerApp M1 控制面（P4-4 批④：nng 迁移——baseappmgr RepSocket 控制面
-// 换装 link M1）。
+// ManagerApp M1 control plane (P4-4 batch 4: nng migration — the baseappmgr RepSocket control
+// plane is re-outfitted as link M1).
 //
-// 被动端点 + linkrpc RpcServer：login（AssignWorld 落点裁决）与 gateway
-// （ResolveRoute 路由解析）两方各以 link active 端点拨入，同一面受理——
-// 链路管理器被动端点按拨入者自报名字 fan-out 入表（link_manager.hpp 纪律），
-// RpcServer install 于 peer_listener（每对端一挂，批① 准入面同型）。
-// 请求体 = MessageCodec 全帧，本面不解释业务——handler（OnlineDirectory 的
-// 分派路径）原样进出，传输换装对执行侧零分叉。
+// Passive endpoint + linkrpc RpcServer: login (AssignWorld placement arbitration) and gateway
+// (ResolveRoute route resolution) each dial in over a link active endpoint, both accepted on the
+// same face — the link manager's passive endpoint fans them out into the table by the dialer's
+// self-reported name (link_manager.hpp discipline); the RpcServer is installed on peer_listener
+// (one install per peer pair, same shape as the batch-1 admission face).
+// Request body = a full MessageCodec frame; this face does not interpret business logic — the
+// handler (OnlineDirectory's dispatch path) passes frames through unchanged, so the transport
+// re-outfit leaves zero fork on the execution side.
 //
-// 机制面自带泵线程（10ms 拍；caller 线程不泵）。m1_port = 0 = 面关
-// （进程壳不接线，控制面缺席）；路由表缺位/端口占绑 = start
-// false（装配错误显形，调用方降级）。
+// The mechanism face owns its pump thread (10ms tick; the caller thread does not pump).
+// m1_port = 0 = face off (the process shell leaves it unwired, the control plane is absent);
+// missing route table / port already bound = start false (assembly errors surface visibly,
+// the caller degrades).
 
 #include <cstdint>
 #include <functional>
@@ -24,14 +27,14 @@ namespace online_directory {
 
 struct M1ControlServerConfig {
     std::string host = "0.0.0.0";
-    std::uint16_t port = 0;              // 0 = 面关
-    std::string route_json;              // 契约路由表（缺位 = start false）
+    std::uint16_t port = 0;              // 0 = face off
+    std::string route_json;              // contract route table (missing = start false)
 };
 
 class M1ControlServer {
 public:
-    // 请求 handler：入参 = MessageCodec 全帧，返回 = 响应全帧。
-    // 在泵线程回调——不得阻塞。
+    // Request handler: input = full MessageCodec frame, return = full response frame.
+    // Called on the pump thread — must not block.
     using Handler = std::function<std::vector<std::uint8_t>(const std::uint8_t* frame,
                                                             std::size_t size)>;
 
@@ -40,9 +43,9 @@ public:
     virtual bool start() = 0;
     virtual void stop() = 0;
 
-    // 实际监听端口（port 0 = 内核分配，测试经此读回）。
+    // Actual listening port (port 0 = kernel-assigned; tests read back through this).
     virtual std::uint16_t listenPort() const = 0;
-    // 已握手对端数（login + gateway 各一，fan-out 面）。
+    // Number of handshaked peers (one each for login + gateway, the fan-out face).
     virtual std::size_t peerCount() const = 0;
 };
 

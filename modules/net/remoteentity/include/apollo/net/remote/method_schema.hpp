@@ -1,9 +1,10 @@
 #pragma once
 //
-// RemoteMethodSchema — 远程方法 schema（remote-entity-call 四件套之一）。
+// RemoteMethodSchema — remote method schema (one of the remote-entity-call four-part set).
 //
-// 可执行方法定义：方法名/别名/调用模式/目标域/参数类型/超时/幂等。
-// 设计见 docs/zh/architecture/remote-entity-call-design.md §5.2。
+// Invokable method definition: method name/alias/invoke mode/target domain/
+// argument types/timeout/idempotency.
+// Design: docs/zh/architecture/remote-entity-call-design.md §5.2.
 //
 
 #include <chrono>

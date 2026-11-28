@@ -12,14 +12,15 @@ namespace apollo {
 namespace net {
 namespace protocol {
 
-// 传输能力枚举（P4-4 批⑤：随 nng Channel 退役从 channel.hpp 迁入——
-// 发现面元数据词汇，与传输实现解耦）
+// Transport capability enum (P4-4 batch 5: migrated from channel.hpp when the
+// nng Channel retired — discovery-plane metadata vocabulary, decoupled from
+// transport implementations)
 enum class Protocol {
-    Ipc,       // 共享内存 (本机最优)
-    Tcp,       // TCP (远程通用)
-    InProc,    // 进程内 (最快)
+    Ipc,       // Shared memory (best for local machine)
+    Tcp,       // TCP (general remote)
+    InProc,    // In-process (fastest)
     Ws,        // WebSocket
-    Auto       // 自动选择
+    Auto       // Automatic selection
 };
 
 /**

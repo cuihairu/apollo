@@ -1,6 +1,6 @@
 /**
  * @file message_codec.cpp
- * @brief 消息编解码器实现
+ * @brief Message codec implementation
  */
 
 #include "apollo/net/message_codec.h"
@@ -12,7 +12,7 @@ namespace apollo {
 namespace net {
 
 //==============================================================================
-// ProtobufMessage 实现
+// ProtobufMessage implementation
 //==============================================================================
 
 ProtobufMessage::ProtobufMessage(std::unique_ptr<::google::protobuf::Message> message,
@@ -51,7 +51,7 @@ const char* ProtobufMessage::getMessageName() const {
 }
 
 //==============================================================================
-// RawMessage 实现
+// RawMessage implementation
 //==============================================================================
 
 RawMessage::RawMessage(uint16_t msgId, const void* data, size_t length)
@@ -77,7 +77,7 @@ bool RawMessage::decode(const uint8_t* buffer, size_t length) {
 }
 
 //==============================================================================
-// MessageCodec 实现
+// MessageCodec implementation
 //==============================================================================
 
 MessageCodec::MessageCodec()
@@ -95,28 +95,28 @@ void MessageCodec::unregisterHandler(uint16_t msgId) {
 
 bool MessageCodec::encodeMessage(const IMessage& message, std::vector<uint8_t>& output,
                                   uint32_t seq, uint16_t flags) {
-    // 序列化消息体
+    // serialize the message body
     std::vector<uint8_t> body;
     if (!message.encode(body)) {
         return false;
     }
 
-    // 构建消息头
+    // build the message header
     MessageHeader header;
     header.msgId = message.getMessageId();
     header.length = static_cast<uint32_t>(body.size());
     header.seq = seq;
     header.flags = flags;
 
-    // 分配输出缓冲区
+    // allocate the output buffer
     output.resize(MessageHeader::SIZE + body.size());
 
-    // 编码消息头
+    // encode the message header
     if (!header.encode(output.data(), output.size())) {
         return false;
     }
 
-    // 复制消息体
+    // copy the message body
     if (!body.empty()) {
         std::memcpy(output.data() + MessageHeader::SIZE, body.data(), body.size());
     }
@@ -127,19 +127,19 @@ bool MessageCodec::encodeMessage(const IMessage& message, std::vector<uint8_t>& 
 bool MessageCodec::encode(uint16_t msgId, const void* data, size_t length,
                           std::vector<uint8_t>& output,
                           uint32_t seq, uint16_t flags) {
-    // 构建消息头
+    // build the message header
     MessageHeader header(msgId, seq, flags);
     header.length = static_cast<uint32_t>(length);
 
-    // 分配输出缓冲区
+    // allocate the output buffer
     output.resize(MessageHeader::SIZE + length);
 
-    // 编码消息头
+    // encode the message header
     if (!header.encode(output.data(), output.size())) {
         return false;
     }
 
-    // 复制消息体
+    // copy the message body
     if (data && length > 0) {
         std::memcpy(output.data() + MessageHeader::SIZE, data, length);
     }
@@ -153,17 +153,17 @@ bool MessageCodec::decode(const uint8_t* data, size_t length,
         return false;
     }
 
-    // 写入接收缓冲区
+    // write into the receive buffer
     size_t written = recvBuffer_.write(data, length);
     if (written != length) {
-        // 缓冲区溢出
+        // buffer overflow
         recvBuffer_.clear();
         return false;
     }
 
-    // 处理缓冲区中的消息
+    // process the messages in the buffer
     while (recvBuffer_.availableRead() >= MessageHeader::SIZE) {
-        // Peek 消息头
+        // Peek the message header
         uint8_t headerBytes[MessageHeader::SIZE];
         size_t peeked = recvBuffer_.peek(headerBytes, MessageHeader::SIZE);
 
@@ -173,33 +173,33 @@ bool MessageCodec::decode(const uint8_t* data, size_t length,
             return false;
         }
 
-        // 检查消息长度
-        if (header.length > 10 * 1024 * 1024) {  // 10MB 限制
+        // check the message length
+        if (header.length > 10 * 1024 * 1024) {  // 10MB limit
             recvBuffer_.clear();
             return false;
         }
 
         size_t totalLength = MessageHeader::SIZE + header.length;
 
-        // 检查是否接收完整
+        // check whether the whole message has been received
         if (recvBuffer_.availableRead() < totalLength) {
-            // 数据不完整，等待更多数据
+            // incomplete data: wait for more
             break;
         }
 
-        // 跳过消息头
+        // skip the message header
         recvBuffer_.skip(MessageHeader::SIZE);
 
-        // 读取消息体
+        // read the message body
         if (header.length > 0) {
             std::vector<uint8_t> body(header.length);
             recvBuffer_.read(body.data(), header.length);
 
-            // 创建消息对象
+            // create the message object
             auto message = std::make_shared<RawMessage>(header.msgId, body.data(), body.size());
             outMessages.push_back(message);
 
-            // 调用处理器
+            // invoke the handler
             auto it = handlers_.find(header.msgId);
             if (it != handlers_.end()) {
                 it->second(message);
@@ -226,12 +226,12 @@ size_t MessageCodec::handleReceivedData(const uint8_t* data, size_t length) {
 }
 
 bool MessageCodec::processCompleteMessage(const MessageHeader&) {
-    // 这个方法由 decode 内部调用处理
+    // This method is called and handled inside decode.
     return true;
 }
 
 //==============================================================================
-// MessageFactory 实现
+// MessageFactory implementation
 //==============================================================================
 
 MessageFactory& MessageFactory::instance() {

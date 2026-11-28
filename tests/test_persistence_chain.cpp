@@ -1,12 +1,16 @@
-// 持久化最小真链路测试（P1-4；P1 出口判据④「写盘→重启→读回」）。
+// Minimal end-to-end persistence chain test (P1-4; P1 exit criterion (4):
+// "write to disk -> restart -> read back").
 //
-// 直编源惯例（同 player_directory_tests）：不依赖 app 目标，三平台 Unit
-// 门禁真实执行。覆盖：
-//   1. createPlayer 落盘 → 新 DatabaseService（模拟重启）loadPlayer 读回一致；
-//   2. loadPlayer 未命中返回 false——不再凭空 bootstrap「player_+id」；
-//   3. toJson/fromJson 全字段对称（含 playerId/exp int64/x/y/z 浮点）；
-//   4. Avatar mark_dirty → SaveQueue worker 落盘 → 读回（Avatar dirty 链路）；
-//   5. worker 失败 → callback(false) 真结果上报。
+// Direct-source-compilation convention (same as player_directory_tests): no
+// dependency on the app target, so the unit gate really runs on all three
+// platforms. Coverage:
+//   1. createPlayer persists -> a fresh DatabaseService (simulated restart)
+//      loadPlayer reads back identical;
+//   2. loadPlayer miss returns false -- no more out-of-thin-air bootstrap of
+//      the "<player_><id>" profile;
+//   3. toJson/fromJson symmetry over all fields (playerId/exp int64, x/y/z floats);
+//   4. Avatar mark_dirty -> SaveQueue worker persists -> read back (Avatar dirty chain);
+//   5. worker failure -> true result reported via callback(false).
 
 #include "apollo/game/base/avatar.hpp"
 #include "player_store/database_service.hpp"
@@ -56,7 +60,7 @@ bool test_write_reload_roundtrip() {
     created.playerId = 1001;
     created.username = "alice";
     created.level = 42;
-    created.exp = 9876543210LL;  // 超过 int32 的 int64 值
+    created.exp = 9876543210LL;  // int64 value beyond int32 range
     created.hp = 88;
     created.maxHp = 120;
     created.mp = 30;
@@ -70,7 +74,7 @@ bool test_write_reload_roundtrip() {
         player_store::DatabaseService db(make_config(dir));
         TEST_ASSERT(db.initialize(), "initialize 建目录");
         TEST_ASSERT(db.createPlayer(created), "createPlayer 落盘");
-    }  // 析构 = 「重启」
+    }  // Destruction = the "restart"
 
     player_store::DatabaseService revived(make_config(dir));
     TEST_ASSERT(revived.initialize(), "重启后 initialize");
@@ -115,7 +119,7 @@ bool test_json_symmetry() {
     in.runtime.x = 0.5f;
     in.runtime.y = 100.0f;
     in.runtime.z = -7.75f;
-    in.homeZoneId = 7;  // L118 原区服随档案对称
+    in.homeZoneId = 7;  // L118: home zone persists with the profile
 
     const auto out = player_store::PlayerData::fromJson(in.toJson());
     TEST_ASSERT(out.playerId == 7, "playerId 对称");
@@ -128,16 +132,19 @@ bool test_json_symmetry() {
                     out.runtime.z == -7.75f,
                 "x/y/z 对称");
     TEST_ASSERT(out.homeZoneId == 7, "homeZoneId 对称");
-    // 旧档缺键 → 缺省 0（未分配口径），不炸不幻值
+    // Legacy profile missing the key -> default 0 (unallocated contract), no
+    // crash and no phantom value.
     const auto legacy = player_store::PlayerData::fromJson(R"({"playerId":8})");
     TEST_ASSERT(legacy.homeZoneId == 0, "homeZoneId 缺键缺省 0");
     return true;
 }
 
-// 档案面健壮性（L69 存量缺陷修复）：旧 toJson 裸写字符串不转义——含引号/
-// 逗号的用户名产出歧义档案，含 "exp": 片段的用户名甚至污染字段解析。契约：
-// 特殊字符对称不损；垃圾档案（非 JSON）loadPlayer 如实失败，不静默载回
-// 全默认档（防伪档覆盖真档）。
+// Profile-surface robustness (L69 legacy defect fix): the old toJson wrote raw
+// strings without escaping -- usernames with quotes/commas produced ambiguous
+// profiles, and a username containing an "exp": fragment could even poison field
+// parsing. Contract: special characters survive symmetrically; a garbage archive
+// (non-JSON) makes loadPlayer fail truthfully rather than silently returning an
+// all-default profile (no fake profile overwriting a real one).
 bool test_archive_special_char_and_garbage_tolerance() {
     player_store::PlayerData in;
     in.playerId = 77;
@@ -152,7 +159,7 @@ bool test_archive_special_char_and_garbage_tolerance() {
     TEST_ASSERT(out.exp == 42, "含 exp 片段的用户名不污染 exp");
     TEST_ASSERT(out.level == 5 && out.runtime.x == 1.5f, "其余字段不受污染");
 
-    // 垃圾档案：loadPlayer 如实失败（不再静默默认档）
+    // Garbage archive: loadPlayer fails truthfully (no silent default profile).
     const auto dir = make_tmp_dir("garbage");
     player_store::DatabaseService db(make_config(dir));
     TEST_ASSERT(db.initialize(), "initialize");
@@ -175,14 +182,14 @@ bool test_avatar_dirty_save_chain() {
     player_store::DatabaseService db(make_config(dir));
     TEST_ASSERT(db.initialize(), "initialize");
 
-    // 建号 + 现档
+    // Create the profile + current archive.
     player_store::PlayerData profile;
     profile.playerId = 55;
     profile.username = "carol";
     profile.level = 7;
     TEST_ASSERT(db.createPlayer(profile), "建号");
 
-    // Avatar dirty → SaveQueue 落盘（flushDirtyAvatars 同形链路）
+    // Avatar dirty -> SaveQueue persists (same-shaped chain as flushDirtyAvatars).
     apollo::game::base::Avatar avatar(55);
     avatar.mark_dirty("test_flush");
     TEST_ASSERT(avatar.needs_save(), "dirty 可观察");
@@ -212,7 +219,7 @@ bool test_avatar_dirty_save_chain() {
     TEST_ASSERT(ok.load(), "落盘真结果");
     TEST_ASSERT(!avatar.needs_save(), "回调里 clear_dirty");
 
-    // 重启读回验证链路末端
+    // Read back after restart to verify the end of the chain.
     player_store::DatabaseService revived(make_config(cfg_dir));
     revived.initialize();
     player_store::PlayerData loaded;
@@ -223,19 +230,22 @@ bool test_avatar_dirty_save_chain() {
     return true;
 }
 
-// 同玩家任务串行 + 合并（PlayerStore 存档串行化批）：SaveQueue 按玩家
-// 分槽——同玩家落盘序恒等于入队序（旧快照不得晚于新数据落盘），跨玩家
-// 任务并行不破坏该序；在途期间同玩家新任务被拒（合并跳过）。
+// Same-player task serialization + coalescing (PlayerStore save serialization
+// batch): SaveQueue slots by player -- for the same player, the persistence order
+// always equals the enqueue order (an old snapshot must never persist after newer
+// data), and cross-player parallelism does not break that order; while a task for
+// a player is in flight, a new task for the same player is rejected (coalesce skip).
 bool test_savequeue_same_player_serial_and_coalesce() {
-    // 相位一：4 worker + 慢落盘——同玩家 20 任务与其它玩家任务交错，
-    // 同玩家子序必须严格递增
+    // Phase 1: 4 workers + slow persistence -- 20 tasks for one player are
+    // interleaved with other players' tasks, and the per-player subsequence must
+    // be strictly increasing.
     {
         std::mutex orderMutex;
         std::vector<std::int64_t> player77Order;
         std::atomic<int> executed{0};
         player_store::SaveQueue queue(4);
         queue.set_worker([&](const player_store::PlayerData& data) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));  // 交错窗
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));  // Interleaving window
             std::lock_guard<std::mutex> lock(orderMutex);
             if (data.playerId == 77) {
                 player77Order.push_back(data.exp);
@@ -249,9 +259,10 @@ bool test_savequeue_same_player_serial_and_coalesce() {
             player_store::SaveTask task;
             task.playerId = 77;
             task.data.playerId = 77;
-            task.data.exp = i;  // 载荷新旧标记
+            task.data.exp = i;  // Payload new/old marker
             queue.enqueue(task);
-            // 交叉塞入其它玩家（同槽不同槽皆可能）验证跨玩家不破坏同玩家序
+            // Interleave other players (may or may not share the slot) to verify
+            // cross-player traffic does not break the same-player order.
             player_store::SaveTask other;
             other.playerId = 100 + (i % 4);
             other.data.playerId = other.playerId;
@@ -259,7 +270,7 @@ bool test_savequeue_same_player_serial_and_coalesce() {
             queue.enqueue(other);
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        queue.stop();  // 排干后退出
+        queue.stop();  // Exits after draining
 
         TEST_ASSERT(executed.load() >= 20, "任务被执行");
         TEST_ASSERT(player77Order.size() >= 2, "同玩家样本足够");
@@ -269,8 +280,9 @@ bool test_savequeue_same_player_serial_and_coalesce() {
         }
     }
 
-    // 相位二：确定性合并——首个任务门控在 worker 内（promise 闸），
-    // 在途期间同玩家第二任务必被拒、异玩家不受影响
+    // Phase 2: deterministic coalescing -- the first task is gated inside the
+    // worker (promise gate); while it is in flight, a second task for the same
+    // player must be rejected while a different player is unaffected.
     {
         std::promise<void> release;
         auto gate = release.get_future();
@@ -278,7 +290,7 @@ bool test_savequeue_same_player_serial_and_coalesce() {
         player_store::SaveQueue queue(2);
         queue.set_worker([&](const player_store::PlayerData&) {
             if (!firstStarted.exchange(true)) {
-                gate.wait();  // 首个任务持住 worker
+                gate.wait();  // First task holds the worker
             }
             return true;
         });
@@ -305,19 +317,21 @@ bool test_savequeue_same_player_serial_and_coalesce() {
     return true;
 }
 
-// 有界队列背压（P1「完善 database 的有界异步保存队列」）：排队+在途总数
-// 达容量上限后新任务被拒（满载拒绝）；载荷已在 journal 留段（write-ahead
-// 先于入队），拒绝不丢数据——脏位/下轮 flush 重取。
+// Bounded-queue backpressure (P1 "complete the bounded async save queue for
+// database"): once queued + in-flight count reaches capacity, new tasks are
+// rejected (full-capacity rejection); the payload is already in the journal
+// (write-ahead before enqueue), so rejection loses no data -- the dirty bit / next
+// flush picks it up again.
 bool test_savequeue_bounded_rejects_overload() {
     std::promise<void> release;
     auto gate = release.get_future();
     std::atomic<bool> firstStarted{false};
     std::mutex writtenMutex;
     std::vector<player_store::PlayerID> written;
-    player_store::SaveQueue queue(1, /*maxPending=*/3);  // 单 worker + 容量 3
+    player_store::SaveQueue queue(1, /*maxPending=*/3);  // Single worker + capacity 3
     queue.set_worker([&](const player_store::PlayerData& data) {
         if (!firstStarted.exchange(true)) {
-            gate.wait();  // 首任务持住在途名额
+            gate.wait();  // First task holds the in-flight slot
         }
         std::lock_guard<std::mutex> lock(writtenMutex);
         written.push_back(data.playerId);
@@ -348,7 +362,7 @@ bool test_savequeue_bounded_rejects_overload() {
     TEST_ASSERT(!queue.enqueue(overflow), "排队+在途满载（3/3）拒收");
 
     release.set_value();
-    queue.stop();  // 排干已受理任务
+    queue.stop();  // Drain accepted tasks
 
     std::lock_guard<std::mutex> lock(writtenMutex);
     TEST_ASSERT(written.size() == 3, "恰有容量内 3 任务落盘");

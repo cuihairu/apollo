@@ -24,7 +24,7 @@ void signalHandler(int signal) {
 
 void messageHandler(const json& message) {
     std::cout << "\n[服务器消息] " << message.dump(2) << std::endl;
-    // 重新显示提示符
+    // Redisplay the prompt
     std::cout << "gametest> ";
     std::flush(std::cout);
 }
@@ -34,21 +34,21 @@ void logHandler(const std::string& message) {
 }
 
 int main(int argc, char* argv[]) {
-    // 设置信号处理
+    // Set up signal handling
     signal(SIGINT, signalHandler);
     signal(SIGTERM, signalHandler);
 
-    // 创建客户端
+    // Create the client
     g_client = std::make_shared<GametestClient>();
     g_client->setLogHandler(logHandler);
     g_client->setMessageHandler(messageHandler);
 
-    // 创建 Shell
+    // Create the Shell
     g_shell = std::make_shared<Shell>(g_client);
 
     std::cout << "Gametest Client 启动中...\n";
 
-    // 如果提供了命令行参数，尝试自动登录
+    // If a command-line argument was provided, try auto-login
     if (argc > 1) {
         std::string configFile = argv[1];
         std::cout << "使用配置文件: " << configFile << std::endl;
@@ -60,7 +60,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // 运行 Shell
+    // Run the Shell
     g_shell->run();
 
     std::cout << "Gametest Client 已退出\n";

@@ -1,17 +1,21 @@
 #pragma once
 
-// net M1 接收端缝（M1 上层接线批 · 2b-ii）：world 侧接收面 = InterServerLink
-// passive 端点（网关拨入，net-abstraction §5.6/§5.7）+ 契约 wire 解包 + 意图
-// 信封投递。
+// net M1 receiving-end seam (M1 upper-layer wiring batch · 2b-ii): the World
+// receive face = an InterServerLink passive endpoint (gateway dials in,
+// net-abstraction §5.6/§5.7) + contract wire unpacking + intent envelope
+// delivery.
 //
-// 缝纪律同 gateway ingress（宿主泵驱动，机制零内部线程）：宿主只持本接口，
-// pump() 由 gameLoop tick 驱动；POSIX 真实实现 / Windows 退 null 桩由工厂
-// 收口，消费面不被 #if 污染。
+// Seam discipline matches gateway ingress (host-pump driven, mechanism has zero
+// internal threads): the host holds only this interface, pump() is driven by
+// the gameLoop tick; the factory closes out the POSIX real implementation /
+// Windows fallback null stub, so consumers are never polluted by #if.
 //
-// 应答关联（ADR-017 延时应答升级）：受理点不再即时回执——受理成功不回包，
-// 回执在 gameThread_ 消费后按 request_id 回 929 cell_intent_ack（code 0 =
-// 已消费）；顶格拒收（2101）与不受理（2001）在受理点即时回——这两类永不
-// 进队列，无需延后。
+// Reply correlation (ADR-017 deferred reply upgrade): the acceptance point no
+// longer replies immediately — successful acceptance sends no packet; the
+// reply goes back as 929 cell_intent_ack keyed by request_id after gameThread_
+// consumes the envelope (code 0 = consumed). Hard reject (2101) and not
+// accepted (2001) still reply immediately at the acceptance point — these two
+// never enter the queue and need no deferral.
 
 #include "world_app/acceptance_queue.hpp"
 #include "world_app/squad_reservation_ledger.hpp"
@@ -25,122 +29,151 @@
 
 namespace world_app {
 
-// 排空状态机值与 M1 错误码迁移至 acceptance_queue.hpp（受理面契约词汇；
-// L98 后执行内核 CellApp 只依赖该头）。
+// Drain state-machine values and M1 error codes have moved to
+// acceptance_queue.hpp (acceptance-face contract vocabulary; post-L98 the
+// execution kernel CellApp depends only on that header).
 
 struct M1LinkConfig {
     std::string host = "0.0.0.0";
     std::uint16_t port = 9101;
-    // 契约路由表 JSON（生成物）：表是 Dispatcher 白名单事实源，schema_hash
-    // 是握手 route_version 事实源。空路径 = 装配失败（start false）。
+    // Contract route-table JSON (generated artifact): the table is the source
+    // of truth for the Dispatcher whitelist, schema_hash is the source of truth
+    // for the handshake route_version. Empty path = assembly failure
+    // (start false).
     std::string route_json;
-    // 进程代次（§5.7）：0 = 进程自铸（见 LinkConfig.authority_epoch）。真进程
-    // 各自铸不相等；同进程模拟替换（e2e）在此显式注入不同代次。
+    // Process epoch (§5.7): 0 = the process derives its own (see
+    // LinkConfig.authority_epoch). Real processes derive unequal epochs;
+    // simulated replacement within one process (e2e) explicitly injects a
+    // different epoch here.
     std::uint64_t authority_epoch = 0;
 };
 
-// 脚本调试 eval 请求（契约 944，scripting-lua §7.1 attach transport）：admin
-// 单入口上行；scene_id 0 = 默认 scene。结果回执 945 按 eval_id 关联（tick
-// 边界执行，异步回传——非 rpc 同步面）。
+// Script debug eval request (contract 944, scripting-lua §7.1 attach
+// transport): uplinked from the admin single entry point; scene_id 0 = default
+// scene. The result reply 945 is correlated by eval_id (executed at a tick
+// boundary, returned asynchronously — not an RPC synchronous face).
 struct DebugEvalRequest {
     std::uint64_t eval_id = 0;
     std::uint64_t scene_id = 0;
     std::string source;
 };
 
-// 模块投递编排请求（契约 952，P4 仅代码更新批）：ops 控制面上行，World 本地
-// 以单目标 ModuleRollout（target = 本进程 runtime，canary = 自身）执行。
-// op：1=prepare 2=commit 3=rollback 4=status。回执 953 按 request_id 关联
-// （受理点同步执行——M1 泵在 gameThread_，ModuleRollout 契约线程 = owning
-// 线程；观察窗由 gameLoop 拍自驱，控制面按 status 聚合）。
+// Module rollout orchestration request (contract 952, P4 code-only update
+// batch): uplinked on the ops control plane; World executes it locally as a
+// single-target ModuleRollout (target = this process's runtime, canary = self).
+// op: 1=prepare 2=commit 3=rollback 4=status. The reply 953 is correlated by
+// request_id (executed synchronously at the acceptance point — the M1 pump runs
+// on gameThread_, and the ModuleRollout contract thread = the owning thread;
+// the observation window is driven by gameLoop beats, the control plane
+// aggregates by status).
 struct ModuleRolloutRequest {
     std::uint64_t request_id = 0;
     std::int32_t op = 0;  // 1=prepare 2=commit 3=rollback 4=status
     std::string name;
     std::uint64_t version = 0;
-    std::string deps;  // 逗号分隔依赖名（空 = 无）
+    std::string deps;  // comma-separated dependency names (empty = none)
     std::string source;
     std::uint64_t observe_ticks = 0;
     std::uint64_t fault_threshold = 0;
 };
 
-// World 排空控制请求（契约 956，P4 更新排空批）：停止分配新副本，既有
-// 副本服务至结算销毁。op：1=begin 2=status。回执 957 按 request_id 关联
-// （受理点同步执行——M1 泵在 gameThread_，与 launch/玩法推进同线程）。
+// World drain control request (contract 956, P4 update drain batch): stop
+// assigning new instances; existing instances keep serving until settlement
+// destroys them. op: 1=begin 2=status. The reply 957 is correlated by
+// request_id (executed synchronously at the acceptance point — the M1 pump runs
+// on gameThread_, the same thread as launch and gameplay progression).
 struct WorldDrainRequest {
     std::uint64_t request_id = 0;
     std::int32_t op = 0;  // 1=begin 2=status
-    std::int64_t deadline_s = 0;  // begin 有义：期限到未清强停剩余副本
+    std::int64_t deadline_s = 0;  // meaningful for begin: force-stop remaining instances not cleared by the deadline
 };
 
-// cell 执行进程注册请求（契约 960，L101 注册首切片）：cell→World M1 控制
-// 受理面。声明逻辑 ID、启动代次、控制/模拟地址、能力与就绪/排空状态，
-// 并自证启动凭据（L109 认证凭据面：credential 字段——World 配置
-// registerToken 非空时逐字节匹配才受理，空 = 认证关同 944/952/956 裸帧
-// 惯例）。回执 961 按 request_id 关联（受理点同步执行——M1 泵在
-// gameThread_，与 drain 同线程）。
+// Cell execution process register request (contract 960, L101 registration
+// first slice): the cell→World M1 control acceptance face. Declares logical
+// ID, startup epoch, control/simulation addresses, capabilities, and
+// ready/drain state, and self-proves its startup credential (L109 credential
+// face: the credential field — accepted only on a byte-identical match when
+// the World-configured registerToken is non-empty; empty = authentication off,
+// the same bare-frame convention as 944/952/956). The reply 961 is correlated
+// by request_id (executed synchronously at the acceptance point — the M1 pump
+// runs on gameThread_, the same thread as drain).
 struct CellRegisterRequest {
     std::uint64_t request_id = 0;
-    std::uint64_t cell_id = 0;        // 逻辑 cell ID（0 = 非法——PID/IP 不当身份）
-    std::uint64_t start_epoch = 0;    // 进程启动代次（0 = 非法；重启自增）
-    std::string host;                 // 控制/模拟监听地址（World 回连用；本切片仅记录）
-    std::int32_t port = 0;            // cell 监听端口（0 = 未监听，仅登记）
-    std::int32_t capabilities = 0;    // 能力位掩码（0 = 未声明，记录不裁决）
-    std::int64_t compat = 0;          // 契约兼容投影（0 = 未声明；裁决拒 code 5）
-    std::int32_t load = 0;            // 负载 0-100（0 = 未上报）
-    std::int32_t drain_state = 0;     // 排空状态：0=serving 1=draining 2=drained
-    bool ready = false;               // 就绪（进程存活不等于可分配）
-    std::string credential;           // 启动凭据自证（World registerToken 非空时验证）
+    std::uint64_t cell_id = 0;        // logical cell ID (0 = illegal — PID/IP must not serve as identity)
+    std::uint64_t start_epoch = 0;    // process startup epoch (0 = illegal; increments on restart)
+    std::string host;                 // control/simulation listening address (for World to dial back; this slice only records it)
+    std::int32_t port = 0;            // cell listening port (0 = not listening, register only)
+    std::int32_t capabilities = 0;    // capability bitmask (0 = undeclared; recorded, not adjudicated)
+    std::int64_t compat = 0;          // contract compatibility projection (0 = undeclared; adjudication rejects with code 5)
+    std::int32_t load = 0;            // load 0-100 (0 = not reported)
+    std::int32_t drain_state = 0;     // drain state: 0=serving 1=draining 2=drained
+    bool ready = false;               // ready (a live process is not the same as assignable)
+    std::string credential;           // startup credential self-proof (validated when World registerToken is non-empty)
 };
 
-// cell 缩容意图命令（契约 963，L108 cell 级缩容编排的管理命令面）：
-// fleetctl→World M1 管理面。op = 1 begin_retire / 2 cancel_retire；受理点
-// 同步执行（M1 泵在 gameThread_，同 960），回执 966 按 request_id 关联。
-// 命令不等待 in-flight 排空——排空是自然收敛。
+// Cell scale-down intent command (contract 963, the management command face of
+// L108 cell-level scale-down orchestration): fleetctl→World M1 management face.
+// op = 1 begin_retire / 2 cancel_retire; executed synchronously at the
+// acceptance point (the M1 pump runs on gameThread_, same as 960); the reply
+// 966 is correlated by request_id. The command does not wait for in-flight
+// drains — draining converges naturally.
 struct CellRetireRequest {
     std::uint64_t request_id = 0;
     std::int32_t op = 0;              // 1=begin_retire 2=cancel_retire
-    std::uint64_t cell_id = 0;        // 目标 cell logical_id（0 = 非法）
+    std::uint64_t cell_id = 0;        // target cell logical_id (0 = illegal)
 };
 
-// cell 已应用归属视图自报（契约 967，断连对账批B）：cell→World M1 管理面，
-// 961 受理后逐 Space 一帧（生成链无重复组）。无专用回执——962 全池权威归属
-// 视图即裁决载体；受理点同步裁决（M1 泵上下文 = 注册表单写者）。
+// Cell self-report of applied assignment view (contract 967, disconnect
+// reconciliation batch B): cell→World M1 management face, one frame per Space
+// after 961 acceptance (generating chain has no duplicate groups). No dedicated
+// reply — the 962 whole-pool authoritative assignment view is the adjudication
+// carrier; adjudication is synchronous at the acceptance point (M1 pump context
+// = the registry table's sole writer).
 struct CellSpaceReport {
-    std::uint64_t request_id = 0;     // 0 保留（静默弃）
-    std::uint64_t cell_id = 0;        // 上报方 logical_id
-    std::uint64_t start_epoch = 0;    // 上报方进程启动代次（旧化身丢弃）
+    std::uint64_t request_id = 0;     // 0 reserved (silently discarded)
+    std::uint64_t cell_id = 0;        // reporting party's logical_id
+    std::uint64_t start_epoch = 0;    // reporting process's startup epoch (old incarnations discarded)
     std::uint64_t space_id = 0;
     std::uint64_t applied_version = 0;
     std::uint64_t applied_mgmt_epoch = 0;
 };
 
-// cell 远端销毁回执（契约 969，L134 两 cell 回收确认批）：cell 宿主经注册
-// 连接反向发送——962 ready=0 撤销标记驱动 remove_space 成功后逐 Space 一帧；
-// 受理点同步记账（M1 泵上下文 = 注册表单写者），World 侧凭此确认远端回收
-//（D14 断言 #4）。无专用下行（962 全池权威视图即裁决载体，同 967 惯例）。
+// Cell remote-destroy reply (contract 969, L134 two-cell reclamation
+// confirmation batch): sent in reverse by the cell host over its registered
+// connection — one frame per Space after remove_space succeeds, driven by the
+// 962 ready=0 revocation marker. Accounting is synchronous at the acceptance
+// point (M1 pump context = the registry table's sole writer); the World side
+// confirms remote reclamation from it (D14 assertion #4). No dedicated
+// downlink (the 962 whole-pool authoritative view is the adjudication carrier,
+// same convention as 967).
 struct CellSpaceReclaimDone {
-    std::uint64_t request_id = 0;     // 0 保留（静默弃）
-    std::uint64_t cell_id = 0;        // 回执方 logical_id
-    std::uint64_t start_epoch = 0;    // 回执方进程启动代次（旧化身丢弃）
+    std::uint64_t request_id = 0;     // 0 reserved (silently discarded)
+    std::uint64_t cell_id = 0;        // replying party's logical_id
+    std::uint64_t start_epoch = 0;    // replying process's startup epoch (old incarnations discarded)
     std::uint64_t space_id = 0;
 };
 
-// World 侧动态创建分配临时 Instance Space 命令（契约 970，L134 动态创建
-// 分配路径批）：fleetctl→World M1 管理面。非静态池分配——World 单方铸造
-// space_id 并归属目标 cell（write-ahead journal A 行后推 962，cell 现有
-// 分配应用面建 scene）；释放仍走既有 963 缩容 + 969 回收面。回执 971 按
-// request_id 关联，回带铸造的 space_id（调用方据此发起后续缩容释放）。
-// 受理点同步执行（M1 泵在 gameThread_，同 963）。
+// World-side command to dynamically create and assign a temporary Instance
+// Space (contract 970, L134 dynamic-create assignment path batch):
+// fleetctl→World M1 management face. Not a static-pool assignment — the World
+// unilaterally mints the space_id and assigns it to the target cell (write-ahead
+// journal A row, then push 962; the cell creates the scene via its existing
+// assignment application face); release still goes through the existing 963
+// scale-down + 969 reclamation faces. The reply 971 is correlated by
+// request_id and carries back the minted space_id (the caller uses it to start
+// the subsequent scale-down release). Executed synchronously at the acceptance
+// point (the M1 pump runs on gameThread_, same as 963).
 struct SpaceCreateRequest {
     std::uint64_t request_id = 0;
-    std::uint64_t cell_id = 0;        // 目标 cell logical_id（0 = 非法）
+    std::uint64_t cell_id = 0;        // target cell logical_id (0 = illegal)
 };
 
-// cell 执行端回执（切片2 World→cell 命令转发）：cell 宿主经注册连接反向
-// 发送 945/953/957，World 的 M1LinkServer 在 cell 连接的 dispatcher 上受理
-// 并回调（入参 = 回执 + cell peer 自报名；WorldApp 按 eval_id/request_id
-// 关联原 fleetctl/admin peer 后回传 945/953/957）。
+// Cell execution-end replies (slice 2 World→cell command forwarding): the cell
+// host sends 945/953/957 back over its registered connection; the World's
+// M1LinkServer accepts them on that cell connection's dispatcher and invokes
+// callbacks (arguments = the reply plus the cell peer's self-reported name;
+// WorldApp correlates the original fleetctl/admin peer by eval_id/request_id
+// and returns 945/953/957 to it).
 struct CellEvalResult {
     std::uint64_t eval_id = 0;
     bool ok = false;
@@ -165,8 +198,9 @@ struct CellDrainReply {
     std::string detail;
 };
 
-// cell 执行端意图延时应答（929；切片2 意图转发回程）：cell 宿主经注册连接
-// 反向发送，World 在此受理并经 gateway_link() 转发 gateway。
+// Cell execution-end deferred intent reply (929; slice 2 intent forwarding
+// return trip): sent in reverse by the cell host over its registered
+// connection; accepted here and forwarded to the gateway via gateway_link().
 struct CellIntentAck {
     std::uint64_t request_id = 0;
     std::int32_t code = 0;
@@ -177,18 +211,22 @@ class M1LinkServer {
 public:
     virtual ~M1LinkServer() = default;
 
-    // 装配 + 监听（passive bind/listen；失败 false——配置错误装配期显形）。
+    // Assemble and listen (passive bind/listen; false on failure —
+    // configuration errors surface loudly during assembly).
     virtual bool start() { return true; }
 
-    // 停机（先于 worldHost/legacy server 停，G-3 顺序见 WorldApp::stop）。
+    // Shut down (before worldHost/legacy server; see WorldApp::stop for G-3
+    // ordering).
     virtual void stop() {}
 
-    // 宿主泵：LinkManager 全部端点一拍（accept / 链路收发 / 重连）。now_ms =
-    // 单调毫秒（注入，与 gameLoop 同钟）。on_intent 投递发生在本调用内。
+    // Host pump: advance every LinkManager endpoint one beat (accept / link
+    // send-receive / reconnect). now_ms = monotonic milliseconds (injected,
+    // sharing the gameLoop clock). on_intent delivery occurs within this call.
     virtual void pump(std::uint64_t now_ms) { (void)now_ms; }
 
-    // 延时应答（929 cell_intent_ack）：request_id 关联。链路未连 = 丢弃
-    // （尽力面，与 legacy 空 ack 同型；重发裁决在网关 pending-reply 超时面）。
+    // Deferred reply (929 cell_intent_ack): correlated by request_id. Link down
+    // = drop (best-effort face, same pattern as the legacy empty ack; resend
+    // adjudication lives in the gateway's pending-reply timeout face).
     virtual void sendIntentAck(std::uint64_t request_id, std::int32_t code,
                                const std::string& message) {
         (void)request_id;
@@ -196,9 +234,11 @@ public:
         (void)message;
     }
 
-    // eval 回执（945 debug_eval_result）：peer = 请求方自报名（fan-out 命名
-    // 查链路），eval_id 关联。kReliable（断连排队重连补投）；链路未连 = 排队
-    // 待补投，对端已消失 = 尽力面（admin 超时面重发裁决）。
+    // Eval reply (945 debug_eval_result): peer = the requester's self-reported
+    // name (looks up the link by name on fan-out), correlated by eval_id.
+    // kReliable (queued on disconnect, back-filled on reconnect); link down =
+    // queued for back-fill, peer gone = best-effort face (resend adjudication
+    // in the admin timeout face).
     virtual void sendEvalResult(const std::string& peer, std::uint64_t eval_id, bool ok,
                                 const std::string& result, const std::string& error) {
         (void)peer;
@@ -208,9 +248,10 @@ public:
         (void)error;
     }
 
-    // 模块编排回执（953 module_rollout_reply）：peer/关联键同 eval 面。
-    // state = ModuleRollout::RolloutState 原值；detail = 错误行（ok=0）或
-    // 状态摘要（status）。kReliable 同 945。
+    // Module orchestration reply (953 module_rollout_reply): peer/correlation
+    // key same as the eval face. state = raw ModuleRollout::RolloutState value;
+    // detail = error line (ok=0) or status summary (status). kReliable same as
+    // 945.
     virtual void sendModuleRolloutReply(const std::string& peer, std::uint64_t request_id,
                                         std::int32_t op, bool ok, std::int32_t state,
                                         std::uint64_t window_faults,
@@ -226,10 +267,11 @@ public:
         (void)detail;
     }
 
-    // World 排空回执（957 world_drain_reply）：peer/关联键同 953 面。
-    // state：0=serving 1=draining 2=drained；active_instances = 活动副本
-    // 绑定数；detail = 状态摘要（drained 含强停结果；ok=0 拒绝原因）。
-    // kReliable 同 945。
+    // World drain reply (957 world_drain_reply): peer/correlation key same as
+    // the 953 face. state: 0=serving 1=draining 2=drained; active_instances =
+    // active instance binding count; detail = status summary (drained includes
+    // the force-stop result; ok=0 gives the rejection reason). kReliable same
+    // as 945.
     virtual void sendWorldDrainReply(const std::string& peer, std::uint64_t request_id,
                                      std::int32_t op, bool ok, std::int32_t state,
                                      std::uint64_t active_instances,
@@ -243,11 +285,13 @@ public:
         (void)detail;
     }
 
-    // cell 注册回执（961 cell_register_reply）：peer/关联键同 957 面。
-    // code = kCellRegister*（acceptance_queue.hpp 契约词汇）；accepted =
-    // 登记受理（幂等刷新/新代次替换同 true；旧代次/非法拒）；management_
-    // epoch = World 管理代次回带；assigned_cell_id = 确认的 cell ID（本
-    // 切片原样回带）。kReliable 同 945。
+    // Cell register reply (961 cell_register_reply): peer/correlation key same
+    // as the 957 face. code = kCellRegister* (acceptance_queue.hpp contract
+    // vocabulary); accepted = registration accepted (idempotent refresh and
+    // new-epoch replacement both true; old epochs/illegal rejected);
+    // management_epoch = World management epoch carried back; assigned_cell_id
+    // = confirmed cell ID (echoed verbatim in this slice). kReliable same as
+    // 945.
     virtual void sendCellRegisterReply(const std::string& peer, std::uint64_t request_id,
                                        bool accepted, std::int32_t code,
                                        std::uint64_t management_epoch,
@@ -262,10 +306,11 @@ public:
         (void)detail;
     }
 
-    // cell 缩容意图回执（966 cell_retire_reply）：peer/关联键同 961 面。
-    // code = kCellRetire*（acceptance_queue.hpp 契约词汇）；accepted = 意图
-    // 已置/撤；management_epoch = 受理时管理代次回带；cell_id = 确认的目标
-    // 原样回带。kReliable 同 945。
+    // Cell scale-down intent reply (966 cell_retire_reply): peer/correlation
+    // key same as the 961 face. code = kCellRetire* (acceptance_queue.hpp
+    // contract vocabulary); accepted = intent set/withdrawn; management_epoch =
+    // management epoch at acceptance, carried back; cell_id = confirmed target
+    // echoed verbatim. kReliable same as 945.
     virtual void sendCellRetireReply(const std::string& peer, std::uint64_t request_id,
                                      bool accepted, std::int32_t code,
                                      std::int64_t management_epoch,
@@ -280,10 +325,13 @@ public:
         (void)detail;
     }
 
-    // 动态创建分配回执（971 space_create_reply，L134 动态创建分配路径批）：
-    // peer/关联键同 966 面。code 0 = 已铸造 space_id 并归属目标 cell（journal
-    // A 行落盘后回带——调用方据此发起后续 963 缩容释放）；非 0 = 拒绝原因，
-    // space_id 为 0（不铸造不分配）。kReliable 同 945。
+    // Dynamic-create assignment reply (971 space_create_reply, L134
+    // dynamic-create assignment path batch): peer/correlation key same as the
+    // 966 face. code 0 = space_id minted and assigned to the target cell
+    // (carried back after the journal A row is durable — the caller starts the
+    // subsequent 963 scale-down release from it); non-zero = rejection reason,
+    // with space_id 0 (nothing minted, nothing assigned). kReliable same as
+    // 945.
     virtual void sendSpaceCreateReply(const std::string& peer, std::uint64_t request_id,
                                       std::uint64_t space_id, std::uint64_t cell_id,
                                       std::int32_t code) {
@@ -294,9 +342,10 @@ public:
         (void)code;
     }
 
-    // Space 分配推送（962 cell_space_assign，L101 分配面首切片）：peer = cell
-    // 自报名；分配版本 = 该 Space 当前版本（首分配 = 1，重平衡随 L108）。
-    // kReliable 同 945。
+    // Space assignment push (962 cell_space_assign, L101 assignment face first
+    // slice): peer = cell self-reported name; assignment_version = that
+    // Space's current version (first assignment = 1, rebalancing follows L108).
+    // kReliable same as 945.
     virtual void sendCellSpaceAssign(const std::string& peer, std::uint64_t assignment_version,
                                      std::uint64_t management_epoch, std::uint64_t space_id,
                                      std::uint64_t assigned_cell_id, bool ready) {
@@ -308,10 +357,11 @@ public:
         (void)ready;
     }
 
-    // 小队容量回执（975 squad_capacity_grant，D11 issuer=Base 批②）：peer =
-    // Base 拨入自报名；request_id 关联 974；granted = code == 0（0=已预留
-    // 1=无容量 2=实例未知 3=排空中）；reservation_id/expires_at 仅 granted
-    // 有义。kReliable 同 945。
+    // Squad capacity reply (975 squad_capacity_grant, D11 issuer=Base batch 2):
+    // peer = Base's self-reported name on dial-in; request_id correlates to
+    // 974; granted = code == 0 (0=reserved 1=no capacity 2=instance unknown
+    // 3=draining); reservation_id/expires_at only meaningful when granted.
+    // kReliable same as 945.
     virtual void sendSquadCapacityGrant(const std::string& peer,
                                         std::uint64_t request_id, bool granted,
                                         const std::string& reservation_id,
@@ -325,12 +375,17 @@ public:
         (void)code;
     }
 
-    // World→cell 管理命令请求转发（切片2 L104）：管理端收到的 944/952/956
-    // 不再经内嵌内核直调，改为面向执行端转发——经 cell 拨入的 M1 连接
-    // 反向发送对应请求帧（peer = cell 自报名；World 侧 manager_->link(peer)
-    // 寻链，未知 peer = 尽力面返回 false）。cell 端经 CellRegisterClient 的
-    // 注册连接受理并回执 945/953/957。kReliable 同 962。
-    // 返回 true = 请求帧已入该 cell 链路的发送队列（不保证已送达/受理）。
+    // World→cell management command request forwarding (slice 2 L104): the
+    // 944/952/956 received by the management side are no longer called directly
+    // through the embedded kernel; instead they forward toward the execution
+    // end — sending the matching request frame in reverse over the M1
+    // connection the cell dialed in on (peer = cell self-reported name; the
+    // World side finds the link via manager_->link(peer); unknown peer =
+    // best-effort face, returns false). The cell end accepts it over
+    // CellRegisterClient's registration connection and replies 945/953/957.
+    // kReliable same as 962.
+    // Returns true = the request frame has entered that cell link's send queue
+    // (no guarantee of delivery/acceptance).
     virtual bool sendCellDebugEvalRequest(const std::string& peer,
                                           const DebugEvalRequest& request) {
         (void)peer;
@@ -350,10 +405,12 @@ public:
         return false;
     }
 
-    // 切片2 意图族转发（World→cell）：把 gateway 的 932 internal_envelope
-    // 原始 packed payload 经注册连接反向转发给 cell（cell 端解包投递）。
-    // 原样转发避免 legacy↔contract 双向重编码失真；返回 true = 已入发送
-    // 队列（Reliable，不保证送达）。
+    // Slice 2 intent-family forwarding (World→cell): forward the gateway's raw
+    // packed 932 internal_envelope payload in reverse to the cell over the
+    // registration connection (the cell end unpacks and delivers it). Verbatim
+    // forwarding avoids distortion from legacy↔contract re-encoding in both
+    // directions; returns true = entered the send queue (Reliable, no delivery
+    // guarantee).
     virtual bool sendCellIntentRaw(const std::string& peer,
                                    const std::vector<std::uint8_t>& payload) {
         (void)peer;
@@ -361,11 +418,14 @@ public:
         return false;
     }
 
-    // 客户端帧下行（939 client_deliver，P2 真实下行）：session_id = 目标
-    // 客户端会话（网关按此路由投递）；gateway_id = 本 World 所知网关身份
-    //（0 = 不指定——单链路批缺省，多网关批按路由快照回带）；payload =
-    // 客户端 wire 全帧（MessageHeader + body），网关原样投递不解释。
-    // kReliable（断连排队重连补投）；链路未连 = 排队待补投。
+    // Client frame downlink (939 client_deliver, P2 real downlink): session_id
+    // = the target client session (the gateway routes delivery by it);
+    // gateway_id = the gateway identity this World knows (0 = unspecified —
+    // the single-link batch default; the multi-gateway batch echoes it from
+    // the routing snapshot); payload = the full client wire frame
+    // (MessageHeader + body), delivered verbatim by the gateway without
+    // interpretation. kReliable (queued on disconnect, back-filled on
+    // reconnect); link down = queued for back-fill.
     virtual void sendClientDeliver(std::uint64_t session_id, std::uint32_t gateway_id,
                                    const std::vector<std::uint8_t>& payload) {
         (void)session_id;
@@ -373,9 +433,12 @@ public:
         (void)payload;
     }
 
-    // 对端断连通知（L101 断连存疑切片）：peer 自报名经 LinkManager::on_down
-    // 转报（握手期坏链无名字不出账——框架不回调）。触发在 pump 上下文 =
-    // 宿主泵线程（WorldApp 即内核线程）。默认无操作（Null 实现无链路）。
+    // Peer disconnect notification (L101 disconnect ambiguity slice): the
+    // peer's self-reported name is relayed via LinkManager::on_down (a bad link
+    // during handshake has no name and produces no ledger entry — the framework
+    // does not call back). Triggered in pump context = the host pump thread
+    // (in WorldApp that is the kernel thread). Default is a no-op (the Null
+    // implementation has no links).
     virtual void on_peer_down(std::function<void(const std::string& peer)> fn) {
         (void)fn;
     }
@@ -383,28 +446,32 @@ public:
     virtual std::uint16_t listenPort() const { return 0; }
     virtual bool gatewayConnected() const { return false; }
 
-    // 观测面（测试/运维共用一口；计数与 dispatcher/链路口径镜像）。
+    // Observation face (one port shared by tests/ops; counters mirror the
+    // dispatcher/link contract).
     virtual std::uint64_t receivedIntents() const { return 0; }
     virtual std::uint64_t rejectedFrames() const { return 0; }
 
-    // 逐链路快照（DASH-1 dashboard 只读查询面）：真实实现代理 LinkManager；
-    // 空实现（Null/Windows）返回空表。
+    // Per-link snapshot (DASH-1 dashboard read-only query face): the real
+    // implementation proxies LinkManager; empty implementations (Null/Windows)
+    // return an empty table.
     virtual std::vector<apollo::net::link::LinkSnapshot> snapshot_links() const {
         return {};
     }
 };
 
-// 工厂：config.host:config.port 监听，契约路由表自 config.route_json 装载
-// （schema_hash → 握手 route_version）；解出的意图信封经 on_intent 投给宿主
-//（pump 线程 = 宿主泵线程内同步调用）。944 debug_eval_request / 952
-// module_rollout_request / 956 world_drain_request / 960 cell_register_request
-// / 963 cell_retire_request / 967 cell_space_report / 969
-// cell_space_reclaim_done / 970 space_create_request / 974
-// squad_capacity_request 裸帧分别经 on_debug_eval /
+// Factory: listens on config.host:config.port, loads the contract route table
+// from config.route_json (schema_hash → handshake route_version); unpacked
+// intent envelopes are delivered to the host via on_intent (synchronous call
+// on the pump thread = host pump thread). Bare frames of 944
+// debug_eval_request / 952 module_rollout_request / 956 world_drain_request /
+// 960 cell_register_request / 963 cell_retire_request / 967 cell_space_report
+// / 969 cell_space_reclaim_done / 970 space_create_request / 974
+// squad_capacity_request are delivered respectively via on_debug_eval /
 // on_module_rollout / on_world_drain / on_cell_register / on_cell_retire /
 // on_cell_space_report / on_cell_space_reclaim_done / on_space_create /
-// on_squad_capacity_request 投递
-// （入参 = 请求 + 发端 peer 自报名，回执按名回链路）。
+// on_squad_capacity_request
+// (arguments = request + sender peer's self-reported name; replies go back to
+// the link by that name).
 std::unique_ptr<M1LinkServer> makeM1LinkServer(
     M1LinkConfig config, std::function<void(IntentEnvelope)> on_intent,
     std::function<void(const std::vector<std::uint8_t>&)> on_intent_raw = {},
@@ -434,15 +501,18 @@ std::unique_ptr<M1LinkServer> makeM1LinkServer(
     std::function<void(const std::string&, const SquadCapacityRequest&)>
         on_squad_capacity_request = {});
 
-// 932 internal_envelope 原始 payload → IntentEnvelope（legacy 帧）解包。
-// 供 cell 执行端（CellRegisterClient 意图监听）复用 World 端的解包逻辑，
-// 避免 legacy↔contract 双向映射复制。false = 载荷残缺/非意图族。
+// 932 internal_envelope raw payload → IntentEnvelope (legacy frame) unpack.
+// Lets the cell execution end (CellRegisterClient intent listening) reuse the
+// World-side unpacking logic instead of duplicating the legacy↔contract mapping
+// in both directions. false = payload truncated/not an intent family.
 bool decodeEnvelopeIntent(const std::vector<std::uint8_t>& payload,
                           IntentEnvelope& out);
 
-// 932 信封路由提示提取（多 cell 批）：解包 cell_id/space_id 两字段供 World
-// 管理端按空间归属路由模拟输入。解包失败 = 未带提示（0/0）——路由回退首
-// 就绪，不影响意图转发本身（转发仍走原 932 原样）。
+// 932 envelope routing-hint extraction (multi-cell batch): unpacks the
+// cell_id/space_id fields so the World management side can route simulation
+// input by space ownership. Unpack failure = no hints present (0/0) — routing
+// falls back to the first ready cell without affecting intent forwarding
+// itself (forwarding still sends the original 932 verbatim).
 void decodeEnvelopeRoutingHints(const std::vector<std::uint8_t>& payload,
                                 std::uint64_t& space_id, std::uint64_t& cell_id);
 

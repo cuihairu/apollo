@@ -7,31 +7,31 @@
 
 namespace apollo {
 
-/// 配置加载器接口
+/// Config loader interface
 class IConfigLoader {
 public:
     virtual ~IConfigLoader() = default;
 
-    /// 加载配置
+    /// Load the config
     virtual bool Load(const std::string& filePath) = 0;
 
-    /// 重新加载
+    /// Reload
     virtual bool Reload(const std::string& filePath) = 0;
 
-    /// 校验配置
+    /// Validate the config
     virtual bool Validate(const std::string& filePath) = 0;
 
-    /// 获取配置数据
+    /// Get the config data
     virtual void* GetData() = 0;
 
-    /// 获取配置类型
+    /// Get the config type
     virtual const std::type_info& GetType() = 0;
 
-    /// 获取最后修改时间
+    /// Get the last-modified timestamp
     virtual uint64_t GetLastModified() const = 0;
 };
 
-/// 模板化配置加载器
+/// Templated config loader
 template<typename T>
 class ConfigLoader : public IConfigLoader {
 public:
@@ -44,19 +44,19 @@ public:
 
     bool Load(const std::string& filePath) override {
         try {
-            // 读取文件
+            // Read the file
             std::string content;
             if (!ReadFile(filePath, content)) {
                 return false;
             }
 
-            // 解析配置
+            // Parse the config
             data_ = parseFunc_(content);
             if (!data_) {
                 return false;
             }
 
-            // 计算哈希
+            // Compute hash
             lastHash_ = CalculateHash(content);
             lastModified_ = GetFileModifiedTime(filePath);
 
@@ -67,7 +67,7 @@ public:
     }
 
     bool Reload(const std::string& filePath) override {
-        // 检查内容是否变化
+        // Check whether the content changed
         std::string content;
         if (!ReadFile(filePath, content)) {
             return false;
@@ -75,16 +75,16 @@ public:
 
         std::string newHash = CalculateHash(content);
         if (newHash == lastHash_) {
-            return true;  // 内容没有变化
+            return true;  // content unchanged
         }
 
-        // 创建新配置
+        // Create the new config
         auto newData = parseFunc_(content);
         if (!newData) {
             return false;
         }
 
-        // 原子性替换
+        // Atomic swap
         data_ = newData;
         lastHash_ = newHash;
         lastModified_ = GetFileModifiedTime(filePath);
@@ -93,12 +93,12 @@ public:
     }
 
     bool Validate(const std::string& filePath) override {
-        // 基础校验
+        // Basic validation
         if (!FileExists(filePath)) {
             return false;
         }
 
-        // 加载并校验
+        // Load and validate
         std::string content;
         if (!ReadFile(filePath, content)) {
             return false;
@@ -109,7 +109,7 @@ public:
             return false;
         }
 
-        // 执行详细校验
+        // Run detailed validation
         return validateFunc_(*tempData);
     }
 
@@ -125,7 +125,7 @@ public:
         return lastModified_;
     }
 
-    /// 获取配置数据
+    /// Get the config data
     ConfigPtr GetConfig() const {
         return data_;
     }
@@ -143,7 +143,7 @@ private:
     static uint64_t GetFileModifiedTime(const std::string& path);
 };
 
-/// Lua配置加载器
+/// Lua config loader
 class LuaConfigLoader {
 public:
     static bool LoadLuaTable(const std::string& luaFile,
@@ -151,7 +151,7 @@ public:
                            std::unordered_map<std::string, std::string>& result);
 };
 
-/// JSON配置加载器
+/// JSON config loader
 class JsonConfigLoader {
 public:
     static bool LoadJsonFile(const std::string& jsonFile,

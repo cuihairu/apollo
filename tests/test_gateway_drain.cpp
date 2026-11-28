@@ -1,15 +1,15 @@
-// gateway 排空真接线测试（P4 排空批；契约 954/955，localhost 实 socket）。
+// Real gateway drain wiring tests (P4 drain batch; contracts 954/955, real localhost sockets).
 //
-// 覆盖（session-and-online-directory §2、gateway-topology-survey §2 语义）：
-//   1. 排空生命周期：begin 关监听 → 新连接拒 / 既有连接照常服务（PING→
-//      PONG）；连接自然离开 → drained 终态（自然排空 detail）；终态后
-//      监听仍关；
-//   2. 期限强停：deadline 到仍在线 → 全量收线落 drained（强停结果 detail），
-//      客户端见 EOF；
-//   3. 受理面口径：未知 op 显式拒（不静默）；status 快照按 request_id
-//      关联。
+// Coverage (semantics of session-and-online-directory §2 and gateway-topology-survey §2):
+//   1. Drain lifecycle: begin closes the listener -> new connections rejected / existing connections served as usual (PING->
+//      PONG); connections leave naturally -> drained terminal state (natural-drain detail); the listener
+//      stays closed after the terminal state;
+//   2. Forced stop at deadline: connections still online at the deadline -> all links torn down into drained (forced-stop result detail),
+//      clients see EOF;
+//   3. Acceptance-surface contract: unknown ops are explicitly rejected (not silently ignored); status snapshots are
+//      correlated by request_id.
 //
-// Windows：link TCP 底座不进 M1 批（POSIX only）——TCP 用例本体空转。
+// Windows: the link TCP base is not part of the M1 batch (POSIX only) - the TCP test body is a no-op.
 
 #include "gateway/gateway_server.hpp"
 
@@ -58,7 +58,7 @@ namespace {
 
 #if !defined(_WIN32)
 
-// 阻塞式测试客户端（同 test_gateway_ingress 独立实现口径）。
+// Blocking test client (same standalone implementation contract as test_gateway_ingress).
 class TestClient {
 public:
     ~TestClient() { close(); }
@@ -69,7 +69,7 @@ public:
             return false;
         }
         timeval tv{};
-        tv.tv_sec = 10;  // 单收上限：CI 挂死守门
+        tv.tv_sec = 10;  // per-receive timeout: guards against CI hangs
         ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ::sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -150,7 +150,7 @@ std::vector<std::uint8_t> frame_bytes(std::uint32_t seq, std::uint8_t flags,
     return out;
 }
 
-// 955 回执账（ops 端投影；request_id 关联）
+// 955 reply ledger (ops-side projection; correlated by request_id)
 struct DrainReply {
     std::uint64_t request_id = 0;
     bool ok = false;
@@ -159,9 +159,9 @@ struct DrainReply {
     std::string detail;
 };
 
-DrainReply* g_latest = nullptr;  // handler 出口（测试线程泵 → 单线程无竞）
+DrainReply* g_latest = nullptr;  // handler exit (pumped by the test thread -> single-threaded, no races)
 
-// ops 端（fleetctl 投影）：active 端点拨 gateway 排空控制受理面，同一路由表
+// ops side (fleetctl projection): the active endpoint dials the gateway drain control acceptance surface, using the same routing table
 struct OpsEnd {
     std::unique_ptr<link::RouteTable> table;
     std::unique_ptr<link::LinkManager> manager;
@@ -208,13 +208,13 @@ struct OpsEnd {
                 r.active = static_cast<std::uint64_t>(fields[4].integer);
                 r.detail = fields[5].text;
                 if (g_latest != nullptr) {
-                    *g_latest = std::move(r);  // 单发单收：最新回执即裁决面
+                    *g_latest = std::move(r);  // One send, one receive: the latest reply is the decision surface
                 }
             });
         return true;
     }
 
-    // 954 上行（gateway_drain_request 裸帧——控制编排族不走 932 信封）
+    // 954 uplink (gateway_drain_request bare frame - the control-orchestration family does not use the 932 envelope)
     bool send_drain(std::uint64_t request_id, std::int32_t op, std::uint64_t deadline_s) {
         std::vector<wire::FieldValue> fields(3);
         fields[0].integer = static_cast<std::int64_t>(request_id);
@@ -238,8 +238,8 @@ struct OpsEnd {
     }
 };
 
-// ops 泵等待（gateway 泵由自线程推进；ops 端由本测试线程泵）。reply =
-// 期望回执落点（request_id 匹配即停）。
+// Wait while pumping ops (the gateway pump runs on its own thread; the ops side is pumped by this test thread). reply =
+// the expected reply landing point (stop when request_id matches).
 template <typename Pred>
 bool pump_until(OpsEnd& ops, Pred pred, int timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now()
@@ -255,7 +255,7 @@ bool pump_until(OpsEnd& ops, Pred pred, int timeout_ms) {
     return pred();
 }
 
-// 单发单收：发 954 → 等 request_id 匹配的 955
+// One send, one receive: send 954 -> wait for the 955 with a matching request_id
 bool drain_roundtrip(OpsEnd& ops, std::uint64_t request_id, std::int32_t op,
                      std::uint64_t deadline_s, DrainReply& out, int timeout_ms = 5000) {
     DrainReply got;
@@ -278,15 +278,15 @@ bool wait_up(OpsEnd& ops) {
                       5000);
 }
 
-// 起一台带排空控制面的 gateway（客户端入口与控制面都走内核分配端口）
+// Start a gateway with a drain control surface (both the client ingress and the control surface use kernel-assigned ports)
 struct ServerHarness {
     std::unique_ptr<gateway::GatewayServer> server;
 
     bool start() {
         gateway::GatewayConfig config;
         config.host = "127.0.0.1";
-        config.port = 0;           // 客户端入口：内核分配
-        config.controlM1Port = 0;  // 排空控制面：内核分配（drainControlPort 读回）
+        config.port = 0;           // Client ingress: kernel-assigned
+        config.controlM1Port = 0;  // Drain control surface: kernel-assigned (read back via drainControlPort)
         config.sessionTimeoutMs = 60000;
         config.heartbeatCheckIntervalMs = 1000;
         server = std::make_unique<gateway::GatewayServer>(config);
@@ -295,7 +295,7 @@ struct ServerHarness {
     }
 };
 
-// 排空生命周期：begin → 新连接拒 / 既有服务 → 自然离开 → drained → 监听仍关
+// Drain lifecycle: begin -> new connections rejected / existing served -> natural departure -> drained -> listener still closed
 bool test_gateway_drain_lifecycle() {
     std::cout << "Running: test_gateway_drain_lifecycle..." << std::endl;
 
@@ -306,19 +306,19 @@ bool test_gateway_drain_lifecycle() {
     TEST_ASSERT(ops.start(h.server->drainControlPort()), "ops end started");
     TEST_ASSERT(wait_up(ops), "ops link up");
 
-    // serving 快照（未排空）
+    // serving snapshot (not draining)
     DrainReply r;
     TEST_ASSERT(drain_roundtrip(ops, 1, 2, 0, r), "serving status arrived");
     TEST_ASSERT(r.ok && r.state == 0, "serving state");
     TEST_ASSERT(r.active == 0, "no connections while serving");
 
-    // 两个既有连接
+    // Two existing connections
     TestClient a;
     TestClient b;
     TEST_ASSERT(a.connect("127.0.0.1", h.server->listenPort()), "client a connected");
     TEST_ASSERT(b.connect("127.0.0.1", h.server->listenPort()), "client b connected");
-    pump_until(ops, [] { return false; }, 200);  // 泵几拍：连接落表
-    // drain 起排（幂等由重复 begin 覆盖——见 roundtrip 两连发）
+    pump_until(ops, [] { return false; }, 200);  // Pump a few ticks: connections land in the table
+    // Start draining (idempotence is covered by repeated begin - see the two consecutive sends in roundtrip)
     TEST_ASSERT(drain_roundtrip(ops, 2, 1, 0, r), "begin drain accepted");
     TEST_ASSERT(r.ok && r.state == 1, "draining state");
     TEST_ASSERT(r.active == 2, "two existing connections served");
@@ -327,11 +327,11 @@ bool test_gateway_drain_lifecycle() {
     TEST_ASSERT(!newcomer.connect("127.0.0.1", h.server->listenPort()),
                 "new connection refused after drain");
 
-    // 已排水期重复 begin：幂等（仍 draining，不翻态不拒收）
+    // Repeated begin while already draining: idempotent (still draining, no state change, no rejection)
     TEST_ASSERT(drain_roundtrip(ops, 3, 1, 0, r), "repeated begin accepted");
     TEST_ASSERT(r.ok && r.state == 1, "still draining after repeated begin");
 
-    // 既有连接照常服务（PING→PONG）
+    // Existing connections are served as usual (PING->PONG)
     apollo::protocol::Ping ping;
     ping.timestamp = 777;
     const auto packet = apollo::protocol::MessageCodec::encode(ping, 0);
@@ -341,7 +341,7 @@ bool test_gateway_drain_lifecycle() {
     TEST_ASSERT(received.size() > sizeof(apollo::protocol::MessageHeader),
                 "pong has header + body");
 
-    // 自然离开 → drained（自然排空 detail）
+    // Natural departure -> drained (natural-drain detail)
     a.close();
     b.close();
     DrainReply drained;
@@ -356,7 +356,7 @@ bool test_gateway_drain_lifecycle() {
     TEST_ASSERT(drained.detail.find("all client connections left") != std::string::npos,
                 "natural drain detail");
 
-    // 终态后监听仍关（新连接持续拒）
+    // Listener remains closed after the terminal state (new connections keep getting rejected)
     TEST_ASSERT(!newcomer.connect("127.0.0.1", h.server->listenPort()),
                 "listener stays closed after drained");
 
@@ -365,7 +365,7 @@ bool test_gateway_drain_lifecycle() {
     return true;
 }
 
-// 期限强停：deadline 到仍在线 → 全量收线落 drained（强停结果显形）
+// Forced stop at deadline: connections still online at the deadline -> all links torn down into drained (forced-stop result made visible)
 bool test_gateway_drain_deadline_force() {
     std::cout << "Running: test_gateway_drain_deadline_force..." << std::endl;
 
@@ -378,9 +378,9 @@ bool test_gateway_drain_deadline_force() {
 
     TestClient a;
     TEST_ASSERT(a.connect("127.0.0.1", h.server->listenPort()), "client connected");
-    pump_until(ops, [] { return false; }, 200);  // 泵几拍：连接落表
+    pump_until(ops, [] { return false; }, 200);  // Pump a few ticks: connections land in the table
 
-    // begin 带期限：强停在 gateway 泵线程自驱（fleetctl 只等终态）
+    // begin with a deadline: the forced stop is driven by the gateway pump thread itself (fleetctl only waits for the terminal state)
     DrainReply r;
     TEST_ASSERT(drain_roundtrip(ops, 1, 1, 1, r), "begin drain accepted");
     TEST_ASSERT(r.ok && r.state == 1, "draining state");
@@ -403,9 +403,9 @@ bool test_gateway_drain_deadline_force() {
     return true;
 }
 
-// 换装承接（face 1 + face 2 联合）：旧网关起排后新连接在本机被拒、新网关
-// 同窗承接新连接并照常服务（排空窗前后双探针）；旧网关既有连接自然离开落
-// drained。承接点=第二网关；同端口交接（SO_REUSEPORT 等部署面）不在本测内。
+// Handover under swap (face 1 + face 2 combined): after the old gateway starts draining, new connections are rejected there while the
+// new gateway accepts and serves new connections in the same window (dual probes before and after the drain window); the old gateway's
+// existing connections depart naturally into drained. Handover point = the second gateway; same-port handover (SO_REUSEPORT and other deployment surfaces) is out of scope for this test.
 bool test_gateway_drain_replacement_serves_newcomers() {
     std::cout << "Running: test_gateway_drain_replacement_serves_newcomers..."
               << std::endl;
@@ -422,24 +422,24 @@ bool test_gateway_drain_replacement_serves_newcomers() {
     TEST_ASSERT(ops_new.start(hb.server->drainControlPort()), "new ops end started");
     TEST_ASSERT(wait_up(ops_new), "new ops link up");
 
-    // 新网关基线：serving 无连接
+    // New gateway baseline: serving with no connections
     DrainReply r;
     TEST_ASSERT(drain_roundtrip(ops_new, 1, 2, 0, r), "replacement status arrived");
     TEST_ASSERT(r.ok && r.state == 0 && r.active == 0, "replacement serving idle");
 
-    // 旧网关两既有连接 → 起排
+    // Two existing connections on the old gateway -> start draining
     TestClient a;
     TestClient b;
     TEST_ASSERT(a.connect("127.0.0.1", ha.server->listenPort()),
                 "old client a connected");
     TEST_ASSERT(b.connect("127.0.0.1", ha.server->listenPort()),
                 "old client b connected");
-    pump_until(ops_old, [] { return false; }, 200);  // 泵几拍：连接落表
+    pump_until(ops_old, [] { return false; }, 200);  // Pump a few ticks: connections land in the table
     TEST_ASSERT(drain_roundtrip(ops_old, 2, 1, 0, r), "old gateway drain begin accepted");
     TEST_ASSERT(r.ok && r.state == 1 && r.active == 2,
                 "old gateway draining with two connections");
 
-    // 旧网关新连接拒；同窗新网关承接新连接（face 1 承接面）
+    // Old gateway rejects new connections; the new gateway accepts them in the same window (face 1 handover surface)
     TestClient newcomer_old;
     TEST_ASSERT(!newcomer_old.connect("127.0.0.1", ha.server->listenPort()),
                 "new connection refused at draining gateway");
@@ -452,7 +452,7 @@ bool test_gateway_drain_replacement_serves_newcomers() {
     TEST_ASSERT(r.ok && r.state == 0 && r.active == 1,
                 "replacement serving one newcomer");
 
-    // 新网关照常服务新连接（PING→PONG，排空窗内）
+    // New gateway serves the new connection as usual (PING->PONG, within the drain window)
     apollo::protocol::Ping ping;
     ping.timestamp = 888;
     newcomer_new.sendAll(frame_bytes(1, 0, apollo::protocol::MessageCodec::encode(ping, 0)));
@@ -460,7 +460,7 @@ bool test_gateway_drain_replacement_serves_newcomers() {
     TEST_ASSERT(newcomer_new.recvFrame(received),
                 "replacement served newcomer (pong)");
 
-    // 旧网关既有连接自然离开 → drained（face 2 自然排空）
+    // Old gateway's existing connections depart naturally -> drained (face 2 natural drain)
     a.close();
     b.close();
     DrainReply drained;
@@ -475,7 +475,7 @@ bool test_gateway_drain_replacement_serves_newcomers() {
     TEST_ASSERT(drained.detail.find("all client connections left") != std::string::npos,
                 "old gateway natural drain detail");
 
-    // 旧网关排空完成后新网关服务不中断（第二探针）
+    // New gateway service is uninterrupted after the old gateway finishes draining (second probe)
     apollo::protocol::Ping ping2;
     ping2.timestamp = 889;
     newcomer_new.sendAll(frame_bytes(2, 0, apollo::protocol::MessageCodec::encode(ping2, 0)));
@@ -489,7 +489,7 @@ bool test_gateway_drain_replacement_serves_newcomers() {
     return true;
 }
 
-// 受理面口径：未知 op 显式拒（不静默，detail 点名）
+// Acceptance-surface contract: unknown ops are explicitly rejected (not silent, named in the detail)
 bool test_gateway_drain_unknown_op() {
     std::cout << "Running: test_gateway_drain_unknown_op..." << std::endl;
 

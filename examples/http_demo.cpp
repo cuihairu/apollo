@@ -1,6 +1,6 @@
 /**
  * @file http_demo.cpp
- * @brief HTTP 服务器和客户端使用示例
+ * @brief HTTP server and client usage example
  */
 
 #include "apollo/net/http.h"
@@ -15,18 +15,18 @@ using namespace apollo::net;
 using namespace apollo::net::http;
 
 //==============================================================================
-// 示例 1: 基本 HTTP 服务器
+// Example 1: basic HTTP server
 //==============================================================================
 
 void basicHttpServer() {
     std::cout << "\n========== 示例 1: 基本 HTTP 服务器 ==========\n" << std::endl;
 
-    // 注意: HttpServer 是 http.cpp 中的内部类
-    // 这里演示如何使用路由系统
+    // Note: HttpServer is an internal class in http.cpp
+    // Here we demonstrate how to use the routing system
 
     Router router;
 
-    // 添加路由
+    // Add routes
     router.get("/", [](const Request& req) -> Response {
         std::string html = R"(
             <!DOCTYPE html>
@@ -63,22 +63,22 @@ void basicHttpServer() {
         return response;
     });
 
-    // 带路径参数的路由 (通配符匹配)
+    // Route with a path parameter (wildcard match)
     router.get("/api/user/*", [](const Request& req) -> Response {
-        std::string userId = req.uri.substr(10); // 去掉 "/api/user/"
+        std::string userId = req.uri.substr(10); // Strip "/api/user/"
         Response response;
         response.setJson("{\"id\":" + userId + ",\"name\":\"User " + userId + "\"}");
         return response;
     });
 
-    // POST 请求处理
+    // POST request handler
     router.post("/api/data", [](const Request& req) -> Response {
         Response response;
         response.setJson("{\"received\":" + req.body + "}");
         return response;
     });
 
-    // 测试路由
+    // Test the routes
     {
         Request testReq;
         testReq.method = Method::Get;
@@ -99,28 +99,28 @@ void basicHttpServer() {
 }
 
 //==============================================================================
-// 示例 2: HTTP 请求构建
+// Example 2: HTTP request construction
 //==============================================================================
 
 void httpRequestBuilding() {
     std::cout << "\n========== 示例 2: HTTP 请求构建 ==========\n" << std::endl;
 
-    // 构建请求
+    // Build the request
     Request request;
     request.method = Method::Post;
     request.uri = "/api/users";
     request.version = Version::HTTP_1_1();
 
-    // 设置头部
+    // Set headers
     request.headers.setContentType("application/json");
     request.headers.setContentLength(25);
     request.headers.set("Authorization", "Bearer token123");
     request.headers.setUserAgent("ApolloHTTP/1.0");
 
-    // 设置请求体
+    // Set the request body
     request.body = R"({"name":"test","age":18})";
 
-    // 打印请求
+    // Print the request
     std::cout << "Method: " << toString(request.method) << std::endl;
     std::cout << "URI: " << request.uri << std::endl;
     std::cout << "Content-Type: " << request.headers.contentType() << std::endl;
@@ -129,13 +129,13 @@ void httpRequestBuilding() {
 }
 
 //==============================================================================
-// 示例 3: HTTP 响应构建
+// Example 3: HTTP response construction
 //==============================================================================
 
 void httpResponseBuilding() {
     std::cout << "\n========== 示例 3: HTTP 响应构建 ==========\n" << std::endl;
 
-    // 使用工厂方法创建响应
+    // Create responses using factory methods
     {
         auto resp = Response::ok("Hello, World!");
         std::cout << "OK Response:\n" << resp.toString() << std::endl;
@@ -151,7 +151,7 @@ void httpResponseBuilding() {
         std::cout << "JSON Response:\n" << resp.toString() << std::endl;
     }
 
-    // 自定义响应
+    // Custom response
     {
         Response resp;
         resp.status = StatusCode::Created;
@@ -164,13 +164,13 @@ void httpResponseBuilding() {
 }
 
 //==============================================================================
-// 示例 4: 请求解析
+// Example 4: request parsing
 //==============================================================================
 
 void requestParsing() {
     std::cout << "\n========== 示例 4: 请求解析 ==========\n" << std::endl;
 
-    // 模拟 HTTP 请求字符串
+    // Simulated HTTP request string
     std::string rawRequest =
         "POST /api/users?debug=true HTTP/1.1\r\n"
         "Host: localhost:8080\r\n"
@@ -199,13 +199,13 @@ void requestParsing() {
 }
 
 //==============================================================================
-// 示例 5: 状态码使用
+// Example 5: status code usage
 //==============================================================================
 
 void statusCodeDemo() {
     std::cout << "\n========== 示例 5: 状态码使用 ==========\n" << std::endl;
 
-    // 常用状态码
+    // Common status codes
     std::cout << "200 OK: " << toString(StatusCode::OK) << std::endl;
     std::cout << "201 Created: " << toString(StatusCode::Created) << std::endl;
     std::cout << "204 No Content: " << toString(StatusCode::NoContent) << std::endl;
@@ -221,7 +221,7 @@ void statusCodeDemo() {
 }
 
 //==============================================================================
-// 示例 6: 头部操作
+// Example 6: header operations
 //==============================================================================
 
 void headersDemo() {
@@ -229,22 +229,22 @@ void headersDemo() {
 
     Headers headers;
 
-    // 设置头部 (不区分大小写)
+    // Set a header (case-insensitive)
     headers.setContentType("application/json");
     headers.setContentLength(100);
     headers.set("User-Agent", "ApolloClient/1.0");
     headers.set("Authorization", "Bearer token123");
 
-    // 获取头部 (不区分大小写)
+    // Get a header (case-insensitive)
     std::cout << "Content-Type: " << headers.contentType() << std::endl;
     std::cout << "Content-Length: " << headers.contentLength() << std::endl;
     std::cout << "USER-AGENT: " << headers.get("USER-AGENT") << std::endl;
     std::cout << "authorization: " << headers.get("authorization") << std::endl;
 
-    // 检查头部存在
+    // Check whether a header exists
     std::cout << "Has Authorization? " << (headers.has("Authorization") ? "Yes" : "No") << std::endl;
 
-    // 遍历所有头部
+    // Iterate over all headers
     std::cout << "\nAll headers:" << std::endl;
     for (const auto& [key, value] : headers.headers) {
         std::cout << "  " << key << ": " << value << std::endl;
@@ -252,13 +252,13 @@ void headersDemo() {
 }
 
 //==============================================================================
-// 示例 7: 完整的 RESTful API 模拟
+// Example 7: complete RESTful API simulation
 //==============================================================================
 
 void restfulApiSimulation() {
     std::cout << "\n========== 示例 7: RESTful API 模拟 ==========\n" << std::endl;
 
-    // 简单的内存存储
+    // Simple in-memory store
     struct User {
         int id;
         std::string name;
@@ -272,7 +272,7 @@ void restfulApiSimulation() {
 
     Router api;
 
-    // GET /users - 获取所有用户
+    // GET /users - fetch all users
     api.get("/users", [&](const Request& req) -> Response {
         std::string json = "[";
         for (size_t i = 0; i < users.size(); ++i) {
@@ -285,9 +285,9 @@ void restfulApiSimulation() {
         return Response::json(json);
     });
 
-    // GET /users/{id} - 获取单个用户
+    // GET /users/{id} - fetch a single user
     api.get("/users/*", [&](const Request& req) -> Response {
-        std::string idStr = req.uri.substr(8); // 去掉 "/users/"
+        std::string idStr = req.uri.substr(8); // Strip "/users/"
         int id = std::stoi(idStr);
 
         for (const auto& user : users) {
@@ -301,9 +301,9 @@ void restfulApiSimulation() {
         return Response::notFound("User not found");
     });
 
-    // POST /users - 创建用户
+    // POST /users - create a user
     api.post("/users", [&](const Request& req) -> Response {
-        // 简化处理: 实际需要解析 JSON
+        // Simplified: a real implementation needs to parse JSON
         User newUser;
         newUser.id = users.size() + 1;
         newUser.name = "New User";
@@ -314,7 +314,7 @@ void restfulApiSimulation() {
                              ",\"message\":\"User created\"}");
     });
 
-    // 模拟 API 调用
+    // Simulate API calls
     {
         Request req;
         req.method = Method::Get;
@@ -341,7 +341,7 @@ void restfulApiSimulation() {
 }
 
 //==============================================================================
-// 主函数
+// Main function
 //==============================================================================
 
 int main() {

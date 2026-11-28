@@ -23,8 +23,8 @@ std::vector<HistoryEntry> ChangeHistory::entries_since(std::uint64_t since_seq) 
         return result;
     }
 
-    // 环形缓冲中条目按写入顺序排列
-    // 起始位置：若已覆盖，head_ 是最旧条目；否则 0 是最早条目
+    // Entries in the ring buffer are laid out in write order
+    // Start position: once wrapped, head_ is the oldest entry; otherwise 0 is the earliest
     std::size_t start = (size_ == capacity_) ? head_ : 0;
 
     for (std::size_t i = 0; i < size_; ++i) {

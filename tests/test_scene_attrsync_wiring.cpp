@@ -1,15 +1,18 @@
-// Scene × AttrSyncManager AOI 事件接线测试（attribute-sync §4.1，2026-10-14 批）。
+// Scene × AttrSyncManager AOI event-wiring tests (attribute-sync §4.1, 2026-10-14 batch).
 //
-// 覆盖：
-//   - attach 后既有实体/avatar 注册面（attach 前 spawn / attach 后 spawn/enter）
-//   - AOI Enter/Sync 首见 → ViewerState 建 + 快照帧（deltas 已填全量当前值，批 8）
-//   - AOI Leave → ViewerState 回收
-//   - 视野内移动（Sync）不重复触发；出视野再进 → 重建 + 重新首见
-//   - detach 后 AOI 事件不再驱动 manager
-//   - 首见后 set_attribute → collect 出 delta 帧（端到端路径）
+// Coverage:
+//   - registration surface for existing entities/avatars after attach (spawn before attach /
+//     spawn + enter after attach)
+//   - AOI Enter/Sync first sight → ViewerState creation + snapshot frame (deltas filled with
+//     all current values, batch 8)
+//   - AOI Leave → ViewerState recycling
+//   - in-view movement (Sync) does not re-trigger; leaving and re-entering view → rebuild +
+//     fresh first sight
+//   - after detach, AOI events no longer drive the manager
+//   - set_attribute after first sight → a delta frame from collect (end-to-end path)
 //
-// 空间布局：默认 SceneAoi(0,0,1,20) = 1x1 网格 + 半径 20；
-//   A(1,1,0) B(2,1,0) 互见；A 移 (100,1,0) 出视野。
+// Spatial layout: default SceneAoi(0,0,1,20) = 1x1 grid + radius 20;
+//   A(1,1,0) and B(2,1,0) see each other; A moves to (100,1,0) and leaves the view.
 
 #include <cstdint>
 #include <memory>
@@ -47,7 +50,7 @@ std::shared_ptr<apollo::game::core::Entity> make_entity(std::uint64_t id) {
 
 }  // namespace
 
-// ── 注册面 ──────────────────────────────────────────────────
+// ── registration surface ──────────────────────────────────────────────────
 
 TEST(SceneAttrSyncWiring, AttachRegistersExistingEntities) {
     AttrSyncManager mgr;
@@ -72,22 +75,23 @@ TEST(SceneAttrSyncWiring, SpawnAfterAttachRegisters) {
     EXPECT_TRUE(mgr.has_entity(9003));
 }
 
-// ── 首见与双向可见 ──────────────────────────────────────────
+// ── first sight and mutual visibility ─────────────────────────────────────
 
 TEST(SceneAttrSyncWiring, AvatarEnterBuildsMutualViewerStates) {
     AttrSyncManager mgr;
     Scene scene(1u, "s");
     scene.attach_attrsync(mgr);
 
-    // A 先入：无既有实体，无事件
+    // A enters first: no existing entities, no events.
     EXPECT_TRUE(scene.enter(make_avatar(1, kEntityA), {1.0f, 1.0f, 0.0f}));
-    // B 入 A 半径内：Sync(B,A) + Enter(A,B) 两侧首见
+    // B enters within A's radius: Sync(B,A) + Enter(A,B) = first sight on both sides.
     EXPECT_TRUE(scene.enter(make_avatar(2, kEntityB), {2.0f, 1.0f, 0.0f}));
 
-    EXPECT_TRUE(mgr.has_viewer(kEntityA, kEntityB));  // A 看得到 B
-    EXPECT_TRUE(mgr.has_viewer(kEntityB, kEntityA));  // B 看得到 A
+    EXPECT_TRUE(mgr.has_viewer(kEntityA, kEntityB));  // A can see B
+    EXPECT_TRUE(mgr.has_viewer(kEntityB, kEntityA));  // B can see A
 
-    // 双向各出一帧（无属性实体首见帧为空——快照标记面见下一用例）
+    // One frame per direction (an entity with no attributes yields an empty first-sight frame;
+    // the snapshot marker surface is covered by the next case).
     auto frames = scene.drain_attrsync_frames();
     ASSERT_EQ(frames.size(), 2u);
     EXPECT_NE(frames[0].entity_id, frames[1].entity_id);
@@ -100,23 +104,24 @@ TEST(SceneAttrSyncWiring, FirstSightFramesCarrySubjectIds) {
     scene.attach_attrsync(mgr);
 
     EXPECT_TRUE(scene.enter(make_avatar(1, kEntityA), {1.0f, 1.0f, 0.0f}));
-    mgr.set_attribute(kEntityA, 1, 100);  // A 的属性（注册随 enter 自动完成）
+    mgr.set_attribute(kEntityA, 1, 100);  // A's attribute (registration is automatic on enter)
     EXPECT_TRUE(scene.enter(make_avatar(2, kEntityB), {2.0f, 1.0f, 0.0f}));
 
     auto frames = scene.drain_attrsync_frames();
-    // 事件序：Sync(B,A) → 帧(entity=A)；Enter(A,B) → 帧(entity=B)
+    // Event order: Sync(B,A) → frame(entity=A); Enter(A,B) → frame(entity=B).
     ASSERT_EQ(frames.size(), 2u);
     EXPECT_EQ(frames[0].entity_id, kEntityA);
-    // A 有属性 → 首见快照帧：负载含全量当前值（§3.3 组装批落地）
+    // A has an attribute → first-sight snapshot frame: payload carries all current values
+    // (landed by the §3.3 assembly batch).
     EXPECT_TRUE(frames[0].is_snapshot);
     ASSERT_EQ(frames[0].deltas.size(), 1u);
     EXPECT_EQ(frames[0].deltas[0].attr_id, 1u);
     EXPECT_EQ(frames[0].deltas[0].value, 100);
-    EXPECT_EQ(frames[1].entity_id, kEntityB);  // B 进场时无属性 → 空帧
+    EXPECT_EQ(frames[1].entity_id, kEntityB);  // B had no attributes on entry → empty frame
     EXPECT_FALSE(frames[1].is_snapshot);
 }
 
-// ── Leave 回收 ──────────────────────────────────────────────
+// ── Leave recycling ────────────────────────────────────────────────────────
 
 TEST(SceneAttrSyncWiring, LeaveSceneRecyclesViewerStates) {
     AttrSyncManager mgr;
@@ -131,11 +136,11 @@ TEST(SceneAttrSyncWiring, LeaveSceneRecyclesViewerStates) {
 
     EXPECT_FALSE(mgr.has_viewer(kEntityA, kEntityB));
     EXPECT_FALSE(mgr.has_viewer(kEntityB, kEntityA));
-    // 离开不出新帧（销毁消息发送面留 P3-2）
+    // Leaving emits no new frame (the destroy-message sending surface is left at P3-2).
     EXPECT_TRUE(scene.drain_attrsync_frames().empty());
 }
 
-// ── 视野内移动不触发协议 ────────────────────────────────────
+// ── in-view movement does not trigger protocol ────────────────────────────
 
 TEST(SceneAttrSyncWiring, MoveWithinViewDoesNotResnapshot) {
     AttrSyncManager mgr;
@@ -147,11 +152,11 @@ TEST(SceneAttrSyncWiring, MoveWithinViewDoesNotResnapshot) {
 
     scene.aoi().move(EntityId(kEntityA), {3.0f, 2.0f, 0.0f});
 
-    EXPECT_TRUE(mgr.has_viewer(kEntityA, kEntityB));  // 仍互见
-    EXPECT_TRUE(scene.drain_attrsync_frames().empty());  // Sync 不触发
+    EXPECT_TRUE(mgr.has_viewer(kEntityA, kEntityB));  // still mutually visible
+    EXPECT_TRUE(scene.drain_attrsync_frames().empty());  // Sync does not trigger
 }
 
-// ── 出视野回收 + 回进重建 ──────────────────────────────────
+// ── out-of-view recycling + rebuild on re-entry ───────────────────────────
 
 TEST(SceneAttrSyncWiring, MoveOutOfViewThenBackResnapshots) {
     AttrSyncManager mgr;
@@ -161,18 +166,18 @@ TEST(SceneAttrSyncWiring, MoveOutOfViewThenBackResnapshots) {
     scene.enter(make_avatar(2, kEntityB), {2.0f, 1.0f, 0.0f});
     static_cast<void>(scene.drain_attrsync_frames());
 
-    scene.aoi().move(EntityId(kEntityA), {100.0f, 1.0f, 0.0f});  // 出半径 20
+    scene.aoi().move(EntityId(kEntityA), {100.0f, 1.0f, 0.0f});  // beyond radius 20
     EXPECT_FALSE(mgr.has_viewer(kEntityA, kEntityB));
     EXPECT_FALSE(mgr.has_viewer(kEntityB, kEntityA));
     EXPECT_TRUE(scene.drain_attrsync_frames().empty());
 
-    scene.aoi().move(EntityId(kEntityA), {1.5f, 1.0f, 0.0f});  // 回到 B 半径
+    scene.aoi().move(EntityId(kEntityA), {1.5f, 1.0f, 0.0f});  // back within B's radius
     EXPECT_TRUE(mgr.has_viewer(kEntityA, kEntityB));
     EXPECT_TRUE(mgr.has_viewer(kEntityB, kEntityA));
-    EXPECT_EQ(scene.drain_attrsync_frames().size(), 2u);  // 双向重新首见
+    EXPECT_EQ(scene.drain_attrsync_frames().size(), 2u);  // mutual fresh first sight
 }
 
-// ── detach 断驱动 ──────────────────────────────────────────
+// ── detach stops the wiring ───────────────────────────────────────────────
 
 TEST(SceneAttrSyncWiring, DetachStopsWiring) {
     AttrSyncManager mgr;
@@ -187,21 +192,21 @@ TEST(SceneAttrSyncWiring, DetachStopsWiring) {
     EXPECT_FALSE(mgr.has_viewer(kEntityB, kEntityA));
 }
 
-// ── 首见后 delta 端到端 ────────────────────────────────────
+// ── delta end-to-end after first sight ────────────────────────────────────
 
 TEST(SceneAttrSyncWiring, DeltaFlowsAfterFirstSight) {
     AttrSyncManager mgr;
     Scene scene(1u, "s");
     scene.attach_attrsync(mgr);
     scene.enter(make_avatar(1, kEntityA), {1.0f, 1.0f, 0.0f});
-    mgr.set_attribute(kEntityA, 1, 100);  // 首见前 A 已有属性
+    mgr.set_attribute(kEntityA, 1, 100);  // A already has an attribute before first sight
     scene.enter(make_avatar(2, kEntityB), {2.0f, 1.0f, 0.0f});
-    // 首见：快照标记帧 + acked 推进到 world_seq=1
+    // First sight: snapshot-marker frame + acked advanced to world_seq=1.
     static_cast<void>(scene.drain_attrsync_frames());
 
-    mgr.set_attribute(kEntityA, 2, 200);  // 首见后的新变更 → delta
+    mgr.set_attribute(kEntityA, 2, 200);  // new change after first sight → delta
 
-    auto frames = mgr.collect(kEntityB, kEntityA);  // B 视角的 A 属性增量
+    auto frames = mgr.collect(kEntityB, kEntityA);  // A's attribute delta from B's viewpoint
     ASSERT_EQ(frames.size(), 1u);
     EXPECT_FALSE(frames[0].is_snapshot);
     ASSERT_EQ(frames[0].deltas.size(), 1u);
@@ -209,7 +214,7 @@ TEST(SceneAttrSyncWiring, DeltaFlowsAfterFirstSight) {
     EXPECT_EQ(frames[0].deltas[0].value, 200);
 }
 
-// ── 域投影端到端（§2.2）────────────────────────────────────
+// ── domain projection end-to-end (§2.2) ───────────────────────────────────
 
 TEST(SceneAttrSyncWiring, FirstSightHidesSelfDomainFromOther) {
     AttrSyncManager mgr;
@@ -222,10 +227,10 @@ TEST(SceneAttrSyncWiring, FirstSightHidesSelfDomainFromOther) {
     EXPECT_TRUE(scene.enter(make_avatar(2, kEntityB), {2.0f, 1.0f, 0.0f}));
 
     auto frames = scene.drain_attrsync_frames();
-    // 事件序：Sync(B,A) → 帧(entity=A)；B 视角看不到 A 的 SELF 域属性
+    // Event order: Sync(B,A) → frame(entity=A); B cannot see A's SELF-domain attribute.
     ASSERT_EQ(frames.size(), 2u);
     EXPECT_EQ(frames[0].entity_id, kEntityA);
     EXPECT_TRUE(frames[0].is_snapshot);
-    EXPECT_TRUE(frames[0].deltas.empty());  // 快照负载被域裁剪
+    EXPECT_TRUE(frames[0].deltas.empty());  // snapshot payload pruned by domain
     EXPECT_EQ(frames[1].entity_id, kEntityB);
 }

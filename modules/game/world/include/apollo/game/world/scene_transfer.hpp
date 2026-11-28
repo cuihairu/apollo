@@ -11,37 +11,49 @@
 
 namespace apollo::game::world {
 
-// 换幕（Scene Transfer）流程模块——P1-1，lifecycle §2.3 六差距收口：
+// Scene Transfer flow module — P1-1, lifecycle section 2.3, closing out the
+// six gaps:
 //
-//   prepare（准入）→ begin（会话 TransferringOut）→ detach（旧 Avatar 销毁）
-//   → attach（新 scene 重建 Avatar，Avatar 投影）→ state sync（会话字段确认）
-//   → complete（resume 回 Active）
+//   prepare (admission) -> begin (session moves to TransferringOut) ->
+//   detach (old Avatar destroyed) -> attach (rebuild the Avatar in the new
+//   scene via Avatar projection) -> state sync (session fields confirmed) ->
+//   complete (resume back to Active)
 //
-// 六差距逐条落点：
-//   1. 准入/驳回   —— Prepare 阶段显式校验（会话态、目标 scene 存在、
-//                     目标 instance 态放行），驳回原因可观察；
-//   2. 对象投影   —— detach 销毁旧 Avatar，attach 以 Avatar 投影重建
-//                     （不再字段搬运）；
-//   3. 失败回滚   —— attach 失败（重复进入等）回滚：会话 abort + 原 scene
-//                     原落点重进；回滚再失败给 RollbackFailed（终态错误）；
-//   4. 断线在转移中 —— 会话层原语 suspend_from_transfer（Transferring→
-//                     Suspended 挂机窗口，pending 保留）；重连后可确认
-//                     （complete）或回滚（abort）——见 world_session.hpp；
-//   5. AOI 重建   —— attach 走 Scene::enter（AOI 入列随之完成）；
-//   6. 目标不存在 —— prepare 显式驳回（PrepareFailed），不再静默同场搬运。
+// Where each of the six gaps lands:
+//   1. Admission/rejection — the Prepare stage validates explicitly (session
+//      state, target scene existence, target instance state admission), with
+//      an observable rejection reason;
+//   2. Object projection — detach destroys the old Avatar and attach rebuilds
+//      it from the Avatar projection (no more field-by-field copying);
+//   3. Failure rollback — on attach failure (duplicate entry etc.) roll back:
+//      abort the session and re-enter the source scene at the original
+//      landing spot; if the rollback itself fails, report RollbackFailed
+//      (a terminal error);
+//   4. Disconnect mid-transfer — the session-layer primitive
+//      suspend_from_transfer (Transferring -> Suspended suspension window,
+//      pending kept); after reconnect it can be confirmed (complete) or
+//      rolled back (abort) — see world_session.hpp;
+//   5. AOI rebuild — attach goes through Scene::enter (the AOI enqueue
+//      happens with it);
+//   6. Target absent — prepare rejects explicitly (PrepareFailed); no more
+//      silent same-scene shuffling.
 
-// 转移请求（落点由玩法/请求方给出；换幕坐标不带走——易失态清零）
+// Transfer request (the landing spot is supplied by gameplay/the requester;
+// scene-change coordinates do not carry over — volatile state is cleared)
 struct SceneTransferRequest {
     apollo::game::core::PlayerId player_id{};
     std::uint64_t target_scene_id = 0;
     SceneAoi::Vec3 landing{};
-    // 可选投影源 = 只读玩法快照（值语义）：nullopt = 无快照，Avatar 以出厂
-    // 态进场。跨界只传快照值，不传 base::Avatar* 指针（todo L84：禁止跨界
-    // 使用本地 Anchor 指针修改资料）；结算类结果单向落回 Base 不属本流程。
+    // Optional projection source = read-only gameplay snapshot (value
+    // semantics): nullopt means no snapshot and the Avatar enters in its
+    // factory state. Only snapshot values cross the boundary, never a
+    // base::Avatar* pointer (todo L84: using a local Anchor pointer across the
+    // boundary to modify player data is forbidden); settlement-style results
+    // flowing back to Base one-way are outside this flow.
     std::optional<apollo::game::base::GameplaySnapshot> gameplay_snapshot;
 };
 
-// 流程步骤（失败定位可观察）
+// Flow steps (observable failure localization)
 enum class SceneTransferStep : std::uint8_t {
     Prepare = 0,
     BeginSession,
@@ -50,16 +62,21 @@ enum class SceneTransferStep : std::uint8_t {
     Complete,
 };
 
-// 结果码（六差距收口的可观察面）
+// Result codes (the observable face of the six-gap close-out)
 enum class SceneTransferResult : std::uint8_t {
     Ok = 0,
-    UnknownSession,     // 会话不存在
-    RejectedByState,    // 准入驳回：会话非 Active（转移/离场中不可再发起）
-    PrepareFailed,      // 准入驳回：目标 scene 不存在 / 目标 instance 态不放行
-    AttachFailed,       // attach 失败（已回滚至原 scene）
-    RollbackFailed,     // 回滚也失败（原 scene 不可回）——调用方须隔离会话
-    CommitInconsistent, // D16/D25 提交后失败：目标成员资格已提交保留（不自动
-                        // 回滚），调用方按已提交决定对账/隔离
+    UnknownSession,     // session does not exist
+    RejectedByState,    // admission rejected: session not Active (cannot
+                        // initiate again while transferring/leaving)
+    PrepareFailed,      // admission rejected: target scene absent / target
+                        // instance state does not admit
+    AttachFailed,       // attach failed (already rolled back to the source scene)
+    RollbackFailed,     // rollback also failed (source scene unrecoverable) —
+                        // the caller must isolate the session
+    CommitInconsistent, // post-commit failure per D16/D25: target membership
+                        // was committed and stays (no automatic rollback);
+                        // the caller reconciles or isolates based on what was
+                        // committed
 };
 
 std::string_view to_string(SceneTransferResult result);
@@ -73,33 +90,46 @@ struct SceneTransferOutcome {
     [[nodiscard]] bool ok() const noexcept { return result == SceneTransferResult::Ok; }
 };
 
-// 执行换幕：单进程两 scene 间端到端（World + 会话管理器即全部依赖；
-// 跨进程的镜像/路由面留 P3）。失败时保证「要么落在目标、要么回到原场」
-// 的不变量，绝不悬空（RollbackFailed 除外——该终态必须上报）。
+// Execute a scene transfer: end to end between two scenes in one process
+// (World + the session manager are the entire dependency set; the
+// cross-process mirror/routing faces wait for P3). On failure it preserves
+// the invariant "either land on the target or return to the source scene",
+// never left dangling (except RollbackFailed — that terminal state must be
+// reported).
 SceneTransferOutcome execute_scene_transfer(World& world,
                                             WorldSessionManager& sessions,
                                             const SceneTransferRequest& request);
 
-// ---- D16 迁移状态机：完整运行态随迁 + 五步逐步确认 ----
+// ---- D16 migration state machine: full runtime state migrates with the
+//      entity + five-step incremental confirmation ----
 //
-// 与 execute_scene_transfer（D15 换场原语，离场重建、易失态清零）的差异：
-//   1. 运行态随迁——源冻结捕获 AvatarRuntimeState（实体 ID/血量/输入序号
-//      水位），目标播种；快照（如有）只管长期属性，运行态覆盖播种值；
-//      落点坐标仍是请求易失态（不随迁）。
-//   2. 序反转——目标激活后才源清理（D15 是先 detach 后 attach）：
-//      条件提交前源对象全程未离场，取消即源解冻（无重建）。
-//   3. 五步逐步确认——confirmed_steps 逐位记录，失败定位到步；提交点
-//      （目标成员资格成立）之后不再自动回滚（D25：按已提交决定完成）。
+// Differences from execute_scene_transfer (the D15 scene-change primitive:
+// leave, rebuild, volatile state cleared):
+//   1. Runtime state migrates along — the source freeze captures
+//      AvatarRuntimeState (entity ID / HP / input sequence water level) and
+//      seeds it into the target; any snapshot only covers long-term
+//      attributes, and the runtime state overrides seeded values; landing
+//      coordinates remain request-volatile (not migrated).
+//   2. Order reversed — the source is cleaned up only after the target is
+//      activated (D15 detaches before attaching): before the conditional
+//      commit the source object never leaves, so cancelling just unfreezes
+//      the source (no rebuild).
+//   3. Five-step incremental confirmation — confirmed_steps records each
+//      step in a bit, localizing failures by step; after the commit point
+//      (target membership established) there is no automatic rollback
+//      (D25: complete according to the committed decision).
 //
-// 迁移 ID 持久提交（D16 §3.2 持久提交阶段）与跨 World 协调（D17）留
-// 跨进程批；本入口是同进程显式换场的迁移路径，五步语义与确认轨迹由
-// 后续 D20/D21 更新演练复用。
+// Persistent commit of the migration ID (D16 section 3.2, persistent commit
+// stage) and cross-World coordination (D17) wait for the cross-process batch;
+// this entry point is the same-process explicit scene-change migration path,
+// and its five-step semantics and confirmation trail are reused by the
+// subsequent D20/D21 update rehearsals.
 enum class SceneMigrationStep : std::uint8_t {
-    SourceFreeze = 0,   // 源冻结：准入校验 + 运行态捕获 + Avatar 冻结
-    TargetPrepare,      // 目标未激活准备：Avatar 重建 + 运行态播种（未进场）
-    Commit,             // 条件提交：目标成员资格成立（此后不自动回滚）
-    RouteProject,       // 路由投影更新：会话转移窗口 + 字段切换
-    ActivateAndCleanup, // 目标激活（complete resume）与源清理（幂等）
+    SourceFreeze = 0,   // source freeze: admission checks + runtime capture + Avatar freeze
+    TargetPrepare,      // target pre-activation prepare: Avatar rebuild + runtime seed (not entered)
+    Commit,             // conditional commit: target membership established (no auto rollback after this)
+    RouteProject,       // route projection update: session transfer window + field swap
+    ActivateAndCleanup, // target activation (complete/resume) + source cleanup (idempotent)
 };
 
 std::string_view to_string(SceneMigrationStep step);
@@ -109,7 +139,7 @@ struct SceneMigrationOutcome {
     SceneMigrationStep failed_at = SceneMigrationStep::SourceFreeze;
     std::uint64_t source_scene_id = 0;
     std::uint64_t target_scene_id = 0;
-    std::uint32_t confirmed_steps = 0;  // bit i = SceneMigrationStep i 已确认
+    std::uint32_t confirmed_steps = 0;  // bit i = SceneMigrationStep i confirmed
 
     [[nodiscard]] bool step_confirmed(SceneMigrationStep step) const noexcept {
         return (confirmed_steps & (std::uint32_t{1} << static_cast<std::uint32_t>(step))) != 0;
@@ -117,9 +147,11 @@ struct SceneMigrationOutcome {
     [[nodiscard]] bool ok() const noexcept { return result == SceneTransferResult::Ok; }
 };
 
-// 执行迁移：同进程显式换场的 D16 路径（运行态随迁 + 五步确认）。
-// 准入/驳回语义与 execute_scene_transfer 一致；另驳回「源无 Avatar」
-// （运行态无从捕获，PrepareFailed——不静默降级为重建）。
+// Execute a migration: the D16 path for an explicit scene change within one
+// process (runtime state migrates along + five-step confirmation).
+// Admission/rejection semantics match execute_scene_transfer; additionally it
+// rejects "source has no Avatar" (nothing to capture the runtime from,
+// PrepareFailed — no silent fallback to reconstruction).
 SceneMigrationOutcome execute_migration_transfer(World& world,
                                                  WorldSessionManager& sessions,
                                                  const SceneTransferRequest& request);

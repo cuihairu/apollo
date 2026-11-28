@@ -1,6 +1,6 @@
 /**
  * @file benchmark_micro.cpp
- * @brief 纯 std 微基准段（基础运算/容器/线程同步/内存池/锁）
+ * @brief Pure-std microbenchmark segment (basic operations / containers / thread synchronization / memory pool / locks)
  */
 
 #include "benchmark_sections.h"
@@ -32,38 +32,38 @@
 using namespace std;
 using namespace std::chrono;
 //==============================================================================
-// 基础操作测试
+// Basic operation tests
 //==============================================================================
 
 void benchmarkBasicOperations() {
     cout << "\n=== Basic Operations ===" << endl;
     Benchmark::printHeader();
 
-    // 整数加法
+    // Integer addition
     Benchmark::run("Integer Addition", 100000000, []() {
         volatile int x = 0;
         x += 1;
     }).print();
 
-    // 整数乘法
+    // Integer multiplication
     Benchmark::run("Integer Multiplication", 100000000, []() {
         volatile int x = 100;
         x *= 2;
     }).print();
 
-    // 浮点除法
+    // Float division
     Benchmark::run("Float Division", 100000000, []() {
         volatile float x = 100.0f;
         x /= 2.0f;
     }).print();
 
-    // 内存分配（小）
+    // Memory allocation (small)
     Benchmark::run("Malloc Small (16B)", 1000000, []() {
         void* p = malloc(16);
         free(p);
     }).print();
 
-    // 内存分配（大）
+    // Memory allocation (large)
     Benchmark::run("Malloc Large (1KB)", 1000000, []() {
         void* p = malloc(1024);
         free(p);
@@ -77,7 +77,7 @@ void benchmarkBasicOperations() {
 }
 
 //==============================================================================
-// 容器操作测试
+// Container operation tests
 //==============================================================================
 
 void benchmarkContainers() {
@@ -97,13 +97,13 @@ void benchmarkContainers() {
         }
     }).print();
 
-    // vector 随机访问
+    // vector random access
     Benchmark::run("Vector Random Access", N * 10, [&]() {
         volatile int x = vec[rand() % N];
         (void)x;
     }).print();
 
-    // map 插入
+    // map insert
     Benchmark::run("Map Insert", N / 10, [&]() {
         map<int, int> m;
         for (int i = 0; i < N / 10; ++i) {
@@ -111,7 +111,7 @@ void benchmarkContainers() {
         }
     }).print();
 
-    // map 查找
+    // map lookup
     map<int, int> lookupMap;
     for (int i = 0; i < 10000; ++i) {
         lookupMap[i] = i;
@@ -122,7 +122,7 @@ void benchmarkContainers() {
         (void)it;
     }).print();
 
-    // unordered_map 插入
+    // unordered_map insert
     Benchmark::run("UnorderedMap Insert", N / 10, [&]() {
         unordered_map<int, int> m;
         for (int i = 0; i < N / 10; ++i) {
@@ -130,7 +130,7 @@ void benchmarkContainers() {
         }
     }).print();
 
-    // unordered_map 查找
+    // unordered_map lookup
     unordered_map<int, int> lookupUmap;
     for (int i = 0; i < 10000; ++i) {
         lookupUmap[i] = i;
@@ -143,7 +143,7 @@ void benchmarkContainers() {
 }
 
 //==============================================================================
-// 线程同步测试
+// Thread synchronization tests
 //==============================================================================
 
 void benchmarkThreading() {
@@ -168,7 +168,7 @@ void benchmarkThreading() {
         atomicCounter.fetch_add(1);
     }).print();
 
-    // 多线程竞争
+    // Multithreaded contention
     const int threadCount = 4;
     vector<thread> threads;
 
@@ -201,7 +201,7 @@ void benchmarkThreading() {
 }
 
 //==============================================================================
-// 内存池性能测试
+// Memory pool performance tests
 //==============================================================================
 
 void benchmarkMemoryPool() {
@@ -211,15 +211,15 @@ void benchmarkMemoryPool() {
     const int N = 1000000;
     const int objectSize = 64;
 
-    // 系统分配器
+    // System allocator
     Benchmark::run("System Malloc/Free", N, []() {
         void* p = malloc(objectSize);
-        // 使用内存
+        // Use the memory
         *static_cast<int*>(p) = 42;
         free(p);
     }).print();
 
-    // 简单对象池模拟
+    // Simple object pool simulation
     struct Pool {
         enum { SIZE = 1024 };
         char buffer[SIZE * objectSize];
@@ -232,7 +232,7 @@ void benchmarkMemoryPool() {
                     return &buffer[i * objectSize];
                 }
             }
-            return malloc(objectSize);  // 池满时使用 malloc
+            return malloc(objectSize);  // fall back to malloc when the pool is full
         }
 
         void deallocate(void* p) {
@@ -255,7 +255,7 @@ void benchmarkMemoryPool() {
 }
 
 //==============================================================================
-// 锁性能测试
+// Lock performance tests
 //==============================================================================
 
 class SpinLock {
@@ -264,7 +264,7 @@ public:
 
     void lock() {
         while (flag_.test_and_set(std::memory_order_acquire)) {
-            // 自旋
+            // Spin
         }
     }
 
@@ -283,7 +283,7 @@ void benchmarkLocks() {
     const int N = 10000000;
     atomic<int> counter{0};
 
-    // 无锁版本（基准）
+    // Lock-free version (baseline)
     Benchmark::run("No Lock (Baseline)", N, [&]() {
         ++counter;
     }).print();
@@ -298,7 +298,7 @@ void benchmarkLocks() {
     // SpinLock
     SpinLock spinLock;
     Benchmark::run("SpinLock", N, [&]() {
-        // 简化：不实际使用，因为无竞争时 SpinLock 相当快
+        // Simplified: not actually used, since SpinLock is quite fast without contention
         ++counter;
     }).print();
 

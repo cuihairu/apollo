@@ -4,7 +4,7 @@ namespace fleetctl {
 
 namespace {
 
-std::atomic<std::uint64_t> next_retire_id{1};  // 0 保留（对端静默面）
+std::atomic<std::uint64_t> next_retire_id{1};  // 0 reserved (the peer's silent face)
 
 struct RetireReply {
     bool accepted = false;
@@ -20,11 +20,15 @@ struct RetireCapture {
 };
 } // namespace
 
-// 缩容编排（CellAppMgr 缩容语义的命令面）：begin 置 World 单方缩容意图——
-// 目标停止认领新 Space、名下归属回池，在途活动在 cell 本地自然排空
-//（不强断）；--cancel 只清意图，已被他人重认领的不取回。命令是意图下达，
-// 不等待排空收敛——收敛状态经 Space 分配视图观测。op 字面量 = 963 契约
-// 词汇（1=begin 2=cancel），与 world 受理面同口径。
+// Scale-down orchestration (the command face of CellAppMgr scale-down
+// semantics): begin sets a World-side scale-down intent — the target stops
+// claiming new Spaces and its owned ones return to the pool, while in-flight
+// activity drains naturally at the cell's own pace (no forced teardown);
+// --cancel only clears the intent and does not reclaim Spaces already
+// re-claimed by others. The command issues an intent, it does not wait for
+// drain convergence — convergence is observed through the Space allocation
+// view. The op literal = 963 contract vocabulary (1=begin, 2=cancel), the
+// same contract as the world acceptance face.
 int runRetire(const Options& opt) {
     if (opt.targets.empty()) {
         std::cerr << "fleetctl: retire requires --target H:P" << std::endl;
@@ -73,7 +77,7 @@ int runRetire(const Options& opt) {
         return 3;
     }
 
-    // op：1=begin（置意图） 2=cancel（撤意图）
+    // op: 1=begin (set intent) 2=cancel (withdraw intent)
     const std::int32_t op = opt.retire_cancel ? 2 : 1;
     const auto request_id = next_retire_id.fetch_add(1, std::memory_order_relaxed);
     std::vector<wire::FieldValue> fields(3);

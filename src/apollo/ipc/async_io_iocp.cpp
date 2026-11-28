@@ -1,6 +1,6 @@
 /**
  * @file async_io.cpp
- * @brief 跨平台异步 I/O 实现 (IOCP / io_uring / epoll / kqueue)
+ * @brief Cross-platform async I/O implementation (IOCP / io_uring / epoll / kqueue)
  */
 
 #include "apollo/ipc/async_io.h"
@@ -15,7 +15,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// IOCP 实现 (Windows)
+// IOCP implementation (Windows)
 //==============================================================================
 
 #ifdef APOLLO_IO_IOCP
@@ -33,13 +33,13 @@ bool IocpMultiplexer::start() {
         return true;
     }
 
-    // 创建完成端口
+    // Create the completion port
     iocpHandle_ = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
     if (!iocpHandle_) {
         return false;
     }
 
-    // 创建唤醒事件
+    // Create the wakeup event
     wakeupEvent_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!wakeupEvent_) {
         CloseHandle(iocpHandle_);
@@ -47,7 +47,7 @@ bool IocpMultiplexer::start() {
         return false;
     }
 
-    // 注册唤醒事件到完成端口
+    // Register the wakeup event with the completion port
     HANDLE result = CreateIoCompletionPort(wakeupEvent_, iocpHandle_, 1, 0);
     if (!result) {
         CloseHandle(wakeupEvent_);
@@ -68,7 +68,7 @@ void IocpMultiplexer::stop() {
     SetEvent(wakeupEvent_);
 
     if (iocpHandle_) {
-        // 等待一段时间让操作完成
+        // Give in-flight operations some time to complete
         Sleep(100);
         CloseHandle(iocpHandle_);
         iocpHandle_ = nullptr;
@@ -81,7 +81,7 @@ void IocpMultiplexer::stop() {
 }
 
 bool IocpMultiplexer::registerFd(int fd, uint32_t events) {
-    // 在 Windows 上，fd 实际上是 SOCKET
+    // On Windows, fd is actually a SOCKET
     HANDLE result = CreateIoCompletionPort(
         reinterpret_cast<HANDLE>(fd),
         iocpHandle_,
@@ -92,13 +92,13 @@ bool IocpMultiplexer::registerFd(int fd, uint32_t events) {
 }
 
 bool IocpMultiplexer::unregisterFd(int fd) {
-    // IOCP 不需要显式注销，关闭 fd 即可
+    // IOCP needs no explicit deregistration; closing the fd is enough
     (void)fd;
     return true;
 }
 
 bool IocpMultiplexer::modifyFd(int fd, uint32_t events) {
-    // IOCP 通过 post 操作自动处理
+    // IOCP handles this automatically through post operations
     (void)fd;
     (void)events;
     return true;
@@ -232,8 +232,8 @@ bool IocpMultiplexer::postConnect(int fd, const std::string& address, uint16_t p
         return false;
     }
 
-    // ConnectEx 需要函数指针动态加载
-    // 简化实现：这里使用同步方式，实际项目中应使用 ConnectEx
+    // ConnectEx needs to be loaded dynamically via a function pointer
+    // Simplified implementation: use a synchronous connect here; real projects should use ConnectEx
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -253,30 +253,30 @@ bool IocpMultiplexer::postConnect(int fd, const std::string& address, uint16_t p
         }
     }
 
-    // 异步连接成功
+    // Asynchronous connect succeeded
     pendingOps_++;
     return true;
 }
 
 uint64_t IocpMultiplexer::scheduleTimer(uint32_t delayMs, std::function<void()> callback) {
-    // 创建定时器队列
+    // Create the timer queue
     uint64_t timerId = nextTimerId_++;
 
-    // 使用 Windows Timer Queue
+    // Use the Windows Timer Queue
     HANDLE timerHandle = CreateWaitableTimer(nullptr, FALSE, nullptr);
     if (!timerHandle) {
         return 0;
     }
 
     LARGE_INTEGER dueTime;
-    dueTime.QuadPart = -static_cast<int64_t>(delayMs * 10000);  // 100ns 单位
+    dueTime.QuadPart = -static_cast<int64_t>(delayMs * 10000);  // 100ns units
 
     if (!SetWaitableTimer(timerHandle, &dueTime, 0, nullptr, nullptr, FALSE)) {
         CloseHandle(timerHandle);
         return 0;
     }
 
-    // 在独立线程中处理定时器（简化实现）
+    // Handle the timer in a separate thread (simplified implementation)
     std::thread([this, timerId, timerHandle, callback]() {
         WaitForSingleObject(timerHandle, INFINITE);
         CloseHandle(timerHandle);
@@ -289,7 +289,7 @@ uint64_t IocpMultiplexer::scheduleTimer(uint32_t delayMs, std::function<void()> 
 }
 
 bool IocpMultiplexer::cancelTimer(uint64_t timerId) {
-    // 简化实现：不支持取消
+    // Simplified implementation: cancellation is not supported
     (void)timerId;
     return false;
 }
@@ -310,7 +310,7 @@ void IocpMultiplexer::runOnce(uint32_t timeoutMs) {
     if (!result) {
         DWORD error = GetLastError();
         if (error == WAIT_TIMEOUT) {
-            return;  // 超时
+            return;  // Timed out
         }
     }
 
@@ -321,7 +321,7 @@ void IocpMultiplexer::runOnce(uint32_t timeoutMs) {
 
 void IocpMultiplexer::run() {
     while (running_) {
-        runOnce(100);  // 100ms 超时
+        runOnce(100);  // 100ms timeout
     }
 }
 

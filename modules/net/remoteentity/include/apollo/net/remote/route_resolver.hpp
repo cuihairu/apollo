@@ -1,14 +1,16 @@
 #pragma once
 //
-// RouteResolver — 路由解析器（remote-entity-call 四件套之一）。
+// RouteResolver — route resolver (one of the remote-entity-call four-part set).
 //
-// 根据 entity_id 找到当前真实宿主（target_app），校验 route version，
-// 决定是否需要转发。设计见 docs/zh/architecture/remote-entity-call-design.md
-// §5.4 + §7 route 过期处理。
+// Finds the current real host (target_app) for an entity_id, validates the
+// route version, and decides whether forwarding is needed.
+// Design: docs/zh/architecture/remote-entity-call-design.md
+// §5.4 + §7 stale-route handling.
 //
-// 线程纪律：resolve 为 const 只读；update_route/clear 由宿主单写者调用
-// （装配期或 route 刷新回调）。进程内路由表，跨进程路由刷新走 RouteControl
-// 消息（envelope kind=RouteControl）。
+// Threading discipline: resolve is const/read-only; update_route/clear are
+// called by the host's single writer (during assembly or from route refresh
+// callbacks). In-process route table; cross-process route refresh goes through
+// RouteControl messages (envelope kind=RouteControl).
 //
 
 #include <cstdint>
@@ -21,19 +23,19 @@ namespace apollo::net::remote {
 
 class RouteResolver {
 public:
-    // 解析实体当前路由；nullopt = 未知实体（需 route 刷新）
+    // Resolve the entity's current route; nullopt = unknown entity (route refresh needed)
     std::optional<RemoteEntityRef> resolve(std::uint64_t entity_id) const;
 
-    // 更新/插入路由（route_version 单调递增）
+    // Update/insert a route (route_version increases monotonically)
     void update_route(const RemoteEntityRef& ref);
 
-    // 清空路由表（进程重启/全量刷新）
+    // Clear the route table (process restart / full refresh)
     void clear();
 
-    // 当前路由版本（每次 update_route 递增）
+    // Current route version (incremented on every update_route)
     std::uint64_t route_version() const;
 
-    // 路由表大小
+    // Route table size
     std::size_t size() const;
 
 private:

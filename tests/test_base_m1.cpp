@@ -1,12 +1,12 @@
-// Zone M1 base 面 × login M1 base 客户端 e2e 测试（P4-4 批③：ZoneM1BaseTests）。
+// Zone M1 base face x login M1 base client e2e tests (P4-4 batch 3: ZoneM1BaseTests).
 //
-// 缝工厂两侧真实现直编（同 login_m1_admission_tests 惯例）：
-//   1. base_e2e：base-app 受理面（真 codec 假 handler——Activate/Bind 应答、
-//      AssignWorld 回 Unknown 错误包[base-app 真实分派语义，落点归 baseappmgr]）
-//      ↔ login base 客户端面全链 round-trip；
-//   2. base_unreachable：对端无监听 = 同步立即空返回 → 调用方降级缝
-//      （传输缺席 ≠ 会话事实，桩时代同缝）。
-// Windows 下 link TCP 底座不进本批，用例本体空转。
+// Both sides of the seam factory are wired with real implementations (same convention as login_m1_admission_tests):
+//   1. base_e2e: the base-app admission face (real codec, fake handler -- Activate/Bind replies,
+//      AssignWorld answered with an Unknown error envelope [real base-app dispatch semantics; the routing verdict belongs to baseappmgr])
+//      round-tripped end to end against the login base client face;
+//   2. base_unreachable: peer not listening = synchronous immediate empty return -> the caller degrades along the seam
+//      (transport absence != session fact; same seam as in the stub era).
+// The link TCP underlay is not in this batch on Windows; the test bodies idle.
 
 #include "player_store/m1_server.hpp"
 #include "login/m1_base_client.hpp"
@@ -43,9 +43,9 @@ namespace {
 
 namespace protocol = apollo::protocol;
 
-// base-app 真实分派同缝假 handler：Activate/Bind 应答（字段级回填）；
-// AssignWorld 与未知型 = Unknown message type 错误包（base-app dispatchRequest
-// 注记「落点裁决归 apps/manager」——错误包回程即 login 缝 throw 降级的前提面）。
+// Fake handler mirroring real base-app dispatch along the same seam: Activate/Bind replies (field-level echo);
+// AssignWorld and unknown types = an "Unknown message type" error envelope (the base-app dispatchRequest
+// notes that the routing verdict belongs to apps/manager -- the error envelope's return trip is the precondition for the login seam's throw-and-degrade path).
 std::vector<std::uint8_t> fake_base_handler(const std::uint8_t* frame, std::size_t size) {
     const std::vector<std::uint8_t> bytes(frame, frame + size);
     const auto header = protocol::MessageCodec::parseHeader(bytes);
@@ -81,7 +81,7 @@ std::vector<std::uint8_t> fake_base_handler(const std::uint8_t* frame, std::size
     return protocol::MessageCodec::encode(err, header.sessionId);
 }
 
-// 占一个临时端口再放手（unreachable 用例的死端口探针）。
+// Occupy an ephemeral port and then release it (the dead-port probe for the unreachable case).
 std::uint16_t pick_dead_port() {
     apollo::net::link::TcpListener probe;
     if (!probe.start("127.0.0.1", 0)) {
@@ -97,7 +97,7 @@ bool wait_peer_up(login::M1BaseClient& client) {
     return client.peerUp();
 }
 
-// 同步全帧调用便捷面（测试用：编帧 → call → 空返回即败）。
+// Convenience wrapper for a synchronous whole-frame call (test use: encode frame -> call -> empty return means failure).
 std::optional<std::vector<std::uint8_t>> call_frame(
     login::M1BaseClient& client, const std::vector<std::uint8_t>& frame) {
     return client.call(frame, std::chrono::milliseconds(500));
@@ -109,7 +109,7 @@ bool test_base_e2e() {
 #if !defined(_WIN32)
     player_store::PlayerStoreLinkServerConfig config;
     config.host = "127.0.0.1";
-    config.port = 0;  // 内核分配，listenPort() 读回
+    config.port = 0;  // kernel-assigned, read back via listenPort()
     config.route_json = APOLLO_BASEAPP_CONTRACT_ROUTE_JSON;
     auto server = player_store::makePlayerStoreLinkServer(config, fake_base_handler);
     TEST_ASSERT(server->start(), "base face starts");
@@ -124,13 +124,13 @@ bool test_base_e2e() {
     TEST_ASSERT(client != nullptr, "login base client starts");
 
     TEST_ASSERT(wait_peer_up(*client), "client dials base face");
-    // 握手收敛双向异步（client 先见 kUp，server 晚一拍）——等值轮而非单断言。
+    // Handshake convergence is asynchronous in both directions (the client sees kUp first, the server a beat later) -- poll until equal rather than a single assert.
     for (int i = 0; i < 500 && !server->peerConnected(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     TEST_ASSERT(server->peerConnected(), "face observes handshake");
 
-    // Activate：成功路径字段回填 + sessionId 透传。
+    // Activate: the success path echoes fields back and passes the sessionId through.
     protocol::PlayerActivateRequest activate;
     activate.playerId = 42;
     const auto activateResp =
@@ -150,7 +150,7 @@ bool test_base_e2e() {
         TEST_ASSERT(parsed.success && parsed.playerId == 42, "activate echo verbatim");
     }
 
-    // Activate：拒绝路径 success=false 原文回程（login 缝据此真拒）。
+    // Activate: the rejection path returns success=false verbatim (the login seam rejects for real based on this).
     activate.playerId = 0;
     const auto rejected =
         call_frame(*client, protocol::MessageCodec::encode(activate, 9));
@@ -166,7 +166,7 @@ bool test_base_e2e() {
                     "reject reason verbatim");
     }
 
-    // Bind：成功路径。
+    // Bind: success path.
     protocol::PlayerBindSessionRequest bind;
     bind.playerId = 42;
     bind.sessionId = 9;
@@ -187,8 +187,8 @@ bool test_base_e2e() {
         TEST_ASSERT(parsed.success, "bind accepted");
     }
 
-    // AssignWorld：base-app 不受理（落点归 baseappmgr）→ Unknown 错误包回程。
-    // login 缝的帧型校验据此 throw → catch 降级（桩时代同缝，批④ 换面）。
+    // AssignWorld: base-app does not admit it (the routing verdict belongs to baseappmgr) -> an Unknown error envelope comes back.
+    // The login seam's frame-type check throws on it -> caught and degraded (same seam as in the stub era; batch 4 swaps the face).
     protocol::PlayerAssignWorldRequest assign;
     assign.playerId = 42;
     const auto assignResp =
@@ -229,7 +229,7 @@ bool test_base_unreachable() {
     TEST_ASSERT(client != nullptr, "client starts (dial fails in background)");
     TEST_ASSERT(!client->peerUp(), "no peer on dead port");
 
-    // 对端缺席：call_async 非 kUp 即败 → 空返回（不在面内等满超时）。
+    // Peer absent: call_async fails unless kUp -> empty return (it does not wait out the full timeout inside the face).
     protocol::PlayerActivateRequest activate;
     activate.playerId = 1;
     const auto resp =

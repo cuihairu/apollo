@@ -1,10 +1,12 @@
-// lua_precompile — §3.5 构建期预编译工具：把 .lua 源编译为 .luac 产物 +
-// manifest 三元组（源 hash / bytecode hash / 格式签名）。
+// lua_precompile — §3.5 build-time precompile tool: compiles .lua sources into
+// .luac artifacts plus a manifest triple (source hash / bytecode hash / format
+// signature).
 //
-// 与运行期同链 vcpkg lua（bytecode 格式同源）；manifest 由本工具独占写
-// （运行期只读）。用法：
+// Uses the same vcpkg lua chain as the runtime (bytecode format shares the same
+// origin); the manifest is written exclusively by this tool (the runtime only
+// reads it). Usage:
 //   lua_precompile <cache_dir> <file.lua>...
-// 任一文件编译失败 = 非零退出且不写 manifest（构建闸）。
+// Any file failing to compile = non-zero exit and no manifest written (build gate).
 
 #include "apollo/script/lua_bytecode_cache.hpp"
 
@@ -98,7 +100,8 @@ int main(int argc, char* argv[]) {
         e.name = name;
         e.source_hash = apollo::script::fnv1a64(source.data(), source.size());
         e.bytecode_hash = apollo::script::fnv1a64(bytecode.data(), bytecode.size());
-        // 格式签名与运行期同宏同值（版本 + 尺寸集）；跨 Lua 小版本必不同。
+        // Format signature comes from the same macro with the same value as the
+        // runtime (version + size set); it must differ across Lua minor versions.
         e.format_sig = apollo::script::bytecode_format_signature();
 
         if (!write_file(cache_dir + "/" + name + ".luac", bytecode)) {
@@ -112,15 +115,17 @@ int main(int argc, char* argv[]) {
                   << std::endl;
     }
 
-    // manifest 全量重写（构建管线独占；全成功才落盘 = 构建闸）
+    // Full manifest rewrite (build pipeline exclusive; flushed to disk only when
+    // everything succeeds = build gate)
     std::ostringstream manifest;
     for (const auto& e : entries) {
         manifest << e.name << '\t' << apollo::script::to_hex(e.source_hash)
                  << '\t' << apollo::script::to_hex(e.bytecode_hash) << '\t'
                  << e.format_sig << '\n';
     }
-    // str() 只取一次（两次调用返回两份独立拷贝，跨拷贝迭代器区间 = UB，
-    // 实测写串：manifest 尾部黏出千余字节堆垃圾）。
+    // Call str() exactly once (two calls return two independent copies; an
+    // iterator range spanning copies = UB — observed in practice as corrupted
+    // writes: over a thousand bytes of heap garbage appended to the manifest).
     const std::string manifest_text = manifest.str();
     if (!write_file(cache_dir + "/manifest",
                     std::vector<std::uint8_t>(manifest_text.begin(),

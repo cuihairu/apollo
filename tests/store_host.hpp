@@ -1,9 +1,11 @@
 #pragma once
 
-// 独立 PlayerStore 宿主替身（L19 资料归属切换测试面）：store M1 面 +
-// 锚点全量重报面同口径装配（对齐 apps/base/src/main.cpp），替换
-// 原 WorldApp 宿主位。periodic 泵由测试侧 pump_until 循环驱动（同
-// base 主循环语义：启动即报 + interval 周期刷新，幂等 intake）。
+// Standalone PlayerStore host stand-in (L19 data-ownership switchover test
+// surface): the store M1 surface and anchor full-re-report surface assembled
+// under the same contract (aligned with apps/base/src/main.cpp), replacing the
+// original WorldApp host slot. The periodic pump is driven by the test-side
+// pump_until loop (same as the base main loop: report at startup + refresh
+// every interval, with idempotent intake).
 
 #include "player_store/player_store.hpp"
 #include "apollo/game/session/fleet_recovery.hpp"
@@ -24,8 +26,9 @@ struct StoreHost {
     std::uint64_t report_interval_ms = 0;
     std::chrono::steady_clock::time_point last_report{};
 
-    // report_port = 0 → 无报告面（纯 store 宿主）。开启时 component 号
-    // 必给（FleetReporter 拒 0）。构造即启动即报（恢复相位全量重报）。
+    // report_port = 0 → no reporting surface (pure store host). When enabled,
+    // a component id is mandatory (FleetReporter rejects 0). Construction
+    // starts and reports immediately (full re-report in the recovery phase).
     StoreHost(player_store::PlayerStoreConfig store_config,
               std::uint16_t report_port, std::uint64_t component_id,
               std::uint32_t zone, std::uint64_t interval_ms)
@@ -46,7 +49,8 @@ struct StoreHost {
         }
     }
 
-    // 周期全量重报泵：距上次报告 ≥ interval 才发（0 = 仅启动期一报）。
+    // Periodic full re-report pump: send only when >= interval has elapsed since
+    // the last report (0 = report only once at startup).
     void pump() {
         if (!reporter) return;
         const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -58,7 +62,8 @@ struct StoreHost {
         last_report = std::chrono::steady_clock::now();
     }
 
-    // 报告面退场（死亡拓扑演练：停发后 intake restore-not-kick 不再复活）。
+    // Reporting surface teardown (dead-topology drill: once reporting stops,
+    // intake restore-not-kick must not resurrect it).
     void stop_reports() {
         reporter.reset();
         transport.close();

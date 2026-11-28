@@ -1,19 +1,29 @@
-"""D31 最终拓扑同卷重接演练（L177；docs/review/2026-10-30-actions/06 §10）。
+"""D31 final topology same-volume reconnection drill (L177;
+docs/review/2026-10-30-actions/06 §10).
 
-五要素同卷：单区服 machined 编队（roster 双 database/base + 1 World +
-2 cellServer + 真实 gateway + 可恢复目录 epochs + world journal）上把
-已交付能力各面重接一遍——契约/真实网络（probe-login 经 9113 准入激活落
-base A → 958 结算）、持久化（probe-seed/credit/load 双库终态）、Base
-更新演练（fleetctl migrate 真编排 A→B + 拒旧 + 跨迁移去重）、gateway
-排空（954/955 ops 控制面真拨）、模拟面（963 真拨缩容 cell-22 + cell-21
-崩溃 machined 重启再注册）、管理面（world 崩溃重启 journal 重放 + cells
-复活重注册）、资料面（base-b 崩溃重启无锚点拒 = 无第二写入者）、目录
-D05 面（fleet down/up 后 epochs 水位保留、归属投影按内存态语义未登记）。
+All five elements on one volume: a single-zone machined formation (roster of
+two database/base pairs + 1 World + 2 cellServers + a real gateway +
+recoverable directory epochs + world journal) re-connects every delivered
+capability surface — contract/real network (probe-login admission activation
+via 9113 landing on base A → 958 settlement), persistence
+(probe-seed/credit/load final state across both DBs), Base update drill
+(fleetctl migrate real orchestration A→B + old-source rejection +
+cross-migration dedup), gateway drain (954/955 ops control plane dialed for
+real), simulation surface (963 real dial to retire cell-22 + cell-21 crash
+and machined restart/re-registration), admin surface (world crash/restart
+journal replay + cells resurrect and re-register), data surface (base-b
+crash/restart with no-anchor rejection = no second writer), directory D05
+surface (epochs watermark retained after fleet down/up, ownership projection
+unregistered per in-memory semantics).
 
-与 docs/06 §10 逐能力独立证据的差异：本演练不自起进程、能力各面在**同
-一拓扑**上发生（进程崩溃由 machined 1s 退避真重启）。未拍板/未实现面如
-实断言现状（不冒充）：归属投影重启不重建（resolve rc=2 = D05 内存态语
-义，重登激活重盖随 D22 单端点拍板）；活动级迁移/TCP 无断开不在本卷。
+Difference from docs/06 §10's per-capability independent evidence: this
+drill does not spawn processes itself; all surfaces occur on **one topology**
+(crashes are genuinely restarted by machined with 1s backoff). Undecided /
+unimplemented surfaces assert the status quo honestly (no pretending): the
+ownership projection is not rebuilt on restart (resolve rc=2 = D05 in-memory
+semantics; re-login activation re-stamping follows the D22 single-endpoint
+ruling); activity-level migration / no TCP disconnect are not in this
+volume.
 """
 import os
 import pathlib
@@ -71,7 +81,7 @@ def fleet_env(fleet_dir):
     env["APOLLO_BUILD_DIR"] = build_dir
     env["APOLLO_FLEET_DIR"] = fleet_dir
     env["APOLLO_FLEET_INTERFACES"] = "0"
-    env["APOLLO_FLEET_CELLS"] = "2"  # 五要素：2 个独立 cellServer
+    env["APOLLO_FLEET_CELLS"] = "2"  # Five elements: 2 independent cellServers
     return env
 
 
@@ -94,7 +104,7 @@ def wait_directory(env, timeout=30):
 
 
 def wait_base(port, timeout=30):
-    # 同 dev_fleet_two_base_smoke：未知玩家 credit 显式拒 = base 就绪。
+    # Same as dev_fleet_two_base_smoke: explicit credit rejection for an unknown player = base ready.
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         rc, line, _ = probe_raw(["--probe-base", str(port), "credit",
@@ -138,7 +148,8 @@ def wait_log(env, marker, from_pos, timeout=20):
 
 
 def fleet_child_pid(env, pattern):
-    """machined 子进程里按 cmdline 正则找成员 pid（崩溃重启后实时查）。"""
+    """Find a member pid among machined children via a cmdline regex (live
+    lookup after crash/restart)."""
     pidfile = pathlib.Path(env["APOLLO_FLEET_DIR"]) / "machined.pid"
     with pidfile.open() as handle:
         machined_pid = handle.read().strip()
@@ -151,7 +162,8 @@ def fleet_child_pid(env, pattern):
 
 
 def kill_member(env, pattern, timeout=20):
-    """SIGKILL 成员并确认 machined 拉起新进程（D23/D22 崩溃注入面）。"""
+    """SIGKILL a member and confirm machined brings up a new process
+    (D23/D22 crash-injection surface)."""
     old_pid = fleet_child_pid(env, pattern)
     assert old_pid, f"member not found for kill: {pattern}"
     deadline = time.monotonic() + timeout
@@ -167,7 +179,7 @@ def kill_member(env, pattern, timeout=20):
 with tempfile.TemporaryDirectory(prefix="apollo_d31_final_topology_") as directory:
     env = fleet_env(str(pathlib.Path(directory) / "fleet"))
 
-    # ---- 0. 五要素 roster：双 database/base + world + 2 cell + gateway ----
+    # ---- 0. Five-element roster: two database/base pairs + world + 2 cell + gateway ----
     roster = fleet(["roster"], env)
     roster_names = {line.split("|")[0].strip()
                     for line in roster.splitlines() if "|" in line}
@@ -175,7 +187,7 @@ with tempfile.TemporaryDirectory(prefix="apollo_d31_final_topology_") as directo
                  "world", "gateway", "cell-21", "cell-22"):
         assert name in roster_names, f"roster missing {name!r}: {sorted(roster_names)}"
 
-    # ---- 1. 同卷起编队（machined 按 roster 拉起全体成员）----
+    # ---- 1. Formation up on the same volume (machined brings up all members per roster) ----
     fleet(["up"], env, timeout=30)
     try:
         wait_directory(env)
@@ -183,17 +195,19 @@ with tempfile.TemporaryDirectory(prefix="apollo_d31_final_topology_") as directo
         wait_base(BASE_B_PORT)
         seed_player(DB_A_PORT, PLAYER)
 
-        # ---- 1b. 分配面活性：journal 空文件预建后 virgin 装载不触发
-        # 「无墓碑全池冻结」（boot 文件缺失 = journalMissingAtBoot_ 保守占位，
-        # 首个拨入冻结一切认领）；cell-21 认领 501/502、cell-22 认领 503
-        # 必须显形（认领标记缺席 = 分配面静默冻死）。
+        # ---- 1b. Allocation-surface liveness: after pre-creating an empty
+        # journal, a virgin load must not trigger "freeze the whole pool with
+        # no tombstones" (a missing boot file = journalMissingAtBoot_
+        # conservative placeholder, the first dial freezes all claims);
+        # cell-21 claiming 501/502 and cell-22 claiming 503 must surface
+        # (no claim markers = the allocation surface silently froze).
         whole_log = log_path(env).read_text(errors="replace")
         assert "missing journal evidence" not in whole_log, \
             "assignment freeze fired on virgin fleet"
         wait_log(env, "space assigned: space=501", 0)
         wait_log(env, "space assigned: space=503", 0)
 
-        # ---- 2. 契约/真实网络/持久化：准入激活落 A + 958 结算 ----
+        # ---- 2. Contract / real network / persistence: admission activation lands on A + 958 settlement ----
         rc, line = probe(["--probe-login", str(LOGIN_M1_PORT), "player1", "pass1"])
         assert rc == 0 and f"ok=1 player={PLAYER}" in line, f"login: {line}"
         rc, out = fleetctl(["resolve", "--host", "127.0.0.1", "--port",
@@ -204,7 +218,7 @@ with tempfile.TemporaryDirectory(prefix="apollo_d31_final_topology_") as directo
                           str(SETTLE_1), "120", "11"])
         assert rc == 0 and "accepted=1 duplicate=0" in line, f"credit: {line}"
 
-        # ---- 3. Base 更新演练（同卷）：migrate 真编排改派 B + 拒旧 + 去重 ----
+        # ---- 3. Base update drill (same volume): migrate real orchestration reassigns B + old-source rejection + dedup ----
         rc, out = fleetctl(["migrate", "--host", "127.0.0.1", "--port",
                             str(DIRECTORY_PORT), "--player", str(PLAYER),
                             "--source-port", str(BASE_A_PORT),
@@ -227,7 +241,7 @@ with tempfile.TemporaryDirectory(prefix="apollo_d31_final_topology_") as directo
         rc, line = probe(["--probe-load", str(DB_B_PORT), str(PLAYER)])
         assert rc == 0 and "exp=120 settled=1" in line, f"authoritative store: {line}"
 
-        # ---- 4. gateway 排空（954/955 ops 控制面真拨）：begin + status ----
+        # ---- 4. Gateway drain (954/955 ops control plane dialed for real): begin + status ----
         rc, line = ops_probe(["--probe-gateway-drain", str(GW_CONTROL_PORT), "1", "0"])
         assert rc == 0 and "GW_DRAIN ok=1" in line \
             and ("state=1" in line or "state=2" in line), f"drain begin: {line}"
@@ -235,7 +249,7 @@ with tempfile.TemporaryDirectory(prefix="apollo_d31_final_topology_") as directo
         assert rc == 0 and "GW_DRAIN ok=1" in line \
             and ("state=1" in line or "state=2" in line), f"drain status: {line}"
 
-        # ---- 5. 模拟面：963 真拨缩容 cell-22 + cell-21 崩溃重启再注册 ----
+        # ---- 5. Simulation surface: 963 real dial to retire cell-22 + cell-21 crash/restart/re-register ----
         rc, line = ops_probe(["--probe-cell-retire", str(WORLD_M1_PORT), "1", "22"])
         assert rc == 0 and "CELL_RETIRE accepted=1" in line, f"retire: {line}"
         pos = log_size(env)
@@ -243,18 +257,21 @@ with tempfile.TemporaryDirectory(prefix="apollo_d31_final_topology_") as directo
         assert new_pid, "cell-21 not restarted"
         wait_log(env, "Cell registration: dialing 127.0.0.1:9101 as cell-21", pos)
 
-        # ---- 6. 管理面：world 崩溃重启 journal 重放 + cell 复活重注册 ----
+        # ---- 6. Admin surface: world crash/restart journal replay + cell resurrection and re-registration ----
         pos = log_size(env)
         kill_member(env, "world --world-id 1")
         wait_log(env, "world journal loaded", pos)
-        # cell 侧启动标记只在进程首启打一次；重启后重拨由 world 受理面显形
-        # （cell registered / cell re-registered 均含 "id=21 epoch="）。
+        # The cell-side startup marker is emitted only on the first process
+        # start; after a restart, re-dialing is surfaced by the world
+        # accepting side (both "cell registered" and "cell re-registered"
+        # carry "id=21 epoch=").
         wait_log(env, "id=21 epoch=", pos, timeout=30)
-        # 管理面回话：对未知 cell 的缩容请求有 966 回执（显式拒非静默）
+        # Admin-surface reply: a retire request for an unknown cell still
+        # gets a 966 receipt (explicit rejection, not silence)
         rc, line = ops_probe(["--probe-cell-retire", str(WORLD_M1_PORT), "1", "9999"])
         assert line.startswith("CELL_RETIRE accepted=0"), f"world reply: {line!r}"
 
-        # ---- 7. 资料面：base-b 崩溃重启无锚点拒（无第二写入者复活）----
+        # ---- 7. Data surface: base-b crash/restart rejects no-anchor players (no second writer resurrected) ----
         kill_member(env, "base --port 9203")
         wait_base(BASE_B_PORT, timeout=30)
         rc, line = probe(["--probe-base", str(BASE_B_PORT), "credit", str(PLAYER),
@@ -269,7 +286,7 @@ with tempfile.TemporaryDirectory(prefix="apollo_d31_final_topology_") as directo
     finally:
         fleet(["down"], env)
 
-    # ---- 8. 目录 D05 面：down/up 后 epochs 水位保留、投影按内存态未登记 ----
+    # ---- 8. Directory D05 surface: epochs watermark retained after down/up, projection unregistered per in-memory semantics ----
     epochs = pathlib.Path(env["APOLLO_FLEET_DIR"]) / "data" / "login" / "epochs.json"
     assert epochs.exists(), f"epochs file missing: {epochs}"
     before = epochs.read_text().strip()
@@ -279,8 +296,11 @@ with tempfile.TemporaryDirectory(prefix="apollo_d31_final_topology_") as directo
         wait_directory(env)
         rc, out = fleetctl(["resolve", "--host", "127.0.0.1", "--port",
                             str(DIRECTORY_PORT), "--player", str(PLAYER)])
-        # 归属投影是内存态（D05 语义：epochs 只恢复代次水位不重建投影）——
-        # 重启后未登记 rc=2 即现状；重登激活重盖随 D22 单端点拍板，不在本卷。
+        # The ownership projection is in-memory (D05 semantics: epochs
+        # restore only the generation watermark, not the projection) —
+        # rc=2 = unregistered after restart is the status quo; re-stamping on
+        # re-login activation follows the D22 single-endpoint ruling and is
+        # outside this volume.
         assert rc == 2, f"projection must be in-memory after restart: rc={rc} {out}"
         assert epochs.read_text().strip() == before, "epoch watermark rewound"
         rc, line = probe(["--probe-load", str(DB_B_PORT), str(PLAYER)])

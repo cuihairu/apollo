@@ -1,7 +1,8 @@
-// G-4 定时器轮单测（modules/base 组件，architecture-review §16.8-④ 落点）：
-// 分层时间轮 O(1) 调度/撤销 + 喂钟驱动 + 页界级联降层 + 回调重入
-// （回调内 schedule/cancel）+ 补拍语义 + 代数防陈旧撤销。
-// 直编源惯例同 rng_substream_tests（modules/base 组件，无平台分支）。
+// G-4 timer wheel unit test (modules/base component, architecture-review §16.8-④ landing point):
+// Hierarchical timing wheel with O(1) scheduling/cancellation + clock-feed drive +
+// page-boundary cascade down a level + callback reentrancy (schedule/cancel inside a
+// callback) + catch-up semantics + generation guard against stale cancellation.
+// Built directly from source, same convention as rng_substream_tests (modules/base component, no platform branches).
 #include "apollo/base/timer_wheel.hpp"
 
 #include <algorithm>
@@ -22,11 +23,11 @@ namespace {
         } \
     } while (0)
 
-// ---- 一次性：到期拍精确触发（不早不晚），advance 返回触发数 ----
+// ---- One-shot: fires exactly at the due tick (neither early nor late), advance returns the fire count ----
 bool test_one_shot_exact_tick() {
     std::cout << "Running: test_one_shot_exact_tick..." << std::endl;
 
-    apollo::base::TimerWheel wheel; // 缺省 10ms 拍
+    apollo::base::TimerWheel wheel; // default 10ms tick
     std::uint64_t fired_at = 0;
     TEST_ASSERT(wheel.schedule_after(25, [&](apollo::base::TimerWheel::TimerId) {
         fired_at = wheel.current_ms();
@@ -42,7 +43,7 @@ bool test_one_shot_exact_tick() {
     return true;
 }
 
-// ---- 多项不同到期拍：按时间序触发；同拍多项全触发 ----
+// ---- Multiple items with different due ticks: fire in time order; all items on the same tick fire ----
 bool test_fire_order_multiple() {
     std::cout << "Running: test_fire_order_multiple..." << std::endl;
 
@@ -65,7 +66,7 @@ bool test_fire_order_multiple() {
     return true;
 }
 
-// ---- 周期项：逐周期触发 + cancel 停 + 绝对拍重排零漂移 ----
+// ---- Periodic item: fires every period + cancel stops it + absolute-tick rescheduling with zero drift ----
 bool test_periodic_and_cancel() {
     std::cout << "Running: test_periodic_and_cancel..." << std::endl;
 
@@ -79,7 +80,8 @@ bool test_periodic_and_cancel() {
     TEST_ASSERT(wheel.advance(40) == 1 && fires == 2, "第二周期 40ms 触发");
     TEST_ASSERT(wheel.size() == 1, "周期项触发后仍在册");
 
-    // 喂钟略迟到（35/65/95）：绝对拍重排——触发沿仍对齐 30/60/90（此处 60/80…）不漂移
+    // Slightly late clock feeds (35/65/95): absolute-tick rescheduling keeps fire edges aligned
+    // to 30/60/90 (here 60/80...) with no drift
     apollo::base::TimerWheel drift;
     std::vector<std::uint64_t> at;
     drift.schedule_interval(30, [&](apollo::base::TimerWheel::TimerId) {
@@ -98,7 +100,7 @@ bool test_periodic_and_cancel() {
     return true;
 }
 
-// ---- 回调内自撤销（周期项经 id 参数）：第二次触发后停 ----
+// ---- Self-cancel inside a callback (periodic item via the id parameter): stop after the second fire ----
 bool test_self_cancel_in_callback() {
     std::cout << "Running: test_self_cancel_in_callback..." << std::endl;
 
@@ -108,7 +110,7 @@ bool test_self_cancel_in_callback() {
     id = wheel.schedule_interval(10, [&](apollo::base::TimerWheel::TimerId self) {
         ++fires;
         if (fires == 2) {
-            wheel.cancel(self); // 触发中撤销重排后的在册项
+            wheel.cancel(self); // cancel the rescheduled, registered item while firing
         }
     });
     TEST_ASSERT(id != 0, "有效 id");
@@ -121,7 +123,7 @@ bool test_self_cancel_in_callback() {
     return true;
 }
 
-// ---- 回调内撤销他项 + 回调内调度新项：目标不触发、新项如期 ----
+// ---- Cancel another item and schedule a new one inside a callback: target does not fire, new item fires on time ----
 bool test_cross_cancel_and_schedule_in_callback() {
     std::cout << "Running: test_cross_cancel_and_schedule_in_callback..." << std::endl;
 
@@ -132,7 +134,7 @@ bool test_cross_cancel_and_schedule_in_callback() {
     apollo::base::TimerWheel::TimerId b = 0;
     b = wheel.schedule_after(30, [&](apollo::base::TimerWheel::TimerId) { b_fired = true; });
     wheel.schedule_after(10, [&](apollo::base::TimerWheel::TimerId) {
-        wheel.cancel(b);                                  // 撤销他项（在册未触发）
+        wheel.cancel(b);                                  // cancel another item (registered, not yet fired)
         wheel.schedule_after(10, [&](apollo::base::TimerWheel::TimerId) { c_fired = true; });
     });
 
@@ -144,8 +146,8 @@ bool test_cross_cancel_and_schedule_in_callback() {
     return true;
 }
 
-// ---- 页界级联降层：跨层到期拍精确（小参数轮 slots=8/levels=3/tick=100ms） ----
-// 拍窗：L0 8 拍（800ms）/ L1 64 拍（6.4s）/ L2 顶层（超窗驻留）。
+// ---- Page-boundary cascade to lower level: precise cross-level due ticks (small-parameter wheel slots=8/levels=3/tick=100ms) ----
+// Tick windows: L0 8 ticks (800ms) / L1 64 ticks (6.4s) / L2 top level (resides beyond the window).
 bool test_cascade_across_levels() {
     std::cout << "Running: test_cascade_across_levels..." << std::endl;
 
@@ -155,13 +157,13 @@ bool test_cascade_across_levels() {
         at.push_back(wheel.current_ms());
     };
 
-    wheel.schedule_after(300, record);    // L1（拍 3：跨 L0 页窗 8 拍）
-    wheel.schedule_after(2000, record);   // L1（拍 20）
-    wheel.schedule_after(6500, record);   // L2（拍 65 > 64 拍 L1 页窗）
-    wheel.schedule_after(60000, record);  // 顶层驻留（600 拍，超 512 拍覆盖窗）
+    wheel.schedule_after(300, record);    // L1 (tick 3: beyond the 8-tick L0 page window)
+    wheel.schedule_after(2000, record);   // L1 (tick 20)
+    wheel.schedule_after(6500, record);   // L2 (tick 65 > 64-tick L1 page window)
+    wheel.schedule_after(60000, record);  // top-level residency (600 ticks, beyond the 512-tick coverage window)
     TEST_ASSERT(wheel.size() == 4, "4 项在册");
 
-    // 模拟主循环 500ms 喂钟步进
+    // Simulate main-loop clock feeds in 500ms steps
     std::size_t fired = 0;
     for (std::uint64_t now = 500; now <= 60000; now += 500) {
         fired += wheel.advance(now);
@@ -173,7 +175,7 @@ bool test_cascade_across_levels() {
     return true;
 }
 
-// ---- 时间倒退：无操作不畸变；空轮大步吸附；吸附后相对调度如期 ----
+// ---- Time regression: no-op leaves state undistorted; empty wheel snaps on a large step; relative scheduling works after snapping ----
 bool test_regression_and_empty_snap() {
     std::cout << "Running: test_regression_and_empty_snap..." << std::endl;
 
@@ -185,7 +187,7 @@ bool test_regression_and_empty_snap() {
     TEST_ASSERT(wheel.advance(300) == 0, "时间倒退无操作");
     TEST_ASSERT(wheel.current_ms() == 500, "时间沿不回退");
 
-    // 空轮吸附：大步跳拍直接对齐（无到期项可触发）
+    // Empty-wheel snap: a large tick jump aligns directly (no due items to fire)
     apollo::base::TimerWheel snap;
     TEST_ASSERT(snap.advance(123456) == 0, "空轮无触发");
     TEST_ASSERT(snap.current_ms() == 123450, "空轮吸附时间沿（拍粒度对齐）");
@@ -195,7 +197,7 @@ bool test_regression_and_empty_snap() {
     return true;
 }
 
-// ---- 补拍语义：大步喂钟逐拍步进，停摆期间周期项逐周期补发 ----
+// ---- Catch-up semantics: a large clock feed steps tick by tick, re-firing periodic items for each missed period ----
 bool test_catch_up_burst() {
     std::cout << "Running: test_catch_up_burst..." << std::endl;
 
@@ -208,7 +210,7 @@ bool test_catch_up_burst() {
     return true;
 }
 
-// ---- 代数防陈旧：槽位复用后旧 id 撤销不得误伤新项 ----
+// ---- Generation guard: after slot reuse, cancelling an old id must not harm the new item ----
 bool test_generation_guard() {
     std::cout << "Running: test_generation_guard..." << std::endl;
 
@@ -226,7 +228,7 @@ bool test_generation_guard() {
     return true;
 }
 
-// ---- 零延迟 = 下一拍；构造原点注入（大原点不从第 0 拍步进） ----
+// ---- Zero delay = next tick; constructor origin injection (a large origin does not step from tick 0) ----
 bool test_zero_delay_and_origin() {
     std::cout << "Running: test_zero_delay_and_origin..." << std::endl;
 
@@ -236,7 +238,7 @@ bool test_zero_delay_and_origin() {
     TEST_ASSERT(wheel.advance(5) == 0 && !fired, "不足一拍（5ms < 10ms 拍距）不触发");
     TEST_ASSERT(wheel.advance(10) == 1 && fired, "零延迟 = 下一拍触发");
 
-    // 大原点：unix 毫秒级时钟直接构造（1.7e12 ms）
+    // Large origin: construct directly from a Unix millisecond clock (1.7e12 ms)
     apollo::base::TimerWheel epoch(10, 64, 5, 1780000000000ULL);
     bool origin_fired = false;
     epoch.schedule_after(25, [&](apollo::base::TimerWheel::TimerId) { origin_fired = true; });
@@ -245,7 +247,7 @@ bool test_zero_delay_and_origin() {
     return true;
 }
 
-// ---- 自定义拍距（tick=100ms 主循环节拍轮）+ advance 触发计数面 ----
+// ---- Custom tick interval (tick=100ms main-loop beat wheel) + advance fire-count surface ----
 bool test_custom_tick_ms() {
     std::cout << "Running: test_custom_tick_ms..." << std::endl;
 
@@ -258,8 +260,8 @@ bool test_custom_tick_ms() {
     return true;
 }
 
-// ---- 差分压力：随机 schedule/cancel/advance vs 朴素参考模型（固定种子确定性回归） ----
-// 拍距倍数取值避开 ceil 边角；步长混合小步 + 偶发大步停摆（补拍语义面）。
+// ---- Differential stress: random schedule/cancel/advance vs a naive reference model (fixed seed, deterministic regression) ----
+// Tick-multiple values avoid ceil edge cases; steps mix small advances with occasional large stall steps (catch-up semantics).
 bool test_differential_stress() {
     std::cout << "Running: test_differential_stress..." << std::endl;
 

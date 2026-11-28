@@ -4,13 +4,14 @@
 #include <atomic>
 #include <cstdio>
 
-// 定义使用 SDNet 后端
+// Define the SDNet backend selection
 #define APOLLO_USE_SDNET
 #ifdef APOLLO_USE_SDNET
 
-// 拆分单元（LAY-007）：SSCP 门面类型 / 工具 / 连接与帧解析 / 会话映射 /
-// 监听器与连接器 / 网络管理器——原单头实现按职责分文件，此处聚合保持
-// include 面不变
+// Split units (LAY-007): SSCP facade types / utilities / connection and frame
+// parsing / session mapping / listener and connector / network manager — the
+// original single header was split by responsibility; this aggregation keeps
+// the include surface unchanged
 #include "apollo/net/adapters/sdnet_sscp.h"
 #include "apollo/net/adapters/sdnet_util.h"
 #include "apollo/net/adapters/sdnet_connection.h"

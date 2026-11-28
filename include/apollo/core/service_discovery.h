@@ -13,7 +13,7 @@
 namespace apollo {
 namespace core {
 
-/// 服务器类型
+/// Server type
 enum class ServerType : uint8_t {
     Unknown = 0,
     Login = 1,
@@ -28,29 +28,29 @@ enum class ServerType : uint8_t {
     Cross = 10
 };
 
-/// 服务器状态
+/// Server status
 enum class ServerStatus : uint8_t {
-    Starting = 0,     // 启动中
-    Running = 1,      // 运行中
-    Stopping = 2,     // 关闭中
-    Maintenance = 3,  // 维护中
-    Offline = 4       // 离线
+    Starting = 0,     // starting up
+    Running = 1,      // running
+    Stopping = 2,     // shutting down
+    Maintenance = 3,  // under maintenance
+    Offline = 4       // offline
 };
 
-/// 服务器节点信息
+/// Server node info
 struct ServerNode {
-    uint32_t id;              // 服务器 ID
-    ServerType type;          // 服务器类型
-    std::string name;         // 服务器名称
-    std::string host;         // 主机地址
-    uint16_t port;            // 端口
-    ServerStatus status;      // 状态
-    uint32_t currentLoad;     // 当前负载 (0-100)
-    uint32_t maxLoad;         // 最大负载
-    uint64_t startTime;       // 启动时间（毫秒时间戳）
-    uint64_t lastHeartbeat;   // 最后心跳时间
+    uint32_t id;              // server ID
+    ServerType type;          // server type
+    std::string name;         // server name
+    std::string host;         // host address
+    uint16_t port;            // port
+    ServerStatus status;      // status
+    uint32_t currentLoad;     // current load (0-100)
+    uint32_t maxLoad;         // max load
+    uint64_t startTime;       // start time (millisecond timestamp)
+    uint64_t lastHeartbeat;   // last heartbeat time
 
-    // 扩展信息
+    // Extra info
     std::unordered_map<std::string, std::string> metadata;
 
     ServerNode()
@@ -69,81 +69,81 @@ struct ServerNode {
     }
 };
 
-/// 服务发现配置
+/// Service discovery config
 struct ServiceDiscoveryConfig {
-    uint32_t heartbeatIntervalMs = 5000;     // 心跳间隔
-    uint32_t heartbeatTimeoutMs = 15000;     // 心跳超时
-    bool enableAutoDiscovery = true;         // 启用自动发现
-    std::string discoveryEndpoint;           // 发现服务端点
+    uint32_t heartbeatIntervalMs = 5000;     // heartbeat interval
+    uint32_t heartbeatTimeoutMs = 15000;     // heartbeat timeout
+    bool enableAutoDiscovery = true;         // enable auto discovery
+    std::string discoveryEndpoint;           // discovery service endpoint
 };
 
-/// 服务发现监听器
+/// Service discovery listener
 class IServiceDiscoveryListener {
 public:
     virtual ~IServiceDiscoveryListener() = default;
 
-    /// 服务器上线
+    /// Server came up
     virtual void onServerUp(const ServerNode&) {}
 
-    /// 服务器下线
+    /// Server went down
     virtual void onServerDown(const ServerNode&) {}
 
-    /// 服务器状态变化
+    /// Server status changed
     virtual void onServerStatusChanged(const ServerNode&, ServerStatus) {}
 
-    /// 服务器负载变化
+    /// Server load changed
     virtual void onServerLoadChanged(const ServerNode&, uint32_t) {}
 };
 
-/// 服务发现接口
+/// Service discovery interface
 class IServiceDiscovery {
 public:
     virtual ~IServiceDiscovery() = default;
 
-    /// 注册服务
+    /// Register a service
     virtual bool registerServer(const ServerNode& node) = 0;
 
-    /// 注销服务
+    /// Unregister a service
     virtual bool unregisterServer(uint32_t serverId) = 0;
 
-    /// 发送心跳
+    /// Send a heartbeat
     virtual bool sendHeartbeat(uint32_t serverId) = 0;
 
-    /// 更新服务器负载（可选）
+    /// Update server load (optional)
     virtual bool updateLoad(uint32_t, uint32_t) { return false; }
 
-    /// 更新服务器状态（可选）
+    /// Update server status (optional)
     virtual bool updateStatus(uint32_t, ServerStatus) { return false; }
 
-    /// 发现服务（按类型）
+    /// Discover services (by type)
     virtual std::vector<ServerNode> discoverServers(ServerType type) = 0;
 
-    /// 获取指定服务器
+    /// Get a specific server
     virtual bool getServer(uint32_t serverId, ServerNode& node) = 0;
 
-    /// 选择负载最低的服务器
+    /// Select the least loaded server
     virtual bool selectLeastLoaded(ServerType type, ServerNode& node) = 0;
 
-    /// 随机选择可用服务器
+    /// Pick an available server at random
     virtual bool selectRandom(ServerType type, ServerNode& node) = 0;
 
-    /// 设置监听器
+    /// Set the listener
     virtual void setListener(IServiceDiscoveryListener* listener) = 0;
 
-    /// 启动
+    /// Start
     virtual bool start(const ServiceDiscoveryConfig& config) = 0;
 
-    /// 停止
+    /// Stop
     virtual void stop() = 0;
 };
 
-/// 本地服务发现实现（内存存储）
+/// Local service discovery implementation (in-memory store)
 class LocalServiceDiscovery : public IServiceDiscovery {
 public:
     LocalServiceDiscovery();
     ~LocalServiceDiscovery() override;
 
-    // IServiceDiscovery 实现
+    // IServiceDiscovery implementation
     bool registerServer(const ServerNode& node) override;
     bool unregisterServer(uint32_t serverId) override;
     bool sendHeartbeat(uint32_t serverId) override;
@@ -155,16 +155,16 @@ public:
     bool start(const ServiceDiscoveryConfig& config) override;
     void stop() override;
 
-    /// 更新服务器负载
+    /// Update server load
     bool updateLoad(uint32_t serverId, uint32_t currentLoad) override;
 
-    /// 更新服务器状态
+    /// Update server status
     bool updateStatus(uint32_t serverId, ServerStatus status) override;
 
-    /// 获取所有服务器
+    /// Get all servers
     std::vector<ServerNode> getAllServers() const;
 
-    /// 获取服务器数量
+    /// Get server count
     size_t getServerCount() const;
     size_t getServerCount(ServerType type) const;
 
@@ -180,33 +180,33 @@ private:
     mutable std::mutex mutex_;
 };
 
-/// 服务注册器（服务器端使用）
+/// Service registrar (server side)
 class ServiceRegistry {
 public:
     static ServiceRegistry& instance();
 
-    /// 注册当前服务器
+    /// Register the current server
     bool registerSelf(const ServerNode& node);
 
-    /// 注销当前服务器
+    /// Unregister the current server
     bool unregisterSelf();
 
-    /// 启动心跳
+    /// Start heartbeats
     bool startHeartbeat();
 
-    /// 停止心跳
+    /// Stop heartbeats
     void stopHeartbeat();
 
-    /// 更新负载
+    /// Update load
     void updateLoad(uint32_t currentLoad);
 
-    /// 更新状态
+    /// Update status
     void updateStatus(ServerStatus status);
 
-    /// 获取当前节点
+    /// Get the current node
     const ServerNode& getCurrentNode() const { return currentNode_; }
 
-    /// 设置服务发现后端
+    /// Set the service discovery backend
     void setDiscovery(IServiceDiscovery* discovery);
 
 private:
@@ -222,24 +222,24 @@ private:
     std::mutex mutex_;
 };
 
-/// 服务客户端（用于发现和连接服务）
+/// Service client (for discovering and connecting to services)
 class ServiceClient {
 public:
     ServiceClient(IServiceDiscovery* discovery);
 
-    /// 获取游戏服务器列表
+    /// Get the game server list
     std::vector<ServerNode> getGameServers();
 
-    /// 获取网关服务器列表
+    /// Get the gateway server list
     std::vector<ServerNode> getGatewayServers();
 
-    /// 连接到负载最低的游戏服务器
+    /// Connect to the least loaded game server
     bool connectToGameServer(std::function<bool(const ServerNode&)> connector);
 
-    /// 连接到负载最低的网关服务器
+    /// Connect to the least loaded gateway server
     bool connectToGateway(std::function<bool(const ServerNode&)> connector);
 
-    /// 监听服务器变化
+    /// Listen for server changes
     void setListener(IServiceDiscoveryListener* listener);
 
 private:
@@ -247,19 +247,19 @@ private:
     IServiceDiscoveryListener* listener_;
 };
 
-/// 辅助函数
+/// Helper functions
 namespace ServiceHelper {
 
-/// 服务器类型转字符串
+/// Server type to string
 const char* serverTypeToString(ServerType type);
 
-/// 字符串转服务器类型
+/// String to server type
 ServerType stringToServerType(const std::string& str);
 
-/// 服务器状态转字符串
+/// Server status to string
 const char* statusToString(ServerStatus status);
 
-/// 创建默认服务器节点
+/// Create a default server node
 ServerNode createDefaultNode(ServerType type, uint32_t id,
                             const std::string& host = "0.0.0.0",
                             uint16_t port = 0);

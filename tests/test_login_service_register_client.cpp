@@ -1,15 +1,23 @@
-// login 服务注册拨号客户端 e2e（L123 拨号次切片；契约 964/965 拨号侧）：
-//   register_lifecycle：kUp 跃迁首注册（code 1，自报面入表 + peer 自报名）
-//   → 心跳重发同代次幂等（code 2）→ set_ready 换自报面随心跳显形（登记表
-//   ready 翻转）；
-//   world_kind_and_stale：World 种类注册（与 Base 复合键并存）；旧代次
-//   客户端（incarnation 更小）被受理面拒（code 3 原样记账），登记保持新代次；
-//   config_guards：代次缺省自铸（非 0 入表）、logical_id 缺位 / 路由表不可读
-//   start false、对端缺席（死端口）链路永不 up 且不空发 964。
-// 断言事实源：客户端账面 state() + ServiceRegistry 观测面（日志不算）。
-// 缝工厂两侧真实现直编（login_service_register_tests 惯例）；服务端自泵
-// （M1ServiceRegisterServer 内置 10ms 泵线程），本线程泵客户端。
-// Windows 下 link TCP 底座不进本批，用例本体空转。
+// login service registration dial-client e2e (L123 dial sub-slice; contract
+//   964/965, dial side):
+//   register_lifecycle: first registration on the kUp transition (code 1,
+//   self-report fields land in the registry + peer self-name recorded)
+//   -> heartbeat re-sends are idempotent for the same incarnation (code 2)
+//   -> a set_ready flip of the self-report face surfaces with the heartbeat
+//   (registry ready flag flips);
+//   world_kind_and_stale: World-kind registration (coexists with the Base
+//   composite key); stale-incarnation clients (smaller incarnation) are
+//   rejected by the admission face (code 3, accounted as-is) and the registry
+//   keeps the newer incarnation;
+//   config_guards: incarnation self-cast when defaulted (non-zero lands in the
+//   registry), missing logical_id / unreadable route table -> start false,
+//   absent peer (dead port) never links up and never fires a stray 964.
+// Assertion sources of truth: the client-side state() ledger + the
+// ServiceRegistry observation face (logs do not count).
+// Both sides of the seam wire in real implementations (login_service_register_tests
+// convention); the server self-pumps (M1ServiceRegisterServer ships a 10ms
+// pump thread) and this thread pumps the client.
+// The link TCP base is out of scope on Windows; the test bodies idle.
 #include "login/m1_service_register_client.hpp"
 #include "login/m1_service_register_server.hpp"
 #include "login/service_registry.hpp"
@@ -55,8 +63,8 @@ std::uint64_t now_ms() {
             .count());
 }
 
-// 受理端壳：registry（宿主持有）+ M1 受理面（port 0 内核分配，listenPort
-// 读回；10ms 自泵线程）。
+// Admission-side shell: registry (owned by the host) + M1 admission face
+// (kernel-assigned on port 0, read back via listenPort; 10ms self-pump thread).
 struct ServerEnd {
     login::ServiceRegistry registry;
     std::unique_ptr<login::M1ServiceRegisterServer> server;
@@ -83,7 +91,7 @@ login::M1ServiceRegisterClientConfig base_config(std::uint16_t port) {
     config.login_host = "127.0.0.1";
     config.login_port = port;
     config.route_json = kRouteJson;
-    config.heartbeat_ms = 100;  // 心跳拍缩短：幂等刷新用例不等 5s 缺省
+    config.heartbeat_ms = 100;  // Shortened heartbeat beat: the idempotent-refresh case must not wait out the 5s default
     return config;
 }
 
@@ -93,8 +101,9 @@ std::unique_ptr<login::M1ServiceRegisterClient> make_client(
     return client->start() ? std::move(client) : nullptr;
 }
 
-// 客户端泵至谓词成立（服务端自泵；本线程 2ms 拍冲客户端——kReliable 帧由
-// 客户端 pump 冲线，回执记账同面）。
+// Pump the client until the predicate holds (the server self-pumps; this
+// thread flushes the client on a 2ms beat -- kReliable frames are flushed by
+// the client pump, with replies accounted on the same face).
 template <typename Pred>
 bool wait_for(login::M1ServiceRegisterClient& client, Pred pred,
               int timeout_ms = 5000) {
@@ -110,21 +119,21 @@ bool wait_for(login::M1ServiceRegisterClient& client, Pred pred,
     return pred();
 }
 
-#endif // !_WIN32
-
-// 首注册（code 1）→ 心跳幂等刷新（code 2）→ 就绪面翻转随心跳显形。
+#endif // First registration (code 1) -> idempotent heartbeat refresh (code 2) -> the ready-face flip surfaces with the heartbeat.
 bool test_register_lifecycle() {
 #if !defined(_WIN32)
     ServerEnd login_end;
     TEST_ASSERT(login_end.start(), "server face starts");
     auto config = base_config(login_end.server->listenPort());
-    // 本用例验首拍一发一回：心跳放宽到 1s——100ms 拍下慢机（macOS Debug
-    // runner）RTT 也可能超拍，客户端按设计幂等重发（attempts=2）后才收到
-    // 首回执，"one send one reply" 断言即假阳性。1s 远大于实测 RTT。
+    // This case verifies one send and one reply on the first beat: the heartbeat is
+    // relaxed to 1s -- under a 100ms beat, slow machines (macOS Debug runners)
+    // can also show RTT above the beat, and the client re-sends idempotently by
+    // design (attempts=2) before the first reply arrives, which would make the
+    // "one send one reply" assertion a false positive. 1s is far above measured RTT.
     config.heartbeat_ms = 1000;
     config.service_kind = kServiceKindBase;
     config.logical_id = 7;
-    config.incarnation = 5;  // 显式代次：幂等/旧代次用例的确定基准
+    config.incarnation = 5;  // Explicit incarnation: deterministic baseline for the idempotent / stale-incarnation cases
     config.advertise_host = "10.0.0.7";
     config.advertise_port = 9201;
     config.compat = 12345;
@@ -150,18 +159,21 @@ bool test_register_lifecycle() {
                 "self-report fields recorded");
     TEST_ASSERT(entry->peer == "base-7", "peer self-name recorded");
 
-    // 心跳重发（100ms 拍）：同代次幂等刷新（code 2）
+    // Heartbeat re-send (100ms beat): idempotent refresh for the same incarnation (code 2)
     TEST_ASSERT(wait_for(*client, [&] { return client->state().code ==
                                               kServiceRegisterAcceptedIdempotent; }),
                 "heartbeat re-register idempotent (code 2)");
     TEST_ASSERT(client->state().accepted, "idempotent refresh accepted");
     TEST_ASSERT(client->state().attempts >= 2, "heartbeat resent 964");
 
-    // 就绪面翻转随下次心跳显形（登记表自报面整体刷新）：同步点必须钉在
-    // "set_ready 之后的首拍 964"上——回执计数并行推进（回执迟到时 set_ready
-    // 前的拍子仍在计数），数拍数不指认拍面。set_ready 后记发送账，下一拍
-    // （第 N+1 发）是首拍 ready=0；链路 kReliable 有序，其回执被客户端收到
-    // = 受理面已整体刷新登记表。
+    // The ready-face flip surfaces with the next heartbeat (the registry's
+    // self-report face refreshes wholesale): the sync point must be pinned to
+    // "the first 964 after set_ready" -- reply counts advance in parallel (when a
+    // reply arrives late, beats sent before set_ready are still being counted),
+    // so counting beats does not identify the target beat. Record the send ledger
+    // after set_ready; the next beat (send N+1) is the first ready=0 beat; the
+    // link is kReliable ordered, so the client receiving its reply means the
+    // admission face has refreshed the registry wholesale.
     client->set_ready(false);
     const auto attempts_before = client->state().attempts;
     TEST_ASSERT(wait_for(*client, [&] {
@@ -181,7 +193,7 @@ bool test_register_lifecycle() {
 #endif
 }
 
-// World 种类注册 + 旧代次客户端被拒（code 3 原样记账，登记不降级）。
+// World-kind registration + a stale-incarnation client rejected (code 3 accounted as-is; the registry is not downgraded).
 bool test_world_kind_and_stale() {
 #if !defined(_WIN32)
     ServerEnd login_end;
@@ -203,7 +215,7 @@ bool test_world_kind_and_stale() {
     TEST_ASSERT(fresh->state().service_kind == kServiceKindWorld,
                 "world kind echoed");
 
-    // 旧代次客户端（incarnation 8 < 9）：受理面拒，客户端原样记账
+    // Stale-incarnation client (incarnation 8 < 9): rejected by the admission face, accounted as-is on the client
     auto stale_config = config;
     stale_config.incarnation = 8;
     stale_config.self_name = "world-3-old";
@@ -220,7 +232,7 @@ bool test_world_kind_and_stale() {
                     && entry->peer == "world-3",
                 "stale rejection keeps fresh entry");
 
-    // 复合键并存：World 3 与 Base 7 两域互不覆盖
+    // Composite-key coexistence: World 3 and Base 7 live in two namespaces that never overwrite each other
     auto base_cfg = base_config(login_end.server->listenPort());
     base_cfg.service_kind = kServiceKindBase;
     base_cfg.logical_id = 7;
@@ -244,13 +256,13 @@ bool test_world_kind_and_stale() {
 #endif
 }
 
-// 装配守卫与对端缺席：代次自铸、缺位拒起、路由表不可读拒起、死端口不空发。
+// Config guards and absent peer: incarnation self-cast, missing field refuses startup, unreadable route table refuses startup, dead port sends nothing.
 bool test_config_guards() {
 #if !defined(_WIN32)
     ServerEnd login_end;
     TEST_ASSERT(login_end.start(), "server face starts");
 
-    // 代次缺省自铸：非 0 入表（重启必增的裁决前提）
+    // Incarnation self-cast when defaulted: lands non-zero in the registry (precondition for the "must increase across restarts" ruling)
     auto config = base_config(login_end.server->listenPort());
     config.service_kind = kServiceKindBase;
     config.logical_id = 11;
@@ -264,13 +276,13 @@ bool test_config_guards() {
                 "self-cast incarnation lands non-zero");
     client->stop();
 
-    // logical_id 缺位：拒起（不带隐式回退）
+    // Missing logical_id: refuses startup (no implicit fallback)
     auto no_id = base_config(login_end.server->listenPort());
     no_id.service_kind = kServiceKindBase;
     TEST_ASSERT(!login::makeM1ServiceRegisterClient(no_id)->start(),
                 "missing logical_id refused");
 
-    // 路由表不可读：拒起
+    // Unreadable route table: refuses startup
     auto bad_route = base_config(login_end.server->listenPort());
     bad_route.service_kind = kServiceKindBase;
     bad_route.logical_id = 12;
@@ -278,7 +290,7 @@ bool test_config_guards() {
     TEST_ASSERT(!login::makeM1ServiceRegisterClient(bad_route)->start(),
                 "unreadable route table refused");
 
-    // 对端缺席（端口 1 无人听）：链路永不 up，不空发 964（kUp 跃迁才发）
+    // Absent peer (nothing listening on port 1): the link never goes up and no stray 964 is sent (sent only on the kUp transition)
     auto dead = base_config(1);
     dead.service_kind = kServiceKindBase;
     dead.logical_id = 13;

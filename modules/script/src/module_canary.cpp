@@ -1,6 +1,6 @@
-// §3.2 Phase C canary 实现——观察窗倒计时 + per-module fault 窗查询。
-// 全部经 ScriptRuntime 公有面（current_tick / module_faults_since），本文件
-// 不触 Lua 状态。
+// §3.2 Phase C canary implementation — observation-window countdown + per-module
+// fault window queries. Everything goes through ScriptRuntime's public face
+// (current_tick / module_faults_since); this file does not touch Lua state.
 
 #include "apollo/script/module_canary.hpp"
 
@@ -25,7 +25,9 @@ void ModuleCanary::tick() {
     if (params_.observe_ticks > 0) {
         --ticks_left_;
     }
-    // 早失败：超阈立即判坏，不等窗满（§3.2「超阈值 → 换回旧表快照」）。
+    // Early failure: mark bad immediately when over the threshold, without
+    // waiting for the window to fill (§3.2 "over threshold → revert to the old
+    // table snapshot").
     if (window_faults() > params_.fault_threshold) {
         finished_ = true;
         return;

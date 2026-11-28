@@ -1,14 +1,20 @@
-// Battle Runtime 测试（P2-2；battle-determinism 四约束可测骨架）。
+// Battle Runtime tests (P2-2; testable skeleton for the four battle-determinism
+// constraints).
 //
-// 覆盖：
-//   1. 子流派生（约束④）：同 (world_seed, tick, stream) 复现、跨 stream 独立、
-//      无全局游标（独立派生次序不影响序列）；
-//   2. 生命周期状态机：五段单向，非法跃迁拒绝；
-//   3. 迭代序（约束③）：同 tick 输入次序打乱 → 同事件流同 hash；
-//   4. 复算回放（四元组）：同 seed 同输入 → 同事件流同 hash 链；
-//      异 seed → 异 hash（种子敏感）；
-//   5. reward 单向落账：sink 按 player_id 全序收到、Reward 事件入链；
-//   6. 模拟段驱动：实体 on_update 随 tick 执行。
+// Coverage:
+//   1. Substream derivation (constraint 4): same (world_seed, tick, stream)
+//      reproduces, independent across streams, no global cursor (independent
+//      derivation order does not affect the sequence);
+//   2. Lifecycle state machine: five one-way phases, illegal transitions
+//      rejected;
+//   3. Iteration order (constraint 3): shuffled input order within the same
+//      tick yields the same event stream and hash;
+//   4. Recomputed replay (four-tuple): same seed and same inputs yield the
+//      same event stream and hash chain;
+//      different seed yields a different hash (seed-sensitive);
+//   5. Reward one-way accounting: the sink receives in full player_id order,
+//      Reward events enter the chain;
+//   6. Simulation segment driven: entity on_update runs per tick.
 
 #include "apollo/game/battle/battle_runtime.hpp"
 
@@ -38,7 +44,7 @@ using apollo::game::battle::EventKind;
 using apollo::game::core::Entity;
 using apollo::game::core::EntityId;
 
-// 计数实体：验证模拟段驱动
+// Counting entity: verifies simulation-segment driving
 class CountingEntity : public Entity {
 public:
     explicit CountingEntity(EntityId id) : Entity(id, "counting") {}
@@ -49,7 +55,7 @@ private:
     int updates_ = 0;
 };
 
-// 内存奖励 sink：验证单向落账次序与数值
+// In-memory reward sink: verifies one-way accounting order and values
 struct MemoryRewardSink : public apollo::game::battle::IRewardSink {
     std::vector<std::pair<std::uint64_t, std::int64_t>> rewards;
     void on_reward(std::uint64_t player_id, std::int64_t score) override {
@@ -66,9 +72,10 @@ std::vector<BattleInput> attack(std::uint32_t tick,
     return in;
 }
 
-// —— 1. 子流派生（约束④）——
+// —— 1. Substream derivation (constraint 4) ——
 bool test_substream_derivation() {
-    // 同三元组复现：两次独立派生同序列（无全局游标，派生次序无关）
+    // Same triple reproduces: two independent derivations yield the same
+    // sequence (no global cursor; derivation order is irrelevant)
     auto a = apollo::base::derive_substream(42, 7, StreamId::CombatRoll);
     auto b = apollo::base::derive_substream(42, 7, StreamId::CombatRoll);
     auto c = apollo::base::derive_substream(42, 8, StreamId::CombatRoll);
@@ -83,7 +90,7 @@ bool test_substream_derivation() {
     }
     TEST_ASSERT(differs, "跨 tick 子流独立");
 
-    // 跨 stream 独立：四域互不共享
+    // Independent across streams: the four domains share nothing
     auto roll = apollo::base::derive_substream(42, 7, StreamId::CombatRoll);
     auto drop = apollo::base::derive_substream(42, 7, StreamId::Drop);
     auto ai = apollo::base::derive_substream(42, 7, StreamId::AiDecision);
@@ -93,13 +100,13 @@ bool test_substream_derivation() {
                        roll.next_uint32() != proc.next_uint32();
     TEST_ASSERT(all_differs, "stream_id 分域互异");
 
-    // 种子敏感
+    // Seed sensitivity
     auto d = apollo::base::derive_substream(43, 7, StreamId::CombatRoll);
     TEST_ASSERT(c.next_uint32() != d.next_uint32() ||
                     c.next_uint32() != d.next_uint32(),
                 "异种子异流");
 
-    // next_double 落域 [0,1)
+    // next_double falls in [0,1)
     Pcg32 e;
     e.seed(1, 1);
     for (int i = 0; i < 256; ++i) {
@@ -110,7 +117,7 @@ bool test_substream_derivation() {
     return true;
 }
 
-// —— 2. 生命周期状态机 ——
+// —— 2. Lifecycle state machine ——
 bool test_lifecycle() {
     BattleRuntime rt(1, 100);
     TEST_ASSERT(rt.phase() == BattlePhase::Created, "初始 Created");
@@ -141,12 +148,13 @@ bool test_lifecycle() {
     return true;
 }
 
-// —— 3. 迭代序（约束③）：输入次序打乱结果不变 ——
+// —— 3. Iteration order (constraint 3): shuffled input order does not change
+// the result ——
 bool test_input_order_invariance() {
     const std::vector<std::uint64_t> pids = {101, 7, 58, 900, 12};
 
     BattleRuntime rt1(1, 2026);
-    for (auto pid : pids) { // enter 顺序不影响：结算段按 player_id 排序
+    for (auto pid : pids) { // enter order does not matter: settlement sorts by player_id
         rt1.enter_player(pid);
     }
     rt1.begin();
@@ -181,7 +189,8 @@ bool test_input_order_invariance() {
     return true;
 }
 
-// —— 4. 复算回放（四元组）：同种子同输入重演，异种子发散 ——
+// —— 4. Recomputed replay (four-tuple): same seed and inputs replay, different
+// seed diverges ——
 bool test_replay_tuple() {
     const std::vector<std::uint64_t> pids = {11, 22, 33};
 
@@ -215,7 +224,9 @@ bool test_replay_tuple() {
     auto c = run_battle(778, true);
     TEST_ASSERT(a.hash_chain() != c.hash_chain(), "异种子异 hash");
 
-    // 空输入对账：无输入也有确定性链（模拟段+散场奖励仍可重演对照）
+    // Empty-input reconciliation: a deterministic chain exists even without
+    // inputs (the simulation segment plus teardown rewards can still be
+    // replayed for comparison)
     auto d = run_battle(777, false);
     auto e = run_battle(777, false);
     TEST_ASSERT(d.hash_chain() == e.hash_chain(), "空输入重演同 hash");
@@ -225,17 +236,17 @@ bool test_replay_tuple() {
     return true;
 }
 
-// —— 5. reward 单向落账 ——
+// —— 5. Reward one-way accounting ——
 bool test_reward_sink() {
     MemoryRewardSink sink;
     BattleRuntime rt(3, 555, &sink);
     rt.enter_player(400);
-    rt.enter_player(22);   // 乱序进入
-    rt.enter_player(4000); // 乱序进入
+    rt.enter_player(22);   // out-of-order entry
+    rt.enter_player(4000); // out-of-order entry
     rt.begin();
 
-    // 22 打 3 tick、400 打 1 tick、4000 空手——奖励按 player_id 全序、分值
-    // 与命中事件合计一致
+    // 22 attacks for 3 ticks, 400 for 1 tick, 4000 lands none — rewards arrive
+    // in full player_id order, and scores match the sum of hit events
     rt.tick(0, attack(0, {22}));
     rt.tick(1, attack(1, {400}));
     rt.tick(2, attack(2, {22}));
@@ -249,7 +260,7 @@ bool test_reward_sink() {
     TEST_ASSERT(sink.rewards[2].first == 4000, "末位");
     TEST_ASSERT(sink.rewards[2].second == 0, "空手零分");
 
-    // Reward 事件入链：每参战者恰一条
+    // Reward events enter the chain: exactly one per participant
     const auto reward_kind = static_cast<std::uint32_t>(EventKind::Reward);
     size_t reward_events = 0;
     for (const auto& e : rt.events()) {
@@ -258,7 +269,8 @@ bool test_reward_sink() {
     }
     TEST_ASSERT(reward_events == 3, "Reward 事件入链");
 
-    // hash 已含奖励段（散场后再无变化——终态冻结）
+    // The hash already includes the reward segment (nothing changes after
+    // teardown — the terminal state is frozen)
     const auto frozen = rt.hash_chain();
     TEST_ASSERT(rt.hash_chain() == frozen, "终态冻结");
     std::cout << "  reward sink: ordered 3 payouts, hash " << frozen << " ok"
@@ -266,7 +278,7 @@ bool test_reward_sink() {
     return true;
 }
 
-// —— 6. 模拟段驱动 ——
+// —— 6. Simulation-segment driving ——
 bool test_simulation_segment() {
     BattleRuntime rt(4, 888);
     auto e1 = std::make_shared<CountingEntity>(EntityId(1));

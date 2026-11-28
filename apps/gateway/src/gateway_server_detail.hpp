@@ -4,8 +4,9 @@
 
 namespace gateway::server_detail {
 
-// gateway_server 拆分单元共享日志出口（cat=gateway_server；单定义在
-// gateway_server.cpp——各拆分 TU 经匿名转发保持调用点不变）
+// Shared log outlet for the gateway_server split units (cat=gateway_server;
+// single definition in gateway_server.cpp — each split TU forwards via an
+// anonymous alias so call sites stay unchanged)
 apollo::core::log::Logger& glog();
 
 } // namespace gateway::server_detail

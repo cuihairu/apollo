@@ -28,7 +28,7 @@ namespace apollo {
 namespace net {
 
 //==============================================================================
-// IPv4 地址封装
+// IPv4 address wrapper
 //==============================================================================
 
 class IPv4Address {
@@ -48,30 +48,30 @@ public:
         ip_ = ntohl(addr.sin_addr.s_addr);
     }
 
-    // 获取 IP（网络字节序）
+    // Get IP (network byte order)
     uint32_t ipNet() const { return htonl(ip_); }
 
-    // 获取 IP（主机字节序）
+    // Get IP (host byte order)
     uint32_t ipHost() const { return ip_; }
 
-    // 获取端口
+    // Get port
     uint16_t port() const { return port_; }
 
-    // 获取端口（网络字节序）
+    // Get port (network byte order)
     uint16_t portNet() const { return htons(port_); }
 
-    // 设置 IP
+    // Set IP
     void setIp(uint32_t ip) { ip_ = ip; }
 
-    // 设置端口
+    // Set port
     void setPort(uint16_t port) { port_ = port; }
 
-    // 转换为字符串
+    // Convert to string
     std::string toString() const {
         return ipToString() + ":" + std::to_string(port_);
     }
 
-    // IP 转字符串
+    // IP to string
     std::string ipToString() const {
         struct in_addr addr;
         addr.s_addr = ipNet();
@@ -80,20 +80,20 @@ public:
         return result ? buffer : "invalid";
     }
 
-    // 是否为有效地址
+    // Whether it's a valid address
     bool isValid() const { return ip_ != 0; }
 
-    // 是否为本地地址
+    // Whether it's localhost
     bool isLocalhost() const {
         return ip_ == 0x7F000001; // 127.0.0.1
     }
 
-    // 是否为组播地址
+    // Whether it's a multicast address
     bool isMulticast() const {
         return (ip_ & 0xF0000000) == 0xE0000000;
     }
 
-    // 转换为 sockaddr_in
+    // Convert to sockaddr_in
     struct sockaddr_in toSockAddr() const {
         struct sockaddr_in addr;
         std::memset(&addr, 0, sizeof(addr));
@@ -103,7 +103,7 @@ public:
         return addr;
     }
 
-    // 解析字符串 "ip:port"
+    // Parse string "ip:port"
     static IPv4Address parse(const std::string& addr) {
         size_t pos = addr.find(':');
         if (pos == std::string::npos) {
@@ -114,7 +114,7 @@ public:
         return IPv4Address(ip, port);
     }
 
-    // 字符串转 IP
+    // String to IP
     static uint32_t stringToIp(const std::string& ip) {
         struct in_addr addr;
         if (inet_pton(AF_INET, ip.c_str(), &addr) == 1) {
@@ -123,33 +123,33 @@ public:
         return 0;
     }
 
-    // 获取所有本地 IP
+    // Get all local IPs
     static std::vector<IPv4Address> getLocalAddresses() {
         std::vector<IPv4Address> result;
 
-        // 添加 localhost
+        // Add localhost
         result.emplace_back(0x7F000001, 0);
 
-        // TODO: 遍历网络接口获取实际 IP
+        // TODO: iterate network interfaces to get actual IPs
         // Windows: GetAdaptersAddresses
-        // Linux: ioctl SIOCGIFCONF 或 getifaddrs
+        // Linux: ioctl SIOCGIFCONF or getifaddrs
 
         return result;
     }
 
-    // 通配符地址 (0.0.0.0)
+    // Wildcard address (0.0.0.0)
     static IPv4Address any() { return IPv4Address(INADDR_ANY, 0); }
 
-    // 本地回环地址 (127.0.0.1)
+    // Loopback address (127.0.0.1)
     static IPv4Address loopback() { return IPv4Address(0x7F000001, 0); }
 
 private:
-    uint32_t ip_;   // 主机字节序
+    uint32_t ip_;   // host byte order
     uint16_t port_;
 };
 
 //==============================================================================
-// 端口范围
+// Port range
 //==============================================================================
 
 class PortRange {
@@ -163,13 +163,13 @@ public:
         return port >= min_ && port <= max_;
     }
 
-    // 常用端口范围
-    static PortRange wellKnown() { return {0, 1023}; }      // 知名端口
-    static PortRange registered() { return {1024, 49151}; } // 注册端口
-    static PortRange dynamic() { return {49152, 65535}; }   // 动态端口
+    // Common port ranges
+    static PortRange wellKnown() { return {0, 1023}; }      // well-known ports
+    static PortRange registered() { return {1024, 49151}; } // registered ports
+    static PortRange dynamic() { return {49152, 65535}; }   // dynamic ports
     static PortRange ephemeral() { return dynamic(); }
 
-    // 是否为系统保留端口
+    // Whether it's a system-reserved port
     static bool isSystemPort(uint16_t port) {
         return port < 1024;
     }
@@ -180,12 +180,12 @@ private:
 };
 
 //==============================================================================
-// Socket 选项
+// Socket options
 //==============================================================================
 
 class SocketOption {
 public:
-    // 设置非阻塞模式
+    // Set non-blocking mode
     static bool setNonBlocking(SOCKET socket, bool nonBlocking = true) {
 #ifdef _WIN32
         u_long mode = nonBlocking ? 1 : 0;
@@ -198,7 +198,7 @@ public:
 #endif
     }
 
-    // 设置地址复用
+    // Set address reuse
     static bool setReuseAddr(SOCKET socket, bool reuse = true) {
         int optval = reuse ? 1 : 0;
         return setsockopt(socket, SOL_SOCKET, SO_REUSEADDR,
@@ -213,33 +213,33 @@ public:
     }
 #endif
 
-    // 禁用 Nagle 算法
+    // Disable Nagle's algorithm
     static bool setNoDelay(SOCKET socket, bool noDelay = true) {
         int optval = noDelay ? 1 : 0;
         return setsockopt(socket, IPPROTO_TCP, TCP_NODELAY,
             reinterpret_cast<const char*>(&optval), sizeof(optval)) == 0;
     }
 
-    // 设置发送缓冲区大小
+    // Set send buffer size
     static bool setSendBufferSize(SOCKET socket, int size) {
         return setsockopt(socket, SOL_SOCKET, SO_SNDBUF,
             reinterpret_cast<const char*>(&size), sizeof(size)) == 0;
     }
 
-    // 设置接收缓冲区大小
+    // Set receive buffer size
     static bool setRecvBufferSize(SOCKET socket, int size) {
         return setsockopt(socket, SOL_SOCKET, SO_RCVBUF,
             reinterpret_cast<const char*>(&size), sizeof(size)) == 0;
     }
 
-    // 设置保持连接
+    // Set keep-alive
     static bool setKeepAlive(SOCKET socket, bool keepAlive = true) {
         int optval = keepAlive ? 1 : 0;
         return setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE,
             reinterpret_cast<const char*>(&optval), sizeof(optval)) == 0;
     }
 
-    // 设置 keep-alive 参数
+    // Set keep-alive parameters
     static bool setKeepAliveParams(SOCKET socket, int idleSec, int intervalSec, int count) {
 #ifdef _WIN32
         tcp_keepalive ka;
@@ -251,9 +251,11 @@ public:
             nullptr, 0, &bytesReturned, nullptr, nullptr) == 0;
 #else
 #if defined(__APPLE__)
-        // macOS：无 TCP_KEEPIDLE，空闲时长等价常量为 TCP_KEEPALIVE；
-        // TCP_KEEPINTVL/TCP_KEEPCNT 自 macOS 10.9 起提供（仍以防旧 SDK 做守卫）。
-        // 保活语义不追求三平台完全一致（PORT-1 登记，可编译为底线）。
+        // macOS: no TCP_KEEPIDLE; the equivalent constant for idle duration
+        // is TCP_KEEPALIVE; TCP_KEEPINTVL/TCP_KEEPCNT are available since
+        // macOS 10.9 (guarded here in case of old SDKs).
+        // Keep-alive semantics are not pursued as perfectly identical across
+        // all three platforms (PORT-1 registered, compilable as baseline).
         int keepIdle = idleSec;
         if (setsockopt(socket, IPPROTO_TCP, TCP_KEEPALIVE,
             reinterpret_cast<const char*>(&keepIdle), sizeof(keepIdle)) != 0) {
@@ -275,7 +277,7 @@ public:
 #endif
         return true;
 #else
-        // Linux：TCP_KEEPIDLE/TCP_KEEPINTVL/TCP_KEEPCNT 全量支持
+        // Linux: full TCP_KEEPIDLE/TCP_KEEPINTVL/TCP_KEEPCNT support
         int keepIdle = idleSec;
         int keepInterval = intervalSec;
         int keepCount = count;
@@ -297,14 +299,14 @@ public:
 #endif // _WIN32
     }
 
-    // 设置广播
+    // Set broadcast
     static bool setBroadcast(SOCKET socket, bool broadcast = true) {
         int optval = broadcast ? 1 : 0;
         return setsockopt(socket, SOL_SOCKET, SO_BROADCAST,
             reinterpret_cast<const char*>(&optval), sizeof(optval)) == 0;
     }
 
-    // 设置 linger
+    // Set linger
     static bool setLinger(SOCKET socket, bool on, int timeoutSec) {
         struct linger l;
         l.l_onoff = on ? 1 : 0;
@@ -313,7 +315,7 @@ public:
             reinterpret_cast<const char*>(&l), sizeof(l)) == 0;
     }
 
-    // 获取 socket 错误
+    // Get socket error
     static int getSocketError(SOCKET socket) {
         int error = 0;
         socklen_t len = sizeof(error);
@@ -324,7 +326,7 @@ public:
 };
 
 //==============================================================================
-// DNS 解析
+// DNS resolution
 //==============================================================================
 
 class DnsResolver {
@@ -334,7 +336,7 @@ public:
         std::vector<IPv4Address> addresses;
     };
 
-    // 解析域名
+    // Resolve hostname
     static bool resolve(const std::string& hostname, std::vector<IPv4Address>& addresses) {
         struct addrinfo hints, *result;
 
@@ -358,7 +360,7 @@ public:
         return !addresses.empty();
     }
 
-    // 解析单个地址
+    // Resolve single address
     static IPv4Address resolveOne(const std::string& hostname, uint16_t port = 0) {
         std::vector<IPv4Address> addresses;
         if (resolve(hostname, addresses)) {
@@ -369,7 +371,7 @@ public:
         return IPv4Address();
     }
 
-    // 反向 DNS 查询
+    // Reverse DNS lookup
     static std::string reverseLookup(uint32_t ip) {
         struct sockaddr_in addr;
         std::memset(&addr, 0, sizeof(addr));
@@ -385,7 +387,7 @@ public:
 };
 
 //==============================================================================
-// URL 解析
+// URL parsing
 //==============================================================================
 
 class Url {
@@ -395,17 +397,17 @@ public:
     Url(const std::string& url) { parse(url); }
 
     bool parse(const std::string& url) {
-        // 格式: [protocol://][host][:port][/path][?query]
+        // Format: [protocol://][host][:port][/path][?query]
         size_t pos = 0;
 
-        // 解析协议
+        // Parse protocol
         size_t protoEnd = url.find("://");
         if (protoEnd != std::string::npos) {
             protocol_ = url.substr(0, protoEnd);
             pos = protoEnd + 3;
         }
 
-        // 解析 host 和 port
+        // Parse host and port
         size_t pathStart = url.find('/', pos);
         size_t queryStart = url.find('?', pos);
 
@@ -419,7 +421,7 @@ public:
 
         std::string hostPort = url.substr(pos, hostEnd - pos);
 
-        // 分离端口
+        // Separate port
         size_t colonPos = hostPort.find(':');
         if (colonPos != std::string::npos) {
             host_ = hostPort.substr(0, colonPos);
@@ -428,7 +430,7 @@ public:
             host_ = hostPort;
         }
 
-        // 解析路径
+        // Parse path
         if (pathStart != std::string::npos) {
             size_t pathEnd = url.find('?', pathStart);
             if (pathEnd != std::string::npos) {
@@ -468,7 +470,7 @@ public:
         return result;
     }
 
-    // 获取默认端口
+    // Get default port
     uint16_t getDefaultPort() const {
         if (protocol_ == "http") return 80;
         if (protocol_ == "https") return 443;
@@ -489,7 +491,7 @@ private:
 };
 
 //==============================================================================
-// 网络统计
+// Network statistics
 //==============================================================================
 
 struct NetworkStats {
@@ -529,7 +531,7 @@ struct NetworkStats {
 };
 
 //==============================================================================
-// 网络接口信息
+// Network interface info
 //==============================================================================
 
 struct NetworkInterface {
@@ -548,10 +550,10 @@ struct NetworkInterface {
 };
 
 //==============================================================================
-// 辅助函数
+// Helper functions
 //==============================================================================
 
-// 检查端口是否可用
+// Check whether a port is available
 inline bool isPortAvailable(uint16_t port, const std::string& host = "0.0.0.0") {
     SOCKET testSocket = socket(AF_INET, SOCK_STREAM, 0);
     if (testSocket == INVALID_SOCKET) {
@@ -575,7 +577,7 @@ inline bool isPortAvailable(uint16_t port, const std::string& host = "0.0.0.0") 
     return available;
 }
 
-// 查找可用端口
+// Find available port
 inline uint16_t findAvailablePort(uint16_t startPort, uint16_t endPort,
                                   const std::string& host = "0.0.0.0") {
     for (uint16_t port = startPort; port <= endPort; ++port) {
@@ -586,7 +588,7 @@ inline uint16_t findAvailablePort(uint16_t startPort, uint16_t endPort,
     return 0;
 }
 
-// 获取本机主机名
+// Get local hostname
 inline std::string getHostname() {
     char buffer[256];
     if (gethostname(buffer, sizeof(buffer)) == 0) {
@@ -595,7 +597,7 @@ inline std::string getHostname() {
     return "unknown";
 }
 
-// TCP 快速打开（实验性）
+// TCP Fast Open (experimental)
 #ifdef TCP_FASTOPEN
 inline bool enableFastOpen(SOCKET socket, int queueSize) {
     return setsockopt(socket, IPPROTO_TCP, TCP_FASTOPEN,

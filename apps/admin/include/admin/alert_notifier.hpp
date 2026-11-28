@@ -1,35 +1,49 @@
 #pragma once
 //
-// 告警 notifier 最小面（logging.md §5.2 层 B 内核，P3-3 余项批）。
+// Alert notifier minimal surface (logging.md §5.2 layer B kernel, P3-3
+// leftover batch).
 //
-// 分工：层 A（Alertmanager 标准栈）零代码不在此；层 B = 本面——规则表 +
-// 判定 + 静默聚合 + 速率上限 + 事件出站。出站 v1 = 注入 sink，缺省
-// cat=alert 结构化行落本地日志（§5.2「告警事件本身作为结构化行照常落
-// 本地日志」）；webhook POST + 四家模板已随 §5.10 curl 出站批交付
-//（alert_webhook.hpp）。
+// Division of labor: layer A (the standard Alertmanager stack) has zero code
+// here; layer B = this surface -- rule table + evaluation + silence
+// aggregation + rate cap + event egress. Egress v1 = injected sink, with the
+// cat=alert structured line falling back to the local log (§5.2: "the alert
+// event itself lands in the local log as a structured line as usual");
+// webhook POST + four-provider templates have shipped with the §5.10 curl
+// egress batch (alert_webhook.hpp).
 //
-// 发送纪律（§5.2 六条中本面覆盖四条）：
-//   ②同规则静默窗聚合：sustain_ms 跨拍持续超限才火（0 = 首拍即火）+
-//     fire-once + silence_ms 静默（默认 60s）；
-//   ③全局速率上限：默认 10 条/min（固定窗），超限丢弃计数（不积压不
-//     重放；被弃火不更新静默窗——窗口翻转后可再火）；
-//   ⑤出站目标白名单：v1 无出站目标，sink 注入面即白名单边界（目标由
-//     装配方给定，运行期不可加）；
-//   ⑥模板变量封闭集：AlertEvent 字段固定，模板渲染面在 webhook 批
-//    （render_webhook_body，正文恒为 alert_log_line）。
-//   （①退避重试 / ④密钥管理已随 webhook 出站批交付。）
+// Send discipline (this surface covers four of the §5.2 six items):
+//   (2) Same-rule silence-window aggregation: fire only after sustain_ms
+//     continuous breach across ticks (0 = fire on the first tick), plus
+//     fire-once and silence_ms silence (default 60s);
+//   (3) Global rate cap: 10/min by default (fixed window), over the cap means
+//     drop and count (no backlog, no replay; a dropped fire does not update
+//     the silence window -- it may fire again after window rollover);
+//   (5) Outbound target whitelist: v1 has no outbound target; the injected
+//     sink surface is the whitelist boundary (the target is supplied by the
+//     assembler, no additions at run time);
+//   (6) Closed set of template variables: AlertEvent fields are fixed, and
+//     the template-rendering surface lives in the webhook batch
+//     (render_webhook_body, whose body is always alert_log_line).
+//   ((1) backoff retry / (4) secret management shipped with the webhook egress
+//   batch.)
 //
-// 判定面：observe(proc, body, now) 逐 exposition 行提取 `<name> <value>`
-// 与规则匹配——`# TYPE` 注释行跳过；histogram 族整段（`# TYPE <name>
-// histogram` 起至下一 TYPE）不参与匹配；规则度量在本拍体缺席 = 该规则
-// 本拍无观察（状态清零不挂陈值）。状态按 rule × proc 独立记账，进程间
-// 互不串。proc 存活告警（apollo_proc_up<1）内置（observe_liveness）：
-// proc_up 由 hub 出口面合成不进推送体，up 态经 MetricsHub::proc_states
-// 同源判据逐拍喂入，独立记账（set_rules/observe 不碰它）；静默/速率
-// 上限与规则面共用同一套（try_fire）。
+// Decision surface: observe(proc, body, now) extracts `<name> <value>` from
+// each exposition line and matches against the rules -- `# TYPE` comment lines
+// are skipped; a whole histogram family section (from `# TYPE <name>
+// histogram` up to the next TYPE) takes no part in matching; a rule's metric
+// being absent from this tick's body means no observation for that rule this
+// tick (clear its state, do not keep a stale value). State is accounted
+// independently per rule x proc, with no cross-process leakage. The proc
+// liveness alert (apollo_proc_up<1) is built in (observe_liveness): proc_up is
+// synthesized on the hub's egress surface and is not part of the pushed body;
+// the up state is fed in per tick through the same criteria of
+// MetricsHub::proc_states and accounted separately (set_rules/observe do not
+// touch it); silence/rate cap shares the same machinery with the rule surface
+// (try_fire).
 //
-// 线程口径：observe/observe_liveness 单写者（serve 循环泵拍内 931 受理
-// 点与存活巡检直调），不加锁。
+// Threading contract: observe/observe_liveness are single-writer (called
+// directly at the 931 intake point and liveness sweep inside the serve-loop
+// pump tick), with no locking.
 
 #include <cstdint>
 #include <functional>
@@ -39,17 +53,21 @@
 
 namespace apollo::admin {
 
-/// 规则表条目（metric 阈值判定 + 静默窗）
+/// Rule-table entry (metric threshold evaluation + silence window)
 struct AlertRule {
-    std::string name;      // 规则名（事件标识；env 派生规则 = metric 名）
-    std::string metric;    // exposition 样本名（裸 counter/gauge）
+    std::string name;      // Rule name (event identifier; env-derived rule =
+                           // metric name)
+    std::string metric;    // Exposition sample name (bare counter/gauge)
     double threshold = 0.0;
-    bool greater = true;   // true: value > threshold 触发；false: value < threshold
-    std::uint64_t sustain_ms = 0;      // 跨拍持续超限窗（0 = 首拍即火）
-    std::uint64_t silence_ms = 60000;  // 火后静默窗（同 rule × proc）
+    bool greater = true;   // true: fires when value > threshold; false: when
+                           // value < threshold
+    std::uint64_t sustain_ms = 0;      // Sustained-breach window across ticks
+                                       // (0 = fire on the first tick)
+    std::uint64_t silence_ms = 60000;  // Post-fire silence window (same
+                                       // rule x proc)
 };
 
-/// 事件（模板变量封闭集——⑥）
+/// Event (closed set of template variables -- (6))
 struct AlertEvent {
     std::string rule_name;
     std::string proc;
@@ -62,29 +80,36 @@ struct AlertEvent {
 
 struct AlertNotifierConfig {
     std::uint64_t rate_window_ms = 60000;
-    std::uint32_t max_per_window = 10;  // §5.2 ③默认 10 条/min
+    std::uint32_t max_per_window = 10;  // §5.2 (3), default 10/min
 };
 
-/// 判定 + 聚合 + 限速 + 出站（规则表注入；出站 sink 注入）
+/// Evaluation + aggregation + rate limiting + egress (rule table injected;
+/// egress sink injected)
 class AlertNotifier {
 public:
     using Sink = std::function<void(const AlertEvent&)>;
 
     explicit AlertNotifier(AlertNotifierConfig config = {});
 
-    /// 整表替换（装配方一次性给定；运行期不改 = ⑤白名单同款立场）
+    /// Replace the whole table (supplied once by the assembler; no run-time
+    /// changes -- the same stance as the (5) whitelist)
     void set_rules(std::vector<AlertRule> rules);
-    /// 出站注入；不设 = 缺省 cat=alert 结构化行（本地留证）
+    /// Inject egress; unset = the default cat=alert structured line (local
+    /// evidence trail)
     void set_sink(Sink sink);
 
-    /// 逐拍受理：proc 推送体（exposition 文本）按规则表判定记账
+    /// Per-tick intake: evaluate a proc's pushed body (exposition text)
+    /// against the rule table and keep account
     void observe(const std::string& proc, const std::string& body,
                  std::uint64_t now_ms);
 
-    /// proc 存活告警（apollo_proc_up<1，内置规则不占规则表）：up 态由
-    /// hub 出口面同源判据给定（MetricsHub::proc_states），serve 泵逐拍
-    /// 喂入。down 首拍即火（陈旧判据本身就是持续窗，sustain=0），恢复
-    /// 清零；持续 down 按静默窗重火；静默/速率上限与规则面共用。
+    /// Proc liveness alert (apollo_proc_up<1; the built-in rule takes no slot
+    /// in the rule table): the up state comes from the hub's egress-surface
+    /// criteria (MetricsHub::proc_states), fed in per tick by the serve pump.
+    /// Fires on the first down tick (the staleness criterion is itself the
+    /// sustain window, sustain=0); recovery clears the state; sustained down
+    /// refires per the silence window; silence/rate cap shared with the rule
+    /// surface.
     void observe_liveness(const std::string& proc, bool up,
                           std::uint64_t now_ms);
 
@@ -94,8 +119,10 @@ public:
 
 private:
     struct ProcState {
-        bool breach = false;             // 上拍是否超限
-        bool fired_once = false;         // 「未火过」显式（0 时点可火）
+        bool breach = false;             // Whether the previous tick was over
+                                         // the threshold
+        bool fired_once = false;         // Explicit "never fired" (can fire at
+                                         // time 0)
         std::uint64_t breach_start_ms = 0;
         std::uint64_t last_fire_ms = 0;
         double last_value = 0.0;
@@ -106,35 +133,43 @@ private:
 
     AlertNotifierConfig config_;
     std::vector<AlertRule> rules_;
-    Sink sink_;  // 空 = 缺省行出口
-    // proc → 逐规则状态（下标对齐 rules_）；observe 单写者免锁
+    Sink sink_;  // Empty = default line egress
+    // proc -> per-rule state (indices aligned with rules_); observe is
+    // single-writer, so no lock
     std::unordered_map<std::string, std::vector<ProcState>> states_;
-    // proc 存活告警独立账（key = proc）——set_rules/observe 不碰它，
-    // 两路状态互不串
+    // Separate ledger for the proc liveness alert (key = proc) --
+    // set_rules/observe do not touch it, the two state paths do not cross
     std::unordered_map<std::string, ProcState> liveness_;
-    bool window_open_ = false;  // 速率窗已开（now_ms=0 与「未开」可辨）
+    bool window_open_ = false;  // Rate window opened (distinguishable from
+                                // "not opened" at now_ms=0)
     std::uint64_t window_start_ms_ = 0;
     std::uint32_t fired_in_window_ = 0;
     std::uint64_t fired_ = 0;
     std::uint64_t dropped_ = 0;
 };
 
-/// exposition 体单度量取值（行式 `<name>{labels} value`；取规则匹配名
-/// 的最后一个样本值）。命中返回 true。测试与 notifier 共用。
+/// Single-metric lookup in an exposition body (line form `<name>{labels}
+/// value`; take the last sample value of the rule-matched name). Returns true
+/// on a hit. Shared by tests and the notifier.
 bool exposition_lookup(const std::string& body, const std::string& metric,
                        double& out);
 
-/// env 规则面（最小）：APOLLO_ALERT_RULES = `<metric><op><threshold>` 以
-/// `;` 连接，op ∈ {>, <}（例 "gateway_sessions<1;world_queue_depth>100"）。
-/// 规则名 = metric 名；sustain/silence 取默认。坏条目跳过不中断。
+/// env rule surface (minimal): APOLLO_ALERT_RULES = `<metric><op><threshold>`
+/// entries joined by `;`, with op in {>, <} (e.g.
+/// "gateway_sessions<1;world_queue_depth>100").
+/// Rule name = metric name; sustain/silence take the defaults. Bad entries are
+/// skipped without aborting.
 std::vector<AlertRule> parse_alert_rules(const std::string& spec);
 
-/// proc 存活告警内置规则（observe_liveness 专用）：metric = hub 出口面
-/// 合成的存活 gauge 名；threshold 1 / less——出口面墓碑值 0 < 1 即 down；
-/// sustain=0（陈旧判据本身就是持续窗），silence 取默认 60s。
+/// Built-in rule for the proc liveness alert (for observe_liveness only):
+/// metric = the name of the liveness gauge synthesized on the hub's egress
+/// surface; threshold 1 / less -- the egress-surface tombstone value 0 < 1
+/// means down; sustain=0 (the staleness criterion is itself the sustain
+/// window), silence uses the default 60s.
 AlertRule proc_up_rule();
 
-/// 缺省行出口文本（cat=alert 结构化行 msg 段；测试可逐位比对）
+/// Default line-egress text (the msg segment of the cat=alert structured
+/// line; tests may compare it byte for byte)
 std::string alert_log_line(const AlertEvent& event);
 
 } // namespace apollo::admin

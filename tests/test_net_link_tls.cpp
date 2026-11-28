@@ -1,26 +1,33 @@
-// TLS 底座测试（TlsLinkTests；net M1 内核的底座替换件）。
+// TLS transport tests (TlsLinkTests; a drop-in replacement transport for the net M1
+// kernel).
 //
-// 覆盖（ILinkTransport 缝语义在 TLS 记录层下的投影）：
-//   1. 上下文装载：合法自签证书通过；缺失文件/垃圾内容/钥证不匹配失败
-//      且原因可读；
-//   2. 监听器：port 0 内核分配读回；端口冲突（跨底座：TcpListener 占位
-//      后 TlsListener 同端口 start 失败）；close 后 listening=false、
-//      accept 返回 nullptr；
-//   3. 握手与收发 e2e：非阻塞客户端（不校验自签）与宿主泵步进握手，
-//      明文 round-trip 双向；对端端点元数据（peerAddress/peerPort）；
-//   4. 分片握手：ClientHello 拆两次写，泵步进间推进，握手仍完成；
-//   5. 垃圾连接：非 TLS 字节流 → read/write fatal -1，closed()；
-//   6. 握手截止：无进展连接到 deadline → -1（deadline 可配，测试 100ms）；
-//   7. 大载荷与短写：512 KiB 单次 write 短写余量逐泵重试，客户端收全；
-//      客户端→服务端同量；
-//   8. close 语义：服务端 close 后 read/write -1、closed()；客户端见 EOF。
-//   9. 客户端验签面（§5.9 出站侧）：信任链 + 主机名是受理前提——受信链
-//      + 主机名匹配握手通；不受信链 fatal（验签码 = 链不受信）；主机名
-//      不匹配 fatal（验签码 = 主机名不匹配）；显式关闭验签的本地联调
-//      逃生门可用。
-//  10. link 管理器 TLS 装配（工厂缝）：passive accept 工厂 + active dial
-//      工厂包成 TLS 记录层，Hello + 双向 reliable 全走 TLS；信任锚装错
-//      → 链路永不 kUp、退避重拨、服务端计数失败握手。
+// Coverage (ILinkTransport seam semantics projected onto the TLS record layer):
+//   1. Context load: a valid self-signed certificate passes; missing files, garbage
+//      content, and key/cert mismatch fail with readable reasons;
+//   2. Listener: port 0 kernel-assigned port read back; port conflicts (cross-transport:
+//      after TcpListener takes the port, TlsListener cannot start on the same one);
+//      after close, listening=false and accept returns nullptr;
+//   3. Handshake and send/receive e2e: non-blocking client (no self-signed validation)
+//      steps the handshake with the host pump, plaintext round-trip both ways; peer
+//      endpoint metadata (peerAddress/peerPort);
+//   4. Fragmented handshake: ClientHello split across two writes, advanced between pump
+//      steps, handshake still completes;
+//   5. Garbage connection: non-TLS byte stream → read/write fatal -1, closed();
+//   6. Handshake deadline: a connection with no progress to the deadline → -1 (deadline
+//      configurable; test uses 100ms);
+//   7. Large payload and short writes: a 512 KiB single write may write short; the
+//      remainder is retried pump by pump until the client receives it all; same volume
+//      client→server;
+//   8. close semantics: after server close, read/write -1 and closed(); client sees EOF;
+//   9. Client verification surface (§5.9 outbound side): trusted chain + hostname are
+//      prerequisites for acceptance — trusted chain + matching hostname passes the
+//      handshake; untrusted chain is fatal (verify code = chain untrusted); hostname
+//      mismatch is fatal (verify code = hostname mismatch); the escape hatch of
+//      explicitly disabling verification for local integration is available.
+//  10. Link manager TLS assembly (factory seam): passive accept factory + active dial
+//      factory wrap the TLS record layer, Hello and bidirectional reliable traffic all
+//      over TLS; a wrongly installed trust anchor → the link never reaches kUp,
+//      backed-off redials, and the server counts failed handshakes.
 
 #include <iostream>
 
@@ -77,7 +84,8 @@ using link::RouteTable;
 using link::SendClass;
 using link::SendCode;
 
-// 管理器 e2e 夹具（与 link 测试同形：单路由表 + 收帧日志）。
+// Manager e2e fixture (same shape as the link tests: one route table + a received-frame
+// log).
 struct RxLog {
     std::vector<std::string> got;
 
@@ -95,13 +103,13 @@ RouteTable make_dispatch_table() {
     return t;
 }
 
-// macOS CI 裸自旋必 flake：重试循环每拍 sleep ≥2ms。
+// Bare spinning always flakes on macOS CI: retry loops sleep ≥2ms per tick.
 const auto kTick = std::chrono::milliseconds(2);
 
 struct TempCerts {
     std::string dir;
-    tls_test_support::CertPair a;  // 首对：正常装载用
-    tls_test_support::CertPair b;  // 第二对：钥证不匹配用
+    tls_test_support::CertPair a;  // first pair: for normal loading
+    tls_test_support::CertPair b;  // second pair: for key/cert mismatch
     bool ok = false;
 };
 
@@ -121,25 +129,28 @@ TempCerts make_certs() {
     return out;
 }
 
-// 宿主泵等价步进：交替推客户端与服务端传输直至客户端握手完成。
-// 服务端侧用 write(空)/read 步进——缝的两个方向都在推进 SSL_accept。
+// Host-pump-equivalent stepping: alternate pushing client and server transports until
+// the client handshake completes. The server side steps via write(empty)/read — both
+// directions of the seam advance SSL_accept.
 bool pump_to_connected(tls_test_support::TlsClient& client, link::ILinkTransport& server_side) {
     std::uint8_t scratch[256];
     for (int i = 0; i < 2000; ++i) {
         if (client.step() == tls_test_support::TlsClient::Step::kConnected) {
             return true;
         }
-        server_side.write(scratch, 0);  // 空写也推进服务端握手
+        server_side.write(scratch, 0);  // an empty write also advances the server handshake
         (void)server_side.read(scratch, sizeof scratch);
         std::this_thread::sleep_for(kTick);
     }
     return false;
 }
 
-// 有界等待 accept：起连是非阻塞 connect，连入监听 accept 队列要真实墙钟
-// （macOS 拥挤 runner 上可达数百 ms）——accept 单发在队列未及处空手返回
-// nullptr。逐拍重试至超时；断言语义不变（accept 必出传输），只是把"调用
-// 即刻"修正为"有界内"。
+// Bounded wait for accept: startup uses a non-blocking connect, and getting the
+// connection into the listener's accept queue takes real wall-clock time (hundreds of
+// ms on a busy macOS runner) — a single accept call returns nullptr when the queue has
+// not caught up. Retry tick by tick until timeout; the assertion semantics are
+// unchanged (accept must yield a transport) — only "immediately on call" is corrected
+// to "within bounds".
 std::unique_ptr<link::ILinkTransport> accept_transport(TlsListener& listener,
                                                        int timeout_ms = 5000) {
     const auto deadline =
@@ -153,7 +164,7 @@ std::unique_ptr<link::ILinkTransport> accept_transport(TlsListener& listener,
     return nullptr;
 }
 
-// ---- 1. 上下文装载 ----
+// ---- 1. Context load ----
 
 bool test_context_load() {
     const TempCerts certs = make_certs();
@@ -184,7 +195,7 @@ bool test_context_load() {
     return true;
 }
 
-// ---- 2. 监听器 ----
+// ---- 2. Listener ----
 
 bool test_listener_basics() {
     const TempCerts certs = make_certs();
@@ -202,8 +213,9 @@ bool test_listener_basics() {
     TEST_ASSERT(listener.listening(), "start 后 listening=true");
     TEST_ASSERT(listener.port() != 0, "实际端口读回非零");
 
-    // 跨底座端口冲突：TLS 监听已占端口，普通 TcpListener 同端口必败
-    //（bind 失败不静默降级，也不误报成功）。
+    // Cross-transport port conflict: with a TLS listener holding the port, a plain
+    // TcpListener on the same port must fail (bind failure neither silently degrades
+    // nor misreports success).
     link::TcpListener occupier;
     TEST_ASSERT(!occupier.start("127.0.0.1", listener.port()),
                 "同端口另一底座 start 失败");
@@ -220,7 +232,7 @@ bool test_listener_basics() {
     return true;
 }
 
-// ---- 3. 握手与收发 e2e ----
+// ---- 3. Handshake and send/receive e2e ----
 
 bool test_e2e_roundtrip() {
     const TempCerts certs = make_certs();
@@ -267,7 +279,7 @@ bool test_e2e_roundtrip() {
     return true;
 }
 
-// ---- 4. 分片握手 ----
+// ---- 4. Fragmented handshake ----
 
 bool test_fragmented_handshake() {
     const TempCerts certs = make_certs();
@@ -276,15 +288,17 @@ bool test_fragmented_handshake() {
     TlsListener listener;
     TEST_ASSERT(listener.start(ctx, "127.0.0.1", 0), "start 通过");
 
-    // 手工 TCP 连接：ClientHello 由客户端驱动拆两拍写（不经测试客户端类）。
+    // Manual TCP connection: ClientHello is driven by the client as two staged writes
+    // (not through the test client class).
     tls_test_support::TlsClient client;
     std::string err;
     TEST_ASSERT(client.start("127.0.0.1", listener.port(), err), "客户端起连: " + err);
     auto transport = accept_transport(listener);
     TEST_ASSERT(transport != nullptr, "accept 出传输");
 
-    // 泵到握手完成本身就是分片推进：两侧每拍只走一步，ClientHello 与
-    // 服务端航班在多拍间交错——完成即证分片容忍。
+    // Pumping to handshake completion is itself fragmented progress: each side takes
+    // one step per tick, with ClientHello and the server flight interleaved across
+    // ticks — completion proves fragmentation tolerance.
     TEST_ASSERT(pump_to_connected(client, *transport), "分片步进握手完成");
 
     const std::uint8_t probe[] = "still-alive";
@@ -302,7 +316,7 @@ bool test_fragmented_handshake() {
     return true;
 }
 
-// ---- 5. 垃圾连接 ----
+// ---- 5. Garbage connection ----
 
 bool test_garbage_handshake_fatal() {
     const TempCerts certs = make_certs();
@@ -311,8 +325,8 @@ bool test_garbage_handshake_fatal() {
     TlsListener listener;
     TEST_ASSERT(listener.start(ctx, "127.0.0.1", 0), "start 通过");
 
-    // 原始 socket 送非 TLS 字节（模拟探活/误连）。
-    tls_test_support::TlsClient raw;  // 只用它的 connect 前半段
+    // Raw socket sends non-TLS bytes (simulating a probe or a mistaken connection).
+    tls_test_support::TlsClient raw;  // only use its connect half
     std::string err;
     TEST_ASSERT(raw.start("127.0.0.1", listener.port(), err), "原始连接建立");
     auto transport = accept_transport(listener);
@@ -333,7 +347,7 @@ bool test_garbage_handshake_fatal() {
     return true;
 }
 
-// ---- 6. 握手截止 ----
+// ---- 6. Handshake deadline ----
 
 bool test_handshake_deadline() {
     const TempCerts certs = make_certs();
@@ -343,7 +357,7 @@ bool test_handshake_deadline() {
     listener.setHandshakeTimeout(100);
     TEST_ASSERT(listener.start(ctx, "127.0.0.1", 0), "start 通过");
 
-    tls_test_support::TlsClient silent;  // 起连后不发任何 TLS 字节
+    tls_test_support::TlsClient silent;  // sends no TLS bytes after connecting
     std::string err;
     TEST_ASSERT(silent.start("127.0.0.1", listener.port(), err), "静默连接建立");
     auto transport = accept_transport(listener);
@@ -353,7 +367,8 @@ bool test_handshake_deadline() {
     std::uint8_t buf[64];
     int read_result = 0;
     for (int i = 0; i < 5000 && read_result >= 0; ++i) {
-        (void)transport->write(buf, 0);  // 空写步进握手也会撞 deadline
+        (void)transport->write(buf, 0);  // an empty write stepping the handshake also
+                                         // hits the deadline
         read_result = transport->read(buf, sizeof buf);
         std::this_thread::sleep_for(kTick);
     }
@@ -365,7 +380,7 @@ bool test_handshake_deadline() {
     return true;
 }
 
-// ---- 7. 大载荷与短写 ----
+// ---- 7. Large payload and short writes ----
 
 bool test_large_payload_short_write() {
     const TempCerts certs = make_certs();
@@ -381,7 +396,8 @@ bool test_large_payload_short_write() {
     TEST_ASSERT(transport != nullptr, "accept 出传输");
     TEST_ASSERT(pump_to_connected(client, *transport), "握手完成");
 
-    // 服务端 → 客户端 512 KiB：单次 write 可能短写，余量逐泵重试收全。
+    // Server → client 512 KiB: a single write may be short; the remainder is retried
+    // pump by pump until fully received.
     std::vector<std::uint8_t> big(512 * 1024);
     for (std::size_t i = 0; i < big.size(); ++i) {
         big[i] = static_cast<std::uint8_t>(i & 0xFF);
@@ -406,8 +422,10 @@ bool test_large_payload_short_write() {
     TEST_ASSERT(received == got.size(), "客户端收全 512 KiB");
     TEST_ASSERT(std::memcmp(got.data(), big.data(), big.size()) == 0, "大载荷字节一致");
 
-    // 客户端 → 服务端同量反灌（与正向同面：短写/暂退逐泵重试收全；断言
-    // 只裁 fatal——n==0 是 TLS 缓冲暂退的合法瞬态，交付由收全+字节一致裁）。
+    // Client → server same-volume backflow (same surface as forward: short writes /
+    // temporary backoff retried pump by pump until fully received; assertions only
+    // judge fatal — n==0 is a legitimate transient of TLS buffer backoff, while
+    // delivery is judged by full receipt + byte identity).
     sent = 0;
     for (int i = 0; i < 200000 && sent < big.size(); ++i) {
         const int n = client.write(big.data() + sent, big.size() - sent);
@@ -429,7 +447,7 @@ bool test_large_payload_short_write() {
     return true;
 }
 
-// ---- 8. close 语义 ----
+// ---- 8. close semantics ----
 
 bool test_close_semantics() {
     const TempCerts certs = make_certs();
@@ -451,8 +469,8 @@ bool test_close_semantics() {
     TEST_ASSERT(transport->read(buf, sizeof buf) == -1, "close 后 read -1");
     TEST_ASSERT(transport->write(buf, 1) == -1, "close 后 write -1");
 
-    // 客户端见 EOF（服务端 abrupt close；测试客户端容许 0 或 -1，
-    // 但必须在有界拍数内见到其中之一——不悬挂）。
+    // Client sees EOF (server abrupt close; the test client permits 0 or -1, but one
+    // of them must appear within a bounded number of ticks — no hanging).
     int final_read = 0;
     for (int i = 0; i < 2000; ++i) {
         final_read = client.read(buf, sizeof buf);
@@ -465,7 +483,8 @@ bool test_close_semantics() {
     return true;
 }
 
-// 客户端侧裸连（阻塞 connect——本机监听器必即刻受理；fd 交被测传输接管）。
+// Client-side raw connect (blocking connect — a local listener always accepts promptly;
+// the fd is handed to the transport under test).
 int raw_connect(std::uint16_t port) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -482,7 +501,8 @@ int raw_connect(std::uint16_t port) {
     return fd;
 }
 
-// 双侧泵步进至客户端握手完成（服务端 TlsTransport 由缝读写步进 SSL_accept）。
+// Pump both sides until the client handshake completes (the server TlsTransport
+// advances SSL_accept through seam reads/writes).
 bool pump_client_handshake(TlsClientTransport& client_side,
                            link::ILinkTransport& server_side) {
     std::uint8_t scratch[256];
@@ -490,7 +510,7 @@ bool pump_client_handshake(TlsClientTransport& client_side,
         if (client_side.handshakeDone()) {
             return true;
         }
-        (void)client_side.write(scratch, 0);  // 空写也推进 SSL_connect
+        (void)client_side.write(scratch, 0);  // an empty write also advances SSL_connect
         (void)client_side.read(scratch, sizeof scratch);
         (void)server_side.write(scratch, 0);
         (void)server_side.read(scratch, sizeof scratch);
@@ -499,7 +519,7 @@ bool pump_client_handshake(TlsClientTransport& client_side,
     return client_side.handshakeDone();
 }
 
-// 明文 round-trip（双侧缝互发；client→server→client）。
+// Plaintext round-trip (both seams send to each other; client→server→client).
 bool roundtrip(link::ILinkTransport& client_side, link::ILinkTransport& server_side) {
     const std::vector<std::uint8_t> payload{'t', 'l', 's', '-', 'o', 'k'};
     for (int i = 0; i < 2000; ++i) {
@@ -522,19 +542,20 @@ bool roundtrip(link::ILinkTransport& client_side, link::ILinkTransport& server_s
     return false;
 }
 
-// ---- 9. 客户端验签：信任链 + 主机名是受理前提 ----
+// ---- 9. Client verification: trusted chain + hostname are prerequisites ----
 
 bool test_client_verifies_chain_and_host() {
     const TempCerts certs = make_certs();
     TEST_ASSERT(certs.ok, "自签证书夹具生成成功");
 
-    // 服务端：证书 a（CN=localhost）作监听端。
+    // Server: certificate a (CN=localhost) acts as the listening end.
     TlsServerContext server_ctx;
     TEST_ASSERT(server_ctx.load(certs.a.cert_path, certs.a.key_path).ok, "服务端装载通过");
     TlsListener listener;
     TEST_ASSERT(listener.start(server_ctx, "127.0.0.1", 0), "监听器 start 通过");
 
-    // 客户端：信任锚 = a 自签证书（自签证书兼作 CA），主机名绑定 localhost。
+    // Client: trust anchor = the self-signed cert a (the self-signed cert doubles as
+    // the CA), hostname bound to localhost.
     TlsClientContext client_ctx;
     TEST_ASSERT(!client_ctx.loaded(), "未装载即 loaded=false");
     TEST_ASSERT(client_ctx.verifyEnabled(), "验签默认开");
@@ -563,7 +584,8 @@ bool test_client_rejects_untrusted_chain() {
     TlsListener listener;
     TEST_ASSERT(listener.start(server_ctx, "127.0.0.1", 0), "监听器 start 通过");
 
-    // 信任锚 = 另一张无关自签 b：a 的链不被覆盖 → 握手 fatal。
+    // Trust anchor = a different, unrelated self-signed cert b: a's chain is not covered
+    // → handshake fatal.
     TlsClientContext client_ctx;
     TEST_ASSERT(client_ctx.loadCaFile(certs.b.cert_path).ok, "信任锚 b 装载通过");
 
@@ -594,7 +616,8 @@ bool test_client_rejects_hostname_mismatch() {
     TlsListener listener;
     TEST_ASSERT(listener.start(server_ctx, "127.0.0.1", 0), "监听器 start 通过");
 
-    // 链受信（锚 = a）但主机名与证书 subject 不匹配 → 握手 fatal。
+    // Chain trusted (anchor = a) but the hostname does not match the certificate subject
+    // → handshake fatal.
     TlsClientContext client_ctx;
     TEST_ASSERT(client_ctx.loadCaFile(certs.a.cert_path).ok, "信任锚装载通过");
 
@@ -620,8 +643,9 @@ bool test_client_verify_disabled_local_dev() {
     TlsListener listener;
     TEST_ASSERT(listener.start(server_ctx, "127.0.0.1", 0), "监听器 start 通过");
 
-    // 显式关闭验签（本地联调）：无信任锚 + 主机名不绑也须能通——但这是
-    // 显式逃生门，不是默认路径。
+    // Explicitly disable verification (local integration): no trust anchor + no
+    // hostname binding must still work — but this is an explicit escape hatch, not the
+    // default path.
     TlsClientContext client_ctx;
     client_ctx.setVerifyEnabled(false);
     TEST_ASSERT(!client_ctx.verifyEnabled(), "验签已显式关闭");
@@ -636,7 +660,8 @@ bool test_client_verify_disabled_local_dev() {
     return true;
 }
 
-// ---- 10. link 管理器 TLS 装配：工厂缝把拨号/接受包成 TLS 记录层 ----
+// ---- 10. Link manager TLS assembly: factory seam wraps dial/accept into the TLS
+// record layer ----
 
 bool test_link_manager_tls_pair_e2e() {
     const TempCerts certs = make_certs();
@@ -649,7 +674,8 @@ bool test_link_manager_tls_pair_e2e() {
 
     RouteTable table = make_dispatch_table();
 
-    // passive：accept 工厂把 accept 出的裸 fd 换 TLS 服务端记录层。
+    // passive: the accept factory swaps the raw fd returned by accept for a TLS server
+    // record layer.
     LinkManagerConfig passive_cfg;
     passive_cfg.self_name = "game";
     passive_cfg.route_version = 7;
@@ -664,8 +690,9 @@ bool test_link_manager_tls_pair_e2e() {
     pe.role = EndpointRole::kPassive;
     TEST_ASSERT(passive.add_endpoint(pe), "passive endpoint bound");
 
-    // active：dial 工厂把拨号连上的裸 fd 换 TLS 客户端记录层（验签目标
-    // = 端点 host，证书 CN=localhost → 主机名端点）。
+    // active: the dial factory swaps the raw fd from the dialed connection for a TLS
+    // client record layer (verification target = the endpoint host, certificate
+    // CN=localhost → host is the endpoint).
     LinkManagerConfig active_cfg;
     active_cfg.self_name = "auth";
     active_cfg.route_version = 7;
@@ -699,8 +726,9 @@ bool test_link_manager_tls_pair_e2e() {
     la->dispatcher().allow_domain("internal");
     la->dispatcher().set_handler(901, rx_a.handler());
 
-    // 泵到握手完成（TLS 双侧步进在缝读写内隐式推进；每拍实睡——
-    // TLS 握手要真实墙钟 I/O，裸自旋会饿死 I/O 且 macOS CI 必 flake）。
+    // Pump to handshake completion (TLS stepping on both sides proceeds implicitly
+    // inside seam reads/writes; sleep for real on each tick — the TLS handshake needs
+    // real wall-clock I/O, bare spinning starves I/O and always flakes on macOS CI).
     std::uint64_t t = 1000;
     for (int i = 0; i < 2000; ++i) {
         t += 5;
@@ -717,7 +745,7 @@ bool test_link_manager_tls_pair_e2e() {
     TEST_ASSERT(lb->peer_name() == "auth", "peer name over tls");
     TEST_ASSERT(a_ups == 1 && b_ups == 1, "manager events over tls");
 
-    // 双向 reliable 各一帧 + 双向 ack（全走 TLS 记录层）。
+    // One reliable frame each way + acks both ways (all over the TLS record layer).
     TEST_ASSERT(la->send(901, std::vector<std::uint8_t>{'a'}, SendClass::kReliable) ==
                     SendCode::kAccepted,
                 "a send");
@@ -747,8 +775,9 @@ bool test_link_manager_tls_rejects_untrusted() {
 
     TlsServerContext server_ctx;
     TEST_ASSERT(server_ctx.load(certs.a.cert_path, certs.a.key_path).ok, "服务端装载通过");
-    // 信任锚故意装错（b 与服务端 a 无关）——TCP 恒通，TLS 验签恒拒：
-    // 链路必须永不 kUp，且拨号退避重试（不是一次性吞掉）。
+    // Deliberately install a wrong trust anchor (b is unrelated to server cert a) —
+    // TCP always works but TLS verification always rejects: the link must never reach
+    // kUp, and dialing must retry with backoff (not be swallowed in a single shot).
     TlsClientContext client_ctx;
     TEST_ASSERT(client_ctx.loadCaFile(certs.b.cert_path).ok, "错误信任锚装载通过");
 
@@ -784,7 +813,8 @@ bool test_link_manager_tls_rejects_untrusted() {
     TEST_ASSERT(active.add_endpoint(ae), "active endpoint added");
 
     std::uint64_t t = 1000;
-    for (int i = 0; i < 750; ++i) {  // ~1.5s：覆盖多轮 50ms 起步的退避重拨
+    for (int i = 0; i < 750; ++i) {  // ~1.5s: covers several rounds of backed-off redial
+                                    // starting at 50ms
         t += 5;
         active.pump(t);
         passive.pump(t);

@@ -1,15 +1,15 @@
 #pragma once
 //
-// AttrSyncManager — per-viewer delta 管线集成（attribute-sync §3.2/§4.1）。
+// AttrSyncManager — per-viewer delta pipeline integration (attribute-sync §3.2/§4.1).
 //
-// 职责：
-//   - 每实体 EntityAttrs（属性存储 + ChangeHistory）
-//   - 每 (viewer, entity) ViewerAttrState（acked_seq 水位）
-//   - AOI Enter → 建 ViewerState + 快照；AOI Leave → 回收
-//   - Broadcast tick → 收集 per-viewer delta 帧
-//   - ACK → 推进 acked_seq
+// Responsibilities:
+//   - Per-entity EntityAttrs (attribute storage + ChangeHistory)
+//   - Per (viewer, entity) ViewerAttrState (acked_seq watermark)
+//   - AOI Enter → create ViewerState + snapshot; AOI Leave → recycle
+//   - Broadcast tick → collect per-viewer delta frames
+//   - ACK → advance acked_seq
 //
-// 单写者：归 scene 线程，无内锁。
+// Single writer: owned by the scene thread, no internal locking.
 //
 
 #include <cstdint>
@@ -23,25 +23,25 @@ namespace apollo::game::attrsync {
 
 class AttrSyncManager {
 public:
-    // ---- 实体注册 ----
+    // ---- Entity registration ----
     void register_entity(std::uint64_t entity_id);
     [[nodiscard]] bool has_entity(std::uint64_t entity_id) const;
 
-    // ---- 属性写路径 ----
+    // ---- Attribute write path ----
     void set_attribute(std::uint64_t entity_id, std::uint32_t attr_id, std::int64_t value);
     [[nodiscard]] std::int64_t get_attribute(std::uint64_t entity_id, std::uint32_t attr_id) const;
 
-    // ---- §8.2 写后日志入口 ----
-    // 属性变更回调（每次 set_attribute 成功后触发），供宿主接入 PersistJournal
+    // ---- §8.2 post-write journal hook ----
+    // Attribute change callback (fired after each successful set_attribute), for the host to wire into PersistJournal
     using ChangeSink = std::function<void(std::uint64_t entity_id,
                                           std::uint32_t attr_id,
                                           std::int64_t value)>;
     void set_change_sink(ChangeSink sink);
     void clear_change_sink() { change_sink_ = nullptr; }
 
-    // ---- §5.1 属性钩子窗口（scripting-lua §5.1：dirty 固定后、collect 前）----
-    // 注入式：attrsync 不依赖 script 模块——窗口实现（白名单/预算/错误隔离）
-    // 由宿主适配注入（ScriptRuntime::run_attr_hook_window）。
+    // ---- §5.1 attribute hook window (scripting-lua §5.1: after dirty is set, before collect) ----
+    // Injection-style: attrsync does not depend on the script module — the window implementation
+    // (whitelist / budget / error isolation) is injected as a host adapter (ScriptRuntime::run_attr_hook_window).
     struct HookChange {
         std::uint64_t entity;
         std::uint32_t attr_id;
@@ -57,44 +57,45 @@ public:
         pending_index_.clear();
     }
 
-    // 窗口执行：本 tick 写入集（每 (entity,attr) 去重 first-old/last-new）→ 调注入
-    // 钩子 → 修订值经正规写路径落存储+history+sink（不再进窗，防重入死循环）。
-    // 无钩子空载零开销；同 tick 幂等（变更集取走即空）。
+    // Window execution: this tick's write set (deduplicated per (entity,attr) as first-old/last-new)
+    // → invoke the injected hook → revised values land in storage+history+sink via the regular write
+    // path (not re-entering the window, preventing a re-entry loop).
+    // Zero cost when idle with no hook; idempotent within the same tick (the change set is emptied once taken).
     void apply_attr_hook();
 
-    // ---- 域投影（§2.2）----
-    // 属性可见域（未注册实体静默忽略；未声明 = kPublic）
+    // ---- Domain projection (§2.2) ----
+    // Attribute visibility domain (unregistered entities silently ignored; undeclared = kPublic)
     void set_attr_domain(std::uint64_t entity_id, std::uint32_t attr_id, AttrDomain domain);
-    // 队/会域成员判定（未设置 = 该两域不可见）
+    // Team/guild domain membership check (unset = those two domains are invisible)
     void set_group_gate(DeltaBuilder::GroupGate gate);
 
-    // ---- AOI 事件接线（§4.1）----
-    // Viewer 进入实体视野：建 ViewerState（不组帧，快照由 collect 面出）
+    // ---- AOI event wiring (§4.1) ----
+    // Viewer enters an entity's view: create ViewerState (no frames assembled; snapshots come from the collect surface)
     void on_viewer_enter(std::uint64_t viewer, std::uint64_t entity_id);
-    // Viewer 进入实体视野：建 ViewerState + 返回快照帧
+    // Viewer enters an entity's view: create ViewerState + return the snapshot frame
     std::vector<AttrSyncFrame> on_viewer_enter_collect(std::uint64_t viewer, std::uint64_t entity_id);
-    // Viewer 离开实体视野：回收 ViewerState
+    // Viewer leaves an entity's view: recycle ViewerState
     void on_viewer_leave(std::uint64_t viewer, std::uint64_t entity_id);
 
-    // ---- 查询 ----
+    // ---- Queries ----
     [[nodiscard]] bool has_viewer(std::uint64_t viewer, std::uint64_t entity_id) const;
 
-    // ---- Broadcast tick 收集（§3.2）----
-    // 返回 per-viewer delta 帧（空 = 无变更）
+    // ---- Broadcast tick collection (§3.2) ----
+    // Returns per-viewer delta frames (empty = no changes)
     [[nodiscard]] std::vector<AttrSyncFrame> collect(std::uint64_t viewer, std::uint64_t entity_id);
-    // 只读收集：不推进 acked_seq、不清 dirty（供调度器预检用）
+    // Read-only collection: does not advance acked_seq or clear dirty (for scheduler pre-checks)
     [[nodiscard]] std::vector<AttrSyncFrame> peek(std::uint64_t viewer, std::uint64_t entity_id);
 
-    // ---- ACK（§3.2 第 4 步）----
+    // ---- ACK (§3.2 step 4) ----
     void ack(std::uint64_t viewer, std::uint64_t entity_id, std::uint64_t seq);
 
-    // ---- ACK 超时降级（§3.3）----
-    // 配置 ACK 超时拍数（默认 3）
+    // ---- ACK timeout downgrade (§3.3) ----
+    // Configure the ACK timeout tick count (default 3)
     void set_ack_timeout_ticks(std::uint64_t ticks) { ack_timeout_ticks_ = ticks; }
-    // 查询 (viewer, entity) 是否处于降级态
+    // Query whether (viewer, entity) is in the downgraded state
     [[nodiscard]] bool is_degraded(std::uint64_t viewer, std::uint64_t entity_id) const;
 
-    // ---- 内部访问（测试用）----
+    // ---- Internal access (testing) ----
     [[nodiscard]] const EntityAttrs& entity_attrs(std::uint64_t entity_id) const;
 
 private:
@@ -103,15 +104,15 @@ private:
     }
 
     std::unordered_map<std::uint64_t, EntityAttrs> entities_;
-    // (viewer, entity) → ViewerAttrState 展平为单键
+    // (viewer, entity) → ViewerAttrState flattened into a single key
     std::unordered_map<std::uint64_t, ViewerAttrState> viewers_;
-    // (viewer, entity) → 自上次 ACK 起的 collect 拍数
+    // (viewer, entity) → collect ticks since the last ACK
     std::unordered_map<std::uint64_t, std::uint64_t> silent_ticks_;
     std::uint64_t ack_timeout_ticks_ = 3;
     ChangeSink change_sink_;
     DeltaBuilder::GroupGate group_gate_;
 
-    // §5.1 钩子窗口：注入实现 + 待处理变更集（写序保持 + (entity,attr) 去重索引）
+    // §5.1 hook window: injected implementation + pending change set (write order preserved + (entity,attr) dedup index)
     AttrHook attr_hook_;
     std::vector<HookChange> pending_order_;
     std::unordered_map<std::uint64_t, std::size_t> pending_index_;

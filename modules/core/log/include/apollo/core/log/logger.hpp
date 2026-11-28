@@ -15,71 +15,71 @@ namespace core {
 namespace log {
 
 /**
- * @brief 标准日志器实现
+ * @brief Standard logger implementation
  *
- * 支持多个追加器，每个日志记录会发送到所有追加器
+ * Supports multiple appenders; each log record is sent to all appenders
  */
 class Logger : public ILogger {
 public:
     /**
-     * @brief 构造函数
+     * @brief Constructor
      */
     Logger(std::string name, LogLevel level = LogLevel::All);
 
     /**
-     * @brief 析构函数
+     * @brief Destructor
      */
     ~Logger() override = default;
 
     /**
-     * @brief 写入日志记录
+     * @brief Write a log record
      */
     void log(const LogRecord& record) override;
 
     /**
-     * @brief 刷新缓冲区
+     * @brief Flush buffers
      */
     void flush() override;
 
     /**
-     * @brief 获取日志器名称
+     * @brief Get the logger name
      */
     const std::string& getName() const override { return name_; }
 
     /**
-     * @brief 设置日志级别
+     * @brief Set the log level
      */
     void setLevel(LogLevel level) override { level_ = level; }
 
     /**
-     * @brief 获取日志级别
+     * @brief Get the log level
      */
     LogLevel getLevel() const override { return level_; }
 
     /**
-     * @brief 检查是否启用指定级别
+     * @brief Check whether a given level is enabled
      */
     bool isEnabled(LogLevel level) const override {
         return (static_cast<uint32_t>(level) & static_cast<uint32_t>(level_)) != 0;
     }
 
     /**
-     * @brief 添加追加器
+     * @brief Add an appender
      */
     void addAppender(IAppenderPtr appender);
 
     /**
-     * @brief 移除追加器
+     * @brief Remove an appender
      */
     void removeAppender(IAppenderPtr appender);
 
     /**
-     * @brief 获取所有追加器
+     * @brief Get all appenders
      */
     const AppenderList& getAppenders() const { return appenders_; }
 
     /**
-     * @brief 清空所有追加器
+     * @brief Clear all appenders
      */
     void clearAppenders();
 
@@ -91,7 +91,7 @@ private:
 };
 
 /**
- * @brief 日志器智能指针类型
+ * @brief Logger smart pointer type
  */
 using LoggerPtr = std::shared_ptr<Logger>;
 

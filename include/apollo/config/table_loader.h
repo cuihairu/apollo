@@ -16,7 +16,7 @@ namespace apollo {
 namespace config {
 
 /**
- * @brief 字段信息
+ * @brief Field info
  */
 struct FieldInfo {
     std::string stringValue;
@@ -29,7 +29,7 @@ struct FieldInfo {
 };
 
 /**
- * @brief 加载结果
+ * @brief Load result
  */
 struct LoadResult {
     bool success = false;
@@ -67,13 +67,13 @@ struct LoadResult {
 };
 
 /**
- * @brief 表格加载器基类
+ * @brief Table loader base class
  *
- * 用于解析格式化的文本表格数据
- * 格式: 每行一条记录，字段用 "*|*" 分隔
- * - 第1行: 描述
- * - 第2行: 字段名
- * - 第3行起: 数据行
+ * Parses formatted text table data.
+ * Format: one record per line, fields separated by "*|*"
+ * - Line 1: description
+ * - Line 2: field names
+ * - Line 3 onward: data rows
  */
 class TableLoader {
 public:
@@ -81,27 +81,27 @@ public:
     virtual ~TableLoader() = default;
 
     /**
-     * @brief 从文件加载数据
-     * @param filePath 文件路径
-     * @return 是否成功
+     * @brief Load data from a file
+     * @param filePath file path
+     * @return whether it succeeded
      */
     bool loadFile(const std::string& filePath);
 
     /**
-     * @brief 从字符串加载数据
-     * @param content 文件内容
-     * @return 是否成功
+     * @brief Load data from a string
+     * @param content file content
+     * @return whether it succeeded
      */
     bool loadContent(const std::string& content);
 
     /**
-     * @brief 行读取完成后回调(子类重写)
-     * @return 返回false将停止加载
+     * @brief Callback after a row is read (override in subclasses)
+     * @return returning false stops the load
      */
     virtual bool onRowRead() { return true; }
 
     /**
-     * @brief 清理数据
+     * @brief Clear the data
      */
     virtual void cleanup() {
         fieldMap_.clear();
@@ -109,47 +109,47 @@ public:
     }
 
     /**
-     * @brief 获取字段字符串值
-     * @param fieldName 字段名
-     * @param check 是否检查存在性
-     * @return 字段值
+     * @brief Get a field's string value
+     * @param fieldName field name
+     * @param check whether to check existence
+     * @return the field value
      */
     std::string getFieldString(const std::string& fieldName, bool check = true);
 
     /**
-     * @brief 获取字段值(类型安全)
-     * @tparam T 目标类型
-     * @param fieldName 字段名
-     * @return 字段值
+     * @brief Get a field value (type-safe)
+     * @tparam T target type
+     * @param fieldName field name
+     * @return the field value
      */
     template<typename T>
     T getField(const std::string& fieldName);
 
     /**
-     * @brief 获取当前位置描述
-     * @param fieldName 字段名
-     * @return 位置描述字符串
+     * @brief Get a description of the current position
+     * @param fieldName field name
+     * @return position description string
      */
     std::string getPosition(const std::string& fieldName) const;
 
     /**
-     * @brief 停止加载并抛出异常
-     * @param reason 停止原因
+     * @brief Stop loading and throw
+     * @param reason reason for stopping
      */
     [[noreturn]] void stop(const std::string& reason = "");
 
     /**
-     * @brief 获取表名/文件名
+     * @brief Get the table name / file name
      */
     const std::string& getTableName() const { return tableName_; }
 
     /**
-     * @brief 获取总行数
+     * @brief Get the total row count
      */
     int32_t getRowCount() const { return rowCount_; }
 
     /**
-     * @brief 获取总列数
+     * @brief Get the total column count
      */
     int32_t getColumnCount() const { return columnCount_; }
 
@@ -168,7 +168,7 @@ private:
     int32_t columnCount_ = 0;
 };
 
-// ========== 模板方法实现 ==========
+// ========== Template method implementations ==========
 
 template<typename T>
 T TableLoader::getField(const std::string& fieldName) {
@@ -226,12 +226,12 @@ T TableLoader::getField(const std::string& fieldName) {
 }
 
 /**
- * @brief 字符串工具函数
+ * @brief String utility functions
  */
 namespace string_utils {
 
 /**
- * @brief 去除字符串两端空白
+ * @brief Trim whitespace from both ends of a string
  */
 inline std::string trim(std::string str) {
     auto start = std::find_if_not(str.begin(), str.end(), [](unsigned char ch) {
@@ -250,10 +250,10 @@ inline std::string trim(std::string str) {
 }
 
 /**
- * @brief 按分隔符分割字符串
- * @param str 输入字符串
- * @param delimiter 分隔符
- * @return 分割结果列表
+ * @brief Split a string by a delimiter
+ * @param str input string
+ * @param delimiter delimiter
+ * @return list of split results
  */
 inline std::vector<std::string> split(const std::string& str, const std::string& delimiter) {
     std::vector<std::string> result;
@@ -276,7 +276,7 @@ inline std::vector<std::string> split(const std::string& str, const std::string&
 }
 
 /**
- * @brief 判断字符串是否以指定前缀开头
+ * @brief Check whether a string starts with the given prefix
  */
 inline bool startsWith(const std::string& str, const std::string& prefix) {
     if (prefix.size() > str.size()) {
@@ -286,7 +286,7 @@ inline bool startsWith(const std::string& str, const std::string& prefix) {
 }
 
 /**
- * @brief 判断字符串是否以指定后缀结尾
+ * @brief Check whether a string ends with the given suffix
  */
 inline bool endsWith(const std::string& str, const std::string& suffix) {
     if (suffix.size() > str.size()) {
@@ -296,7 +296,7 @@ inline bool endsWith(const std::string& str, const std::string& suffix) {
 }
 
 /**
- * @brief 转换为小写
+ * @brief Convert to lowercase
  */
 inline std::string toLower(std::string str) {
     std::transform(str.begin(), str.end(), str.begin(),
@@ -305,7 +305,7 @@ inline std::string toLower(std::string str) {
 }
 
 /**
- * @brief 转换为大写
+ * @brief Convert to uppercase
  */
 inline std::string toUpper(std::string str) {
     std::transform(str.begin(), str.end(), str.begin(),

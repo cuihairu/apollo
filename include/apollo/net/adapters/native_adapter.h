@@ -1,9 +1,9 @@
 #pragma once
 
-// ========== 平台相关头文件（必须最先包含）==========
+// ========== Platform-specific headers (must come first) ==========
 #ifdef _WIN32
     #ifndef _WINSOCKAPI_
-        #define _WINSOCKAPI_    // 防止包含 winsock.h
+        #define _WINSOCKAPI_    // prevent winsock.h inclusion
     #endif
     #include <winsock2.h>
     #include <mswsock.h>
@@ -19,7 +19,7 @@
     using ssize_t = SSIZE_T;
 
 #else // Linux/macOS
-    // 确保在 POSIX 系统上获取完整的 timespec 定义
+    // Ensure the full timespec definition is available on POSIX systems
     #if defined(__APPLE__) || defined(__linux__)
         #ifndef _POSIX_C_SOURCE
             #define _POSIX_C_SOURCE 200809L
@@ -65,11 +65,11 @@ namespace net {
 namespace adapters {
 
 /**
- * @brief 原生网络后端标识
+ * @brief Native network backend identifier
  */
 constexpr const char* NATIVE_BACKEND = "native";
 
-// ========== 网络错误码 ==========
+// ========== Network error codes ==========
 
 enum class NativeErrorCode : int32_t {
     Success = 0,
@@ -80,13 +80,13 @@ enum class NativeErrorCode : int32_t {
     ConnectFailed = -5,
     SendFailed = -6,
     RecvFailed = -7,
-    WouldBlock = -100,      // 非阻塞模式下操作需要重试
+    WouldBlock = -100,      // non-blocking mode: operation must be retried
     ConnectionClosed = -101,
     ConnectionReset = -102,
 };
 
 /**
- * @brief 获取错误描述
+ * @brief Get the error description
  */
 inline const char* getErrorString(NativeErrorCode code) {
     switch (code) {
@@ -106,7 +106,7 @@ inline const char* getErrorString(NativeErrorCode code) {
 }
 
 /**
- * @brief 获取最后一个网络错误
+ * @brief Get the last network error
  */
 inline int getLastNetError() {
 #ifdef _WIN32
@@ -116,16 +116,17 @@ inline int getLastNetError() {
 #endif
 }
 
-// ========== 套接字工具函数 ==========
+// ========== Socket utility functions ==========
 
-// 系统调用包装器（避免与类方法名冲突）
+// Syscall wrappers (avoid clashing with class method names)
 namespace syscalls {
     inline ssize_t sys_send(socket_t sock, const char* buf, size_t len, int flags) {
 #ifdef _WIN32
         return ::send(sock, buf, static_cast<int>(len), flags);
 #elif defined(MSG_NOSIGNAL)
-        // MSG_NOSIGNAL：对端关闭后的写返 EPIPE 而非 SIGPIPE 杀宿主进程
-        //（audit C3 统一防断管策略——三处调用面同经此包装）
+        // MSG_NOSIGNAL: after the peer closes, a write returns EPIPE instead
+        // of SIGPIPE killing the host process (audit C3 unified
+        // broken-pipe policy — all three call sites go through this wrapper)
         return send(sock, buf, len, flags | MSG_NOSIGNAL);
 #else
         return send(sock, buf, len, flags);
@@ -155,19 +156,19 @@ namespace syscalls {
 }
 
 /**
- * @brief 初始化网络库
+ * @brief Initialize the network library
  */
 inline bool initNetwork() {
 #ifdef _WIN32
     WSADATA wsaData;
     return WSAStartup(MAKEWORD(2, 2), &wsaData) == 0;
 #else
-    return true; // Linux 不需要初始化
+    return true; // Linux needs no initialization
 #endif
 }
 
 /**
- * @brief 清理网络库
+ * @brief Clean up the network library
  */
 inline void cleanupNetwork() {
 #ifdef _WIN32
@@ -176,7 +177,7 @@ inline void cleanupNetwork() {
 }
 
 /**
- * @brief 创建非阻塞 TCP 套接字
+ * @brief Create a non-blocking TCP socket
  */
 inline socket_t createNonBlockingSocket() {
     socket_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -192,13 +193,13 @@ inline socket_t createNonBlockingSocket() {
     fcntl(sock, F_SETFL, flags | O_NONBLOCK);
 #endif
 
-    // 设置 SO_LINGER
+    // Set SO_LINGER
     struct linger linger;
     linger.l_onoff = 1;
     linger.l_linger = 0;
     setsockopt(sock, SOL_SOCKET, SO_LINGER, (char*)&linger, sizeof(linger));
 
-    // 禁用 Nagle 算法
+    // Disable the Nagle algorithm
     int flag = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(flag));
 
@@ -206,24 +207,24 @@ inline socket_t createNonBlockingSocket() {
 }
 
 /**
- * @brief 设置套接字选项
+ * @brief Set socket options
  */
 inline bool setSocketOptions(socket_t sock, bool noDelay = true,
                              int recvBufSize = 0, int sendBufSize = 0) {
     if (sock == INVALID_SOCKET_VALUE) return false;
 
-    // 禁用 Nagle 算法
+    // Disable the Nagle algorithm
     if (noDelay) {
         int flag = 1;
         setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(flag));
     }
 
-    // 设置接收缓冲区
+    // Set the receive buffer size
     if (recvBufSize > 0) {
         setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (char*)&recvBufSize, sizeof(recvBufSize));
     }
 
-    // 设置发送缓冲区
+    // Set the send buffer size
     if (sendBufSize > 0) {
         setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (char*)&sendBufSize, sizeof(sendBufSize));
     }
@@ -232,7 +233,7 @@ inline bool setSocketOptions(socket_t sock, bool noDelay = true,
 }
 
 /**
- * @brief 获取当前时间（毫秒）
+ * @brief Get the current time (milliseconds)
  */
 inline uint64_t getCurrentTimeMs() {
     auto now = std::chrono::steady_clock::now();
@@ -240,10 +241,10 @@ inline uint64_t getCurrentTimeMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
 }
 
-// ========== 缓冲区管理 ==========
+// ========== Buffer management ==========
 
 /**
- * @brief 网络缓冲区
+ * @brief Network buffer
  */
 class NetBuffer {
 public:
@@ -260,7 +261,7 @@ public:
 
     ~NetBuffer() = default;
 
-    // 写入数据
+    // Write data
     bool write(const char* data, size_t length) {
         ensureSpace(length);
 
@@ -268,7 +269,7 @@ public:
             std::memcpy(buffer_.data() + writePos_, data, length);
             writePos_ += length;
         } else {
-            // 需要绕回到开头
+            // Needs to wrap around to the start
             size_t firstPart = buffer_.size() - writePos_;
             std::memcpy(buffer_.data() + writePos_, data, firstPart);
             size_t secondPart = length - firstPart;
@@ -278,7 +279,7 @@ public:
         return true;
     }
 
-    // 读取数据
+    // Read data
     size_t read(char* data, size_t length) {
         size_t readable = readableBytes();
         if (length > readable) length = readable;
@@ -297,7 +298,7 @@ public:
         return length;
     }
 
-    // 查看数据(不移动读指针)
+    // Peek at data (without moving the read pointer)
     size_t peek(char* data, size_t length) const {
         size_t readable = readableBytes();
         if (length > readable) length = readable;
@@ -314,14 +315,14 @@ public:
         return length;
     }
 
-    // 跳过指定字节数
+    // Skip the given number of bytes
     void skip(size_t length) {
         size_t readable = readableBytes();
         if (length > readable) length = readable;
         readPos_ = (readPos_ + length) % buffer_.size();
     }
 
-    // 可读字节数
+    // Number of readable bytes
     size_t readableBytes() const {
         if (writePos_ >= readPos_) {
             return writePos_ - readPos_;
@@ -329,19 +330,19 @@ public:
         return buffer_.size() - readPos_ + writePos_;
     }
 
-    // 可写字节数
+    // Number of writable bytes
     size_t writableBytes() const {
         return buffer_.size() - readableBytes() - 1;
     }
 
-    // 确保有足够空间
+    // Ensure enough space is available
     void ensureSpace(size_t required) {
         if (writableBytes() >= required) return;
 
-        // 尝试移动数据到开头
+        // Try moving data to the start
         compact();
 
-        // 如果还是不够，扩容
+        // If still not enough, grow the buffer
         if (writableBytes() < required) {
             size_t newSize = buffer_.size() * 2;
             while (newSize - readableBytes() - 1 < required) {
@@ -354,13 +355,13 @@ public:
         }
     }
 
-    // 重置缓冲区
+    // Reset the buffer
     void reset() {
         readPos_ = 0;
         writePos_ = 0;
     }
 
-    // 缓冲区大小
+    // Buffer capacity
     size_t capacity() const { return buffer_.size(); }
 
 private:
@@ -400,19 +401,19 @@ private:
     size_t writePos_;
 };
 
-// ========== 前向声明 ==========
+// ========== Forward declarations ==========
 
 class NativeConnection;
 class NativeListener;
 class NativeNetworkManager;
 
 /**
- * @brief 数据包处理器回调
+ * @brief Packet handler callback
  */
 using PacketHandler = std::function<void(NativeConnection*, const char*, uint32_t)>;
 
 /**
- * @brief 连接事件回调
+ * @brief Connection event callbacks
  */
 struct ConnectionCallbacks {
     std::function<void(NativeConnection*)> onConnected;
@@ -424,7 +425,7 @@ struct ConnectionCallbacks {
 };
 
 /**
- * @brief 原生网络连接实现
+ * @brief Native network connection implementation
  */
 class NativeConnection : public Connection {
 public:
@@ -432,7 +433,7 @@ public:
                      const std::string& remoteAddr, uint16_t remotePort);
     ~NativeConnection() override;
 
-    // Connection 接口实现
+    // Connection interface implementation
     bool isConnected() const override;
     ConnectionState getState() const override;
     int32_t send(const char* data, uint32_t length) override;
@@ -454,7 +455,7 @@ public:
     uint64_t getSentBytes() const override;
     uint64_t getReceivedBytes() const override;
 
-    // 原生接口
+    // Native interface
     socket_t getSocket() const { return socket_; }
     NetBuffer& getRecvBuffer() { return recvBuffer_; }
     NetBuffer& getSendBuffer() { return sendBuffer_; }
@@ -497,14 +498,14 @@ private:
 };
 
 /**
- * @brief 原生会话实现
+ * @brief Native session implementation
  */
 class NativeSession : public Session {
 public:
     explicit NativeSession(NativeConnection* conn);
     ~NativeSession() override;
 
-    // Session 接口实现
+    // Session interface implementation
     void onEstablish(Connection* connection) override;
     void onTerminate(TerminateReason reason) override;
     uint32_t onRecv(const char* data, uint32_t length) override;
@@ -535,7 +536,7 @@ private:
 };
 
 /**
- * @brief 原生数据包解析器
+ * @brief Native packet parser
  */
 class NativePacketParser {
 public:
@@ -559,19 +560,19 @@ public:
     virtual ~NativePacketParser() = default;
 
     /**
-     * @brief 解析数据包
-     * @return >0 表示完整包长度，0 表示需要更多数据，<0 表示错误
+     * @brief Parse a packet
+     * @return >0 the full packet length, 0 more data needed, <0 error
      */
     virtual int32_t parse(const char* data, uint32_t length) = 0;
 
     /**
-     * @brief 获取包头大小
+     * @brief Get the packet header size
      */
     virtual uint32_t getHeaderSize() const = 0;
 };
 
 /**
- * @brief 默认长度前缀数据包解析器
+ * @brief Default length-prefix packet parser
  */
 class LengthPrefixPacketParser : public NativePacketParser {
 public:
@@ -579,12 +580,15 @@ public:
         : maxPacketSize_(maxPacketSize) {}
 
     int32_t parse(const char* data, uint32_t length) override {
-        if (length < sizeof(uint32_t)) return 0; // 需要更多数据
+        if (length < sizeof(uint32_t)) return 0; // more data needed
 
-        // 长度头逐字节按大端组装（与 SessionHelper::sendPacket 编码一致，
-        // audit M4 同型残留——活路径 handleRecv 已修，本类是公共 API 面
-        // 副本）：reinterpret_cast 本机序裸读既是对齐/别名 UB，又在小端
-        // 机上与发送侧大端字节序互斥（跨端帧长误读）。
+        // The length header is assembled byte by byte in big-endian (same
+        // encoding as SessionHelper::sendPacket; audit M4 same-pattern
+        // remnant — the live handleRecv path was fixed, this class is the
+        // public-API-face copy): a reinterpret_cast raw read in native byte
+        // order is both an alignment/aliasing UB and, on little-endian
+        // machines, mutually exclusive with the sender's big-endian frame
+        // length (cross-end misread of the frame length).
         const auto* headerBytes = reinterpret_cast<const unsigned char*>(data);
         const uint32_t packetLen =
             (static_cast<uint32_t>(headerBytes[0]) << 24) |
@@ -593,13 +597,14 @@ public:
             static_cast<uint32_t>(headerBytes[3]);
 
         if (packetLen > maxPacketSize_) {
-            return -1; // 包过大，错误
+            return -1; // packet too large, error
         }
 
-        // 减法判据防回绕（length ≥ 头大小已由上方保证；加法形态在 32 位
-        // size_t 面上 4+接近上限可绕回为小值）。
+        // Subtraction-based check guards against wraparound (length ≥ header
+        // size is already guaranteed above; the additive form can wrap back
+        // to a small value on 32-bit size_t when 4+ approaches the cap).
         if (length - sizeof(uint32_t) < packetLen) {
-            return 0; // 数据不完整
+            return 0; // data incomplete
         }
 
         return static_cast<int32_t>(sizeof(uint32_t) + packetLen);
@@ -612,7 +617,7 @@ private:
 };
 
 /**
- * @brief 原生会话工厂
+ * @brief Native session factory
  */
 class NativeSessionFactory {
 public:
@@ -621,7 +626,7 @@ public:
 };
 
 /**
- * @brief 通用会话工厂模板
+ * @brief Generic session factory template
  */
 template <typename SessionType>
 class TemplateNativeSessionFactory : public NativeSessionFactory {
@@ -632,14 +637,14 @@ public:
 };
 
 /**
- * @brief 原生监听器实现
+ * @brief Native listener implementation
  */
 class NativeListener : public Listener {
 public:
     NativeListener();
     ~NativeListener() override;
 
-    // Listener 接口实现
+    // Listener interface implementation
     bool start(const std::string& ip, uint16_t port) override;
     bool stop() override;
     bool isRunning() const override;
@@ -663,7 +668,7 @@ public:
     void setRecvBufferSize(int32_t size) override { recvBufferSize_ = size; }
     void setSendBufferSize(int32_t size) override { sendBufferSize_ = size; }
 
-    // 原生接口
+    // Native interface
     socket_t getListenSocket() const { return listenSocket_; }
     bool handleAccept();
 
@@ -698,14 +703,14 @@ private:
 };
 
 /**
- * @brief 原生连接器实现
+ * @brief Native connector implementation
  */
 class NativeConnector : public Connector {
 public:
     NativeConnector();
     ~NativeConnector() override;
 
-    // Connector 接口实现
+    // Connector interface implementation
     int32_t connect(const ConnectConfig& config) override;
     int32_t connect(const std::string& host, uint16_t port) override;
     int32_t reconnect() override;
@@ -723,7 +728,7 @@ public:
     bool isConnected() const override;
     bool isConnecting() const override;
 
-    // 原生接口
+    // Native interface
     bool handleConnect();
     socket_t getSocket() const { return socket_; }
 
@@ -745,14 +750,14 @@ private:
 };
 
 /**
- * @brief 原生网络管理器实现
+ * @brief Native network manager implementation
  */
 class NativeNetworkManager : public NetworkManager {
 public:
     NativeNetworkManager();
     ~NativeNetworkManager() override;
 
-    // NetworkManager 接口实现
+    // NetworkManager interface implementation
     bool initialize(const NetworkConfig& config) override;
     bool start() override;
     void stop() override;
@@ -778,13 +783,13 @@ public:
     void resetStats() override;
     const NetworkConfig& getConfig() const override { return config_; }
 
-    // 原生接口
+    // Native interface
     void addConnection(std::shared_ptr<NativeConnection> conn);
     void removeConnection(uint64_t connectionId);
     std::shared_ptr<NativeConnection> getNativeConnection(uint64_t connectionId) const;
 
 private:
-    // IO 线程
+    // IO threads
     void ioThreadProc();
     bool processEvents(int timeoutMs);
 
@@ -809,7 +814,7 @@ private:
 };
 
 /**
- * @brief Native 适配器入口
+ * @brief Native adapter entry point
  */
 class NativeAdapter {
 public:

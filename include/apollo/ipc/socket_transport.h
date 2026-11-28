@@ -28,7 +28,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// Socket 传输层基类
+// Socket transport base class
 //==============================================================================
 
 class SocketTransport : public ITransport {
@@ -36,7 +36,7 @@ public:
     SocketTransport(const ChannelConfig& config);
     ~SocketTransport() override;
 
-    // ITransport 接口
+    // ITransport interface
     bool connect(const std::string& address) override;
     bool disconnect() override;
     bool isConnected() const override;
@@ -52,16 +52,16 @@ public:
     std::string getLastError() const override { return lastError_; }
     int getFd() const override { return static_cast<int>(socket_); }
 
-    // 容量查询
+    // Capacity queries
     size_t getAvailable() const override;
     size_t getWritable() const override;
 
-    // Socket 特定方法
+    // Socket-specific methods
     bool setNonBlocking(bool enable);
     bool setTcpNoDelay(bool enable);
     bool setKeepAlive(bool enable, uint32_t idleSec = 60, uint32_t intervalSec = 5);
 
-    // 获取地址信息
+    // Address info
     std::string getLocalAddress() const;
     std::string getRemoteAddress() const;
     uint16_t getLocalPort() const;
@@ -72,7 +72,7 @@ protected:
     void closeSocket();
     bool setSocketOptions();
 
-    // 接收完整消息 (处理分包)
+    // Receive a complete message (handles fragmentation)
     bool receiveMessage(std::vector<uint8_t>& buffer);
 
     ChannelConfig config_;
@@ -80,49 +80,49 @@ protected:
     std::atomic<ChannelState> state_{ChannelState::Disconnected};
     std::string lastError_;
 
-    // 发送/接收缓冲
+    // Send/receive buffers
     std::queue<std::vector<uint8_t>> sendQueue_;
     std::mutex sendMutex_;
 
-    // 异步 I/O 线程
+    // Async I/O thread
     std::thread ioThread_;
     std::atomic<bool> ioRunning_{false};
     void ioThreadFunc();
 
-    // 消息分帧
+    // Message framing
     struct MessageHeader {
-        uint32_t magic;      // 魔数
-        uint32_t size;       // 消息体大小
-        uint32_t type;       // 消息类型
-        uint32_t sequence;   // 序列号
+        uint32_t magic;      // magic number
+        uint32_t size;       // body size
+        uint32_t type;       // message type
+        uint32_t sequence;   // sequence number
     };
     static constexpr uint32_t MESSAGE_MAGIC = 0x4D534747;  // "MSGG"
 };
 
 //==============================================================================
-// TCP Socket 传输 (跨服务器/局域网)
+// TCP socket transport (cross-server / LAN)
 //==============================================================================
 
 class TcpSocketTransport : public SocketTransport {
 public:
     TcpSocketTransport(const ChannelConfig& config);
 
-    // 作为客户端连接
+    // Connect as a client
     bool connect(const std::string& address) override;
 
-    // 作为服务器
+    // Act as a server
     bool bind(const std::string& address, uint16_t port);
     bool listen(int backlog = 128);
     std::unique_ptr<ITransport> accept();
 
-    // TCP 特定
+    // TCP-specific
     bool setLinger(bool enable, int seconds = 0);
     bool setReuseAddr(bool enable);
     bool setReusePort(bool enable);
 };
 
 //==============================================================================
-// Unix Socket 传输 (本机，Linux/Mac)
+// Unix socket transport (local machine, Linux/Mac)
 //==============================================================================
 
 #if !defined(_WIN32)
@@ -133,19 +133,19 @@ public:
 
     bool connect(const std::string& path) override;
 
-    // 作为服务器
+    // Act as a server
     bool bind(const std::string& path);
     bool listen(int backlog = 128);
     std::unique_ptr<ITransport> accept();
 
-    // Unix Socket 特定
+    // Unix socket-specific
     bool setPassCred(bool enable);
 };
 
 #endif // !_WIN32
 
 //==============================================================================
-// UDP Socket 传输 (无连接，高性能)
+// UDP socket transport (connectionless, high performance)
 //==============================================================================
 
 class UdpSocketTransport : public ITransport {
@@ -153,16 +153,16 @@ public:
     UdpSocketTransport(const ChannelConfig& config);
     ~UdpSocketTransport() override;
 
-    // 连接 (设置默认目标)
+    // Connect (set the default destination)
     bool connect(const std::string& address) override;
     bool disconnect() override;
     bool isConnected() const override;
 
-    // 发送/接收
+    // Send/receive
     bool send(const void* data, size_t size) override;
     size_t receive(void* buffer, size_t size) override;
 
-    // UDP 特定 - 发送到指定地址
+    // UDP-specific - send to an explicit address
     bool sendTo(const void* data, size_t size, const std::string& address, uint16_t port);
     ssize_t receiveFrom(void* buffer, size_t size, std::string& sourceAddr, uint16_t& sourcePort);
 
@@ -177,13 +177,13 @@ public:
     size_t getAvailable() const override;
     size_t getWritable() const override;
 
-    // 多播支持
+    // Multicast support
     bool joinMulticastGroup(const std::string& group);
     bool leaveMulticastGroup(const std::string& group);
     bool setMulticastTTL(int ttl);
     bool setMulticastInterface(const std::string& iface);
 
-    // 广播支持
+    // Broadcast support
     bool setBroadcast(bool enable);
 
 private:
@@ -201,7 +201,7 @@ private:
 };
 
 //==============================================================================
-// 命名管道传输 (Windows 本机)
+// Named pipe transport (Windows local machine)
 //==============================================================================
 
 #ifdef _WIN32
@@ -224,12 +224,12 @@ public:
 
     ChannelState getState() const override { return state_; }
     std::string getLastError() const override { return lastError_; }
-    int getFd() const override { return -1; }  // Windows 不支持
+    int getFd() const override { return -1; }  // not supported on Windows
 
     size_t getAvailable() const override;
     size_t getWritable() const override;
 
-    // 作为服务器
+    // Act as a server
     bool createServer(const std::string& name, int maxInstances = PIPE_UNLIMITED_INSTANCES);
     bool waitForConnection();
     HANDLE disconnectEvent() { return disconnectEvent_; }
@@ -246,7 +246,7 @@ private:
 #endif // _WIN32
 
 //==============================================================================
-// 传输工厂
+// Transport factory
 //==============================================================================
 
 class TransportFactory {
@@ -254,18 +254,18 @@ public:
     static std::unique_ptr<ITransport> create(TransportType type,
                                                const ChannelConfig& config);
 
-    // 自动选择最佳传输
+    // Auto-select the best transport
     static std::unique_ptr<ITransport> createAuto(const ChannelConfig& config);
 
-    // 检测传输类型可用性
+    // Check whether a transport type is available
     static bool isAvailable(TransportType type);
 };
 
 //==============================================================================
-// 便捷函数
+// Convenience helpers
 //==============================================================================
 
-// 初始化 Socket 库 (Windows 需要 WSAStartup)
+// Initialize the socket library (Windows needs WSAStartup)
 class SocketInitializer {
 public:
     SocketInitializer();

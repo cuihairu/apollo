@@ -1,9 +1,11 @@
-// PlayerDirectory 跨线程并发回归（audit P0#1 修复 2026-11-12）。
-// 此前 M1 泵线程（bindSession/assignWorld → session_up/moved）与 login
-// fleetLoop 线程（sweep/suspend）并发改同一 entries_ 无锁 → 迭代器失效/UAF。
-// 修复：PlayerDirectory 内部 recursive_mutex 串行化全部公开入口。
-// 本测试：两线程并发混合写（session_up/evict/session_down）与读
-// （find/online_ids/size/sweep），压 2s 不崩 + 事后条目真值一致性。
+// PlayerDirectory cross-thread concurrency regression (audit P0#1 fix,
+// 2026-11-12). Previously the M1 pump thread (bindSession/assignWorld ->
+// session_up/moved) and the login fleetLoop thread (sweep/suspend) mutated
+// the same entries_ concurrently without a lock -> iterator invalidation/UAF.
+// Fix: PlayerDirectory's internal recursive_mutex serializes every public
+// entry point. This test: two threads concurrently mix writes
+// (session_up/evict/session_down) and reads (find/online_ids/size/sweep),
+// stress for 2s without crashing, then check entry-truth consistency.
 #include "apollo/game/session/player_directory.hpp"
 
 #include <atomic>
@@ -25,7 +27,7 @@ apollo::game::base::SessionBinding makeBinding(std::uint64_t session_id) {
     b.gateway_id = 7;
     b.gateway_addr = "gateway://127.0.0.1:8888";
     b.bind_time_ms = static_cast<std::int64_t>(session_id);
-    b.session_version = session_id;  // L116 绑定代次域（异值可辨）
+    b.session_version = session_id;  // L116 binding generation domain (distinct values)
     return b;
 }
 
@@ -36,16 +38,19 @@ apollo::game::base::WorldAssignment makeAssignment(std::uint64_t world_id) {
     a.instance_id = 1;
     a.space_id = 1000;
     a.route_version = 1;
-    // L116/L117 新域：cell/模拟代次/拓扑版本异值进并发写面
+    // L116/L117 new domains: cell / simulation epoch / topology version with
+    // distinct values enter the concurrent write face
     a.cell_id = world_id * 10;
     a.simulation_epoch = world_id * 100;
     a.topology_version = world_id * 1000;
-    a.write_gen = world_id * 10000;  // L118 归属域（资料写权代次）异值
+    a.write_gen = world_id * 10000;  // L118 ownership domain (profile write
+                                     // authority generation), distinct value
     return a;
 }
 
-// 并发压测：写线程持续 session_up/evict/session_down 随机玩家集，
-// 读线程持续 find/online_ids/size/sweep。崩溃/死锁即测试失败。
+// Concurrent stress test: the writer thread keeps session_up/evict/
+// session_down on a random player set, the reader thread keeps find/
+// online_ids/size/sweep. A crash or deadlock fails the test.
 bool test_concurrent_read_write() {
     PlayerDirectory dir;
     constexpr std::uint64_t kPlayers = 64;
@@ -59,7 +64,7 @@ bool test_concurrent_read_write() {
         std::uint64_t seq = 1000;
         while (!stop.load()) {
             for (std::uint64_t p = 1; p <= kPlayers; ++p) {
-                const auto id = p + (seq % 3) * 100;  // 3 个错开窗口
+                const auto id = p + (seq % 3) * 100;  // 3 staggered windows
                 dir.session_up(id, makeBinding(seq++), makeAssignment(id));
                 if (seq % 5 == 0) {
                     dir.evict_for_relogin(id);
@@ -75,15 +80,18 @@ bool test_concurrent_read_write() {
     std::thread reader([&]() {
         std::uint64_t tick = 0;
         while (!stop.load()) {
-            // 只读面并发遍历（修复前：写线程 erase 使迭代器失效/悬空）。
-            // 注意 find 命中与否不设错：online_ids 读后到 find 前 writer 可
-            // 合法删除该玩家，find-miss 属合法交错。回归信号 = 不崩溃/不死锁。
+            // Read-face traversal under concurrency (before the fix: the
+            // writer's erase invalidated/dangled iterators). Note that find
+            // hits are not treated as errors: the writer may legitimately
+            // delete a player between the online_ids read and find, so a
+            // find-miss is a legal interleaving. Regression signal = no
+            // crash and no deadlock.
             const auto online = dir.online_ids();
             for (const auto id : online) {
                 (void)dir.find(id);
             }
             (void)dir.size();
-            dir.sweep(tick++);  // sweep 与写并发（修复前路径）
+            dir.sweep(tick++);  // sweep runs concurrently with writes (old path)
         }
     });
 
@@ -95,7 +103,8 @@ bool test_concurrent_read_write() {
     if (writer_error.load() || reader_error.load()) {
         return false;
     }
-    // 压后真值一致：online_ids 每个成员 find 命中且状态 Online
+    // Post-stress truth consistency: every online_ids member has a find hit
+    // and is in the Online state
     for (const auto id : dir.online_ids()) {
         const auto* entry = dir.find(id);
         if (entry == nullptr ||
@@ -106,7 +115,9 @@ bool test_concurrent_read_write() {
     return true;
 }
 
-// 语义保持回归：加锁不改行为——顶号/窗口/迁移单线程面全保（抽核心断言）。
+// Semantics-preservation regression: locking does not change behavior -- the
+// takeover/window/migration single-thread faces all remain (core assertions
+// extracted).
 bool test_semantics_preserved() {
     PlayerDirectory dir;
     const auto epoch = dir.session_up(42, makeBinding(9001), makeAssignment(1), 3);
@@ -132,7 +143,8 @@ bool test_semantics_preserved() {
     if (!dir.session_down(42, PlayerDirectory::kReasonLogout) || dir.size() != 0) {
         return false;
     }
-    // 顶号：新顶旧产 Kicked（player 42 已耗 epoch 1，player 7 得 epoch 2）
+    // Takeover: new displaces old and produces Kicked (player 42 consumed
+    // epoch 1, player 7 gets epoch 2)
     const auto epoch7 = dir.session_up(7, makeBinding(1), makeAssignment(1));
     if (epoch7 != 2) {
         return false;
@@ -144,13 +156,18 @@ bool test_semantics_preserved() {
     return true;
 }
 
-// L118 并发面新域用例：两个写线程竞写同一玩家集合（session_up 顶号新条目
-// → moved 以锚点 epoch 推进域值），域值取 epoch 的既定倍数——收敛后逐条
-// 核验锚点与五域值出自同一写轮次（route/cell/sim_epoch/topology/write_gen
-// 配对，归属域与模拟域分域同轮推进）。
-// 迟到 moved 被水位判失效属合法交错（对方顶号已推进条目），不算失败；
-// 终态不变量：条目 epoch 只能配到最后一次成功落表的域值组合，撕裂/错轮
-// 配对即红。session_version 随绑定稳定携带。
+// L118 concurrent-face new-domain test: two writer threads race on the same
+// player set (session_up takeover creates a new entry -> moved advances the
+// domain values using the anchor epoch), with domain values taken as fixed
+// multiples of the epoch -- after convergence, verify entry-by-entry that the
+// anchor and all five domain values come from the same write round
+// (route/cell/sim_epoch/topology/write_gen paired; the ownership and
+// simulation domains advance together in the same round). A late moved being
+// invalidated by the watermark is a legal interleaving (the peer's takeover
+// already advanced the entry), not a failure; terminal invariant: an entry's
+// epoch may only pair with the last successfully committed domain-value
+// combination -- torn or cross-round pairing is red. session_version travels
+// stably with the binding.
 bool test_domain_fields_no_tear() {
     PlayerDirectory dir;
     constexpr std::uint64_t kPlayers = 24;
@@ -165,7 +182,7 @@ bool test_domain_fields_no_tear() {
         a.cell_id = epoch * 10;
         a.simulation_epoch = epoch * 100;
         a.topology_version = epoch * 1000;
-        a.write_gen = epoch * 10000;  // L118 归属域配对
+        a.write_gen = epoch * 10000;  // L118 ownership-domain pairing
         return a;
     };
 
@@ -173,14 +190,15 @@ bool test_domain_fields_no_tear() {
         for (std::uint64_t r = 0; r < kRounds && ok.load(); ++r) {
             for (std::uint64_t p = 1; p <= kPlayers; ++p) {
                 const auto id = p;
-                apollo::game::base::WorldAssignment fresh;  // up 时域未声明（0），moved 配对补齐
+                apollo::game::base::WorldAssignment fresh;  // domains undeclared (0) at
+                                                            // up; paired by moved
                 fresh.world_id = 1;
                 const auto epoch = dir.session_up(id, makeBinding(id), fresh, kZone);
                 if (epoch == 0) {
                     ok = false;
                     return;
                 }
-                (void)dir.moved(id, paired(epoch), epoch, kZone);  // 迟到失效合法
+                (void)dir.moved(id, paired(epoch), epoch, kZone);  // late invalidation is legal
             }
         }
     };

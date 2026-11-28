@@ -1,6 +1,6 @@
 /**
  * @file sqlite_service_discovery.cpp
- * @brief SQLite 服务发现实现 - 轻量级本地服务注册中心
+ * @brief SQLite service discovery implementation - lightweight local service registry
  */
 
 #include "apollo/ipc/sqlite_service_discovery.h"
@@ -15,7 +15,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 辅助函数
+// Helper functions
 //==============================================================================
 std::string metadataToJson(const std::map<std::string, std::string>& metadata) {
     if (metadata.empty()) return "{}";
@@ -33,14 +33,14 @@ std::string metadataToJson(const std::map<std::string, std::string>& metadata) {
 
 std::map<std::string, std::string> jsonToMetadata(const std::string& json) {
     std::map<std::string, std::string> result;
-    // 简单解析（生产环境应使用 nlohmann/json 或类似库）
+    // Simple parser (production should use nlohmann/json or a similar library)
     if (json.empty() || json == "{}") return result;
-    // TODO: 完整的 JSON 解析
+    // TODO: full JSON parsing
     return result;
 }
 
 //==============================================================================
-// ServiceEndpoint 序列化
+// ServiceEndpoint serialization
 //==============================================================================
 
 std::string ServiceEndpoint::toJson() const {
@@ -60,13 +60,13 @@ std::string ServiceEndpoint::toJson() const {
 
 ServiceEndpoint ServiceEndpoint::fromJson(const std::string& json) {
     ServiceEndpoint ep;
-    // TODO: 完整的 JSON 解析
-    // 简化版本：假设 json 格式正确
+    // TODO: full JSON parsing
+    // Simplified version: assume the JSON is well-formed
     return ep;
 }
 
 //==============================================================================
-// SQLiteServiceDiscovery 实现
+// SQLiteServiceDiscovery implementation
 //==============================================================================
 
 SQLiteServiceDiscovery::SQLiteServiceDiscovery(const ServiceDiscoveryConfig& config)
@@ -86,10 +86,10 @@ bool SQLiteServiceDiscovery::start() {
 
     running_.store(true);
 
-    // 启动心跳线程
+    // Start the heartbeat thread
     heartbeatThread_ = std::thread(&SQLiteServiceDiscovery::heartbeatThreadFunc, this);
 
-    // 启动清理线程
+    // Start the cleanup thread
     cleanupThread_ = std::thread(&SQLiteServiceDiscovery::cleanupThreadFunc, this);
 
     return true;
@@ -100,7 +100,7 @@ void SQLiteServiceDiscovery::stop() {
 
     running_.store(false);
 
-    // 停止所有 watcher
+    // Stop all watchers
     {
         std::lock_guard<std::mutex> lock(watchersMutex_);
         for (auto& [name, watcher] : watchers_) {
@@ -114,7 +114,7 @@ void SQLiteServiceDiscovery::stop() {
         watchers_.clear();
     }
 
-    // 等待线程结束
+    // Wait for threads to finish
     if (heartbeatThread_.joinable()) {
         heartbeatThread_.join();
     }
@@ -122,7 +122,7 @@ void SQLiteServiceDiscovery::stop() {
         cleanupThread_.join();
     }
 
-    // 关闭数据库
+    // Close the database
     if (db_) {
         sqlite3_close(db_);
         db_ = nullptr;
@@ -137,10 +137,10 @@ bool SQLiteServiceDiscovery::initDatabase() {
         return false;
     }
 
-    // 启用外键约束
+    // Enable foreign key constraints
     sqlite3_exec(db_, "PRAGMA foreign_keys = ON", nullptr, nullptr, nullptr);
 
-    // 创建表
+    // Create tables
     return createTables();
 }
 

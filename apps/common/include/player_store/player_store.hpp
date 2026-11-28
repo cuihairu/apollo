@@ -23,35 +23,36 @@ namespace player_store {
 
 namespace protocol = apollo::protocol;
 
-// 长期玩家对象与基础业务宿主（base）。
+// Long-term player object and base business host (base).
 class PlayerStore {
 public:
     explicit PlayerStore(const PlayerStoreConfig& config,
                          std::unique_ptr<PlayerStorage> storage = nullptr);
     ~PlayerStore();
 
-    // 启动服务器
+    // Start the server
     void start();
 
-    // 停止服务器
+    // Stop the server
     void stop();
 
-    // 是否运行中
+    // Whether running
     bool isRunning() const { return running_; }
 
-    // 停机维护位（G-3，attribute-sync §10.2-①）：true = 停机中，受理面
-    // 一律维护中应答（不收新 intent）
+    // Shutdown maintenance bit (G-3, attribute-sync §10.2-①): true = shutting down, the
+    // acceptance face always answers with maintenance-in-progress (no new intents accepted)
     bool is_shutting_down() const { return shuttingDown_.load(); }
 
-    // M1 受理面实际监听端口（start() 后有效；未装配 = 0）——迁移 puller
-    // 的拨入地址供数（937.source_host/port）
+    // Actual listening port of the M1 acceptance face (valid after start(); 0 = not assembled) —
+    // feeds the migration puller's dial-in address (937.source_host/port)
     std::uint16_t m1_listen_port() const {
         return m1Server_ ? m1Server_->listenPort() : 0;
     }
 
-    // 受理面（start() 注册的 handler 即此件）：按消息类型分派。公开为
-    // 停机维护闸的直测入口——stub 传输树无真实 REP 面，socket round-trip
-    // 测不了受理语义
+    // Acceptance face (the handler registered by start() is exactly this): dispatches by message
+    // type. Exposed as the direct-test entry for the shutdown maintenance gate — the stub
+    // transport tree has no real REP face, so socket round-trips cannot exercise acceptance
+    // semantics
     std::vector<uint8_t> dispatchRequest(const std::vector<uint8_t>& data);
 
     std::shared_ptr<apollo::game::base::Avatar> activatePlayer(PlayerID playerId);
@@ -60,98 +61,119 @@ public:
     std::shared_ptr<apollo::game::base::Avatar> findAvatar(PlayerID playerId) const;
     std::optional<PlayerID> findPlayerBySession(protocol::SessionID sessionId) const;
 
-    // 目录事件上报源（P1-2，session-and-online-directory §2 事件源①）：
-    // bind/unbind 产 SessionUp/SessionDown 同形事件，经 sink 上报 manager
-    // 域目录（权威表在 manager）；单进程阶段 sink 由宿主注入（默认
-    // 无 sink 静默），跨进程总线上报随 P3。
+    // Directory event reporting source (P1-2, session-and-online-directory §2 event source ①):
+    // bind/unbind produce SessionUp/SessionDown-shaped events that reach the manager-domain
+    // directory through the sink (the authoritative table lives in the manager); in the
+    // single-process stage the sink is injected by the host (silent by default when absent);
+    // cross-process bus reporting follows in P3.
     void set_directory_event_sink(
         apollo::game::session::PlayerDirectory::EventSink sink);
 
-    // 锚点域快照出口（P3-1 增量③：恢复相位全量重报的供数面——进程壳
-    // 从 AvatarManager 快照收集现存会话发 FullReport）
+    // Anchor-domain snapshot exit (P3-1 increment ③: the feed for full re-reporting during the
+    // recovery phase — the process shell collects live sessions from the AvatarManager snapshot
+    // and emits a FullReport)
     std::shared_ptr<apollo::game::base::AvatarManager> avatar_manager() const {
         return avatarManager_;
     }
 
-    // ---- 玩家迁移受理面（P0-2 路 2 第一步，backup-revive §9.2 五步
-    // ①②③ zone 侧；wire = 契约 933-938，编解码见 base/migration_wire.hpp）----
+    // ---- Player migration acceptance face (P0-2 route 2, step 1; backup-revive §9.2 five-step
+    // ①②③ on the zone side; wire = contracts 933-938, codecs in base/migration_wire.hpp) ----
 
-    // ① 停写（933 freeze）：锚点 journal 段同步排平（write-ahead 已入段 →
-    // 同步直写追平档案——低频迁移面 ms 级；保存队列路径照旧服务自动保存），
-    // 置 Transferring（只读态——后续 flush 跳过迁移中锚点）。未知玩家 false。
+    // ① Stop writes (933 freeze): the anchor's journal segment is synchronously drained
+    // (already-appended write-ahead segments → synchronous direct writes catch the profile up —
+    // the low-frequency migration face is ms-scale; the save-queue path keeps serving auto-save
+    // as before), then Transferring is set (a read-only state — later flushes skip anchors being
+    // migrated). Unknown player → false.
     bool freezePlayer(PlayerID playerId);
 
-    // 迁移快照（936 snapshot 载荷；success=false 时仅 error_message 有义。
-    // 定义在 migration_wire.hpp——②读出/②'暂存/③接权与 puller 四面共用）
+    // Migration snapshot (936 snapshot payload; on success=false only error_message is
+    // meaningful. Defined in migration_wire.hpp — shared by four faces: ② read-out, ②' staging,
+    // ③ handover, and the puller)
     using PlayerSnapshotData = migration::SnapshotData;
 
-    // ② 快照（935）：前置 = 已冻结（Transferring）——未冻结拒（防半写态
-    // 出快照）。读档案 JSON 原样 + 锚点元数据。
+    // ② Snapshot (935): precondition = already frozen (Transferring) — an unfrozen request is
+    // rejected (prevents snapshotting a half-written state). Reads the profile JSON verbatim +
+    // anchor metadata.
     PlayerSnapshotData snapshotPlayer(PlayerID playerId);
 
-    // ②' 快照落位（新 zone 客户端侧收 936 后暂存——③ handoff 受理时取用；
-    // 覆盖语义 = 最后写入者胜；home_zone 随快照走，937 契约不带）
+    // ②' Snapshot staging (the new-zone client side stages what it receives in 936 — consumed
+    // when the ③ handoff is accepted; overwrite semantics = last writer wins; home_zone travels
+    // with the snapshot since the 937 contract does not carry it)
     void storeMigrationSnapshot(PlayerID playerId, PlayerSnapshotData snapshot);
 
-    // ③ 接权（937 handoff → 938 reply）：档案落盘（原子写）+ 建锚（bind
-    // session + home zone）+ 置 Online。accepted = 新 epoch 已生效——此后
-    // 不可撤销（epoch 单调，旧 epoch 已被判陈旧）。
+    // ③ Authority handover (937 handoff → 938 reply): persist the profile (atomic write) + build
+    // the anchor (bind session + home zone) + set Online. accepted = the new epoch is in effect —
+    // irrevocable thereafter (epochs are monotonic and the old epoch has already been judged
+    // stale).
     bool adoptPlayer(PlayerID playerId, const std::string& profileJson,
                      std::uint64_t sessionId, std::uint32_t gatewayId,
                      std::uint32_t homeZoneId);
 
-    // 脏锚点 flush（P0-4）：把 needs_save() 的锚点置 Saving 并入保存队列；
-    // 关闭协议与自动保存共用；维护/测试显式落盘面（L132 结算幂等：已结算
-    // 环随档案同一次落盘，验收需可显式触盘）。返回入队数量。
-    // 自同步（storeMutex_ 内取基线）——可在受理面线程外调用。
+    // Dirty-anchor flush (P0-4): anchors with needs_save() are set to Saving and enqueued on the
+    // save queue; shared by the shutdown protocol and auto-save; an explicit persistence face for
+    // maintenance/tests (L132 settlement idempotency: the settled ring is persisted in the same
+    // write as the profile, so acceptance needs to be able to force a flush). Returns the number
+    // enqueued.
+    // Self-synchronizing (takes the baseline inside storeMutex_) — callable from outside the
+    // acceptance-face thread.
     std::size_t flushDirtyAvatars(const char* reason);
 
 private:
-    // 处理数据库加载请求
+    // Handle a database load request
     std::vector<uint8_t> handleDbLoadRequest(const std::vector<uint8_t>& request);
 
-    // 处理数据库保存请求
+    // Handle a database save request
     std::vector<uint8_t> handleDbSaveRequest(const std::vector<uint8_t>& request);
 
-    // 处理查询请求
+    // Handle a query request
     std::vector<uint8_t> handleDbQueryRequest(const std::vector<uint8_t>& request);
 
     std::vector<uint8_t> handlePlayerActivateRequest(const std::vector<uint8_t>& request);
     std::vector<uint8_t> handlePlayerBindSessionRequest(const std::vector<uint8_t>& request);
 
-    // 玩家迁移族受理（P0-2 路 2；分流见 dispatchRequest 933/935/937 case）
+    // Player migration family acceptance (P0-2 route 2; demultiplexing in the dispatchRequest
+    // 933/935/937 cases)
     std::vector<uint8_t> handlePlayerFreezeRequest(const std::vector<uint8_t>& request);
     std::vector<uint8_t> handlePlayerSnapshotRequest(const std::vector<uint8_t>& request);
     std::vector<uint8_t> handlePlayerHandoffRequest(const std::vector<uint8_t>& request);
 
-    // 结算分值入账受理（P1 基础业务与结算迁入；958——World 结算返回业务
-    // 请求，锚点写权在本 store；幂等归调用方账本）
+    // Settlement score credit acceptance (P1 core business and settlement migration; 958 — World
+    // settlements come back as a business request, anchor write authority is in this store;
+    // idempotency belongs to the caller's ledger)
     std::vector<uint8_t> handlePlayerScoreCreditRequest(const std::vector<uint8_t>& request);
 
-    // 取下一落库代次（L64 Base 半；storeMutex_ 持有内调用）：账内自增；
-    // 缺账播种 = max(调用方已持真源 seed_hint， 现档代次)——每玩家每进程
-    // 至多补一次 loadPlayer。返回值即本次落库载荷的 writeGen。
+    // Take the next persistence generation (L64 Base half; called while holding storeMutex_):
+    // increments within the ledger; a missing ledger entry is seeded as max(the true-source
+    // seed_hint held by the caller, the current profile generation) — at most one loadPlayer
+    // backfill per player per process. The return value is the writeGen of this persistence
+    // payload.
     std::uint64_t nextWriteGen(PlayerID playerId, const std::uint64_t* seed_hint);
 
-    // 失败落库退代次（L120 跨进程裁决实测修）：savePlayer 被拒（database
-    // 半地板拒/瞬时不可达）不烧代次——账回退到本次载荷值，重试复用同代
-    // （database 半同代幂等受理，真落盘过的重放不双计）。否则自动保存每拍
-    // 重试自增账，数拍后追平甚至越过地板：旧进程迟到写从「必拒」变「迟必
-    // 收」，破「接管后旧进程标记值必 ≤ 地板」不变量（L64）。
+    // Refund a generation after a failed persistence (L120 cross-process adjudication,
+    // field-tested fix): a rejected savePlayer (database-half floor rejection / transient
+    // unreachability) must not burn a generation — the ledger rolls back to this payload's value
+    // and the retry reuses the same generation (the database half accepts idempotently at the
+    // same generation, so a replay of a write that truly landed is not double-counted). Otherwise
+    // auto-save retries every tick with an incrementing ledger and within a few ticks catches up
+    // to or passes the floor: a late write from the old process flips from "always rejected" to
+    // "always eventually accepted", breaking the invariant that after handover the old process's
+    // marked value must be ≤ the floor (L64).
     void refundWriteGen(PlayerID playerId, std::uint64_t used);
 
-    // 落点裁决与路由解析（PLAYER_ASSIGN_WORLD / PLAYER_RESOLVE_ROUTE）已拆出，
-    // 归 baseappmgr 域（目录 + 调度面，BW OnlineDirectory 直系；现由 login 进程承载）。
+    // Landing adjudication and route resolution (PLAYER_ASSIGN_WORLD / PLAYER_RESOLVE_ROUTE)
+    // have been split out into the baseappmgr domain (directory + dispatch face, direct
+    // descendants of BW OnlineDirectory; currently carried by the login process).
 
-    // 处理心跳
+    // Handle a heartbeat
     std::vector<uint8_t> handlePing(const std::vector<uint8_t>& request);
 
-    // 自动保存循环
+    // Auto-save loop
     void autoSaveLoop();
 
-    // journal write-ahead 与消费侧（P1-5）：appendJournal 返回段全局序
-    // （0 = 写盘失败）——随 SaveTask 落档记水位，drain 跳过已被更新落档
-    // 覆盖的旧段（旧快照不倒灌）
+    // journal write-ahead and its consumer side (P1-5): appendJournal returns the segment's
+    // global sequence (0 = write failed) — the SaveTask records the watermark at persistence and
+    // drain skips segments already superseded by a newer landed one (old snapshots never flow
+    // backwards)
     std::uint64_t appendJournal(const PlayerData& data);
     std::size_t drainJournal();
 
@@ -168,60 +190,73 @@ private:
     std::shared_ptr<apollo::game::session::SessionLocator> sessionLocator_;
     apollo::game::session::PlayerDirectory::EventSink directoryEventSink_;
 
-    // 存档串行化（P2 存档竞争清账）：锚点态/脏位改动、journal 入段与保存
-    // 入队的同一串行点——自动保存、RPC 受理、保存回调、迁移冻结四线在此
-    // 原子交错；落盘 I/O 全部在锁外（SaveQueue worker 面按玩家分槽串行，
-    // 见 database_service.hpp enqueue）。锁序：storeMutex_ → SaveQueue/
-    // PersistJournal 内部锁，反向不入。
+    // Save serialization (P2 save-race close-out): the single serialization point for anchor
+    // state/dirty-flag changes, journal appends, and save enqueueing — auto-save, RPC acceptance,
+    // save callbacks, and migration freezes interleave atomically here; persistence I/O happens
+    // entirely outside the lock (the SaveQueue worker face serializes per-player by slot, see
+    // database_service.hpp enqueue). Lock order: storeMutex_ → SaveQueue/PersistJournal internal
+    // locks; never the reverse.
     mutable std::mutex storeMutex_;
 
     std::atomic<bool> running_{false};
-    std::atomic<bool> shuttingDown_{false};  // 停机五阶段幂等闸 + 维护位（G-3）
+    std::atomic<bool> shuttingDown_{false};  // Shutdown five-phase idempotency gate + maintenance bit (G-3)
 
-    // M1 base 受理面（P4-4 批③；m1Port = 0 = 不装配）
+    // M1 base acceptance face (P4-4 batch ③; m1Port = 0 = not assembled)
     std::unique_ptr<PlayerStoreLinkServer> m1Server_;
 
-    // 迁移快照暂存（P0-2 路 2 ②'：收 936 落、③ handoff 受理取用取走）
+    // Migration snapshot staging (P0-2 route 2, step ②': landed on receiving 936, consumed and
+    // taken away when the ③ handoff is accepted)
     std::unordered_map<PlayerID, PlayerSnapshotData> migrationSnapshots_;
 
-    // 已接权威代次高水位（P3-6 重复接管拒绝）：player → 已 adopt 的最大
-    // new_epoch。handoff new_epoch ≤ 高水位 = 重复/旧代次接管，拒——迟到的
-    // 旧 937 会按暂存快照（或现场重拉旧档）二次 adopt，覆盖目标侧迁移后
-    // 新写。进程内存账（同 migrationSnapshots_ 生命周期）；目标进程重启于
-    // 迁移窗内 = §9.2 人工介入形态，不自动裁决。
+    // Adopted-authority epoch high watermark (P3-6 duplicate-handover rejection): player → the
+    // largest new_epoch already adopted. A handoff new_epoch ≤ the watermark = duplicate/stale-
+    // epoch handover, rejected — a late old 937 would otherwise adopt a second time from the
+    // staged snapshot (or by re-pulling the old profile on the spot) and overwrite post-migration
+    // new writes on the target side. In-process ledger (same lifetime as migrationSnapshots_);
+    // a target-process restart inside the migration window is the §9.2 human-intervention case,
+    // not auto-adjudicated.
     std::unordered_map<PlayerID, std::uint64_t> adoptedEpochs_;
-    // 写端自持写入代次账（L64 Base 半）：player → 本进程已落库代次。
-    // 种子 = 激活/接权首载档案代次（重启续代），每次落库前自增——database
-    // 半只验单调（高受理/同代幂等/低拒），接管后旧进程无有效账，标记值
-    // 必 ≤ database 地板，迟到写被拒。
+    // Writer-held write-generation ledger (L64 Base half): player → the generation this process
+    // has persisted. Seed = the profile generation loaded on first activate/adopt (continues
+    // across restarts), incremented before every persistence — the database half only checks
+    // monotonicity (higher accepted / same generation idempotent / lower rejected), so after
+    // handover the old process holds no valid ledger, its marked value must be ≤ the database
+    // floor, and late writes are rejected.
     std::unordered_map<PlayerID, std::uint64_t> writeGens_;
 
-    // 接权落档水位（存档串行化批）：player → adopt 时的 journal 全局序。
-    // drain 回放序 < 水位的条目 = 接权前旧域快照——消费但不落档（接权
-    // 直写已是终值，旧条目回放会覆盖它）；水位后的条目为新域写入照常
-    // 落档。同 adoptedEpochs_ 生命周期（进程内存账）。
+    // Adopt persistence watermark (save-serialization batch): player → the journal global
+    // sequence at adopt time. drain entries replaying with a sequence < the watermark are
+    // pre-adopt snapshots from the old domain — consumed but not persisted (the adopt direct
+    // write is already the final value and replaying the old entry would overwrite it); entries
+    // after the watermark are new-domain writes and persist as usual. Same lifetime as
+    // adoptedEpochs_ (in-process ledger).
     std::unordered_map<PlayerID, std::uint64_t> adoptWatermarks_;
 
-    // 已落档水位（存档串行化批）：player → 最后落盘 SaveTask 的 journal
-    // 段全局序。drain 回放序 ≤ 水位的条目已被更新或同版的落盘覆盖——
-    // 消费不落档（防旧快照经 journal 回放倒灌覆盖新数据）；> 水位的条目
-    // 是被合并跳过的唯一载荷载体（如 coalesce 被拒的 RPC 保存），照常
-    // 经队列落档。同上：进程内存账，重启归零（重启 replay 全量应用 =
-    // 恢复语义）。
+    // Landed watermark (save-serialization batch): player → the journal segment global sequence
+    // of the last persisted SaveTask. drain entries replaying with a sequence ≤ the watermark
+    // have been superseded by an updated or same-version persistence — consumed but not
+    // persisted (prevents an old snapshot flowing backwards through journal replay over newer
+    // data); entries > the watermark are the only carrier for payloads skipped by merging (e.g.
+    // a coalesce-rejected RPC save) and persist through the queue as usual. As above: in-process
+    // ledger, reset on restart (restart replay applies everything = recovery semantics).
     std::unordered_map<PlayerID, std::uint64_t> landedSeqs_;
 
     std::thread autoSaveThread_;
 };
 
-// 报告条目收集（P3-1 增量③；资料归属切换后由 base 宿主调用）：
-// store 锚点快照 → 目录镜像条目。报告条目 zone = 承载域（调用方宿主域，
-// 同 FleetReporter zone 口径）而非锚点 home_zone_id（原区服）：目录条目
-// zone 是死亡反查与迁移改指的路由键——迁移后玩家由目标域承载，周期重报
-// 若按原区服进 intake 会回卷 ④ 已改指条目（P3-5 迁移链实测修）。冻结
-// 锚点（Transferring）离在册集（§9.2 ①）：停写交权中，不再是本域活会话
-// ——周期重报不得再以本域 zone 上报（否则 intake 把 ④ 已改指条目回卷
-// 源域，目录在两报告方之间来回翻转）。⑤ 未接线时锚点停留 Transferring，
-// 即持续缺席重报——目标域独占报告权。
+// Report entry collection (P3-1 increment ③; called by the base host after the data-ownership
+// switch): store anchor snapshots → directory mirror entries. A report entry's zone is the
+// hosting domain (the caller's host domain, on the same terms as FleetReporter's zone), not the
+// anchor's home_zone_id (original zone): a directory entry's zone is the routing key for
+// death lookups and migration redirects — after migration the player is carried by the target
+// domain, and periodic re-reporting under the old original zone would roll back an already
+// redirected ④ entry in intake (P3-5 migration-chain field fix). Frozen anchors (Transferring)
+// leave the registered set (§9.2 ①): with writes stopped and authority in transit they are no
+// longer live sessions of this domain — periodic re-reporting must no longer file them under
+// this domain's zone (otherwise intake rolls the ④ redirected entry back to the source domain
+// and the directory flips back and forth between the two reporting parties). When ⑤ is not
+// wired up, anchors remain Transferring, i.e. continuously absent from re-reports — the target
+// domain holds reporting authority exclusively.
 std::vector<apollo::game::session::MirrorEntry> collect_mirror_entries(
     const PlayerStore& store, std::uint32_t hosting_zone);
 

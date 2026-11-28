@@ -1,10 +1,11 @@
 #pragma once
 //
-// RpcTrace — RPC 链 trace 集成（remote-entity-call 四件套之「RPC 链 trace」）。
+// RpcTrace — RPC chain trace integration (the "RPC chain trace" piece of the remote-entity-call four-part set).
 //
-// 为 RPC 调用创建/传播 trace context 并发射 span。复用 linktrace 既有
-// 原语（TraceContext/SpanRecord/emit_span），不引 OTLP exporter。
-// 设计见 docs/zh/architecture/remote-entity-call-design.md §7 + logging.md §5.1。
+// Creates/propagates the trace context for RPC calls and emits spans. Reuses
+// the existing linktrace primitives (TraceContext/SpanRecord/emit_span); no
+// OTLP exporter is introduced.
+// Design: docs/zh/architecture/remote-entity-call-design.md §7 + logging.md §5.1.
 //
 
 #include <cstdint>
@@ -18,17 +19,17 @@ namespace apollo::net::remote {
 
 class RpcTrace {
 public:
-    // 为新的 RPC 调用创建 trace context（生成新 trace_id，root span）
+    // Create a trace context for a new RPC call (fresh trace_id, root span)
     static apollo::net::trace::TraceContext create_context();
 
-    // 为 RPC 调用发射 span（仅 sampled 且 trace 非零时实际发射）
+    // Emit a span for an RPC call (actually emitted only when sampled and trace id is non-zero)
     static void emit_rpc_span(const std::string& method_alias,
                               const RemoteEntityRef& ref,
                               const apollo::net::trace::TraceContext& ctx,
                               std::uint64_t start_ms,
                               std::uint64_t end_ms);
 
-    // 从 envelope trace context 提取/延续（对端以此为 parent）
+    // Extract/continue from the envelope trace context (the peer uses it as parent)
     static apollo::net::trace::TraceContext extract_context(
         const apollo::net::trace::TraceContext& envelope_ctx);
 };

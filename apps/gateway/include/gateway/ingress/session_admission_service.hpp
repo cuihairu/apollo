@@ -24,21 +24,29 @@ public:
 
     virtual AdmissionResult admit(const AdmissionRequest& request) = 0;
 
-    // 收口面（自带泵线程的实现须先停驱再拆——宿主 stop 序保证 in-flight
-    // admit 先收口）；缺省无操作（退化实现无生命周期）。
+    // Close-out surface (an implementation with its own pump thread must be
+    // stopped before being torn down -- the host stop ordering guarantees
+    // in-flight admits close out first); default no-op (the degenerate
+    // implementation has no lifecycle).
     virtual void shutdown() {}
 };
 
-// 退化容忍面（P4-4 批⑤：nng 桩准入退役后的非 M1 接线面）：仅拒空票，
-// 非空票放行——桩时代同缝（桩传输恒 throw → catch 容忍），ingress 主线
-// 全接线前保持 admit 容忍（P3-2 收口）。
+// Degenerate tolerance plane (P4-4 batch 5: the non-M1 wiring face after the
+// nng stub admission retired): only empty tickets are rejected, non-empty
+// tickets pass -- same seam as the stub era (stub transport always threw ->
+// caught and tolerated), admit stays tolerant until the ingress main line is
+// fully wired (P3-2 close out).
 std::unique_ptr<SessionAdmissionService> makeDefaultSessionAdmissionService();
 
-// Link M1 准入面（P4-4 批①）：active 端点拨 login 准入受理面 + linkrpc
-// 关联原语。工厂即装配（返回已起面的就绪服务）；null = 装配缺位（路由表
-// 缺/Windows），调用方退退化容忍面。
-// self_name 缺省 "gateway"（单网关批缺省面）；多网关批由宿主按进程身份派生
-// （gateway_self_name(gatewayId)）传入——对端槽位按名键控，同名互挤。
+// Link M1 admission plane (P4-4 batch 1): an active endpoint dials the login
+// admission plane with the linkrpc correlation primitive. The factory assembles
+// (returns a ready service whose plane is already up); null = assembly missing
+// (route table absent / Windows), the caller falls back to the degenerate
+// tolerance plane.
+// self_name defaults to "gateway" (single-gateway batch default plane); in the
+// multi-gateway batch the host derives it from the process identity
+// (gateway_self_name(gatewayId)) and passes it in -- the peer side keys slots
+// by name, so duplicate names evict each other.
 std::unique_ptr<SessionAdmissionService> makeLinkSessionAdmissionService(
     const std::string& host, std::uint16_t port, const std::string& route_json,
     std::string self_name = "gateway"

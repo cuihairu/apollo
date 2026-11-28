@@ -1,16 +1,22 @@
-// Machined——G-1 单机守护：编队目录面 + 发现应答 + 监督面 + 死亡事件跨进程
-// 上报（P3-1 批 D/E/F + G-1 收尾批增量①）。
+// Machined — G-1 single-machine daemon: company directory face + discovery
+// replies + supervisor face + cross-process death-event reporting
+// (P3-1 batch D/E/F + G-1 close-out batch increment 1).
 //
-// 职责：bind UDP → 非阻塞收包分流（成员面 op 喂 DiscoveryRegistry；发现面
-// Query 以 Advertise 回执到 Query.service_port@sender——目录被发现的引导路
-// 径，§7 UDP 广播发现；死亡面 DeathSubscribe 喂 DeathNotifier 订阅表）→
-// 周期 expire 喂钟 → 死亡事件（TTL 判死 + 监督面子进程死亡）合流转发：
-// 落日志 + DeathNotify 上报全部在册订阅者（manager 域消费端，§7「mgr 向
-// machined 注册死亡监听」）。单线程主循环、无内部线程——与 discovery 库
-// 「调用方单线程驱动」纪律同源。
+// Responsibilities: bind UDP → non-blocking receive and dispatch (member
+// face ops go to DiscoveryRegistry; on the discovery face a Query gets an
+// Advertise reply to Query.service_port@sender — the bootstrap path by
+// which the directory is discovered, §7 UDP broadcast discovery; on the
+// death face DeathSubscribe feeds the DeathNotifier subscription table) →
+// periodic expire feeds the clock → death events (TTL judgements plus
+// supervisor child deaths) merge and forward: log them and report via
+// DeathNotify to all registered subscribers (manager-domain consumers,
+// §7 "mgr registers a death listener with machined"). Single-threaded main
+// loop, no internal threads — the same discipline as the discovery library's
+// "caller drives on one thread" rule.
 //
-// 端点：0.0.0.0:9600 缺省（--port N 覆盖）；心跳周期 --interval N（毫秒，
-// 缺省 1000，TTL = 3 × interval）。报文协议见 modules/net/discovery。
+// Endpoint: 0.0.0.0:9600 by default (override with --port N); heartbeat
+// period --interval N (milliseconds, default 1000, TTL = 3 × interval).
+// Wire protocol: see modules/net/discovery.
 
 #include "apollo/runtime/crash_capture.hpp"
 #include "apollo/core/log/log_manager.h"
@@ -58,7 +64,7 @@ const char* death_kind_name(apollo::net::discovery::DeathKind kind) {
 
 void log_supervisor_events(apollo::core::log::Logger& log,
                            const std::vector<machined::SupervisorEvent>& events) {
-    // 消息正文不再带 [machined] 前缀——cat=machined 由 console 模式渲染
+    // Message bodies no longer carry a [machined] prefix — cat=machined is rendered by console mode
     for (const auto& e : events) {
         switch (e.kind) {
         case machined::SupervisorEvent::Kind::Born:
@@ -79,8 +85,9 @@ void log_supervisor_events(apollo::core::log::Logger& log,
     }
 }
 
-// 日志接线（ADR-013 L1+L2）：console 人读 + 本地结构化文件真相源并行；
-// push 出口 = APOLLO_LOG_PUSH_ADDR 环境接线（logging.md §5；未设 = 关）。
+// Logging wiring (ADR-013 L1+L2): human-readable console + local structured
+// file as source of truth, in parallel; push outlet = APOLLO_LOG_PUSH_ADDR
+// environment wiring (logging.md §5; unset = off).
 apollo::core::log::LoggerPtr initLogging() {
     auto& logs = apollo::core::log::global_log_manager();
     apollo::core::log::LogManagerConfig config;
@@ -88,9 +95,10 @@ apollo::core::log::LoggerPtr initLogging() {
     config.fileEnabled = true;
     config.fileConfig.directory = "log";
     config.fileConfig.baseName = "machined";
-    config.fileConfig.structuredOutput = true;  // §5.1 结构化行（六键固定序）
-    // L4 push 出口（logging.md §5 双出口）：APOLLO_LOG_PUSH_ADDR 非空才接
-    // （collector 缺席 = 客户端有界队列缓冲，本地文件恒真相源）
+    config.fileConfig.structuredOutput = true;  // §5.1 structured lines (six-key fixed order)
+    // L4 push outlet (logging.md §5 dual outlets): wired only when
+    // APOLLO_LOG_PUSH_ADDR is non-empty (collector absent = client bounded
+    // queue buffering; local file always the source of truth)
     if (auto push_client = apollo::net::logpush::make_log_push_from_env("machined")) {
         config.pushSink = [push_client](const std::string& line) {
             push_client->push(line);
@@ -103,11 +111,13 @@ apollo::core::log::LoggerPtr initLogging() {
 } // namespace
 
 int main(int argc, char** argv) {
-    // 先于 crash capture：write() 在未初始化时会惰性按默认配置建管理器（仅 console），
-    // 顺序颠倒会使本进程的文件面配置被默认初始化顶掉（initialize 幂等早退）
+    // Before crash capture: write() lazily creates the manager with default
+    // config (console only) when uninitialized; reversing the order lets the
+    // default initialization override this process's file-face config
+    // (initialize is idempotent and returns early)
     const auto logger = initLogging();
-    // L4 指标 push 出口（logging.md §5.1 采样流）：liveness-only（空快照保
-    // proc_up 存活面）
+    // L4 metrics push outlet (logging.md §5.1 sampling stream):
+    // liveness-only (an empty snapshot still preserves the proc_up liveness face)
     auto metrics_push = apollo::net::metricspush::make_metrics_push_from_env("machined");
     (void)metrics_push;
     std::uint16_t bind_port = 9600;
@@ -151,7 +161,7 @@ int main(int argc, char** argv) {
         logger->error("bind 0.0.0.0:" + std::to_string(bind_port) + " failed");
         return 1;
     }
-    disco::UdpBeaconTransport reply_transport;  // Advertise 回执面（单播）
+    disco::UdpBeaconTransport reply_transport;  // Advertise reply face (unicast)
     if (!reply_transport.open()) {
         logger->error("reply transport open failed");
         return 1;
@@ -162,7 +172,8 @@ int main(int argc, char** argv) {
                  + " (interval=" + std::to_string(interval_ms)
                  + "ms, ttl=" + std::to_string(registry.ttl_ms()) + "ms)");
 
-    // 监督面（拉起/重启半边）：roster 花名册可选——缺省纯目录面
+    // Supervisor face (spawn/restart half): the roster is optional — by
+    // default it is a pure directory face
     std::vector<machined::RosterEntry> roster;
     if (!roster_path.empty()) {
         if (!machined::load_roster(roster_path, roster)) {
@@ -182,9 +193,11 @@ int main(int argc, char** argv) {
 
         supervisor.poll(now, supervisor_events);
         log_supervisor_events(*logger, supervisor_events);
-        // 死亡事件合流（增量①）：监督面子进程死亡 → DeathNotify 上报
-        //（roster 声明 component_id 者上 wire，零 = 未入编队仅落日志；
-        // zone 列同源携带——§6 死亡行窗口处置的反查键，manager 域消费）
+        // Death event merge (increment 1): supervisor child death →
+        // DeathNotify report (entries declaring a component_id go on the
+        // wire; zero = not enrolled, log only; the zone column travels in
+        // the same envelope — the reverse-lookup key for §6 death-row
+        // window disposition, consumed in the manager domain)
         for (const auto& e : supervisor_events) {
             if (e.component_id == 0) {
                 continue;
@@ -214,8 +227,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (p.op == disco::Op::Query) {
-                // 发现面：Advertise 回执到 Query.service_port@sender
-                //（回执端口语义见 directory_locator.hpp）
+                // Discovery face: Advertise reply to Query.service_port@sender
+                // (reply-port semantics: see directory_locator.hpp)
                 disco::WirePacket adv;
                 adv.op = disco::Op::Advertise;
                 adv.component_id = disco::kDirectoryComponentId;
@@ -230,7 +243,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (p.op == disco::Op::DeathSubscribe) {
-                // 死亡面：订阅注册/刷新（幂等；通知回投 = sender:service_port）
+                // Death face: subscription registration/refresh (idempotent;
+                // notifications go back to sender:service_port)
                 if (death_notifier.on_subscribe(p.component_id, p.service_port,
                                                 sender_host, now)) {
                     logger->info("death subscriber component="
@@ -245,7 +259,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (now - last_expire_ms >= interval_ms) {  // 喂钟节奏 = 心跳周期
+        if (now - last_expire_ms >= interval_ms) {  // Clock-feed cadence = heartbeat period
             registry.expire(now);
             death_notifier.expire(now);
             last_expire_ms = now;
@@ -260,8 +274,9 @@ int main(int argc, char** argv) {
         const std::size_t count = registry.member_count();
         if (count != last_count) {
             logger->info("members=" + std::to_string(count));
-            // 成员身份随行（P3-4 收尾批：目录视图 = 真实拓扑；编队成员
-            // FleetMember 心跳注册，machined 侧据此可见）
+            // Member identity rides along (P3-4 close-out batch: directory
+            // view = real topology; company members register via FleetMember
+            // heartbeat, which is how they become visible on the machined side)
             for (const auto& entry : registry.members()) {
                 logger->info("  member component="
                              + std::to_string(entry.member.component_id)

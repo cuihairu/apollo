@@ -20,14 +20,14 @@ namespace player_store {
 
 namespace {
 
-// 库面日志出口（detail 单定义，本单元转发——定义在 player_store.cpp）
+// Library-side log outlet (single definition in detail; this unit forwards - defined in player_store.cpp)
 apollo::core::log::Logger& blog() {
     return store_detail::blog();
 }
 
 } // namespace
 
-// ---- 玩家迁移受理面（P0-2 路 2 第一步，backup-revive §9.2 五步 zone 侧）----
+// ---- Player migration acceptance surface (P0-2 route 2 step 1, the zone side of the backup-revive §9.2 five steps) ----
 
 bool PlayerStore::freezePlayer(PlayerID playerId) {
     {
@@ -36,15 +36,17 @@ bool PlayerStore::freezePlayer(PlayerID playerId) {
         if (!avatar) {
             return false;
         }
-        // 只读态前置（§9.2 ①）：先 Transferring 再排段——autoSave/RPC 保存
-        // /journal drain 见只读态即闸（flushDirtyAvatars、handleDbSaveRequest、
-        // drainJournal sink 三守卫），此后此玩家无新增队列任务
+        // Read-only state first (§9.2 (1)): enter Transferring before appending segments -
+        // autoSave/RPC saves and journal drain gate on the read-only state (three guards:
+        // flushDirtyAvatars, handleDbSaveRequest, drainJournal sink); after this, no new
+        // queue tasks are created for this player
         avatar->set_state(apollo::game::base::AvatarState::Transferring);
     }
-    // 在途排干（写序收口）：本玩家队列任务全部落盘后，冻结段同步直写才是
-    // 最后落盘者——否则在途旧快照晚于冻结写落盘 = 旧覆盖新。等待不加锁
-    // （worker finalize 需 storeMutex_，锁内自旋即死锁）；分片睡等
-    // （macOS CI 裸自旋必 flake 口径）
+    // Drain in-flight work (write-order close-out): only after all this player's queued
+    // tasks have landed may the freeze-segment synchronous direct write be the final
+    // writer - otherwise an in-flight old snapshot landing after the freeze write means
+    // old overwrites new. Wait without the lock (worker finalize needs storeMutex_, so
+    // spinning inside the lock deadlocks); sleep in slices (a bare spin flakes on macOS CI)
     while (saveQueue_->has_pending_or_inflight(playerId)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -54,28 +56,34 @@ bool PlayerStore::freezePlayer(PlayerID playerId) {
         if (!avatar) {
             return false;
         }
-        // journal 段排平（write-ahead 已入段 → 同步直写追平档案：低频迁移面
-        // ms 级——此后此玩家只读，无双写）
+        // Level the journal segment (write-ahead already appended -> a synchronous direct
+        // write catches up the profile: millisecond-scale on the low-frequency migration
+        // surface - after this the player is read-only and no double write occurs)
         if (avatar->needs_save()) {
             PlayerData data;
             if (database_->loadPlayer(playerId, data)) {
-                // 冻结段同步排平：未 flush 的奖励增量随冻结落档（快照才带上
-                // 最新 exp——迁移不丢奖励）；同步直写即落档——journal 段序
-                // 直接记入水位（drain 回放同段消费不重写）
+                // Freeze-segment synchronous leveling: unflushed reward deltas are saved
+                // with the freeze (only then does the snapshot carry the latest exp - no
+                // reward is lost in migration); the synchronous direct write is the save,
+                // and its journal sequence is recorded directly in the watermark (replay
+                // by drain consumes the same segment without rewriting it)
                 data.exp = avatar->progress(
                     apollo::game::base::AvatarRewardSink::kExpKey);
-                // 已结算环与 exp 同一持久单元（L132）：冻结排平同样回写锚点
-                // 环——排平若只写 exp 不写环，快照带出的档案 exp 含新结算而
-                // 环缺记，跨域重放即双记（环缺 = 重放当新账受理）
+                // The settled ring lives in the same durable unit as exp (L132): freeze
+                // leveling writes back the anchor's ring as well - if leveling wrote exp
+                // but not the ring, a profile carried out by the snapshot would contain the
+                // new settlement while the ring lacked the entry, so cross-domain replay
+                // would double-credit (a missing ring means replay treats it as a new entry)
                 data.settledIds.assign(avatar->settled_ids().begin(),
                                        avatar->settled_ids().end());
-                // 写端自持代次（L64 Base 半；database 半验单调）——基线即
-                // 现档，作缺账播种真源
+                // The write side keeps its own generation (L64 Base half; the database half
+                // checks monotonicity) - the baseline is the current profile, the source of
+                // truth for seeding a missing entry
                 data.writeGen = nextWriteGen(playerId, &data.writeGen);
                 const auto seq = appendJournal(data);
                 const bool saved = database_->savePlayer(data);
                 if (!saved) {
-                    refundWriteGen(playerId, data.writeGen);  // 拒收不烧代次（L120）
+                    refundWriteGen(playerId, data.writeGen);  // Rejection does not burn a generation (L120)
                 }
                 if (saved && seq != 0) {
                     auto& landed = landedSeqs_[playerId];
@@ -93,8 +101,10 @@ bool PlayerStore::freezePlayer(PlayerID playerId) {
 
 PlayerStore::PlayerSnapshotData PlayerStore::snapshotPlayer(PlayerID playerId) {
     PlayerSnapshotData out;
-    // 串行化 + 前置 = 已冻结（Transferring）——未冻结拒（防半写态出快照，
-    // §9.2 ①→② 序）；冻结排干完成后档案即终值，锁内读无并发写
+    // Serialization plus the precondition means frozen (Transferring) - reject if not
+    // frozen (prevents a snapshot of a half-written state, §9.2 order (1)->(2)); once the
+    // freeze drain completes the profile is final, and reads under the lock see no
+    // concurrent writes
     std::lock_guard<std::mutex> lock(storeMutex_);
     auto avatar = avatarManager_->find(playerId);
     if (!avatar
@@ -128,14 +138,16 @@ bool PlayerStore::adoptPlayer(PlayerID playerId, const std::string& profileJson,
     if (!profileJson.empty()) {
         data = PlayerData::fromJson(profileJson);
     }
-    data.playerId = playerId;  // 显式参为准（防御载荷漂移）
+    data.playerId = playerId;  // Explicit parameters are authoritative (defensive against payload drift)
 
     {
         std::lock_guard<std::mutex> lock(storeMutex_);
-        // 接权落档水位：此前的 journal 条目均属旧域——回放时消费不落档
+        // Takeover save watermark: earlier journal entries all belong to the old domain - on replay they are consumed without saving
         adoptWatermarks_[playerId] = (journal_ ? journal_->next_sequence() : 0);
-        // 接权播种收敛（真实奖励持久化）：档案（快照）为本域 exp 权威——锚点
-        // 归一到档案现值（既有锚点含启动播种/旧值时以差值收敛，不叠加重播）。
+        // Takeover seeding converges (real reward persistence): the profile (snapshot) is
+        // authoritative for this domain's exp - normalize the anchor to the profile's
+        // current value (when an existing anchor holds startup-seeded or stale values,
+        // converge by the difference, never add replay on top).
         auto avatar = avatarManager_->activate(playerId);
         if (!avatar) {
             return false;
@@ -148,14 +160,17 @@ bool PlayerStore::adoptPlayer(PlayerID playerId, const std::string& profileJson,
         binding.gateway_id = gatewayId;
         avatar->bind_session(binding);
         avatar->set_home_zone_id(homeZoneId);
-        // 已结算环随档接权（L132 结算幂等）：快照 JSON 携带源域环——目标
-        // 域锚点播种后，回执丢失重放在新域命中环同样不双记
+        // The settled ring is taken over with the profile (L132 settlement idempotency):
+        // the snapshot JSON carries the source domain's ring - once the target domain's
+        // anchor is seeded, a lost-receipt replay in the new domain also hits the ring and
+        // does not double-credit
         avatar->restore_settled(data.settledIds);
-        // 临时只读闸：Transferring 闸住 flush/RPC/drain 的同玩家新任务，
-        // 在途任务排干后本域直写档案（终值 = 快照），无旧快照晚落覆盖
+        // Temporary read-only gate: Transferring blocks new flush/RPC/drain tasks for the
+        // player; after in-flight tasks drain, this domain writes the profile directly
+        // (final value = snapshot) with no late overwrite by an old snapshot
         avatar->set_state(apollo::game::base::AvatarState::Transferring);
     }
-    // 在途排干（写序收口，同 freezePlayer；分片睡等不加锁）
+    // Drain in-flight work (write-order close-out, same as freezePlayer; slice-sleep without the lock)
     while (saveQueue_->has_pending_or_inflight(playerId)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -165,15 +180,16 @@ bool PlayerStore::adoptPlayer(PlayerID playerId, const std::string& profileJson,
         if (!avatar) {
             return false;
         }
-        // 写端自持代次（L64 Base 半）：接权快照即播种真源，盖章后落库
-        //——database 地板随接权推进，接管后旧进程迟到写必被拒
+        // The write side keeps its own generation (L64 Base half): the takeover snapshot
+        // is the seeding source of truth, stamped and then saved - the database floor
+        // advances with takeover, so late writes from the old process are always rejected
         data.writeGen = nextWriteGen(playerId, &data.writeGen);
         if (!database_->savePlayer(data)) {
-            refundWriteGen(playerId, data.writeGen);  // 拒收不烧代次（L120）
+            refundWriteGen(playerId, data.writeGen);  // Rejection does not burn a generation (L120)
             avatar->set_state(apollo::game::base::AvatarState::Offline);
             return false;
         }
-        avatar->clear_dirty();  // 档案已直写落盘——不脏（autoSave 不再碰）
+        avatar->clear_dirty();  // Profile written directly to disk - not dirty (autoSave no longer touches it)
         avatar->set_state(apollo::game::base::AvatarState::Online);
     }
     blog().info("Player " + std::to_string(playerId)
@@ -181,8 +197,8 @@ bool PlayerStore::adoptPlayer(PlayerID playerId, const std::string& profileJson,
     return true;
 }
 
-// 迁移族 handler（933/935/937）：wire 面 = migration_wire 全帧；decode 失败
-// 回 ErrorMessage（Unknown message type 同族错误回包惯例）。
+// Migration-family handlers (933/935/937): wire surface = full migration_wire frames;
+// a decode failure returns an ErrorMessage (same error-reply convention as Unknown message type).
 
 std::vector<uint8_t> PlayerStore::handlePlayerFreezeRequest(
     const std::vector<uint8_t>& request) {
@@ -206,11 +222,12 @@ std::vector<uint8_t> PlayerStore::handlePlayerFreezeRequest(
     return migration::encodeFrame(reply, session);
 }
 
-// 结算分值入账受理（958）：资料归属切换后的 Base 业务受理面——World 结算
-// 以返回业务请求落账，不跨界持锚点指针。幂等/重放去重归调用方账本（World
-// 侧 SettlementLedger）；本面无锚点或锚点 Transferring → accepted=0（调用
-// 方挂账待补）。落账走 AvatarRewardSink 语义（exp 键 + mark_dirty 随
-// SaveQueue 落档）。
+// Settlement score crediting acceptance (958): the Base business acceptance surface
+// after profile ownership switches - World settlement posts credits via a returned
+// business request, with no cross-boundary anchor pointer. Idempotency/replay dedup
+// belongs to the caller's ledger (the World-side SettlementLedger); no anchor here or an
+// anchor in Transferring -> accepted=0 (the caller keeps the entry pending). Posting
+// follows AvatarRewardSink semantics (exp key plus mark_dirty, saved via SaveQueue).
 
 std::vector<uint8_t> PlayerStore::handlePlayerScoreCreditRequest(
     const std::vector<uint8_t>& request) {
@@ -223,9 +240,11 @@ std::vector<uint8_t> PlayerStore::handlePlayerScoreCreditRequest(
         return protocol::MessageCodec::encode(
             err, protocol::MessageCodec::parseHeader(request).sessionId);
     }
-    // D19 未升级客户端兼容：回执按请求帧形回带——旧形请求（无 settlement_
-    // id 尾字段）得旧形回执（旧端严格解码整帧通过）；新形请求得全字段回执。
-    // 按帧形判不按值判（新形请求显式 settlement_id=0 仍回全字段）。
+    // D19 compatibility with unupgraded clients: the reply mirrors the request's frame
+    // shape - a legacy-shaped request (no settlement_id trailing field) gets a legacy reply
+    // (the old client's strict full-frame decode passes); a new-shaped request gets the
+    // full-field reply. Decide by frame shape, not by value (a new-shaped request with an
+    // explicit settlement_id=0 still gets all fields).
     const bool legacy_shape = business::score_credit_request_legacy_shape(request);
     business::ScoreCreditReply reply;
     reply.player_id = req.player_id;
@@ -239,16 +258,20 @@ std::vector<uint8_t> PlayerStore::handlePlayerScoreCreditRequest(
         reply.error_message = "avatar transferring";
     } else if (req.settlement_id != 0 &&
                avatar->was_settled(req.settlement_id)) {
-        // L132 结算幂等：同结算 ID 已受理（回执丢失重放/崩溃后读档重放）——
-        // 受理但不双记（幂等回执）。分值以账本重提为准，不重落。旧形请求
-        // settlement_id=0 = 旧口径不记重放（was_settled(0) 恒否，逐笔照落）。
+        // L132 settlement idempotency: this settlement ID was already accepted (replay
+        // after a lost receipt or a post-crash profile reload) - accept but do not
+        // double-credit (idempotent reply). The score follows the ledger's resubmission and
+        // is not posted again. Legacy-shaped requests with settlement_id=0 follow the old
+        // contract of not recording replays (was_settled(0) is always false, so each legacy
+        // credit is posted as-is).
         reply.accepted = true;
         reply.duplicate = true;
     } else {
         apollo::game::base::AvatarRewardSink sink(*avatar);
         sink.on_reward(req.player_id, req.score);
-        // 已结算环记名（与 exp 记账同一持久单元；mark_dirty 随 SaveQueue
-        // 落档——exp 已写而环未写不存在，重试命中环即不双记）
+        // Record the name in the settled ring (same durable unit as the exp entry;
+        // mark_dirty saves it with SaveQueue - there is no state where exp was written but
+        // the ring was not, so a retry hitting the ring does not double-credit)
         avatar->mark_settled(req.settlement_id, req.score);
         reply.accepted = true;
     }
@@ -291,9 +314,11 @@ std::vector<uint8_t> PlayerStore::handlePlayerHandoffRequest(
         return protocol::MessageCodec::encode(
             err, protocol::MessageCodec::parseHeader(request).sessionId);
     }
-    // 重复接管拒绝（P3-6 权威代次高水位）：new_epoch ≤ 本店已接代 = 旧
-    // 937 重放/迟到交权，拒于拉取之前——不重拉旧档、不二次 adopt（否则
-    // 覆盖目标侧迁移后新写）。见 adoptedEpochs_ 成员注。
+    // Reject duplicate takeover (P3-6 authoritative-generation high-water mark):
+    // new_epoch <= the generation already adopted here means a stale 937 replay or late
+    // handoff, rejected before any pull - no re-pulling of the old profile and no second
+    // adopt (which would overwrite post-migration writes on the target side). See the
+    // adoptedEpochs_ member comment.
     {
         std::lock_guard<std::mutex> lock(storeMutex_);
         const auto adopted = adoptedEpochs_.find(req.player_id);
@@ -310,9 +335,11 @@ std::vector<uint8_t> PlayerStore::handlePlayerHandoffRequest(
             return migration::encodeFrame(dup, session);
         }
     }
-    // 快照落位前置（②'）：无暂存且 937 带源地址 = 现场拉取（五步②——
-    // 新 zone 向老 zone 拨 935，老的已先 flush 再发；同步 ms 级，迁移面
-    // 低频，批量异步化挂后续批）。源为空且无暂存 = 拒（②→③ 不可跳）。
+    // Snapshot-in-place precondition (step 2'): no staged snapshot and 937 carries a
+    // source address -> pull on the spot (five-step stage 2: the new zone dials 935 on the
+    // old zone, which has already flushed before sending; synchronous and millisecond-scale
+    // on this low-frequency migration surface, batch async work is deferred to a later
+    // batch). Empty source and no staged snapshot -> reject (stage 2 -> 3 cannot be skipped).
     auto it = migrationSnapshots_.find(req.player_id);
     migration::HandoffReply reply;
     reply.player_id = req.player_id;
@@ -356,7 +383,7 @@ std::vector<uint8_t> PlayerStore::handlePlayerHandoffRequest(
         reply.error_message = "adopt failed";
     } else {
         std::lock_guard<std::mutex> lock(storeMutex_);
-        adoptedEpochs_[req.player_id] = req.new_epoch;  // 权威代次落账（§9.2 ③）
+        adoptedEpochs_[req.player_id] = req.new_epoch;  // Authoritative generation posted to the books (§9.2 (3))
     }
     blog().info("Player " + std::to_string(req.player_id) + " handoff accepted (new epoch="
                 + std::to_string(req.new_epoch) + ")");

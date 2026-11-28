@@ -1,12 +1,14 @@
 #pragma once
 
-// gateway 维度 dashboard 首页（DASH 复用批）：单页 HTML，无框架，2s 轮询
-// /api/state 渲染六块——进程 / 监听·限流 / 会话 / 准入·拒绝 / intents / tick。
-// 风格与 world 内建页同源（暗色卡片表），传输面复用 world_app::
-// DashboardResponder（DashboardConfig.html 覆写装配）。
+// Gateway-dimension dashboard front page (DASH reuse batch): a single HTML
+// page, no framework, 2s polling of /api/state rendering six blocks —
+// process / listen·rate-limit / sessions / admission·rejects / intents /
+// tick. Same styling lineage as the world built-in page (dark card tables),
+// and the transport surface reuses world_app::DashboardResponder (assembled
+// via a DashboardConfig.html override).
 //
-// 数据源形状见 GatewayServer::dashboardJson()：role/process/listen/sessions/
-// auth/rejects/rate/intents/tick/metrics。
+// Data-source shape: see GatewayServer::dashboardJson() —
+// role/process/listen/sessions/auth/rejects/rate/intents/tick/metrics.
 
 namespace gateway {
 

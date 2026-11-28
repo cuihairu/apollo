@@ -1,19 +1,24 @@
 #pragma once
 
-// 投递驱动（todo L63 批⑯）——把待办订单送到「玩家当前 Base」。
+// Delivery driver (todo L63 batch 16) — delivers pending orders to "the
+// player's current Base".
 //
-// 解析缝（BaseResolver）：每拍、每次尝试都重新解析玩家当前归属（地址 +
-// 归属代次），驱动自身不缓存任何 Base 身份——迁移/升级换归属后下一次
-// 尝试即投新家（resolver_calls 计数可证：尝试数 == 解析数）。返回
-// nullopt（玩家离线/目录未起/迁移中）→ 本拍挂起，订单留在待办按退避
-// 重试，不永久绑定 Base ID/IP。
+// Resolution seam (BaseResolver): every tick, every attempt re-resolves the
+// player's current owner (address + ownership generation); the driver itself
+// caches no Base identity — once a migration/upgrade changes ownership, the
+// next attempt delivers to the new home (provable by the resolver_calls counter:
+// attempts == resolutions). A nullopt return (player offline / directory not up
+// / mid-migration) → this tick suspends and the order stays pending for
+// backoff retry, never permanently bound to a Base ID/IP.
 //
-// 通道缝（DeliveryChannel）：返回 true 表示业务确认完成（发货 executor
-// 已落账），不是「对端收到」；false/异常 = 本拍未完成，退避重试。
+// Channel seam (DeliveryChannel): true means the business confirmed
+// completion (the fulfillment executor has recorded the reward), not "the peer
+// received it"; false/exception = not completed this tick, retry with backoff.
 //
-// 退避：首次尝试立即；第 N 次失败后 next_due = now + initial * 2^(N-1)，
-// 封顶 max_backoff；每拍预算 max_attempts_per_tick，超预算的待办留下拍
-// （受理序稳定推进，不饿死队头）。
+// Backoff: the first attempt is immediate; after the Nth failure
+// next_due = now + initial * 2^(N-1), capped at max_backoff; each tick has a
+// budget of max_attempts_per_tick, and pending orders over budget are left for
+// the next tick (stable progress by acceptance order; the head is not starved).
 
 #include "apollo/game/orders/order_store.hpp"
 
@@ -27,14 +32,15 @@ namespace apollo::game::orders {
 
 struct BaseEndpoint {
     std::string address;
-    std::uint64_t generation = 0;  // 归属代次（完成投递的记账凭据）
+    std::uint64_t generation = 0;  // ownership generation (accounting credential for completed delivery)
 };
 
-// 玩家当前归属解析：nullopt = 当前无 Base（离线/不可达/目录丢失）。
+// Resolve a player's current owner: nullopt = no Base at present
+// (offline/unreachable/directory missing).
 using BaseResolver =
     std::function<std::optional<BaseEndpoint>(std::uint64_t player_id)>;
 
-// 投递通道：true = 业务确认完成（非单纯收到）。
+// Delivery channel: true = business-confirmed completion (not mere receipt).
 using DeliveryChannel =
     std::function<bool(const OrderRecord& record, const BaseEndpoint& base)>;
 
@@ -47,23 +53,24 @@ struct DeliveryConfig {
 class OrderDelivery {
 public:
     struct TickStats {
-        std::size_t processed{0};  // 本拍到期受理的单数（预算内）
+        std::size_t processed{0};  // due orders consumed this tick (within budget)
         std::size_t delivered{0};
-        std::size_t deferred{0};   // 到期但本拍未完成（无 Base/拒绝/持久失败）
+        std::size_t deferred{0};   // due but not completed this tick (no Base/rejected/persistent failure)
     };
 
     OrderDelivery(OrderStore& store, BaseResolver resolver,
                   DeliveryChannel channel,
                   DeliveryConfig config = {});
 
-    // 推进一拍：消费到期待办（预算内），成功即 mark_delivered 持久置墓碑。
+    // Advance one tick: consume due pending orders (within budget); on success,
+    // mark_delivered durably writes the tombstone.
     TickStats tick(std::int64_t now_ms);
 
-    // 第 N 次失败后的退避时长（initial * 2^(N-1)，封顶 max）。
+    // Backoff duration after the Nth failure (initial * 2^(N-1), capped at max).
     [[nodiscard]] std::uint64_t backoff_for(std::uint64_t failed_attempts) const;
 
-    std::uint32_t attempts(std::uint64_t order_id) const;       // 失败计数（成功清零）
-    const std::string* last_error(std::uint64_t order_id) const;  // 最近未完成原因
+    std::uint32_t attempts(std::uint64_t order_id) const;       // failure count (reset on success)
+    const std::string* last_error(std::uint64_t order_id) const;  // reason for the most recent non-completion
     std::uint64_t resolver_calls() const { return resolver_calls_; }
 
 private:

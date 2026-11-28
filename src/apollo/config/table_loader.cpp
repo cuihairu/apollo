@@ -19,12 +19,12 @@ bool TableLoader::loadFile(const std::string& filePath) {
 
     std::string line;
     while (std::getline(fin, line)) {
-        // 移除行尾的 \r (Windows CRLF 兼容)
+        // Strip trailing \r (Windows CRLF compatibility)
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
 
-        // 转换为可修改的 char* 用于解析
+        // Convert to a modifiable char* for parsing
         std::vector<char> lineBuf(line.begin(), line.end());
         lineBuf.push_back('\0');
 
@@ -48,19 +48,19 @@ bool TableLoader::loadContent(const std::string& content) {
     rowCount_ = 0;
     columnCount_ = 0;
 
-    // 按行分割
+    // Split by lines
     size_t start = 0;
     size_t end = content.find('\n');
 
     while (end != std::string::npos) {
         std::string line = content.substr(start, end - start);
 
-        // 移除行尾的 \r (Windows CRLF 兼容)
+        // Strip trailing \r (Windows CRLF compatibility)
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
 
-        // 转换为可修改的 char* 用于解析
+        // Convert to a modifiable char* for parsing
         std::vector<char> lineBuf(line.begin(), line.end());
         lineBuf.push_back('\0');
 
@@ -74,7 +74,7 @@ bool TableLoader::loadContent(const std::string& content) {
         end = content.find('\n', start);
     }
 
-    // 处理最后一行(没有 \n 结尾的)
+    // Handle the last line (the one without a trailing \n)
     if (start < content.length()) {
         std::string line = content.substr(start);
 
@@ -137,7 +137,7 @@ void TableLoader::stop(const std::string& reason) {
 }
 
 bool TableLoader::parseLine(char* data, int32_t index) {
-    // 跳过前两行 (描述 + 字段名)
+    // Skip the first two lines (description + field names)
     if (index < 2) {
         return true;
     }
@@ -147,7 +147,7 @@ bool TableLoader::parseLine(char* data, int32_t index) {
     const char* delimiter = "*|*";
 
     while (true) {
-        // 查找分隔符
+        // Find the delimiter
         char* found = nullptr;
         if (ptr == nullptr) {
             found = strstr(data, delimiter);
@@ -158,7 +158,7 @@ bool TableLoader::parseLine(char* data, int32_t index) {
         std::string fieldValue;
 
         if (found == nullptr) {
-            // 最后一个字段
+            // Last field
             if (ptr == nullptr) {
                 fieldValue = data;
             } else {
@@ -166,24 +166,24 @@ bool TableLoader::parseLine(char* data, int32_t index) {
             }
             ptr = nullptr;
         } else {
-            // 中间字段
+            // Middle field
             if (ptr == nullptr) {
                 fieldValue = std::string(data, found - data);
             } else {
                 fieldValue = std::string(ptr, found - ptr);
             }
-            ptr = found + 3;  // 跳过分隔符 "*|*"
+            ptr = found + 3;  // Skip the "*|*" delimiter
         }
 
-        // 去除空白
+        // Trim whitespace
         fieldValue = string_utils::trim(fieldValue);
 
         if (index == 2) {
-            // 字段名行
+            // Field-name line
             headerMap_[colIndex] = fieldValue;
             fieldMap_[fieldValue] = FieldInfo{"", -1, colIndex};
         } else {
-            // 数据行
+            // Data line
             auto headerIt = headerMap_.find(colIndex);
             if (headerIt != headerMap_.end()) {
                 auto fieldIt = fieldMap_.find(headerIt->second);
@@ -202,12 +202,12 @@ bool TableLoader::parseLine(char* data, int32_t index) {
         }
     }
 
-    // 更新列数
+    // Update the column count
     if (colIndex > columnCount_) {
         columnCount_ = colIndex;
     }
 
-    // 第3行起，触发回调
+    // Starting from line 3, fire the callback
     if (index >= 3) {
         try {
             if (!onRowRead()) {

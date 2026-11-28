@@ -1,6 +1,6 @@
 /**
  * @file async_io.cpp
- * @brief 跨平台异步 I/O 实现 (IOCP / io_uring / epoll / kqueue)
+ * @brief Cross-platform async I/O implementation (IOCP / io_uring / epoll / kqueue)
  */
 
 #include "apollo/ipc/async_io.h"
@@ -16,7 +16,7 @@ namespace ipc {
 
 
 //==============================================================================
-// kqueue 实现 (macOS/BSD)
+// kqueue implementation (macOS/BSD)
 //==============================================================================
 
 #ifdef APOLLO_IO_KQUEUE
@@ -53,10 +53,10 @@ bool KqueueMultiplexer::registerFd(int fd, uint32_t events) {
     struct kevent change[2];
     int n = 0;
 
-    if (events & 0x01) {  // 读
+    if (events & 0x01) {  // Read
         EV_SET(&change[n++], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
     }
-    if (events & 0x02) {  // 写
+    if (events & 0x02) {  // Write
         EV_SET(&change[n++], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, 0);
     }
 
@@ -75,7 +75,7 @@ bool KqueueMultiplexer::unregisterFd(int fd) {
 }
 
 bool KqueueMultiplexer::modifyFd(int fd, uint32_t events) {
-    return registerFd(fd, events);  // kqueue 通过 ADD/DELETE 实现修改
+    return registerFd(fd, events);  // kqueue implements modification via ADD/DELETE
 }
 
 bool KqueueMultiplexer::postRead(int fd, void* buffer, size_t size,
@@ -91,7 +91,7 @@ bool KqueueMultiplexer::postRead(int fd, void* buffer, size_t size,
         callback(event);
     };
 
-    return registerFd(fd, 0x01);  // 读事件
+    return registerFd(fd, 0x01);  // Read event
 }
 
 bool KqueueMultiplexer::postWrite(int fd, const void* data, size_t size,
@@ -111,7 +111,7 @@ bool KqueueMultiplexer::postWrite(int fd, const void* data, size_t size,
         callback(event);
     };
 
-    return registerFd(fd, 0x02);  // 写事件
+    return registerFd(fd, 0x02);  // Write event
 }
 
 bool KqueueMultiplexer::postAccept(int listenFd,
@@ -133,7 +133,7 @@ bool KqueueMultiplexer::postAccept(int listenFd,
 
 bool KqueueMultiplexer::postConnect(int fd, const std::string& address, uint16_t port,
                                     IoCallback callback, void* userData) {
-    // 设置非阻塞
+    // Set non-blocking
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
@@ -158,7 +158,7 @@ bool KqueueMultiplexer::postConnect(int fd, const std::string& address, uint16_t
         callback(event);
     };
 
-    return registerFd(fd, 0x02);  // 监听可写表示连接完成
+    return registerFd(fd, 0x02);  // Watching for writability signals connection completion
 }
 
 uint64_t KqueueMultiplexer::scheduleTimer(uint32_t delayMs, std::function<void()> callback) {

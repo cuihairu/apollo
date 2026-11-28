@@ -1,15 +1,23 @@
-// MetricRegistry 最小集单测（P3-3 批 B）。
+// Minimal unit-test set for MetricRegistry (P3-3 batch B).
 //
-// 覆盖（本批口径，见 modules/core/metrics/include 头注设计依据）：
-//   1. Counter：只增语义、increment(n) 批量、并发 fetch_add 正确性；
-//   2. Gauge：add/store 双通道；
-//   3. 注册幂等与引用稳定：同键返回同引用、值跨查找保持；
-//   4. 标签规范化：键序不影响同一性（{a,b} ≡ {b,a}）；
-//   5. 类型分居：同名 counter/gauge 互不串值；
-//   6. snapshot：值正确、稳定排序（确定性输出）、标签随行；
-//   7. 全局单例 instance() 可用且独立于局部实例；
-//   8. Histogram：le 归桶（边界值归当档）、sum/count、累计升档快照、
-//      注册语义（同键同引用/bounds 首建生效/跨类型分居）、并发 observe。
+// Coverage (this batch's contract; see the design notes in the header of
+// modules/core/metrics/include):
+//   1. Counter: monotonic-only semantics, batched increment(n), correctness of
+//      concurrent fetch_add;
+//   2. Gauge: the add/store dual channel;
+//   3. Registration idempotence and reference stability: the same key returns
+//      the same reference and values survive repeated lookups;
+//   4. Label canonicalization: key order does not affect identity
+//      ({a,b} ≡ {b,a});
+//   5. Type separation: same-named counter/gauge never bleed into each other;
+//   6. snapshot: correct values, stable ordering (deterministic output),
+//      labels carried along;
+//   7. The global instance() singleton is usable and independent of local
+//      instances;
+//   8. Histogram: le bucket placement (boundary values fall into their own
+//      bucket), sum/count, cumulative bucket snapshot, registration semantics
+//      (same key same reference / bounds fixed at first creation / cross-type
+//      separation), concurrent observe.
 
 #include "apollo/core/metrics/metric_registry.h"
 
@@ -120,7 +128,7 @@ bool test_snapshot_sorted_and_complete() {
 
     const auto snap = reg.snapshot();
     TEST_ASSERT(snap.size() == 4, "快照全量");
-    // 稳定序：name 升序，同名标签字典序
+    // Stable order: name ascending; for the same name, labels in dictionary order
     TEST_ASSERT(snap[0].name == "scene_entity_count" &&
                     snap[0].labels == Labels({{"scene", "1"}}) &&
                     snap[0].gauge_value == 10,
@@ -135,7 +143,7 @@ bool test_snapshot_sorted_and_complete() {
                     snap[3].counter_value == 3,
                 "counter 第二行");
 
-    // 两次快照逐位一致（确定性输出——exporter 文本可回归比对）
+    // Two snapshots match bit for bit (deterministic output — exporter text can be regression-diffed)
     const auto snap2 = reg.snapshot();
     TEST_ASSERT(snap.size() == snap2.size(), "两次快照等长");
     bool identical = true;
@@ -155,7 +163,8 @@ bool test_global_instance_usable() {
     c.increment(1);
     const auto before = c.load();
     TEST_ASSERT(before >= 1, "进程级单例可用");
-    // 单例与局部实例互不相干：局部同名计数器自增不改单例值
+    // The singleton and local instances are independent: incrementing a same-named
+    // local counter must not change the singleton's value
     MetricRegistry local;
     local.counter("metrics_test_global_total").increment(100);
     TEST_ASSERT(c.load() == before, "局部实例不污染单例");
@@ -163,8 +172,9 @@ bool test_global_instance_usable() {
 }
 
 bool test_counter_advance_to_absolute() {
-    // 绝对值原子 → Counter 推进（owning 接线：链路/egress 只增原子读出
-    // 即绝对值，直 increment 会重复计底数）
+    // Absolute-value atomic → Counter advance (owning wiring: the link/egress
+    // monotonic atomic reads out an absolute value; a plain increment would
+    // count the base amount twice)
     MetricRegistry reg;
     Counter& c = reg.counter("advance_test_total");
     std::uint64_t last = 0;
@@ -183,14 +193,14 @@ bool test_histogram_bucket_placement() {
     MetricRegistry reg;
     Histogram& h = reg.histogram("frame_ms", {}, {1.0, 2.0, 5.0});
     h.observe(0.5);  // → le=1
-    h.observe(1.0);  // 边界值归当档（le 语义 ≤）
+    h.observe(1.0);  // boundary value falls into its own bucket (le means <=)
     h.observe(2.5);  // → le=5
-    h.observe(100);  // 越全档 → +Inf 尾桶
+    h.observe(100);  // beyond all bounds → +Inf tail bucket
     const auto snap = reg.snapshot();
     TEST_ASSERT(snap.size() == 1 && snap[0].is_histogram, "直方图入快照");
     const auto& s = snap[0];
     TEST_ASSERT(s.histogram_bounds.size() == 3, "bounds 不含尾桶");
-    // 累计升档：le=1 → 2（0.5,1.0）；le=2 → 2；le=5 → 3；+Inf → 4
+    // Cumulative promotion: le=1 → 2 (0.5, 1.0); le=2 → 2; le=5 → 3; +Inf → 4
     TEST_ASSERT(s.histogram_buckets == (std::vector<std::uint64_t>{2, 2, 3, 4}),
                 "累计升档（边界值归当档）");
     TEST_ASSERT(s.histogram_count == 4, "count 全量");
@@ -208,7 +218,7 @@ bool test_histogram_sum_count() {
     const auto snap = reg.snapshot();
     TEST_ASSERT(std::abs(snap[0].histogram_sum - 60.0) < 1e-9, "sum 全量");
     TEST_ASSERT(snap[0].histogram_count == 3, "count 全量");
-    // 累计：le=10 → 2；+Inf → 3
+    // Cumulative: le=10 → 2; +Inf → 3
     TEST_ASSERT(snap[0].histogram_buckets == (std::vector<std::uint64_t>{2, 3}),
                 "累计两档");
     return true;
@@ -222,7 +232,7 @@ bool test_histogram_registration_semantics() {
     TEST_ASSERT(&a == &b, "同键同引用（引用稳定性）");
     TEST_ASSERT(a.bounds().size() == 2, "bounds 首建生效（后报忽略）");
     TEST_ASSERT(b.bucket(0) == 1, "重复查找不重置值");
-    // 跨类型分居（counter/gauge 同款立场）
+    // Cross-type separation (same stance as counter/gauge)
     reg.counter("h_ms").increment(2);
     const auto snap = reg.snapshot();
     TEST_ASSERT(snap.size() == 2, "histogram/counter 分居两行");
@@ -252,7 +262,7 @@ bool test_histogram_concurrent_observe() {
     const auto snap = reg.snapshot();
     TEST_ASSERT(snap[0].histogram_count == kThreads * kPerThread,
                 "并发 observe 无丢失");
-    // observe(1.0) 全落 le=100 档；FP 整值累加 sum 精确
+    // observe(1.0) all lands in le=100; summing whole FP values stays exact
     TEST_ASSERT(snap[0].histogram_buckets ==
                     (std::vector<std::uint64_t>{kThreads * kPerThread,
                                                 kThreads * kPerThread}),

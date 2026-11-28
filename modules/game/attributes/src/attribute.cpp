@@ -48,10 +48,10 @@ bool AttributeContainer::AddAttribute(uint32_t attributeId, const AttributeValue
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = attributes_.find(attributeId);
         if (it == attributes_.end()) {
-            // 如果属性不存在，直接设置
+            // If the attribute does not exist, set it directly
             it = attributes_.emplace(attributeId, delta).first;
         } else {
-            // 根据类型进行加法操作
+            // Perform the addition according to the type
             try {
                 if (std::holds_alternative<int32_t>(it->second)) {
                     if (std::holds_alternative<int32_t>(delta)) {
@@ -82,7 +82,7 @@ bool AttributeContainer::AddAttribute(uint32_t attributeId, const AttributeValue
         AttributeChangeEvent event;
         event.objectId = objectId_;
         event.attributeId = attributeId;
-        // 省略oldValue计算
+        // Omit oldValue computation
         event.newValue = newValue;
         listener(event);
     }
@@ -138,7 +138,7 @@ void AttributeManager::DestroyContainer(uint64_t objectId) {
 
 bool AttributeManager::LoadFromConfig(const std::string& configFile) {
     (void)configFile;
-    // TODO: 从配置文件加载属性定义
+    // TODO: load attribute definitions from a config file
     return true;
 }
 

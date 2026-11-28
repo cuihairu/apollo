@@ -1,6 +1,7 @@
-// m1_link_server 拆分单元（LAY-008）：932 意图翻译面——契约 msg id → legacy
-// 帧镜像（build_legacy_intent，m1_link_detail 共享面）+ decodeEnvelopeIntent
-// 对外转发（cell 执行端意图监听复用）。
+// m1_link_server split unit (LAY-008): 932 intent translation face -- contract
+// msg id -> legacy frame mirroring (build_legacy_intent, shared m1_link_detail
+// face) plus decodeEnvelopeIntent forwarding (reused by the cell executor's
+// intent listener).
 #include "m1_link_server_impl.hpp"
 #include "apollo/protocol/codec.hpp"
 #include "apollo/protocol/messages.hpp"
@@ -12,12 +13,15 @@ namespace world_app {
 namespace m1_link_detail {
 
 
-// 契约 msg id → legacy 类型 + 帧字节（字段序 = 契约表序，M1 契约批镜像定案）。
-// false = id 不在本进程装配面（dispatcher 白名单已挡，此处兜底计数）。
+// Contract msg id -> legacy type and frame bytes (field order follows the
+// contract table, as ruled in the M1 contract batch). false = the id is not on
+// this process's assembly face (the dispatcher whitelist already blocks it;
+// this is the backstop count).
 bool build_legacy_intent(std::uint16_t msg_id, const std::vector<wire::FieldValue>& f,
                          IntentEnvelope& out) {
     out = IntentEnvelope{};
-    // 五族意图共用头部两字段：request_id（应答关联键）+ session_id（源会话）。
+    // The five intent families share two header fields: request_id (the reply
+    // correlation key) + session_id (the originating session).
     if (f.size() < 2) {
         return false;
     }
@@ -100,8 +104,9 @@ bool build_legacy_intent(std::uint16_t msg_id, const std::vector<wire::FieldValu
             out.frame = protocol::MessageCodec::encode(msg, out.session_id);
             return true;
         }
-        // 队伍与小队副本意图族（P2 真实链路；契约 946-951）：头部两字段同
-        // cell 族（request_id + session_id），业务字段 → 协议 native 帧。
+        // Party and squad dungeon intent families (P2 real link; contracts
+        // 946-951): the two header fields match the cell family (request_id +
+        // session_id); business fields map to native protocol frames.
         case id_of(MsgId::party_create_intent): {
             if (f.size() != 2) {
                 return false;
@@ -174,10 +179,11 @@ bool build_legacy_intent(std::uint16_t msg_id, const std::vector<wire::FieldValu
 
 bool decodeEnvelopeIntent(const std::vector<std::uint8_t>& payload,
                           IntentEnvelope& out) {
-    // 932 internal_envelope 原始 payload 解包（cell 执行端意图监听复用）。
-    // build_legacy_intent 与匿名命名空间符号在同一 TU 内可见（匿名命名空间
-    // 本 TU 链接），此处仅做对外转发——cellServer 不编 WorldApp 管理壳，
-    // 但 m1_link_server.cpp 同时编入两个目标。
+    // Unpack the raw payload of a 932 internal_envelope (reused by the cell
+    // executor's intent listener). build_legacy_intent and the anonymous-namespace
+    // symbols are visible within the same TU (anonymous namespace has TU linkage),
+    // so this only forwards externally -- cellServer does not compile the
+    // WorldApp manager shell, but m1_link_server.cpp is compiled into both targets.
     trace::EnvelopeFields env;
     if (!trace::unpack_envelope(payload.data(), payload.size(), env)) {
         return false;
@@ -204,8 +210,10 @@ bool decodeEnvelopeIntent(const std::vector<std::uint8_t>& payload,
 
 void decodeEnvelopeRoutingHints(const std::vector<std::uint8_t>& payload,
                                 std::uint64_t& space_id, std::uint64_t& cell_id) {
-    // 路由提示提取（多 cell 批）：解包失败 = 未带提示（0/0）——World 按
-    // 首就绪回退。trace 编解码知识收拢在 wire 单元，WorldApp 不直接引信封头。
+    // Routing hint extraction (multi-cell batch): unpack failure = no hints
+    // (0/0) -- World falls back to the first ready cell. Envelope trace
+    // encode/decode knowledge is consolidated in the wire unit; WorldApp does
+    // not reference envelope headers directly.
     space_id = 0;
     cell_id = 0;
     trace::EnvelopeFields env;

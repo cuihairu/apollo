@@ -1,22 +1,27 @@
 #pragma once
 
-// 内部状态 Dashboard responder（DASH-1，用户令 2026-11-02）。嵌入
-// world/cellServer 进程，提供「人看的」状态页（/）与脚本化 JSON 查询面
-// （/api/state）。技术栈按仓内等价物落地（docs/design/dashboard.md §2）：
-// 不引入 Rust/axum，沿用 apps/admin MetricsHttp 泵驱动纪律——accept/read/
-// write 全在 pump(now_ms) 内、宿主泵驱动、零内部线程、连接占用超时、超
-// 上限拒收。
+// Internal state Dashboard responder (DASH-1, user directive 2026-11-02).
+// Embedded in the world/cellServer process, it serves a human-readable status
+// page (/) and a scripted JSON query face (/api/state). The stack follows the
+// in-repo equivalent (docs/design/dashboard.md §2): no Rust/axum; it keeps the
+// apps/admin MetricsHttp pump-driven discipline — accept/read/write all happen
+// inside pump(now_ms), host-pump driven, zero internal threads, connection
+// occupancy timeout, and rejection above the cap.
 //
-// 数据源（§4）：各模块已有状态接口，缺的先补只读查询面（本批由调用方
-// 注入快照回调——responder 自身不持有业务对象，数据面与传输面解耦）。
+// Data sources (§4): each module's existing state interface; add a read-only
+// query face where one is missing (this batch has the caller inject a snapshot
+// callback — the responder holds no business objects, decoupling the data face
+// from the transport face).
 //
-// 安全模型（§3）：默认只绑环回；token 未设 = 无认证；设置后所有路由
-// （HTML 与 JSON API）要求 `Authorization: Bearer <t>`，否则 401。不用
-// 查询串传递 token（防浏览器历史/访问日志/Referer 泄漏）。只 accept 不
-// 拨号；只读无任何状态变更端点。
+// Security model (§3): binds loopback by default; no token set = no
+// authentication; once set, every route (HTML and JSON API) requires
+// `Authorization: Bearer <t>` or gets 401. Never pass the token in the query
+// string (avoids leakage via browser history/access logs/Referer). Accept only,
+// never dial; read-only, with no state-changing endpoint.
 //
-// Windows：link TCP 底座不进本批（POSIX only）——与 MetricsHttp 同口径
-// （start 假、pump 空、调用面无 #if）。
+// Windows: the link TCP base is out of scope for this batch (POSIX only) —
+// same terms as MetricsHttp (start returns false, pump is empty, no #if in the
+// consumer face).
 
 #include <atomic>
 #include <cstdint>
@@ -30,18 +35,21 @@
 namespace world_app {
 
 struct DashboardConfig {
-    std::string host = "127.0.0.1";  // 默认只绑环回（§3 安全模型）
-    std::uint16_t port = 0;          // 0 = 不装配（缺省关闭）
-    std::string token;               // 空 = 无认证
-    std::uint32_t write_timeout_ms = 5000;  // 连接占用上限
+    std::string host = "127.0.0.1";  // loopback-only by default (§3 security model)
+    std::uint16_t port = 0;          // 0 = do not assemble (disabled by default)
+    std::string token;               // empty = no authentication
+    std::uint32_t write_timeout_ms = 5000;  // connection occupancy cap
     std::size_t max_connections = 16;
-    // 首页 HTML 覆写（空 = 内建 world 页）。复用面（如 gateway 维度页）
-    // 自带完整单页（含样式与轮询脚本），传输面不感知内容差异。
+    // Home page HTML override (empty = built-in world page). Reuse faces
+    // (e.g. a gateway-specific page) bring their own complete single page
+    // (styles and polling script included); the transport face is unaware of
+    // content differences.
     std::string html;
 };
 
-// 状态快照回调：返回 /api/state 的 JSON 文本（不含任何状态变更端点）。
-// 调用方（宿主进程）负责数据源接线；本类型只做 HTTP 传输面。
+// State snapshot callback: returns the JSON text for /api/state (no
+// state-changing endpoint of any kind). The caller (host process) owns the
+// data-source wiring; this type only provides the HTTP transport face.
 using DashboardStateFn = std::function<std::string()>;
 
 #if !defined(_WIN32)
@@ -50,29 +58,31 @@ class DashboardResponder {
 public:
     DashboardResponder(DashboardConfig config, DashboardStateFn state_fn);
 
-    // 绑定监听（port 0 = 内核分配，start 后 port() 读回——测试用）。
+    // Bind and listen (port 0 = kernel-assigned, read back via port() after
+    // start — for tests).
     bool start();
     void stop();
     void pump(std::uint64_t now_ms);
 
     std::uint16_t port() const;
     std::size_t connections() const;
-    std::uint64_t served() const;   // 应答完成的连接
-    std::uint64_t refused() const;  // 超连接上限拒收
-    std::uint64_t aborted() const;  // 超时未收齐/未排空即弃
-    std::uint64_t unauthorized() const;  // token 缺失/错误拒收
+    std::uint64_t served() const;   // connections with completed replies
+    std::uint64_t refused() const;  // rejections above the connection cap
+    std::uint64_t aborted() const;  // dropped on timeout before headers were complete / before draining
+    std::uint64_t unauthorized() const;  // rejections for missing/incorrect token
 
-    // 请求头上限：超过即弃连接（防 recv 无界增长）。
+    // Request-header cap: exceeding it drops the connection (prevents
+    // unbounded recv growth).
     static constexpr std::size_t kMaxRequestBytes = 64 * 1024;
 
 private:
     struct Conn {
         std::unique_ptr<apollo::net::link::ILinkTransport> transport;
-        std::string recv;      // 半行接收缓冲
-        std::string response;  // 响应副本（出站盒）
+        std::string recv;      // partial-line receive buffer
+        std::string response;  // response copy (outbound box)
         std::size_t sent = 0;
         std::uint64_t deadline_ms = 0;
-        bool queued = false;   // 请求头已收齐、响应已生成
+        bool queued = false;   // request headers complete and response generated
     };
 
     void accept_new();

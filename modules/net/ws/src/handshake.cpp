@@ -13,7 +13,7 @@ namespace apollo::net::ws {
 
 namespace {
 
-// 头部上限：升级请求头部很小，超上限即判坏（不无界攒缓冲）。
+// Header cap: an upgrade request header is small; exceeding the cap means bad (no unbounded buffering).
 inline constexpr std::size_t kMaxHeaderBytes = 8 * 1024;
 
 inline std::string to_lower(std::string_view text) {
@@ -36,7 +36,7 @@ inline std::string trim(const std::string& text) {
     return text.substr(begin, end - begin);
 }
 
-// key + magic GUID 的 SHA-1 base64（RFC 6455 §4.2.2）。
+// Base64 of the SHA-1 of key plus the magic GUID (RFC 6455 §4.2.2).
 std::string base64_of_sha1(const std::string& client_key) {
     static const char kGuid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     std::vector<std::uint8_t> input;
@@ -72,7 +72,7 @@ bool is_valid_upgrade(const UpgradeRequest& request) {
         !request.upgrade_websocket || !request.connection_upgrade) {
         return false;
     }
-    // key 须为 24 位 base64（16 字节原始值）。
+    // The key must be 24 characters of base64 (16 raw bytes).
     if (request.key.size() != 24) {
         return false;
     }
@@ -107,7 +107,7 @@ std::vector<std::uint8_t> make_reject_response(const std::string& reason) {
     return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-// 头部终止与行分隔的模式（显式长度——std::search 不收字符串字面量）。
+// Header terminator and line separator patterns (explicit lengths — std::search doesn't take string literals).
 static constexpr char kTerminator[] = "\r\n\r\n";
 static constexpr char kLineBreak[] = "\r\n";
 
@@ -120,7 +120,8 @@ void HandshakeParser::reset() {
 HandshakeParser::State HandshakeParser::feed(const std::uint8_t* data,
                                              std::size_t size) {
     if (done_) {
-        // 只吃头部；头部之后的字节归帧层——攒入残余，take_remainder() 移交。
+        // Consume headers only; bytes past the header belong to the frame layer — keep
+        // accumulating them as the remainder and hand them over via take_remainder().
         buf_.insert(buf_.end(), data, data + size);
         return State::kReady;
     }
@@ -136,7 +137,7 @@ HandshakeParser::State HandshakeParser::feed(const std::uint8_t* data,
     if (!parse_buffer()) {
         return State::kBad;
     }
-    // 头部吃掉，同 chunk 粘的首帧字节留作残余（不丢弃）。
+    // Header consumed; first-frame bytes glued onto the same chunk are kept as the remainder (not discarded).
     buf_.erase(buf_.begin(), terminator + 4);
     done_ = true;
     return State::kReady;
@@ -151,7 +152,7 @@ std::vector<std::uint8_t> HandshakeParser::take_remainder() {
 bool HandshakeParser::parse_buffer() {
     const std::string_view raw(reinterpret_cast<const char*>(buf_.data()),
                                buf_.size());
-    // 请求行终止是 2 字节 \r\n（4 字节终止符属最后一个头部行）。
+    // The request line terminates at a 2-byte \r\n (the 4-byte terminator belongs to the last header line).
     const auto line_end = raw.find(kLineBreak);
     if (line_end == std::string_view::npos) {
         return false;
@@ -162,7 +163,7 @@ bool HandshakeParser::parse_buffer() {
     if (first_space == std::string_view::npos ||
         second_space == std::string_view::npos ||
         second_space == first_line.size() - 1) {
-        return false;  // 请求行三段（method path version）缺一即判坏
+        return false;  // all three request-line segments (method path version) are required
     }
     request_.method = std::string(first_line.substr(0, first_space));
     request_.path = std::string(first_line.substr(first_space + 1,
@@ -172,7 +173,7 @@ bool HandshakeParser::parse_buffer() {
     for (auto it = after_first.begin(); it != after_first.end();) {
         auto nl = std::search(it, after_first.end(), kLineBreak, kLineBreak + 2);
         if (nl == after_first.end()) {
-            break;  // 尾部无终止：头部段已完整
+            break;  // no terminator at the tail: header block is complete
         }
         const std::string_view line(it, nl);
         it = nl + 2;
@@ -181,7 +182,7 @@ bool HandshakeParser::parse_buffer() {
         }
         const auto colon = line.find(':');
         if (colon == std::string_view::npos) {
-            return false;  // 头部行不可解析
+            return false;  // unparseable header line
         }
         const std::string name = to_lower(line.substr(0, colon));
         const std::string value = trim(std::string(line.substr(colon + 1)));

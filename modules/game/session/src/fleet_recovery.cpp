@@ -7,7 +7,8 @@ namespace apollo::game::session {
 
 namespace {
 
-// 定长小端序读写原语（与目录镜像面同纪律：逐字段编码不 memcpy 结构体）
+// Fixed-width little-endian read/write primitives (same discipline as the
+// directory mirror face: encode field by field, never memcpy a struct)
 void put_u16(std::uint8_t* p, std::uint16_t v) noexcept {
     p[0] = static_cast<std::uint8_t>(v & 0xFF);
     p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
@@ -45,8 +46,9 @@ std::uint64_t get_u64(const std::uint8_t* p) noexcept {
     return v;
 }
 
-// 镜像面 69B 条目编解码复用（directory_mirror.cpp 的 put_entry/get_entry
-// 布局契约——条目列两平面同格式，不在本文件重复定偏移）
+// Reuse the mirror face's 69-byte entry codec (the put_entry/get_entry layout
+// contract of directory_mirror.cpp -- entry columns share one format across
+// both planes; offsets are not redefined here)
 void put_entry(std::uint8_t* p, const MirrorEntry& e) noexcept {
     put_u64(p, e.player_id);
     put_u64(p + 8, e.anchor_epoch);
@@ -99,7 +101,7 @@ std::size_t encode_fleet_report(const FleetReportPart& part, std::uint8_t* buf,
     put_u32(buf, kDirectoryWireMagic);
     put_u16(buf + 4, kDirectoryWireVersion);
     buf[6] = kDirectoryWireKindFleetReport;
-    // buf[7] reserved 恒零
+    // buf[7] reserved, always zero
     put_u64(buf + 8, part.component_id);
     put_u32(buf + 16, part.zone_id);
     put_u32(buf + 20, part.report_id);
@@ -129,16 +131,19 @@ bool decode_fleet_report(const std::uint8_t* data, std::size_t len,
     if (count > kMaxSnapshotPartEntries ||
         len != kFleetReportPartHeaderSize +
                    static_cast<std::size_t>(count) * kDirectoryEntryWireSize) {
-        return false;  // 条目数越限 / 长度与声明不符整包丢
+        return false;  // entry count over the cap / length disagrees with the
+                       // declaration: drop the whole packet
     }
     out.component_id = get_u64(data + 8);
     if (out.component_id == 0) {
-        return false;  // 零组件号报告丢（非合法编队成员）
+        return false;  // drop reports with a zero component id (not a legal
+                       // fleet member)
     }
     out.zone_id = get_u32(data + 16);
     out.report_id = get_u32(data + 20);
     if (out.report_id == 0) {
-        return false;  // 轮次 0 = 报告方未初始化（Reporter 自 1 起发号）
+        return false;  // round 0 = reporter not initialized (reporter starts
+                       // numbering at 1)
     }
     out.total_parts = get_u16(data + 24);
     out.part_index = get_u16(data + 26);
@@ -171,7 +176,8 @@ std::size_t FleetReporter::report_full(const std::vector<MirrorEntry>& sessions)
     std::size_t total_parts =
         (sessions.size() + kMaxSnapshotPartEntries - 1) / kMaxSnapshotPartEntries;
     if (total_parts == 0) {
-        total_parts = 1;  // 空表 = 1 空片（intake 空集 = 无会话幸存）
+        total_parts = 1;  // empty table = 1 empty part (empty intake = no
+                          // surviving sessions)
     }
     std::size_t sent = 0;
     for (std::size_t part = 0; part < total_parts; ++part) {
@@ -209,7 +215,7 @@ FleetRecoveryCoordinator::FleetRecoveryCoordinator(std::size_t expected_reporter
 
 void FleetRecoveryCoordinator::begin(std::uint64_t now_ms) {
     if (phase_ == Phase::Recovering) {
-        return;  // 幂等：截止时间不因重复 begin 漂移
+        return;  // idempotent: repeated begin does not shift the deadline
     }
     phase_ = Phase::Recovering;
     begun_at_ms_ = now_ms;
@@ -232,32 +238,35 @@ bool FleetRecoveryCoordinator::on_report_part(const FleetReportPart& part) {
     Reassembly& r = reassembly_[part.component_id];
     if (part.part_index == 0) {
         if (r.report_id == part.report_id && r.next_part_index != 0) {
-            return false;  // 首片重放（重组已推进到后继片）丢
+            return false;  // first-part replay (reassembly already advanced to
+                           // a later part): drop
         }
         if (r.report_id != part.report_id) {
-            r = Reassembly{};  // 新一轮（或旧轮残骸）重启重组
+            r = Reassembly{};  // new round (or debris from an old one):
+                               // restart reassembly
             r.report_id = part.report_id;
         }
         r.total_parts = part.total_parts;
     } else if (r.report_id != part.report_id ||
                r.next_part_index != part.part_index ||
                r.total_parts != part.total_parts) {
-        return false;  // 乱序/换轮：非起始片无处挂靠，丢
+        return false;  // out of order / round change: a non-initial part has
+                       // nowhere to attach, drop
     }
     r.entries.insert(r.entries.end(), part.entries.begin(), part.entries.end());
     r.next_part_index = static_cast<std::uint16_t>(part.part_index + 1);
     if (r.next_part_index != r.total_parts) {
-        return true;  // 重组中
+        return true;  // reassembling
     }
 
-    // 完整收讫：intake + 记入已报集
+    // Complete receipt: intake + record in the reported set
     if (intake_) {
         intake_(part.component_id, part.zone_id, r.entries);
     }
     reported_.insert(part.component_id);
     reassembly_.erase(part.component_id);
     if (phase_ == Phase::Recovering && reported_.size() >= expected_reporters_) {
-        converge();  // 收敛判据①：全部在册报告方已报
+        converge();  // convergence criterion ①: every registered reporter has reported
     }
     return true;
 }
@@ -266,7 +275,8 @@ void FleetRecoveryCoordinator::tick(std::uint64_t now_ms) {
     if (phase_ != Phase::Recovering) {
         return;
     }
-    // 收敛判据②：超时开放（恢复相位不无限扣住准入；迟到报告 intake 面照收）
+    // Convergence criterion ②: timeout release (the recovery phase does not
+    // hold admission indefinitely; late reports still go through intake)
     if (now_ms - begun_at_ms_ >= timeout_ms_) {
         converge();
     }

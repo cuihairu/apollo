@@ -31,11 +31,12 @@ apollo::core::log::Logger& glog() {
     return *apollo::core::log::global_log_manager().createLogger("interfaces_http");
 }
 
-// 预算面（头文件纪律的落实处）。
+// Budget face (where the header-file discipline is enforced).
 inline constexpr std::size_t kMaxHeaderBytes = 8 * 1024;
 inline constexpr std::size_t kMaxBodyBytes = 1024 * 1024;
 
-// 头部终止与行分隔的模式（显式长度——std::search 不收字符串字面量）。
+// Header terminator and line-break patterns (explicit lengths — std::search
+// does not take string literals).
 constexpr char kHeaderTerm[] = "\r\n\r\n";
 constexpr char kLineBreak[] = "\r\n";
 
@@ -74,7 +75,7 @@ const char* status_reason(int status) {
     }
 }
 
-// HTTP 应答字节（Content-Length / Connection: close 统一补）。
+// HTTP response bytes (Content-Length / Connection: close added uniformly).
 std::vector<std::uint8_t> render_response(int status,
                                           const std::vector<std::pair<std::string, std::string>>& extra_headers,
                                           const std::vector<std::uint8_t>& body) {
@@ -100,7 +101,8 @@ std::string header_value(const HttpRequest& request, const std::string& name) {
     return {};
 }
 
-// 升级判据（ws::is_valid_upgrade 消费 UpgradeRequest——由本入口解析面填）。
+// Upgrade check (ws::is_valid_upgrade consumes an UpgradeRequest — filled in
+// by this ingress's parse face).
 bool is_valid_upgrade_request(const HttpRequest& request) {
     netws::UpgradeRequest upgrade;
     upgrade.method = request.method;
@@ -127,7 +129,8 @@ bool is_valid_upgrade_request(const HttpRequest& request) {
     return netws::is_valid_upgrade(upgrade);
 }
 
-// 泵线程内先缓冲后派发（observer 回调不得重入泵状态机）。
+// Buffer first, dispatch later inside the pump thread (observer callbacks
+// must not re-enter the pump state machine).
 struct ObserverEvent {
     enum class Kind { kHttpHandled, kWsOpened, kWsBinary, kWsClosed };
 
@@ -148,22 +151,23 @@ struct HttpConnection {
     enum class Phase { kRequest, kWs, kClosing };
     Phase phase{Phase::kRequest};
 
-    std::vector<std::uint8_t> rx;        // 请求头/体累积（泵线程独占）
-    std::vector<std::uint8_t> tx;        // 出站残余，泵线程独占
-    std::vector<std::uint8_t> netframe;  // ws echo 组帧中转
-    std::size_t body_need{0};            // Content-Length 目标体长
-    bool body_declared{false};           // 有 Content-Length（区别于无体请求）
-    HttpRequest request;                 // 头解析结果（body 阶段续填）
-    netws::FrameParser frames;           // ws 专用路由生命周期
-    std::uint32_t stalledPumps{0};       // closing 且残余写不尽的泵计数
-    // 请求超时预算（requestTimeout > 0 才生效）：首请求字节到达武装，绝对
-    // 截止——T 内未完成即 408。TLS 握手期 read 返 0，不会误武装（首字节 =
-    // 首个应用层字节）。
+    std::vector<std::uint8_t> rx;        // Request header/body accumulation (pump thread exclusive)
+    std::vector<std::uint8_t> tx;        // Outbound remainder, pump thread exclusive
+    std::vector<std::uint8_t> netframe;  // ws echo framing staging area
+    std::size_t body_need{0};            // Content-Length target body length
+    bool body_declared{false};           // Has Content-Length (as opposed to a bodyless request)
+    HttpRequest request;                 // Head parse result (body filled in during the body phase)
+    netws::FrameParser frames;           // ws dedicated-route lifecycle
+    std::uint32_t stalledPumps{0};       // Pump count while closing with unwritable remainder
+    // Request timeout budget (only effective when requestTimeout > 0): armed
+    // on arrival of the first request byte; an absolute deadline — 408 if
+    // unfinished within T. A read returning 0 during the TLS handshake does
+    // not arm it falsely (first byte = first application-layer byte).
     bool requestDeadlineArmed{false};
     std::chrono::steady_clock::time_point requestDeadline{};
 };
 
-// 请求行 + 头部解析（失败 = 400；body 字节留在 rx）。
+// Request line + header parsing (failure = 400; body bytes stay in rx).
 bool parse_request_head(HttpConnection& conn, std::size_t head_size) {
     const std::string_view raw(reinterpret_cast<const char*>(conn.rx.data()), head_size);
     const std::size_t line_end = raw.find(kLineBreak, 0, 2);
@@ -336,7 +340,8 @@ private:
         const auto now = std::chrono::steady_clock::now();
         for (auto& [id, conn] : connections_) {
             if (conn->phase == HttpConnection::Phase::kClosing) {
-                // 应答/回执写尽即拆；滞留有强拆兜底（对端不读 socket）。
+                // Tear down once the reply has been fully written; a stalled
+                // remainder has a forced-close backstop (peer not reading the socket).
                 if (!conn->tx.empty()) {
                     flush_tx(*conn);
                     if (!conn->tx.empty() && ++conn->stalledPumps > 500) {
@@ -346,8 +351,10 @@ private:
                 }
                 continue;
             }
-            // 请求超时预算：首字节起 T 内未完成（头不齐/体不齐）→ 408 断连，
-            // 挂死的半请求不吃并发预算（渠道侧重试补齐）。
+            // Request timeout budget: if unfinished within T from the first
+            // byte (incomplete head/body) → 408 and disconnect, so a wedged
+            // half-request does not consume the concurrency budget (the
+            // channel side retries to complete it).
             if (conn->phase == HttpConnection::Phase::kRequest && conn->requestDeadlineArmed &&
                 config_.requestTimeout.count() > 0 && now > conn->requestDeadline) {
                 reply_simple(*conn, 408, "request timeout");
@@ -372,7 +379,7 @@ private:
                 return;
             }
             if (n == 0) {
-                return;  // 暂不可写：余量留到下个泵周期
+                return;  // Not writable for now: leave the remainder for the next pump cycle
             }
             conn.tx.erase(conn.tx.begin(), conn.tx.begin() + n);
         }
@@ -406,9 +413,9 @@ private:
                 continue;
             }
             if (n == 0) {
-                return;  // 暂无数据（含 TLS 握手在跑）
+                return;  // No data for now (including a TLS handshake in progress)
             }
-            // -1：对端关闭与传输错误同形。
+            // -1: peer close and transport error look the same.
             if (conn.phase == HttpConnection::Phase::kWs) {
                 ObserverEvent event;
                 event.kind = ObserverEvent::Kind::kWsClosed;
@@ -421,7 +428,7 @@ private:
         }
     }
 
-    // 请求阶段状态推进：头 →（ws 路由 | 体 → 应答）。
+    // Request-phase state progression: head → (ws route | body → reply).
     void step_request(HttpConnection& conn) {
         const auto terminator = std::search(conn.rx.begin(), conn.rx.end(),
                                             kHeaderTerm, kHeaderTerm + 4);
@@ -429,7 +436,7 @@ private:
             if (conn.rx.size() > kMaxHeaderBytes) {
                 reply_simple(conn, 431, "request header exceeds budget");
             }
-            return;  // 头未齐（或应答已入途）
+            return;  // Head incomplete (or a reply is already in flight)
         }
         const std::size_t head_size =
             static_cast<std::size_t>(terminator - conn.rx.begin()) + 4;
@@ -438,8 +445,9 @@ private:
             return;
         }
 
-        // WS 专用路由：升级判据过了才受理（独立生命周期，不进 http handler；
-        // 升级路由上的普通 HTTP 请求不降级——400）。
+        // WS dedicated route: accept only if the upgrade check passes
+        // (independent lifecycle, not fed to the HTTP handler; a plain HTTP
+        // request on the upgrade route does not fall back — 400).
         if (ws_routes_.count(conn.request.path) != 0) {
             if (!is_valid_upgrade_request(conn.request)) {
                 reply_simple(conn, 400, "upgrade route requires websocket upgrade");
@@ -463,8 +471,9 @@ private:
             reply_simple(conn, 404, "no such route");
             return;
         }
-        // HTTP 路由不受理升级（todo L45 路由隔离：合法升级请求打在 http
-        // 路由上 = 400，不进 handler；非法残缺的请求仍走普通语义）。
+        // HTTP routes do not accept upgrades (todo L45 route isolation: a
+        // valid upgrade request hitting an HTTP route = 400, never reaching
+        // the handler; malformed/incomplete requests still follow normal semantics).
         if (is_valid_upgrade_request(conn.request)) {
             reply_simple(conn, 400, "websocket upgrade not allowed on http route");
             return;
@@ -482,14 +491,17 @@ private:
         if (conn.rx.size() - head_size >= conn.body_need) {
             finish_request(conn, head_size);
         }
-        // 体未齐：留在 kRequest 等下个读拍续推。
+        // Body incomplete: stay in kRequest and wait for the next read tick.
     }
 
     void finish_request(HttpConnection& conn, std::size_t head_size) {
         const std::size_t available = conn.rx.size() - head_size;
-        // 体恰取声明的 body_need 字节（无声明则无体）：管道残余尾字节不吞进
-        // body/raw——渠道按声明体长算的验签哈希，多吞一个字节 = 必败。raw
-        // 保留头 + 声明体长的原始帧（原始大小写头只在 raw 面有）。
+        // The body takes exactly the declared body_need bytes (no declaration
+        // = no body): trailing pipeline bytes are not swallowed into body/raw
+        // — the channel computes its signature hash over the declared body
+        // length; consuming one byte more is guaranteed failure. raw retains
+        // the original frame of the head + declared body length (headers in
+        // their original casing only exist on the raw face).
         const std::size_t body_len = conn.body_declared
             ? std::min(available, conn.body_need)
             : 0;
@@ -519,7 +531,8 @@ private:
         events_.push_back(std::move(event));
     }
 
-    // 预算/路由拒绝与骨架应答共用面（reason 作 body；记 kHttpHandled）。
+    // Budget/route rejections share a face with skeleton replies (reason as
+    // body; recorded as kHttpHandled).
     void reply_simple(HttpConnection& conn, int status, const char* body) {
         const std::string text(body);
         const std::vector<std::uint8_t> body_bytes(text.begin(), text.end());
@@ -534,8 +547,9 @@ private:
         events_.push_back(std::move(event));
     }
 
-    // ws 专用路由生命周期：binary 帧 = 平台侧事件载荷（骨架 = echo 回执，
-    // L50 业务接线替换此面）；控制回执自动（ping→pong、close→echo + 断）。
+    // WS dedicated-route lifecycle: binary frames = platform-side event
+    // payloads (skeleton = echo reply; L50 business wiring replaces this
+    // face); control replies are automatic (ping→pong, close→echo + disconnect).
     void feed_ws_bytes(HttpConnection& conn, std::span<const std::uint8_t> bytes) {
         const auto outcome = conn.frames.feed(bytes.data(), bytes.size());
         if (outcome.fatal) {
@@ -557,7 +571,7 @@ private:
         }
         for (auto& message : outcome.messages) {
             if (message.opcode != netws::OpCode::kBinary) {
-                drop_connection(conn);  // 专用路由生命周期只走 binary
+                drop_connection(conn);  // Dedicated-route lifecycle only carries binary
                 return;
             }
             ObserverEvent event;
@@ -640,7 +654,8 @@ std::unique_ptr<HttpIngressServer> makeHttpIngressServer(const HttpIngressConfig
 namespace interfaces {
 
 std::unique_ptr<HttpIngressServer> makeHttpIngressServer(const HttpIngressConfig& /*config*/) {
-    // link TCP/TLS 底座不进 M1 批（POSIX only）——Windows 退回 null 桩。
+    // The link TCP/TLS base is not in the M1 batch (POSIX only) — Windows
+    // falls back to a null stub.
     struct NullIngress final : HttpIngressServer {
         void start() override {}
         void stop() override {}

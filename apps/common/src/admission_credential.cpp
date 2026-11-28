@@ -5,9 +5,9 @@
 namespace squad_instance {
 
 AdmissionCredentialFace::AdmissionCredentialFace() {
-    // 默认取挂钟毫秒（单调钟）；测试注入固定钟控期。
-    // 注意：steady_clock 底层为纳秒，须显式换算成毫秒——直接取 count() 会把
-    // ttl_ms 当成纳秒，受理即"已过期"。
+    // Default: wall-clock milliseconds from the monotonic clock; tests inject a fixed clock to control expiry.
+    // Note: steady_clock ticks in nanoseconds underneath, so an explicit conversion to milliseconds is required - taking
+    // count() directly would treat ttl_ms as nanoseconds and admission would report "already expired" immediately.
     clock_ = []() -> std::uint64_t {
         return static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -58,7 +58,7 @@ std::uint64_t AdmissionCredentialFace::auto_pick(std::uint64_t player_id,
         const auto found = credentials_.find(credential_id);
         if (found == credentials_.end()) continue;
         if (found->second.target_instance != instance_id) continue;
-        return credential_id;  // 含已核销：重放判 AlreadyConsumed
+        return credential_id;  // includes consumed ones: replay is judged as AlreadyConsumed
     }
     return 0;
 }
@@ -72,19 +72,19 @@ std::pair<AdmissionReject, std::uint64_t> AdmissionCredentialFace::verify(
         return {AdmissionReject::NoCredential, credential_id};
     const AdmissionCredential& credential = it->second;
     if (credential.consumed)
-        return {AdmissionReject::AlreadyConsumed, credential_id};  // 重复使用
-    // 身份/小队绑定：呈出的凭证必须属于该玩家的小队。
+        return {AdmissionReject::AlreadyConsumed, credential_id};  // reused
+    // identity/squad binding: the presented credential must belong to that player's squad.
     if (credential.player_id != player_id || credential.squad_id != squad_id)
         return {AdmissionReject::NotTarget, credential_id};
-    // 过期判定先于目标/名册：过期不消耗单次消费权。
+    // expiry is checked before target/roster: an expired credential does not consume the single-use right.
     if (credential.expires_at != 0) {
         const auto now = clock_ ? clock_() : 0;
         if (now > credential.expires_at)
             return {AdmissionReject::Expired, credential_id};
     }
     if (credential.target_instance != instance_id)
-        return {AdmissionReject::NotTarget, credential_id};  // 错实例
-    // 资格变更：签发时快照与准入时点名册不符。
+        return {AdmissionReject::NotTarget, credential_id};  // wrong instance
+    // eligibility change: the snapshot taken at issue no longer matches the roster named at admission.
     if (credential.roster_hash != roster_hash_of(current_roster))
         return {AdmissionReject::RosterChanged, credential_id};
     return {AdmissionReject::Ok, credential_id};

@@ -1,8 +1,8 @@
 /**
  * @file game_server_template.cpp
- * @brief 完整的游戏服务器模板
+ * @brief A complete game server template
  *
- * 可直接使用或作为开发起点
+ * Usable directly or as a starting point for development
  */
 
 #include <cmath>
@@ -19,36 +19,36 @@
 using namespace std;
 
 //==============================================================================
-// 基础类型定义
+// Basic type definitions
 //==============================================================================
 
 using PlayerId = uint64_t;
 using SessionId = uint64_t;
 
-/// 消息类型
+/// Message types
 enum class MsgType : uint16_t {
-    // 心跳
+    // Heartbeat
     CS_PING = 1,
     SC_PONG = 2,
 
-    // 登录
+    // Login
     CS_LOGIN = 100,
     SC_LOGIN_RESULT = 101,
 
-    // 玩家移动
+    // Player movement
     CS_MOVE = 200,
     SC_MOVE_NOTIFY = 201,
 
-    // 聊天
+    // Chat
     CS_CHAT = 300,
     SC_CHAT_NOTIFY = 301,
 
-    // 战斗
+    // Combat
     CS_ATTACK = 400,
     SC_ATTACK_RESULT = 401
 };
 
-/// 消息头
+/// Message header
 #pragma pack(push, 1)
 struct MessageHead {
     MsgType type;
@@ -56,44 +56,44 @@ struct MessageHead {
 };
 #pragma pack(pop)
 
-/// 登录请求
+/// Login request
 struct LoginRequest {
     char account[32];
     char password[32];
 };
 
-/// 登录响应
+/// Login response
 struct LoginResult {
     uint32_t resultCode;
     PlayerId playerId;
     char token[64];
 };
 
-/// 移动请求
+/// Move request
 struct MoveRequest {
     float x, y, z;
 };
 
-/// 移动通知
+/// Move notification
 struct MoveNotify {
     PlayerId playerId;
     float x, y, z;
 };
 
-/// 聊天消息
+/// Chat message
 struct ChatMessage {
-    uint8_t channel;      // 0=世界 1=私聊 2=公会
+    uint8_t channel;      // 0=world 1=whisper 2=guild
     PlayerId senderId;
     char content[128];
 };
 
-/// 攻击请求
+/// Attack request
 struct AttackRequest {
     PlayerId targetId;
     uint32_t skillId;
 };
 
-/// 攻击结果
+/// Attack result
 struct AttackResult {
     PlayerId attackerId;
     PlayerId targetId;
@@ -102,7 +102,7 @@ struct AttackResult {
 };
 
 //==============================================================================
-// 玩家数据
+// Player data
 //==============================================================================
 
 struct Player {
@@ -123,7 +123,7 @@ struct Player {
 };
 
 //==============================================================================
-// 服务器配置
+// Server configuration
 //==============================================================================
 
 struct ServerConfig {
@@ -138,7 +138,7 @@ struct ServerConfig {
 };
 
 //==============================================================================
-// 环形缓冲区实现
+// Ring buffer implementation
 //==============================================================================
 
 template<typename T, size_t N>
@@ -174,7 +174,7 @@ private:
 };
 
 //==============================================================================
-// 消息队列
+// Message queue
 //==============================================================================
 
 struct NetworkMessage {
@@ -229,7 +229,7 @@ private:
 };
 
 //==============================================================================
-// 玩家管理器
+// Player manager
 //==============================================================================
 
 class PlayerManager {
@@ -291,8 +291,8 @@ public:
 
         for (auto& pair : players_) {
             if (pair.second.sessionId != exceptSession) {
-                // 发送消息给玩家
-                // 实际实现会通过网络发送
+                // Send the message to the player
+                // A real implementation would send it over the network
             }
         }
     }
@@ -305,7 +305,7 @@ private:
 };
 
 //==============================================================================
-// AOI (兴趣区域) - 简化实现
+// AOI (Area of Interest) - simplified implementation
 //==============================================================================
 
 class AOIManager {
@@ -358,7 +358,7 @@ private:
 };
 
 //==============================================================================
-// 网络会话
+// Network session
 //==============================================================================
 
 class Session {
@@ -378,8 +378,8 @@ public:
         head.type = type;
         head.length = static_cast<uint16_t>(length);
 
-        // 实际实现会通过网络发送
-        // 这里模拟发送
+        // A real implementation would send it over the network
+        // Here we just simulate the send
         sentBytes_ += sizeof(head) + length;
         ++sentPackets_;
     }
@@ -401,7 +401,7 @@ private:
 };
 
 //==============================================================================
-// 网络管理器
+// Network manager
 //==============================================================================
 
 class NetworkManager {
@@ -414,10 +414,10 @@ public:
 
         running_ = true;
 
-        // 启动接收线程
+        // Start the receive thread
         recvThread_ = thread(&NetworkManager::receiveLoop, this);
 
-        // 启动处理线程
+        // Start the worker threads
         for (int i = 0; i < config_.threadCount; ++i) {
             workers_.emplace_back(&NetworkManager::workerLoop, this);
         }
@@ -430,7 +430,7 @@ public:
 
         running_ = false;
 
-        // 唤醒所有工作线程
+        // Wake up all worker threads
         cv_.notify_all();
 
         if (recvThread_.joinable()) {
@@ -443,7 +443,7 @@ public:
             }
         }
 
-        // 关闭所有会话
+        // Close all sessions
         lock_guard<mutex> lock(mutex_);
         sessions_.clear();
     }
@@ -486,9 +486,9 @@ public:
 
 private:
     void receiveLoop() {
-        // 模拟接收网络数据
+        // Simulate receiving network data
         while (running_) {
-            // 实际实现会从 socket 读取
+            // A real implementation would read from the socket
             this_thread::sleep_for(chrono::milliseconds(10));
         }
     }
@@ -539,13 +539,13 @@ private:
 
         auto* req = reinterpret_cast<const LoginRequest*>(msg.data.data());
 
-        // 验证账号（简化）
+        // Validate the account (simplified)
         if (strlen(req->account) < 3) {
             sendLoginResult(msg.sessionId, 1, 0);
             return;
         }
 
-        // 创建玩家
+        // Create the player
         auto* player = playerManager_.addPlayer(msg.sessionId, req->account);
 
         sendLoginResult(msg.sessionId, 0, player->id);
@@ -566,15 +566,15 @@ private:
             return;
         }
 
-        // 更新位置
+        // Update the position
         player->x = req->x;
         player->y = req->y;
         player->z = req->z;
 
-        // 更新 AOI
+        // Update the AOI
         aoiManager_.updateEntity(player->id, req->x, req->y, req->z);
 
-        // 广播移动给附近玩家
+        // Broadcast the move to nearby players
         broadcastMove(player->id, req->x, req->y, req->z);
     }
 
@@ -592,7 +592,7 @@ private:
 
         cout << "[Chat] " << sender->name << ": " << chatMsg->content << endl;
 
-        // 广播聊天消息
+        // Broadcast the chat message
         broadcastChat(sender->id, sender->name, chatMsg->content, chatMsg->channel);
     }
 
@@ -613,14 +613,14 @@ private:
             return;
         }
 
-        // 计算伤害
+        // Compute the damage
         uint32_t damage = 10 + attacker->level;
         target->hp = std::max(0, static_cast<int>(target->hp - damage));
 
         cout << "[Combat] " << attacker->name << " attacks " << target->name
                   << " for " << damage << " damage!" << endl;
 
-        // 发送攻击结果
+        // Send the attack result
         sendAttackResult(msg.sessionId, attacker->id, target->id, damage, target->hp);
     }
 
@@ -701,7 +701,7 @@ private:
 };
 
 //==============================================================================
-// 游戏服务器
+// Game server
 //==============================================================================
 
 class GameServer {
@@ -714,14 +714,14 @@ public:
         cout << "=== Game Server Starting ===" << endl;
         cout << "========================================" << endl;
 
-        // 初始化网络
+        // Initialize the network
         if (!network_.start()) {
             return false;
         }
 
         running_ = true;
 
-        // 启动定时器线程
+        // Start the timer thread
         timerThread_ = thread(&GameServer::timerLoop, this);
 
         cout << "\n*** Server is running! ***" << endl;
@@ -763,25 +763,25 @@ public:
 private:
     void timerLoop() {
         while (running_) {
-            // 每秒执行一次定时任务
+            // Run periodic tasks once per second
             this_thread::sleep_for(chrono::seconds(1));
 
-            // 检查心跳超时
+            // Check for heartbeat timeouts
             checkHeartbeats();
 
-            // 更新统计
+            // Update statistics
             printStats();
         }
     }
 
     void checkHeartbeats() {
-        // 检查所有玩家的心跳
-        // 实际实现会将超时玩家踢出
+        // Check the heartbeats of all players
+        // A real implementation would kick timed-out players
     }
 
     void printStats() {
         static int count = 0;
-        if (++count % 60 == 0) {  // 每60秒
+        if (++count % 60 == 0) {  // every 60 seconds
             cout << "\n[Stats] Online players: "
                       << network_.getSessionCount()
                       << ", Sessions: " << network_.getSessionCount() << endl;
@@ -795,7 +795,7 @@ private:
 };
 
 //==============================================================================
-// 模拟客户端
+// Mock client
 //==============================================================================
 
 class MockClient {
@@ -806,7 +806,7 @@ public:
     void connect(const string& host, uint16_t port) {
         cout << "[" << name_ << "] Connecting to " << host << ":" << port << "..." << endl;
 
-        // 模拟连接
+        // Simulate the connection
         sessionId_ = 1000 + rand() % 1000;
 
         cout << "[" << name_ << "] Connected! Session ID: " << sessionId_ << endl;
@@ -819,12 +819,12 @@ public:
         strncpy(req.account, account.c_str(), sizeof(req.account) - 1);
         strncpy(req.password, password.c_str(), sizeof(req.password) - 1);
 
-        // 模拟发送登录请求
+        // Simulate sending the login request
     }
 
     void move(float x, float y, float z) {
         MoveRequest req{x, y, z};
-        // 模拟发送移动请求
+        // Simulate sending the move request
         cout << "[" << name_ << "] Moving to (" << x << ", " << y << ", " << z << ")" << endl;
     }
 
@@ -843,7 +843,7 @@ private:
 };
 
 //==============================================================================
-// 示例：完整游戏循环
+// Example: a complete game loop
 //==============================================================================
 
 void example_CompleteGameLoop() {
@@ -862,10 +862,10 @@ void example_CompleteGameLoop() {
         return;
     }
 
-    // 模拟多个客户端连接
+    // Simulate multiple clients connecting
     vector<unique_ptr<MockClient>> clients;
 
-    // 连接5个玩家
+    // Connect 5 players
     for (int i = 0; i < 5; ++i) {
         auto client = make_unique<MockClient>("Player" + to_string(i + 1));
         client->connect("127.0.0.1", 8080);
@@ -875,7 +875,7 @@ void example_CompleteGameLoop() {
         this_thread::sleep_for(chrono::milliseconds(100));
     }
 
-    // 模拟游戏活动
+    // Simulate game activity
     cout << "\n--- Simulating Game Activity ---" << endl;
 
     for (int i = 0; i < 10; ++i) {
@@ -892,7 +892,7 @@ void example_CompleteGameLoop() {
         }
     }
 
-    // 运行服务器一段时间
+    // Run the server for a while
     cout << "\nServer running for 3 seconds..." << endl;
     this_thread::sleep_for(chrono::seconds(3));
 
@@ -900,7 +900,7 @@ void example_CompleteGameLoop() {
 }
 
 //==============================================================================
-// 主程序
+// Main program
 //==============================================================================
 
 int main() {

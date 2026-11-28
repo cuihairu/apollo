@@ -1,14 +1,21 @@
-"""D19 清单第 5 行真机样本：不支持版本拒绝（保持现状）+ 兼容窗口受理。
+"""D19 checklist item 5 real-machine sample: unsupported-version rejection
+(status quo kept) + compatibility-window acceptance.
 
-真实进程真实 M1 wire（database store face，握手统一走 interserver_link）：
-  1. 本代握手受理（route_version 取自 route_json schema_hash，与各进程同源）。
-  2. 版本不在受理集 → 服务端 finish_down 隔离（kRouteVersionMismatch：无握手
-     回执、连接被对端关闭 = 客户端 EOF）——「版本对不在清单 → code 5 隔离」
-     的现状样本。
-  3. APOLLO_ROUTE_COMPAT 开窗（sdk-contract §6 N-1 发布窗）：窗内旧代握手
-     受理；窗外第三版本仍拒；本代恒受理（窗不顶替本代）。
-对应 06 §1 清单：不支持版本拒绝；版本维度的未升级客户端（业务往返维度由
-e869a102 958 旧形样本覆盖，不在此重复）。
+Real processes, real M1 wire (database store face, handshakes all via
+interserver_link):
+  1. current-generation handshake accepted (route_version taken from
+     route_json schema_hash, same source as every process).
+  2. version outside the accepted set → server isolates via finish_down
+     (kRouteVersionMismatch: no handshake receipt, connection closed by the
+     peer = client EOF) — the status-quo sample for "version pair not in the
+     checklist → code 5 isolation".
+  3. APOLLO_ROUTE_COMPAT opens a window (sdk-contract §6 N-1 release window):
+     inside the window the old generation handshake is accepted; outside it a
+     third version is still rejected; the current generation is always
+     accepted (the window never replaces it).
+Corresponds to the 06 §1 checklist: unsupported-version rejection; the
+version-dimension un-upgraded client (the business round-trip dimension is
+covered by the e869a102 958 legacy-form sample and not repeated here).
 """
 import json
 import os
@@ -42,7 +49,8 @@ def append_frame(payload, seq, flags):
 
 
 class VersionDialer:
-    """只拨握手：返回 "ok"（收到握手回执）或 "closed"（被服务端隔离断连）。"""
+    """Dial the handshake only: return "ok" (handshake receipt received) or
+    "closed" (isolated and disconnected by the server)."""
 
     def __init__(self, host, port, route_version, name="compat-probe", timeout=5.0):
         with open(routes, encoding="utf-8") as file:
@@ -159,25 +167,26 @@ try:
         wrong_v2 = current ^ 0x3C3C0000
         assert len({current, wrong_v1, wrong_v2}) == 3
 
-        # ---- 1. 无窗：本代受理 ----
+        # ---- 1. No window: current generation accepted ----
         database, port = start()
         verdict = VersionDialer("127.0.0.1", port, current).dial()
         assert verdict == "ok", f"current-gen handshake: {verdict}"
 
-        # ---- 2. 无窗：窗外版本隔离（保持现状 = 无回执直接断连）----
+        # ---- 2. No window: out-of-window version isolated (status quo = no receipt, direct disconnect) ----
         verdict = VersionDialer("127.0.0.1", port, wrong_v1).dial()
         assert verdict == "closed", f"out-of-set version must isolate: {verdict}"
 
         stop(database)
 
-        # ---- 3. 开窗 APOLLO_ROUTE_COMPAT=wrong_v1：窗内旧代受理 ----
-        # env 取 hash 前缀十六进制 token（route_version_from_hash 同口径：
-        # ≤16 hex 左对齐，非十进制），16 位全宽 = 无移位直映。
+        # ---- 3. Window open APOLLO_ROUTE_COMPAT=wrong_v1: old generation accepted inside the window ----
+        # env takes a hex token of the hash prefix (same contract as
+        # route_version_from_hash: <=16 hex chars left-aligned, not decimal).
+        # A full 16-char width maps through with no shift.
         database, port = start({"APOLLO_ROUTE_COMPAT": f"{wrong_v1:016x}"})
         verdict = VersionDialer("127.0.0.1", port, wrong_v1).dial()
         assert verdict == "ok", f"in-window old-gen handshake: {verdict}"
 
-        # ---- 4. 开窗不敞门：窗外第三版本仍拒、本代恒受理 ----
+        # ---- 4. A window is not an open door: the third version is still rejected outside it, the current generation always accepted ----
         verdict = VersionDialer("127.0.0.1", port, wrong_v2).dial()
         assert verdict == "closed", f"third version must stay isolated: {verdict}"
         verdict = VersionDialer("127.0.0.1", port, current).dial()

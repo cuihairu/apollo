@@ -394,11 +394,12 @@ TEST(host_shutdown_hooks) {
     bool hook2_called = false;
     apollo::runtime::StopReason hook1_reason = apollo::runtime::StopReason::Completed;
 
-    // hook 内不用 ASSERT 宏：宏失败分支 return false 会把 void 回调 lambda
-    // 的返回类型推导成 bool，断言通过路径直落末尾无 return——值返回函数
-    // fall-off-the-end 是 UB，GCC 15 对此直接生成 ud2（SIGILL）。改为记录
-    // 后于 hook 外断言（同文件 host_shutdown_hooks_order、test_runtime.cpp
-    // 的既有 hook 均为此写法）。
+    // No ASSERT macros inside the hook: the macro's failure branch `return false`
+    // would deduce the void-callback lambda's return type as bool, while the passing
+    // path falls off the end with no return — falling off the end of a value-returning
+    // function is UB, and GCC 15 emits ud2 (SIGILL) for it. Instead, record here and
+    // assert outside the hook (the existing hooks in host_shutdown_hooks_order and
+    // test_runtime.cpp in this same file use this pattern).
     host.add_shutdown_hook([&](apollo::runtime::StopReason reason) {
         hook1_called = true;
         hook1_reason = reason;
@@ -695,7 +696,7 @@ TEST(runtime_manifest_fields) {
     ASSERT_EQ(manifest.layer, "runtime");
     ASSERT_TRUE(!manifest.description.empty());
 
-    // 静态单例：两次取回同一实例
+    // Static singleton: both calls return the same instance
     ASSERT_TRUE(&apollo::runtime::runtime_manifest() == &manifest);
 
     return true;

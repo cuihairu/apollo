@@ -1,8 +1,8 @@
 /**
  * @file rpc_demo.cpp
- * @brief RPC 网络通信示例
+ * @brief RPC network communication example
  *
- * 演示如何使用 Apollo RPC 系统进行服务间通信
+ * Demonstrates how to use the Apollo RPC system for inter-service communication
  */
 
 #include <functional>
@@ -12,11 +12,11 @@
 #include <vector>
 #include <cstring>
 
-// 模拟会话和消息接口（实际使用时引用真实头文件）
+// Simulated session and message interfaces (in real use, include the real headers)
 namespace apollo {
 namespace net {
 
-// 枚举定义
+// Enum definitions
 enum class SessionState : uint8_t {
     Disconnected = 0,
     Connecting = 1,
@@ -39,7 +39,7 @@ enum class RpcErrorCode : int32_t {
     InternalError = -4
 };
 
-// RPC 头
+// RPC header
 struct RpcHeader {
     uint32_t requestId;
     uint16_t serviceId;
@@ -91,7 +91,7 @@ struct RpcHeader {
     }
 };
 
-// 模拟会话接口
+// Simulated session interface
 class ISession {
 public:
     virtual ~ISession() = default;
@@ -104,7 +104,7 @@ public:
     virtual void close(int reason = 0) = 0;
 };
 
-// 模拟会话实现
+// Simulated session implementation
 class MockSession : public ISession {
 public:
     MockSession(uint64_t sessionId) : sessionId_(sessionId),
@@ -134,11 +134,11 @@ public:
         state_ = SessionState::Disconnected;
     }
 
-    // 获取发送的数据
+    // Retrieve the sent data
     const std::vector<uint8_t>& getSendBuffer() const { return sendBuffer_; }
     void clearSendBuffer() { sendBuffer_.clear(); }
 
-    // 模拟接收数据
+    // Simulate receiving data
     void simulateReceive(const std::vector<uint8_t>& data) {
         recvBuffer_.insert(recvBuffer_.end(), data.begin(), data.end());
     }
@@ -155,16 +155,16 @@ private:
 } // namespace apollo
 
 //==============================================================================
-// 服务定义
+// Service definitions
 //==============================================================================
 
-// 服务 ID 定义
+// Service ID definitions
 constexpr uint16_t PLAYER_SERVICE = 1;
 constexpr uint16_t CHAT_SERVICE = 2;
 constexpr uint16_t GUILD_SERVICE = 3;
 constexpr uint16_t INVENTORY_SERVICE = 4;
 
-// 方法 ID 定义
+// Method ID definitions
 namespace PlayerMethod {
     constexpr uint16_t GET_INFO = 1;
     constexpr uint16_t SET_NAME = 2;
@@ -184,7 +184,7 @@ namespace GuildMethod {
 }
 
 //==============================================================================
-// 数据结构定义
+// Data structure definitions
 //==============================================================================
 
 #pragma pack(push, 1)
@@ -223,36 +223,36 @@ struct SendMessageResponse {
 #pragma pack(pop)
 
 //==============================================================================
-// RPC 客户端模拟
+// Simulated RPC client
 //==============================================================================
 
 class RpcClient {
 public:
-    // 同步调用
+    // Synchronous call
     template<typename Request, typename Response>
     bool call(apollo::net::ISession* session,
               uint16_t serviceId, uint16_t methodId,
               const Request& request, Response& response,
               int timeoutMs = 1000) {
 
-        // 编码请求
+        // Encode the request
         std::vector<uint8_t> packet = encodeRequest(serviceId, methodId,
                                                       &request, sizeof(request));
 
-        // 发送
+        // Send
         if (!session->send(packet)) {
             return false;
         }
 
-        // 模拟网络延迟和服务处理
+        // Simulate network latency and service-side processing
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-        // 处理响应（模拟）
+        // Handle the response (simulated)
         return handleResponse(serviceId, methodId, &request, sizeof(request),
                              &response, sizeof(response));
     }
 
-    // 异步调用
+    // Asynchronous call
     template<typename Request>
     void asyncCall(apollo::net::ISession* session,
                    uint16_t serviceId, uint16_t methodId,
@@ -291,7 +291,7 @@ private:
                        const Request* request, size_t requestLength,
                        Response* response, size_t responseLength) {
 
-        // 模拟服务端处理
+        // Simulated server-side handling
         if (serviceId == PLAYER_SERVICE) {
             return handlePlayerService(methodId, request, response);
         } else if (serviceId == CHAT_SERVICE) {
@@ -354,7 +354,7 @@ private:
 };
 
 //==============================================================================
-// 示例场景
+// Example scenarios
 //==============================================================================
 
 void example1_GetPlayerInfo() {
@@ -365,7 +365,7 @@ void example1_GetPlayerInfo() {
 
     RpcClient client;
 
-    // 调用获取玩家信息
+    // Call get player info
     uint64_t playerId = 1001;
     PlayerInfo playerInfo;
 
@@ -389,7 +389,7 @@ void example2_LevelUp() {
 
     RpcClient client;
 
-    // 调用升级
+    // Call level up
     uint32_t dummy = 0;
     PlayerInfo newInfo;
 
@@ -409,7 +409,7 @@ void example3_ChatMessage() {
 
     RpcClient client;
 
-    // 发送聊天消息
+    // Send a chat message
     SendMessageRequest chatReq;
     chatReq.senderId = 1001;
     chatReq.channel = 0;  // world chat
@@ -432,14 +432,14 @@ void example4_AsyncCall() {
 
     RpcClient client;
 
-    // 异步调用
+    // Asynchronous call
     uint64_t playerId = 1001;
     client.asyncCall(&session, PLAYER_SERVICE, PlayerMethod::GET_INFO,
                       playerId, [](bool success) {
         std::cout << "  Async call " << (success ? "succeeded" : "failed") << std::endl;
     });
 
-    // 等待异步完成
+    // Wait for the async call to finish
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
@@ -468,7 +468,7 @@ void example5_BatchCalls() {
 }
 
 //==============================================================================
-// 主程序
+// Main program
 //==============================================================================
 
 int main() {

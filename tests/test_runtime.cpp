@@ -387,8 +387,8 @@ bool test_application_host_start_with_failing_service() {
     return true;
 }
 
-// P0-4（lifecycle 审计：例外安全缺口）：start 中途失败必须逆序回滚「已启动」
-// 的 service；失败项之后未尝试的 service 不被触碰。
+// P0-4 (lifecycle audit: exception-safety gap): a mid-start failure must roll back the already
+// started services in reverse order; services after the failed one are never touched.
 bool test_application_host_start_failure_rollback() {
     std::cout << "Running: test_application_host_start_failure_rollback..." << std::endl;
 

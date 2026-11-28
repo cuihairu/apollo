@@ -1,11 +1,15 @@
 #pragma once
 //
-// push 出口接缝（ADR-013：push 留接口不实现——collector 面 M1 后换
-// InterServerLink 底座，net-abstraction §5.7；断连降级语义随 L4 落）。
+// Push exit seam (ADR-013: keep the interface but no implementation -- swap in
+// the InterServerLink base after collector face M1, net-abstraction §5.7;
+// disconnect-degradation semantics land with L4).
 //
-// v1 唯一实现 = 空推：本地结构化文件已是真相源（logging.md §1「本地文件是
-// 真相源，收集是优化」），接缝只钉调用位形——摄取路径每解析一行过一次
-// sink，L4 换实现不动检索面。三禁红线：任何实现不得开 per-process 端口。
+// The only v1 implementation is a no-op push: the local structured file is
+// already the source of truth (logging.md §1: "the local file is the source of
+// truth, collection is an optimization"); the seam only pins the call shape --
+// the ingestion path passes every parsed line through the sink, and swapping
+// implementations at L4 leaves the retrieval face untouched. Hard line of the
+// three prohibitions: no implementation may open a per-process port.
 
 #include "logger/structured_line.hpp"
 
@@ -14,12 +18,13 @@ namespace logger {
 class IPushSink {
 public:
     virtual ~IPushSink() = default;
-    // 摄取回调：每解析出一条结构化行调用一次（过滤前——推面收全量，
-    // 过滤是检索面本地关注点）
+    // Ingestion callback: invoked once per parsed structured line (before
+    // filtering -- the push face sees everything; filtering is a local concern
+    // of the retrieval face)
     virtual void on_record(const StructuredLine& record) = 0;
 };
 
-// v1 空推实现：零副作用占位
+// v1 no-op push implementation: a zero-side-effect placeholder
 class NullPushSink final : public IPushSink {
 public:
     void on_record(const StructuredLine&) override {}

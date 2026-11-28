@@ -1,6 +1,6 @@
 /**
  * @file crypto_encode.cpp
- * @brief Base64/Hex/URL 编解码
+ * @brief Base64/Hex/URL encoding and decoding
  */
 
 #include "apollo/utils/crypto.h"
@@ -9,7 +9,7 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// Base64 实现
+// Base64 implementation
 //==============================================================================
 
 static const char g_base64Chars[] =
@@ -56,7 +56,7 @@ std::string Base64::encode(const void* data, size_t size) {
 std::vector<uint8_t> Base64::decode(const std::string& str) {
     std::vector<uint8_t> result;
 
-    // 跳过空白
+    // Skip whitespace
     size_t len = str.size();
     while (len > 0 && (str[len - 1] == '\r' || str[len - 1] == '\n' ||
                        str[len - 1] == ' ' || str[len - 1] == '\t')) {
@@ -64,7 +64,7 @@ std::vector<uint8_t> Base64::decode(const std::string& str) {
     }
 
     if (len % 4 != 0) {
-        return result; // 无效的 Base64
+        return result; // Invalid Base64
     }
 
     result.reserve((len / 4) * 3);
@@ -75,7 +75,7 @@ std::vector<uint8_t> Base64::decode(const std::string& str) {
             uint8_t c = static_cast<uint8_t>(str[i + j]);
             indices[j] = g_base64Lookup[c];
             if (indices[j] == 0xFF && str[i + j] != '=') {
-                return {}; // 无效字符
+                return {}; // Invalid character
             }
         }
 
@@ -109,7 +109,7 @@ size_t Base64::decodedLength(const std::string& encoded) {
 }
 
 //==============================================================================
-// Hex 实现
+// Hex implementation
 //==============================================================================
 
 std::string Hex::encode(const void* data, size_t size) {
@@ -148,7 +148,7 @@ std::vector<uint8_t> Hex::decode(const std::string& hex) {
         int8_t low = charToValue(hex[i + 1]);
 
         if (high < 0 || low < 0) {
-            return {}; // 无效字符
+            return {}; // Invalid character
         }
 
         result.push_back(static_cast<uint8_t>((high << 4) | low));
@@ -178,7 +178,7 @@ std::string Hex::toLower(const std::string& hex) {
 }
 
 //==============================================================================
-// URLCodec 实现
+// URLCodec implementation
 //==============================================================================
 
 std::string URLCodec::encode(const std::string& str) {

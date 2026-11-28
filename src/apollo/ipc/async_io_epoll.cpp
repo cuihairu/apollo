@@ -1,6 +1,6 @@
 /**
  * @file async_io.cpp
- * @brief 跨平台异步 I/O 实现 (IOCP / io_uring / epoll / kqueue)
+ * @brief Cross-platform async I/O implementation (IOCP / io_uring / epoll / kqueue)
  */
 
 #include "apollo/ipc/async_io.h"
@@ -16,7 +16,7 @@ namespace ipc {
 
 
 //==============================================================================
-// epoll 实现 (Linux fallback)
+// epoll implementation (Linux fallback)
 //==============================================================================
 
 #ifdef APOLLO_IO_EPOLL
@@ -24,7 +24,7 @@ namespace ipc {
 EpollMultiplexer::EpollMultiplexer(size_t maxEvents)
     : events_(maxEvents), maxEvents_(maxEvents) {
 
-    // 创建 eventfd 用于唤醒
+    // Create an eventfd for wakeups
     #ifdef __linux__
         wakeupFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     #endif
@@ -34,7 +34,7 @@ EpollMultiplexer::EpollMultiplexer(size_t maxEvents)
         throw std::runtime_error("Failed to create epoll");
     }
 
-    // 注册 wakeup fd
+    // Register the wakeup fd
     if (wakeupFd_ >= 0) {
         struct epoll_event ev{};
         ev.events = EPOLLIN | EPOLLET;
@@ -57,12 +57,12 @@ EpollMultiplexer::~EpollMultiplexer() {
 bool EpollMultiplexer::start() {
     running_ = true;
 
-    // 启动定时器线程
+    // Start the timer thread
     timerRunning_ = true;
     timerThread_ = std::thread([this]() {
         while (timerRunning_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            // 检查并触发定时器...
+            // Check and fire timers...
         }
     });
 
@@ -73,7 +73,7 @@ void EpollMultiplexer::stop() {
     running_ = false;
     timerRunning_ = false;
 
-    // 唤醒 epoll_wait
+    // Wake up epoll_wait
     if (wakeupFd_ >= 0) {
         uint64_t value = 1;
         write(wakeupFd_, &value, sizeof(value));
@@ -86,7 +86,7 @@ void EpollMultiplexer::stop() {
 
 bool EpollMultiplexer::registerFd(int fd, uint32_t events) {
     struct epoll_event ev{};
-    ev.events = EPOLLET;  // 边缘触发
+    ev.events = EPOLLET;  // Edge-triggered
     if (events & 0x01) ev.events |= EPOLLIN;
     if (events & 0x02) ev.events |= EPOLLOUT;
     ev.data.fd = fd;
@@ -123,7 +123,7 @@ bool EpollMultiplexer::postRead(int fd, void* buffer, size_t size,
         callback(event);
     };
 
-    // 修改为监听可读
+    // Switch to watching for readability
     return modifyFd(fd, EPOLLIN);
 }
 
@@ -164,7 +164,7 @@ bool EpollMultiplexer::postAccept(int listenFd,
 
 bool EpollMultiplexer::postConnect(int fd, const std::string& address, uint16_t port,
                                     IoCallback callback, void* userData) {
-    // 设置为非阻塞
+    // Set non-blocking
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
@@ -199,7 +199,7 @@ uint64_t EpollMultiplexer::scheduleTimer(uint32_t delayMs, std::function<void()>
         timers_[timerId] = std::move(callback);
     }
 
-    // 使用 timerfd 创建定时器
+    // Create the timer with timerfd
     int timerFd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
     if (timerFd < 0) {
         return 0;
@@ -211,7 +211,7 @@ uint64_t EpollMultiplexer::scheduleTimer(uint32_t delayMs, std::function<void()>
 
     timerfd_settime(timerFd, 0, &its, nullptr);
 
-    // 注册到 epoll
+    // Register with epoll
     registerFd(timerFd, EPOLLIN);
 
     return timerId;
@@ -244,7 +244,7 @@ bool EpollMultiplexer::processEvents(int count) {
         uint32_t events = events_[i].events;
 
         if (fd == wakeupFd_) {
-            // 清空 wakeup
+            // Drain the wakeup
             uint64_t value;
             read(wakeupFd_, &value, sizeof(value));
             continue;
@@ -273,7 +273,7 @@ bool EpollMultiplexer::processEvents(int count) {
 }
 
 void EpollMultiplexer::handleRead(FdContext* ctx) {
-    // TODO: 实现读取逻辑
+    // TODO: Implement read logic
 }
 
 void EpollMultiplexer::handleWrite(FdContext* ctx) {

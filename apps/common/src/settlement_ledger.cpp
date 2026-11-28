@@ -32,20 +32,24 @@ SettlementLedger::ApplyError SettlementLedger::apply(std::uint64_t player_id,
     if (it == entries_.end()) return ApplyError::UnknownPlayer;
     if (it->second.applied) return ApplyError::AlreadyApplied;
     it->second.attempted = true;
-    // 已定分值 = 意图（D13 pending 自动重驱动）：结算段裁决即记——无论业务
-    // 面是否受理，未确认成员的分值据此重驱动（重发 958 同结算 ID）。未落账
-    // 时保留供 retry 重提；落账收口清零。
+    // A decided score is intent (D13 automatic redrive of pending): recorded as soon
+    // as the settlement stage adjudicates - regardless of whether the business face
+    // accepts, unconfirmed members are redriven from it (958 resent with the same
+    // settlement ID). It is kept for retry until posted, and cleared on posting close-out.
     it->second.score = score;
     if (intent_sink_) intent_sink_(player_id, score);
-    // 凭据持久提交先于业务入账（真实奖励持久化）：未提交 = 挂账待补，
-    // 绝不无凭据入账；重试同路径重提，提交方须幂等。
+    // Durable credential commit precedes business crediting (real reward persistence):
+    // not committed = pending top-up, never credit without a credential; retries resubmit
+    // along the same path, and the committer must be idempotent.
     if (credential_sink_ && !credential_sink_(player_id, score)) {
         return ApplyError::AvatarUnavailable;
     }
-    // 业务受理出口（P1 结算迁入）：锚点写权在 Base——落账唯一路径 = 分值经
-    // 958/959 受理 wire 走返回业务请求；本域不解析本地锚点（todo L84 跨界
-    // 纪律）。Ok = 已受理收口；其余 = 挂账待补（分值保留，retry 同路径重
-    // 提）。未装配业务面 = 无落账路径，同样挂账不落（分值保留待补账）。
+    // Business acceptance exit (P1 settlement migration): anchor write authority lies in
+    // Base - the only posting path is a business request returned by the accepted 958/959
+    // wire; this domain does not resolve a local anchor (todo L84 cross-boundary
+    // discipline). Ok = accepted and closed out; anything else = pending top-up (the score
+    // is retained and retry resubmits along the same path). Business face not wired = no
+    // posting path at all, also pending and unposted (score kept for later crediting).
     if (!business_sink_) {
         return ApplyError::AvatarUnavailable;
     }
@@ -55,7 +59,7 @@ SettlementLedger::ApplyError SettlementLedger::apply(std::uint64_t player_id,
     }
     it->second.applied = true;
     it->second.score = 0;
-    // 落账确认（D13 恢复记录）：业务面收口即同步观察——调用面写持久确认位。
+    // Posting confirmation (D13 recovery record): observed synchronously on business close-out - the caller writes the durable confirmation bit.
     if (confirmation_sink_) confirmation_sink_(player_id, score);
     return ApplyError::Ok;
 }
@@ -63,7 +67,7 @@ SettlementLedger::ApplyError SettlementLedger::apply(std::uint64_t player_id,
 std::size_t SettlementLedger::retry() {
     std::size_t credited = 0;
     for (auto& [player_id, entry] : entries_) {
-        // 只补挂账（曾尝试未落）；从未受理的条目留给 battle 结算或显式落账。
+        // Top up only pending entries (attempted but unposted); never-accepted entries are left to battle settlement or explicit posting.
         if (entry.applied || !entry.attempted) continue;
         if (apply(player_id, entry.score) == ApplyError::Ok) ++credited;
     }

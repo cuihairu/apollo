@@ -1,16 +1,18 @@
-// 编队控制面探针（D31 最终拓扑演练批）：ops 侧裸帧客户端两mode——
-// 954/955 gateway 排空控制（drain）与 963/966 world 缩容命令（cell_retire）。
-// 客户端投影同 test_gateway_drain.cpp OpsEnd / test_login_chain_e2e.cpp
-// WorldControlClient（active 拨 + 自泵线程 + request_id 收账），独立成
-// 可执行供 python 演练外部驱动真进程控制面。
+// Formation control-plane probe (D31 final topology drill batch): two ops-side
+// bare-frame client modes — 954/955 gateway drain control and 963/966 world
+// scale-down command (cell_retire). The client projection mirrors
+// test_gateway_drain.cpp OpsEnd / test_login_chain_e2e.cpp WorldControlClient
+// (active dial + self-pump thread + request_id accounting), packaged as a
+// standalone executable so the python drill can drive real-process control
+// planes externally.
 //
-// 用法：
+// Usage:
 //   ops_probe --probe-gateway-drain <port> <op> [deadline_s]
-//     打印 GW_DRAIN ok=<0|1> state=<n> active=<n> detail=<s>
-//     rc 0 = ok / 2 = 拒或无回执
+//     prints GW_DRAIN ok=<0|1> state=<n> active=<n> detail=<s>
+//     rc 0 = ok / 2 = rejected or no receipt
 //   ops_probe --probe-cell-retire <port> <op> <cell_id>
-//     打印 CELL_RETIRE accepted=<0|1>
-//     rc 0 = accepted / 2 = 拒或无回执
+//     prints CELL_RETIRE accepted=<0|1>
+//     rc 0 = accepted / 2 = rejected or no receipt
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -45,7 +47,7 @@ static std::uint64_t now_ms() {
             .count());
 }
 
-// ops 控制端：active 拨对端（gateway 排空面 / world 管理面），自泵收回执。
+// Ops control endpoint: actively dials the peer (gateway drain surface / world admin surface), self-pumps for the receipt.
 struct OpsEnd {
     netlink::RouteTable table;
     std::unique_ptr<netlink::LinkManager> manager;
@@ -108,7 +110,7 @@ struct OpsEnd {
                == netlink::SendCode::kAccepted;
     }
 
-    // 收账面先于 send 挂（send 后同线程泵驱动接收，无窗内丢帧面）。
+    // Account hook is wired before send (after send the same thread pumps receive, no in-window frame-loss surface).
     void arm_reply(const char* peer, std::uint16_t msg_id) {
         has_reply = false;
         auto& dispatcher = manager->link(peer)->dispatcher();
@@ -124,7 +126,7 @@ struct OpsEnd {
             });
     }
 
-    // 泵等一帧回执（fields 存 reply_fields）。
+    // Pump until one reply frame arrives (fields stored in reply_fields).
     bool wait_reply(const char* peer, int timeout_ms) {
         const auto deadline = std::chrono::steady_clock::now()
                               + std::chrono::milliseconds(timeout_ms);
@@ -142,8 +144,9 @@ struct OpsEnd {
 
 int main(int argc, char** argv) {
     if (argc >= 5 && std::string(argv[1]) == "--probe-gateway-drain") {
-        // 954 gateway_drain_request（裸帧——控制编排族不走 932 信封）→
-        // 955 回执 fields [request_id, ?, ok, state, active, detail]。
+        // 954 gateway_drain_request (bare frame — the control-orchestration
+        // family skips the 932 envelope) → 955 receipt fields
+        // [request_id, ?, ok, state, active, detail].
         const std::uint16_t port =
             static_cast<std::uint16_t>(std::stoul(argv[2]));
         const std::int32_t op = std::stoi(argv[3]);
@@ -173,8 +176,8 @@ int main(int argc, char** argv) {
         return ok ? 0 : 2;
     }
     if (argc == 5 && std::string(argv[1]) == "--probe-cell-retire") {
-        // 963 cell_retire_request → 966 回执 fields [request_id, accepted,
-        // ...]（test_login_chain_e2e WorldControlClient 同口径）。
+        // 963 cell_retire_request → 966 receipt fields [request_id, accepted,
+        // ...] (same contract as test_login_chain_e2e WorldControlClient).
         const std::uint16_t port =
             static_cast<std::uint16_t>(std::stoul(argv[2]));
         const std::int32_t op = std::stoi(argv[3]);

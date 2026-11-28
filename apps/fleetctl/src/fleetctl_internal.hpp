@@ -1,6 +1,7 @@
-// fleetctl 拆分共享内面（LAY-005）：别名/常量/Options/ControlDial 与各
-// 子命令入口声明。实现单元——main.cpp（入口与用法解析）/rpc_cmds
-// (assign/resolve/migrate/eval)/module/drain/retire。
+// fleetctl split shared inner face (LAY-005): aliases / constants / Options /
+// ControlDial and the subcommand entry declarations. Implementation units —
+// main.cpp (entry and usage parsing) / rpc_cmds
+// (assign/resolve/migrate/eval) / module / drain / retire.
 #pragma once
 
 #include "apollo/net/link/link_manager.hpp"
@@ -29,8 +30,9 @@
 
 namespace fleetctl {
 
-// 别名收在匿名命名空间内——::link 是 POSIX 系统调用函数，全局别名同名
-// 冲突（m1_base_client 在 login 域内做别名同理）。
+// Aliases live inside the namespace — ::link is a POSIX syscall function and
+// a global alias of the same name would collide (m1_base_client aliases
+// within the login domain for the same reason).
 namespace link = apollo::net::link;
 namespace protocol = apollo::protocol;
 namespace migration = player_store::migration;
@@ -42,8 +44,8 @@ constexpr std::uint16_t id_of(MsgId id) {
 }
 
 using namespace std::chrono_literals;
-inline constexpr auto kPumpTick = 10ms;    // 自泵拍（m1_base_client 同款）
-inline constexpr auto kUpTimeout = 5000ms; // 等链路 kUp 上限
+inline constexpr auto kPumpTick = 10ms;    // self-pump tick (same as m1_base_client)
+inline constexpr auto kUpTimeout = 5000ms; // upper bound waiting for link kUp
 inline constexpr auto kRpcTimeout = 3000ms;
 
 using Clock = std::chrono::steady_clock;
@@ -51,43 +53,48 @@ using Clock = std::chrono::steady_clock;
 struct Options {
     std::string command;              // assign / resolve / migrate / eval
     std::string host = "127.0.0.1";
-    std::uint16_t port = 9105;        // dev 编队 baseappmgr M1 control（dev_fleet 布局）
+    std::uint16_t port = 9105;        // dev fleet baseappmgr M1 control (dev_fleet layout)
     protocol::PlayerID player_id = 0;
     std::uint32_t world_id = 1;
     std::uint64_t map_id = 1;
     std::uint64_t instance_id = 0;
     std::uint64_t space_id = 0;
     std::uint64_t route_version = 1;
-    // D12 逐 Base 结算选路：归属 Base 的 M1 端点随落点成行（915/918 承载域，
-    // 目录只携带不裁决；cell 结算面据此逐玩家拨 958）。空/0 = 未声明。
+    // D12 per-Base settlement routing: the owning Base's M1 endpoint rides
+    // along with the landing row (915/918 bearer domain; the directory only
+    // carries, never adjudicates; the cell settlement face dials 958
+    // per player based on it). Empty/0 = not declared.
     std::string base_host;
     std::uint16_t base_port = 0;
-    // migrate 面（P0-2 路 2 编排命令；源/目标 zone M1 地址 + 落点 zone）
+    // migrate face (P0-2 route-2 orchestration command; source/target zone
+    // M1 addresses + landing zone)
     std::string source_host = "127.0.0.1";
     std::uint16_t source_port = 0;
     std::string target_host = "127.0.0.1";
     std::uint16_t target_port = 0;
     std::uint32_t target_zone_id = 0;
-    // eval 面（§7.1 attach transport；目标 peer 自报名 + 目标 scene + Lua 源）
-    std::string peer;                 // 空 = 按命令取默认（eval/module→world，余→baseappmgr）
-    std::uint64_t scene_id = 0;       // 0 = 默认 scene
-    std::string source;               // Lua 源（表达式优先、语句回退）
-    // module 面（P4 仅代码更新；跨 World 模块编排）：目标集 + 灰度子集 +
-    // 模块源（--source 内联或 --source-file 文件）
-    std::vector<std::string> targets;     // H:P 列表（全量目标）
-    std::vector<std::string> canaries;    // H:P 列表（灰度子集；空 = 首个 target）
+    // eval face (§7.1 attach transport; target peer self-reported name +
+    // target scene + Lua source)
+    std::string peer;                 // empty = per-command default (eval/module→world, rest→baseappmgr)
+    std::uint64_t scene_id = 0;       // 0 = default scene
+    std::string source;               // Lua source (expression first, statement fallback)
+    // module face (P4 code-update only; cross-World module orchestration):
+    // target set + canary subset + module source (--source inline or
+    // --source-file file)
+    std::vector<std::string> targets;     // H:P list (full targets)
+    std::vector<std::string> canaries;    // H:P list (canary subset; empty = first target)
     std::string module_name;
     std::uint64_t module_version = 0;
-    std::string module_deps;              // 逗号分隔依赖名
-    std::string source_file;              // 模块源文件（优先于 --source）
-    std::uint64_t observe_ticks = 100;    // 世界侧灰度观察窗（tick 计）
-    std::uint64_t fault_threshold = 0;    // 窗内 fault 上限（超阈早失败）
-    std::uint32_t rollout_timeout_s = 60; // 每目标终态轮询上限（秒）
-    // drain 面（P4 排空批）：begin 期限（0 = 无期限自然排空；终态轮询复用
-    // --timeout）
+    std::string module_deps;              // comma-separated dependency names
+    std::string source_file;              // module source file (takes precedence over --source)
+    std::uint64_t observe_ticks = 100;    // world-side canary observation window (in ticks)
+    std::uint64_t fault_threshold = 0;    // fault cap within the window (over threshold fails early)
+    std::uint32_t rollout_timeout_s = 60; // per-target final-state poll cap (seconds)
+    // drain face (P4 drain batch): begin deadline (0 = no deadline, drain
+    // naturally; final-state polling reuses --timeout)
     std::uint64_t drain_deadline_s = 0;
-    // retire 面（L104 缩容管理命令面，world 契约 963/966）：目标 cell id +
-    // --cancel 走 cancel 语义
+    // retire face (L104 scale-down management command face, world contract
+    // 963/966): target cell id + --cancel walks the cancel semantics
     std::uint64_t cell_id = 0;
     bool retire_cancel = false;
 };
@@ -98,10 +105,13 @@ inline std::uint64_t now_ms() {
             Clock::now().time_since_epoch()).count());
 }
 
-// 一次性拨号会话：装配（kUp 前装齐路由表/白名单/客户端——rpc_channel
-// 纪律）→ 自泵 → 等 kUp → call → 收线（先停泵再拆面）。peer 名参数化
-// （baseappmgr 控制面 / World 调试面共用）；契约裸帧面（944/945 族）与
-// rpc 面并存——eval 回执晚一拍，handler 捕获 + 主线程轮询关账。
+// One-shot dial session: assemble (route table/whitelist/client fully wired
+// before kUp — the rpc_channel discipline) → self-pump → wait kUp → call →
+// tear down (stop the pump first, then dismantle). The peer name is
+// parameterized (shared by the baseappmgr control face and the World debug
+// face); the contract raw-frame face (944/945 family) coexists with the rpc
+// face — eval receipts arrive one tick later, captured by the handler and
+// settled by main-thread polling.
 class ControlDial {
 public:
     ControlDial(const std::string& route_json, const std::string& peer_name,
@@ -114,7 +124,7 @@ public:
         if (!in || !link::load_route_table_json(
                        (buffer << in.rdbuf(), buffer.str()), *route_table_)) {
             route_table_.reset();
-            return;  // 装配错误显形：ready() false，不带隐式回退
+            return;  // assembly errors become visible: ready() false, no implicit fallback
         }
 #else
         (void)route_json;
@@ -123,13 +133,13 @@ public:
 #endif
 
         link::LinkManagerConfig mc;
-        mc.self_name = "fleetctl";  // 拨入者按自报名入对端表（fan-out 命名）
+        mc.self_name = "fleetctl";  // the dialer joins the peer table under its self-name (fan-out naming)
         mc.route_version = link::route_version_from_hash(route_table_->schema_hash());
         mc.compat_route_versions = link::compat_route_versions_from_env();
         manager_ = std::make_unique<link::LinkManager>(mc);
 
         link::EndpointConfig ep;
-        ep.name = peer_name_;  // 对端 G-1 组件名（握手身份 = 其 Link self_name）
+        ep.name = peer_name_;  // peer G-1 component name (handshake identity = its Link self_name)
         ep.host = host;
         ep.port = port;
         ep.role = link::EndpointRole::kActive;
@@ -141,7 +151,7 @@ public:
 
         auto* peer = manager_->link(ep.name);
         peer->dispatcher().set_route_table(route_table_.get());
-        peer->dispatcher().allow_domain("internal");  // RPC 信封族 + eval 裸帧入闸
+        peer->dispatcher().allow_domain("internal");  // RPC envelope family + eval raw frames through the gate
         client_ = std::make_unique<apollo::net::linkrpc::RpcClient>(*peer);
 
         running_ = true;
@@ -179,8 +189,9 @@ public:
         return client_->call(frame, kRpcTimeout);
     }
 
-    // 契约裸帧受理面（泵线程分发；kUp 前挂——对端只会在收到本端 944 后
-    // 才可能回 945，先挂后发无竞速窗）。
+    // Contract raw-frame receive face (dispatched on the pump thread; wired
+    // before kUp — the peer can only reply 945 after receiving our 944, so
+    // wiring before sending leaves no race window).
     void set_frame_handler(
         std::uint16_t msg_id,
         std::function<void(std::uint16_t, const std::uint8_t*, std::size_t)> fn) {
@@ -190,8 +201,9 @@ public:
         }
     }
 
-    // 契约裸帧发送（kReliable——944 请求不可丢；InterServerLink::send 自封
-    // u16 id 信封，传裸载荷）。
+    // Contract raw-frame send (kReliable — a 944 request must not be lost;
+    // InterServerLink::send wraps the u16 id envelope itself; pass the bare
+    // payload).
     bool send_frame(std::uint16_t msg_id, const std::vector<std::uint8_t>& payload) {
         auto* peer = manager_ ? manager_->link(peer_name_) : nullptr;
         if (peer == nullptr) {

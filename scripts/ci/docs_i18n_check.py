@@ -60,8 +60,9 @@ for page in sorted(pages):
         for match in re.finditer(r"^\s*(?:link|prev|next):\s*['\"]?(/[^\s'\"]+)", frontmatter, re.M):
             check_route(page, "navigation", match[1])
 
-# README 徽章 href 校验：docs 徽章必须指向正确语言站点根，防止语言错配
-# 或路径错误导致的线上 404。英文根 README → /apollo/en/，中文根 → /apollo/。
+# README badge href check: docs badges must point at the correct language site root,
+# preventing language mismatches or path errors from causing 404s in production.
+# English root README -> /apollo/en/; Chinese root -> /apollo/.
 README_BADGE_EXPECT = {
     "README.md": "https://cuihairu.github.io/apollo/en/",
     "README.zh.md": "https://cuihairu.github.io/apollo/",
@@ -72,7 +73,8 @@ for readme, expected in README_BADGE_EXPECT.items():
         errors.append(f"{readme}: missing root README")
         continue
     source = readme_path.read_text()
-    # docs 徽章：<a href="..."><img ... alt="docs|文档" ...></a>
+    # docs badge: an <a href="..."> wrapping an <img> whose alt is the docs label
+    # (either English or Chinese)
     for match in re.finditer(
         r'<a href="(https://cuihairu\.github\.io/apollo[^"]*)"[^>]*>\s*'
         r'<img[^>]*alt="(?:docs|文档)"',

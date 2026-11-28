@@ -1,15 +1,21 @@
 #pragma once
 
-// 传输缝（net M1 内核 · 增量 4；offload_wire IOffloadTransport 缝纪律同源：
-// 链路内核不含 socket，底座替换 = 换 ILinkTransport 实现）。
+// Transport seam (net M1 core, increment 4; the same seam discipline as
+// offload_wire's IOffloadTransport: the link core contains no socket, and
+// replacing the base means swapping in a different ILinkTransport
+// implementation).
 //
-// 缝语义 = 非阻塞字节流（TCP 投影）：
-//   read  → >0 字节数 / 0 暂无 / -1 对端关闭或错误（含本端已 close）
-//   write → ≥0 已收字节数（可短写，余量由链路层重试）/ -1 错误
-//   close 后 read/write 一律 -1。
-// 对端地址是可选端点元数据（TCP 底座填，内存缝留空——入站接受面据此
-// 生成连接端点）。
-// 单线程纪律（offload 桩同款）：缝实现不起内部线程，全部由宿主泵驱动。
+// Seam semantics = a non-blocking byte stream (the TCP projection):
+//   read  → >0 byte count / 0 none available / -1 peer closed or error
+//     (including a local close)
+//   write → ≥0 bytes accepted (short writes allowed; the remainder is retried
+//     by the link layer) / -1 error
+//   after close, read/write always return -1.
+// The peer address is optional endpoint metadata (filled by the TCP base,
+// left empty by the in-memory seam — the inbound accept face uses it to
+// build connection endpoints).
+// Single-thread discipline (same as the offload stub): seam implementations
+// spawn no internal threads; everything is driven by the host pump.
 
 #include <cstddef>
 #include <cstdint>
@@ -30,14 +36,19 @@ public:
 
     virtual std::string peerAddress() const { return {}; }
     virtual std::uint16_t peerPort() const { return 0; }
-    // 记录层是否 TLS（明文 TCP 底座 / 内存环回 = false；TLS 底座 override
-    // true——链路快照观测面据此标注 TLS 与否，不引 OpenSSL 类型）。
+    // Whether the record layer is TLS (plaintext TCP base / in-memory
+    // loopback = false; a TLS base overrides to true — the link snapshot
+    // observability face uses this to mark TLS status without pulling in
+    // OpenSSL types).
     virtual bool isTls() const { return false; }
 };
 
-// 内存环回底座（测试/同进程装配用）：write 直投对端收缓冲，读侧排空后
-// 见对端 close 即 EOF（TCP FIN 语义：先尽收余量，再见 -1）。无队列上限——
-// 背压由链路层水位把守，缝不预支（offload 内存桩同口径）。
+// In-memory loopback base (for tests / same-process assembly): write drops
+// bytes straight into the peer's receive buffer; once the read side is
+// drained, seeing the peer close means EOF (TCP FIN semantics: consume all
+// remaining data first, then -1). No queue limit — backpressure is guarded by
+// the link-layer watermark, the seam does not pre-empt it (same terms as the
+// offload in-memory stub).
 class LoopbackEndpoint : public ILinkTransport {
 public:
     int read(std::uint8_t* buf, std::size_t cap) override {
@@ -68,8 +79,9 @@ public:
 
     void close() override {
         closed_ = true;
-        unlink();  // 对端 peer_ 一并摘除：本端对象随 transport_.reset() 析构后，
-                   // 对端不得再经 peer_ 触碰已释放内存（macOS CI 实测踩中 UAF）
+        unlink();  // Detach the peer too: once this object is destroyed by
+                   // transport_.reset(), the peer must not touch freed memory
+                   // through peer_ (a UAF caught for real in macOS CI)
     }
     bool closed() const override { return closed_; }
 

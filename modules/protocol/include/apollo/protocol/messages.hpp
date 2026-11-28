@@ -8,23 +8,23 @@ namespace apollo {
 namespace protocol {
 
 //==============================================================================
-// 消息类型定义
+// Message type definitions
 //==============================================================================
 
 enum class MessageType : uint16_t {
-    // 登录相关
+    // Login
     LOGIN_REQUEST           = 0x0001,
     LOGIN_RESPONSE          = 0x0002,
     LOGOUT_NOTIFY           = 0x0003,
 
-    // 网关相关
+    // Gateway
     GATEWAY_ASSIGN_REQUEST  = 0x0010,
     GATEWAY_ASSIGN_RESPONSE = 0x0011,
     GATEWAY_HEARTBEAT       = 0x0012,
     GATEWAY_CLIENT_CONNECT  = 0x0013,
     GATEWAY_CLIENT_DISCONNECT = 0x0014,
 
-    // 数据库相关
+    // Database
     DB_LOAD_REQUEST         = 0x0020,
     DB_LOAD_RESPONSE        = 0x0021,
     DB_SAVE_REQUEST         = 0x0022,
@@ -32,7 +32,7 @@ enum class MessageType : uint16_t {
     DB_QUERY_REQUEST        = 0x0024,
     DB_QUERY_RESPONSE       = 0x0025,
 
-    // WorldApp 相关
+    // WorldApp
     CELL_CREATE_ENTITY      = 0x0030,
     CELL_DESTROY_ENTITY     = 0x0031,
     CELL_ENTITY_ENTER       = 0x0032,
@@ -41,17 +41,17 @@ enum class MessageType : uint16_t {
     CELL_ENTITY_PROPERTY    = 0x0035,
     CELL_CROSS_BORDER       = 0x0036,
 
-    // 战斗相关
+    // Combat
     COMBAT_SKILL_CAST       = 0x0040,
     COMBAT_DAMAGE           = 0x0041,
     COMBAT_HEAL             = 0x0042,
     COMBAT_DEATH            = 0x0043,
 
-    // 聊天相关
+    // Chat
     CHAT_MESSAGE            = 0x0050,
     CHAT_BROADCAST          = 0x0051,
 
-    // 玩家生命周期与落点（base / baseappmgr 域）
+    // Player lifecycle and placement (base / baseappmgr domains)
     PLAYER_ACTIVATE_REQUEST      = 0x0060,
     PLAYER_ACTIVATE_RESPONSE     = 0x0061,
     PLAYER_BIND_SESSION_REQUEST  = 0x0062,
@@ -61,9 +61,9 @@ enum class MessageType : uint16_t {
     PLAYER_RESOLVE_ROUTE_REQUEST = 0x0066,
     PLAYER_RESOLVE_ROUTE_RESPONSE = 0x0067,
 
-    // 队伍与小队副本（P2 真实链路；契约面 ids 23-33）。
-    // C2S 上行：Gateway 按 World 转发；S2C 下行：World 经契约 939
-    // client_deliver 回网关按 sessionId 投递。sessionId 走帧头。
+    // Parties and squad instances (P2 real path; contract-surface ids 23-33).
+    // C2S upstream: Gateway forwards according to World; S2C downstream: World goes through contract 939
+    // client_deliver returns to the gateway for sessionId-based delivery. sessionId travels in the frame header.
     PARTY_CREATE_REQUEST  = 0x0070,
     PARTY_JOIN_REQUEST    = 0x0071,
     SQUAD_LAUNCH          = 0x0072,
@@ -74,7 +74,7 @@ enum class MessageType : uint16_t {
     SQUAD_RESULT          = 0x0077,
     SQUAD_STATE           = 0x0078,
 
-    // 系统相关
+    // System
     PING                    = 0x1000,
     PONG                    = 0x1001,
     SHUTDOWN                = 0x1002,
@@ -82,7 +82,7 @@ enum class MessageType : uint16_t {
 };
 
 //==============================================================================
-// 实体类型定义
+// Entity type definitions
 //==============================================================================
 
 enum class EntityType : uint8_t {
@@ -96,16 +96,16 @@ enum class EntityType : uint8_t {
 };
 
 //==============================================================================
-// 基础数据结构
+// Basic data structures
 //==============================================================================
 
-// 唯一ID
+// Unique IDs
 using EntityID = uint64_t;
 using SpaceID = uint32_t;
 using PlayerID = uint64_t;
 using SessionID = uint64_t;
 
-// 位置
+// Position
 struct Position {
     float x;
     float y;
@@ -115,7 +115,7 @@ struct Position {
     Position(float x_, float y_, float z_) : x(x_), y(y_), z(z_) {}
 };
 
-// 旋转
+// Rotation
 struct Rotation {
     float x;
     float y;
@@ -125,7 +125,7 @@ struct Rotation {
     Rotation() : x(0), y(0), z(0), w(1) {}
 };
 
-// 向量3
+// 3D vector
 struct Vector3 {
     float x;
     float y;
@@ -136,7 +136,7 @@ struct Vector3 {
 };
 
 //==============================================================================
-// 登录消息
+// Login messages
 //==============================================================================
 
 struct LoginRequest {
@@ -154,20 +154,20 @@ struct LoginResponse {
     PlayerID playerId;
     std::string gatewayHost;
     uint16_t gatewayPort;
-    std::string loginTicket;  // 客户端凭此向 gateway 换取准入
+    std::string loginTicket;  // Client uses this to obtain gateway admission
     std::string errorMessage;
 
     static constexpr MessageType TYPE = MessageType::LOGIN_RESPONSE;
 };
 
 //==============================================================================
-// 网关消息
+// Gateway messages
 //==============================================================================
 
 struct GatewayAssignRequest {
     PlayerID playerId;
     SessionID sessionId;
-    std::string loginTicket;  // 准入校验票据，随 RPC 上送 loginApp
+    std::string loginTicket;  // Admission validation ticket, sent to loginApp with the RPC
 
     static constexpr MessageType TYPE = MessageType::GATEWAY_ASSIGN_REQUEST;
 };
@@ -193,13 +193,13 @@ struct GatewayClientConnect {
 struct GatewayClientDisconnect {
     SessionID sessionId;
     PlayerID playerId;
-    bool normalClose;  // true=正常退出, false=异常掉线
+    bool normalClose;  // true = clean exit, false = abnormal disconnect
 
     static constexpr MessageType TYPE = MessageType::GATEWAY_CLIENT_DISCONNECT;
 };
 
 //==============================================================================
-// 数据库消息
+// Database messages
 //==============================================================================
 
 struct DbLoadRequest {
@@ -211,7 +211,7 @@ struct DbLoadRequest {
 
 struct DbLoadResponse {
     bool success;
-    std::string jsonData;  // JSON 格式的玩家数据
+    std::string jsonData;  // Player data in JSON format
     std::string errorMessage;
 
     static constexpr MessageType TYPE = MessageType::DB_LOAD_RESPONSE;
@@ -220,8 +220,8 @@ struct DbLoadResponse {
 struct DbSaveRequest {
     PlayerID playerId;
     std::string tableName;
-    std::string jsonData;  // JSON 格式的玩家数据
-    std::uint64_t writeGen = 0;  // 写端自持写入代次；0 = 无版本写端（兼容受理）
+    std::string jsonData;  // Player data in JSON format
+    std::uint64_t writeGen = 0;  // Writer-held write generation; 0 = writer without versioning (accepted for compatibility)
 
     static constexpr MessageType TYPE = MessageType::DB_SAVE_REQUEST;
 };
@@ -249,7 +249,7 @@ struct DbQueryResponse {
 };
 
 //==============================================================================
-// 玩家生命周期与落点消息（base 承载 Avatar 生命周期；baseappmgr 域承载目录与落点）
+// Player lifecycle and placement messages (base carries the Avatar lifecycle; the baseappmgr domain carries the directory and placement)
 //==============================================================================
 
 struct PlayerActivateRequest {
@@ -261,7 +261,7 @@ struct PlayerActivateRequest {
 struct PlayerActivateResponse {
     bool success;
     PlayerID playerId;
-    std::string state;      // AvatarState 字符串
+    std::string state;      // AvatarState string
     std::string errorMessage;
 
     static constexpr MessageType TYPE = MessageType::PLAYER_ACTIVATE_RESPONSE;
@@ -272,7 +272,7 @@ struct PlayerBindSessionRequest {
     SessionID sessionId;
     uint32_t gatewayId;
     std::string gatewayAddr;
-    uint64_t sessionVersion = 0;  // 会话绑定代次（L116；0 = 旧端未声明）
+    uint64_t sessionVersion = 0;  // Session binding generation (L116; 0 = legacy peer did not declare it)
 
     static constexpr MessageType TYPE = MessageType::PLAYER_BIND_SESSION_REQUEST;
 };
@@ -291,17 +291,17 @@ struct PlayerAssignWorldRequest {
     uint64_t instanceId;
     uint64_t spaceId;
     uint64_t routeVersion;
-    uint64_t topologyVersion = 0;  // 拓扑版本（L117 域分立；0 = 未声明）
-    uint64_t cellId = 0;         // 执行进程归属 cell（L116；0 = 未指派）
-    uint64_t simulationEpoch = 0;  // 模拟代次（L116；0 = 未声明）
-    uint64_t writeGen = 0;       // 资料写权代次（L118 归属域；0 = 未声明）
-    // 归属 cell 的 M1 监听端点（L122 网关直连端点发现面；空/0 = 未声明——
-    // 网关回落 World 中继，不幻值）。
+    uint64_t topologyVersion = 0;  // Topology version (L117 domain split; 0 = undeclared)
+    uint64_t cellId = 0;         // Cell owning the executing process (L116; 0 = unassigned)
+    uint64_t simulationEpoch = 0;  // Simulation generation (L116; 0 = undeclared)
+    uint64_t writeGen = 0;       // Profile write-authority generation (L118 ownership domain; 0 = undeclared)
+    // M1 listen endpoint of the owning cell (L122 direct gateway endpoint discovery surface; empty/0 = undeclared —
+    // the gateway falls back to World relay rather than inventing a value).
     std::string cellHost;
     uint32_t cellPort = 0;
-    // 归属 Base 的 M1 监听端点（D12 逐 Base 结算——登录实拨归属 Base 端点
-    // 随落点成行，cell 结算面据此逐玩家拨 958；空/0 = 未声明——结算面按
-    // 单 Base 配置兜底，不幻值）。
+    // M1 listen endpoint of the owning Base (D12 per-Base settlement — login actually dials the owning Base endpoint
+    // carried alongside placement; the cell settlement surface dials 958 per player using it; empty/0 = undeclared — the settlement surface
+    // falls back to the single-Base configuration rather than inventing a value).
     std::string baseHost;
     uint32_t basePort = 0;
 
@@ -317,7 +317,7 @@ struct PlayerAssignWorldResponse {
 };
 
 struct PlayerResolveRouteRequest {
-    PlayerID playerId;      // 0 时按 sessionId 反查
+    PlayerID playerId;      // when 0, look up by sessionId
     SessionID sessionId;
 
     static constexpr MessageType TYPE = MessageType::PLAYER_RESOLVE_ROUTE_REQUEST;
@@ -334,15 +334,15 @@ struct PlayerResolveRouteResponse {
     uint64_t instanceId;
     uint64_t spaceId;
     uint64_t routeVersion;
-    uint64_t topologyVersion = 0;  // 拓扑版本（L117 域分立；0 = 未声明）
-    uint64_t cellId = 0;           // 执行进程归属 cell（L116；0 = 未指派）
-    uint64_t simulationEpoch = 0;  // 模拟代次（L116；0 = 未声明）
-    uint64_t sessionVersion = 0;   // 会话绑定代次（L116；0 = 旧端未声明）
-    uint64_t writeGen = 0;         // 资料写权代次（L118 归属域；0 = 未声明）
-    // 归属 cell 的 M1 监听端点（L122 网关直连端点发现面；空/0 = 未声明）。
+    uint64_t topologyVersion = 0;  // Topology version (L117 domain split; 0 = undeclared)
+    uint64_t cellId = 0;           // Cell owning the executing process (L116; 0 = unassigned)
+    uint64_t simulationEpoch = 0;  // Simulation generation (L116; 0 = undeclared)
+    uint64_t sessionVersion = 0;   // Session binding generation (L116; 0 = legacy peer did not declare it)
+    uint64_t writeGen = 0;         // Profile write-authority generation (L118 ownership domain; 0 = undeclared)
+    // M1 listen endpoint of the owning cell (L122 direct gateway endpoint discovery surface; empty/0 = undeclared).
     std::string cellHost;
     uint32_t cellPort = 0;
-    // 归属 Base 的 M1 监听端点（D12 逐 Base 结算选路解析面回带；空/0 = 未声明）。
+    // M1 listen endpoint of the owning Base (D12 per-Base settlement, echoed back by the route resolution surface; empty/0 = undeclared).
     std::string baseHost;
     uint32_t basePort = 0;
     std::string errorMessage;
@@ -351,7 +351,7 @@ struct PlayerResolveRouteResponse {
 };
 
 //==============================================================================
-// WorldApp 消息
+// WorldApp messages
 //==============================================================================
 
 struct CellCreateEntity {
@@ -380,7 +380,7 @@ struct CellEntityMove {
 struct CellEntityProperty {
     EntityID entityId;
     std::string propertyName;
-    std::string propertyValue;  // JSON 格式
+    std::string propertyValue;  // JSON format
 
     static constexpr MessageType TYPE = MessageType::CELL_ENTITY_PROPERTY;
 };
@@ -395,7 +395,7 @@ struct CellCrossBorder {
 };
 
 //==============================================================================
-// 战斗消息
+// Combat messages
 //==============================================================================
 
 struct CombatSkillCast {
@@ -424,16 +424,16 @@ struct CombatDeath {
 };
 
 //==============================================================================
-// 聊天消息
+// Chat messages
 //==============================================================================
 
 enum class ChatChannel : uint8_t {
-    CURRENT  = 0,  // 当前频道
-    WORLD    = 1,  // 世界频道
-    PRIVATE  = 2,  // 私聊
-    GUILD    = 3,  // 公会
-    PARTY    = 4,  // 队伍
-    SYSTEM   = 5,  // 系统
+    CURRENT  = 0,  // Current channel
+    WORLD    = 1,  // World channel
+    PRIVATE  = 2,  // Private message
+    GUILD    = 3,  // Guild
+    PARTY    = 4,  // Party
+    SYSTEM   = 5,  // System
 };
 
 struct ChatMessage {
@@ -447,10 +447,10 @@ struct ChatMessage {
 };
 
 //==============================================================================
-// 队伍与小队副本消息（P2 真实链路；二进制 body，同 CELL/COMBAT 约定）
+// Party and squad instance messages (P2 real path; binary body, same contract as CELL/COMBAT)
 //==============================================================================
 
-// 副本操作应答 op（squad_result / party_result 共用取值约定）
+// Instance operation response op (squad_result / party_result share the value contract)
 enum class SquadOp : int32_t {
     PARTY_CREATE = 1,
     PARTY_DISBAND = 2,
@@ -474,7 +474,7 @@ struct PartyJoinRequest {
 
 struct SquadLaunch {
     EntityID partyId;
-    EntityID mapId;  // 0 = 服务端默认
+    EntityID mapId;  // 0 = server default
 
     static constexpr MessageType TYPE = MessageType::SQUAD_LAUNCH;
 };
@@ -500,7 +500,7 @@ struct SquadKill {
 
 struct PartyResult {
     int32_t op;      // SquadOp
-    int32_t code;    // 0=成功；非 0 为 errors.xml 客户端错误码
+    int32_t code;    // 0 = success; non-zero is a client error code from errors.xml
     EntityID partyId;
 
     static constexpr MessageType TYPE = MessageType::PARTY_RESULT;
@@ -508,7 +508,7 @@ struct PartyResult {
 
 struct SquadResult {
     int32_t op;      // SquadOp
-    int32_t code;    // 0=成功；非 0 为 errors.xml 客户端错误码
+    int32_t code;    // 0 = success; non-zero is a client error code from errors.xml
     EntityID partyId;
     EntityID instanceId;
     uint32_t worldId;
@@ -517,21 +517,21 @@ struct SquadResult {
     static constexpr MessageType TYPE = MessageType::SQUAD_RESULT;
 };
 
-// 副本状态下行（状态同步面；结算/销毁后 partyId 保留作终态回执）
+// Instance state downstream (state sync surface; partyId is retained after settlement/destruction as a terminal acknowledgement)
 struct SquadState {
     EntityID partyId;
     EntityID instanceId;
-    int32_t phase;               // Instance 八态 0..7（Create..Destroyed）
+    int32_t phase;               // Eight Instance states 0..7 (Create..Destroyed)
     EntityID monstersDefeated;
-    EntityID ticks;              // 玩法时钟
+    EntityID ticks;              // Gameplay clock
     int32_t goalSet;             // 0/1
-    std::vector<EntityID> monsters;  // 存活怪实体号（击杀上报对象）
+    std::vector<EntityID> monsters;  // Entity IDs of living monsters (kill-report targets)
 
     static constexpr MessageType TYPE = MessageType::SQUAD_STATE;
 };
 
 //==============================================================================
-// 系统消息
+// System messages
 //==============================================================================
 
 struct Ping {
@@ -554,17 +554,17 @@ struct ErrorMessage {
 };
 
 //==============================================================================
-// 消息头 (网络传输)
+// Message header (network transport)
 //==============================================================================
 
 #pragma pack(push, 1)
 struct MessageHeader {
-    uint32_t magic;        // 魔数 0x42575452 ("BWTR")
-    uint16_t version;      // 版本号
-    uint16_t type;         // 消息类型
-    uint32_t length;       // 消息体长度
-    uint64_t sequence;     // 序列号
-    SessionID sessionId;   // 会话ID
+    uint32_t magic;        // Magic number 0x42575452 ("BWTR")
+    uint16_t version;      // Version number
+    uint16_t type;         // Message type
+    uint32_t length;       // Message body length
+    uint64_t sequence;     // Sequence number
+    SessionID sessionId;   // Session ID
 
     static constexpr uint32_t MAGIC = 0x42575452;
     static constexpr uint16_t CURRENT_VERSION = 1;
@@ -572,7 +572,7 @@ struct MessageHeader {
 #pragma pack(pop)
 
 //==============================================================================
-// 辅助函数
+// Helper functions
 //==============================================================================
 
 inline const char* toString(MessageType type) {

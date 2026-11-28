@@ -9,7 +9,7 @@ namespace apollo::data::journal {
 
 namespace {
 
-// 行格式：seq|timestamp_ms|key|payload（key/payload 不含换行；'|" 转义原文保留）
+// Line format: seq|timestamp_ms|key|payload (key/payload contain no newlines; '|" escapes are preserved verbatim)
 bool parse_line(const std::string& line, JournalEntry& out) {
     const auto p1 = line.find('|');
     if (p1 == std::string::npos) {
@@ -40,7 +40,7 @@ std::string encode_line(const JournalEntry& e) {
     return os.str();
 }
 
-// 原子重写：tmp + rename，压薄/截断崩溃时不留半文件
+// Atomic rewrite: tmp + rename, so a crash during compact/truncate never leaves a partial file
 bool rewrite_file(const std::string& path, const std::deque<JournalEntry>& entries) {
     const std::string tmp = path + ".tmp";
     {
@@ -66,7 +66,7 @@ bool PersistJournal::ensure_handle() {
     if (out_.is_open()) {
         return true;
     }
-    // binary 打开：行原文逐位，Windows 文本模式不做换行翻译
+    // Open in binary mode: lines are byte-identical, with no newline translation by Windows text mode
     out_.open(journal_path_, std::ios::app | std::ios::binary);
     return static_cast<bool>(out_);
 }
@@ -93,7 +93,7 @@ bool PersistJournal::open() {
     }
 
     opened_ = true;
-    // 句柄开不出不拦 open（replay-only 恢复面照常）；append 逐拍重试
+    // Failure to open the handle does not fail open (the replay-only recovery surface still works); append retries each tick
     ensure_handle();
     return true;
 }
@@ -110,14 +110,14 @@ std::uint64_t PersistJournal::append(std::string key, std::string payload, std::
     e.key = std::move(key);
     e.payload = std::move(payload);
 
-    // write-ahead：先落盘，再入内存队列（常驻句柄 + 逐行 flush 耐久口径不变）
+    // write-ahead: persist to disk first, then enqueue in memory (persistent handle + per-line flush; durability contract unchanged)
     if (!ensure_handle()) {
         return 0;
     }
     out_ << encode_line(e);
     out_.flush();
     if (!out_) {
-        out_.close();  // 下拍 append 重开（自愈同旧逐行开语义）
+        out_.close();  // reopen on the next append tick (self-healing with the same per-line open semantics as before)
         return 0;
     }
 
@@ -130,7 +130,7 @@ std::size_t PersistJournal::drain(const ApplySink& sink, std::size_t max_entries
     if (!sink) {
         return 0;
     }
-    // drain 串行化：多引流者互斥（sink 里的落盘 I/O 在 journal 锁外）
+    // Serialize drain: multiple drainers are mutually exclusive (sink disk I/O runs outside the journal lock)
     std::lock_guard<std::mutex> drainLock(drainMutex_);
 
     std::size_t applied = 0;
@@ -146,8 +146,8 @@ std::size_t PersistJournal::drain(const ApplySink& sink, std::size_t max_entries
             pending_.pop_front();
         }
         if (!sink(front)) {
-            // 应用失败：条目顶回队首（此间新 append 落队尾，相对序不变——
-            // 首条失败即停（保序；失败条目下轮重试）
+            // Apply failure: push the entry back to the queue head (appends in the meantime go to the tail, preserving relative order —
+            // stop at the first failure (order is preserved; the failed entry is retried next round)
             std::lock_guard<std::mutex> lock(mutex_);
             pending_.push_front(std::move(front));
             failed = true;
@@ -157,7 +157,7 @@ std::size_t PersistJournal::drain(const ApplySink& sink, std::size_t max_entries
     }
 
     if (applied > 0) {
-        compact();  // 已应用部分压出文件
+        compact();  // Compact the applied portion out of the file
     }
     return applied;
 }
@@ -189,8 +189,8 @@ std::size_t PersistJournal::replay(const ApplySink& sink) {
 
 std::size_t PersistJournal::compact() {
     std::lock_guard<std::mutex> lock(mutex_);
-    // 先关句柄再重写：tmp+rename 换 inode（旧句柄续写=幽灵文件丢数据），
-    // Windows 更不许删打开中文件；重写后重开，开不出则下拍 append 重试
+    // Close the handle before rewriting: tmp+rename swaps the inode (a stale handle writing on would be a ghost file and lose data),
+    // Windows also forbids deleting an open file; reopen after the rewrite, and retry on the next append if opening fails
     out_.close();
     if (!rewrite_file(journal_path_, pending_)) {
         return pending_.size();

@@ -11,7 +11,7 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// 哈希工具
+// Hash utilities
 //==============================================================================
 
 class Hash {
@@ -74,12 +74,12 @@ public:
     // CityHash64
     static uint64_t cityHash64(const void* data, size_t size);
 
-    // 组合哈希（用于 uint64_t）
+    // Combined hash (for uint64_t)
     static uint64_t combineHashes(uint64_t h1, uint64_t h2) {
         return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
     }
 
-    // 将哈希转换为十六进制字符串
+    // Convert a hash to a hex string
     static std::string toHexString(const void* data, size_t size);
     static std::string toHexString(const std::vector<uint8_t>& data) {
         return toHexString(data.data(), data.size());
@@ -87,7 +87,7 @@ public:
 };
 
 //==============================================================================
-// Base64 编解码
+// Base64 encoding/decoding
 //==============================================================================
 
 class Base64 {
@@ -106,22 +106,22 @@ public:
         return std::string(bytes.begin(), bytes.end());
     }
 
-    // 获取编码后的长度
+    // Length after encoding
     static size_t encodedLength(size_t inputLength) {
         return ((inputLength + 2) / 3) * 4;
     }
 
-    // 获取解码后的长度
+    // Length after decoding
     static size_t decodedLength(const std::string& encoded);
 };
 
 //==============================================================================
-// Hex 编解码
+// Hex encoding/decoding
 //==============================================================================
 
 class Hex {
 public:
-    // 编码为十六进制字符串
+    // Encode to a hex string
     static std::string encode(const void* data, size_t size);
     static std::string encode(const std::string& str) {
         return encode(str.data(), str.size());
@@ -130,35 +130,35 @@ public:
         return encode(data.data(), data.size());
     }
 
-    // 从十六进制字符串解码
+    // Decode from a hex string
     static std::vector<uint8_t> decode(const std::string& hex);
     static std::string decodeToString(const std::string& hex) {
         auto bytes = decode(hex);
         return std::string(bytes.begin(), bytes.end());
     }
 
-    // 转大写
+    // Convert to uppercase
     static std::string toUpper(const std::string& hex);
-    // 转小写
+    // Convert to lowercase
     static std::string toLower(const std::string& hex);
 };
 
 //==============================================================================
-// 密码哈希（用于存储密码）
+// Password hashing (for stored passwords)
 //==============================================================================
 
 class PasswordHash {
 public:
-    // 使用 PBKDF2-HMAC-SHA256
+    // Uses PBKDF2-HMAC-SHA256
     static std::string pbkdf2(const std::string& password,
                               const std::string& salt,
                               int iterations = 10000,
                               size_t keyLength = 32);
 
-    // 生成随机盐
+    // Generate a random salt
     static std::string generateSalt(size_t length = 16);
 
-    // 生成密码哈希（包含盐）
+    // Generate a password hash (salt included)
     struct HashedPassword {
         std::string algorithm;
         int iterations;
@@ -169,25 +169,25 @@ public:
     static HashedPassword hash(const std::string& password,
                                int iterations = 10000);
 
-    // 验证密码
+    // Verify a password
     static bool verify(const std::string& password,
                        const HashedPassword& hashed);
 
     static bool verify(const std::string& password,
                        const std::string& storedHash);
 
-    // 格式化存储
+    // Storage format
     static std::string format(const HashedPassword& hashed);
     static HashedPassword parse(const std::string& formatted);
 };
 
 //==============================================================================
-// 简单加密（XOR）
+// Simple encryption (XOR)
 //==============================================================================
 
 class SimpleCipher {
 public:
-    // XOR 加密/解密
+    // XOR encrypt/decrypt
     static void xorCipher(const void* input, void* output, size_t size,
                          const std::string& key);
     static void xorCipher(const void* input, void* output, size_t size,
@@ -195,16 +195,16 @@ public:
     static void xorCipher(const void* input, void* output, size_t size,
                          uint64_t key);
 
-    // 重复密钥 XOR
+    // Repeating-key XOR
     static std::vector<uint8_t> xorRepeatingKey(
         const std::vector<uint8_t>& data,
         const std::vector<uint8_t>& key);
 
-    // 旋转加密
+    // Rotation cipher
     static void rotateCipher(void* data, size_t size, int8_t amount);
     static void rotateCipher(std::string& str, int8_t amount);
 
-    // 简单替换加密
+    // Simple substitution cipher
     static std::string substitutionCipher(const std::string& input,
                                          const std::string& alphabet,
                                          const std::string& key);
@@ -214,36 +214,36 @@ public:
 };
 
 //==============================================================================
-// 随机数生成
+// Random number generation
 //==============================================================================
 
 class SecureRandom {
 public:
     static void initialize();
 
-    // 生成随机字节
+    // Generate random bytes
     static void nextBytes(void* buffer, size_t size);
 
-    // 生成随机数
+    // Generate random values
     static uint8_t nextUint8();
     static uint16_t nextUint16();
     static uint32_t nextUint32();
     static uint64_t nextUint64();
 
-    // 生成范围内的随机数
+    // Generate a random value within a range
     static uint32_t nextUint32(uint32_t min, uint32_t max);
     static uint64_t nextUint64(uint64_t min, uint64_t max);
 
-    // 生成随机字符串
+    // Generate a random string
     static std::string nextString(size_t length,
                                   const std::string& charset =
                                   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
 
-    // 生成 UUID
+    // Generate a UUID
     static std::string generateUUID();
     static std::string generateUUIDv4();
 
-    // 生成 GUID (Microsoft 格式)
+    // Generate a GUID (Microsoft format)
     static std::string generateGUID();
 };
 
@@ -273,7 +273,7 @@ public:
 };
 
 //==============================================================================
-// 数据校验
+// Data checksums
 //==============================================================================
 
 class Checksum {
@@ -287,34 +287,34 @@ public:
     // CRC-16
     static uint16_t crc16(const void* data, size_t size, uint16_t polynomial = 0x8005);
 
-    // 简单校验和
+    // Plain additive checksums
     static uint8_t sum8(const void* data, size_t size);
     static uint16_t sum16(const void* data, size_t size);
     static uint32_t sum32(const void* data, size_t size);
 };
 
 //==============================================================================
-// URL 编码
+// URL encoding
 //==============================================================================
 
 class URLCodec {
 public:
-    // URL 编码
+    // URL encode / decode
     static std::string encode(const std::string& str);
     static std::string decode(const std::string& str);
 
-    // 查询字符串构建
+    // Query string building
     static std::string buildQuery(const std::vector<std::pair<std::string, std::string>>& params);
     static std::vector<std::pair<std::string, std::string>> parseQuery(const std::string& query);
 };
 
 //==============================================================================
-// 实现细节
+// Implementation details
 //==============================================================================
 
 namespace detail {
 
-// SHA-256 实现
+// SHA-256 implementation
 class SHA256 {
 public:
     static constexpr size_t HASH_SIZE = 32;
@@ -334,7 +334,7 @@ private:
     uint32_t state[8];
 };
 
-// SHA-1 实现
+// SHA-1 implementation
 class SHA1 {
 public:
     static constexpr size_t HASH_SIZE = 20;
@@ -354,7 +354,7 @@ private:
     uint32_t state[5];
 };
 
-// MD5 实现
+// MD5 implementation
 class MD5 {
 public:
     static constexpr size_t HASH_SIZE = 16;

@@ -22,11 +22,14 @@
 
 #if !defined(_WIN32)
 
-// collector 受理面真实现（POSIX）：零内部线程——受理/归档全在宿主 serve
-// 循环拍内（manager pump → 分发 handler → 原行落盘，单写者）。
+// Real implementation of the collector receive face (POSIX): zero internal
+// threads -- receive and archiving both run inside a tick of the host serve
+// loop (manager pump -> dispatch handler -> raw line to disk, single writer).
 //
-// 断连降级（logging.md §5）：collector 挂 = 各进程只写本地（发送面有界
-// 队列缓冲 + 重连补投）；本端重启 = 对端退避重拨自动恢复，归档续写。
+// Disconnect degradation (logging.md §5): if the collector dies, every process
+// just writes locally (bounded queue buffering on the send face + redelivery
+// after reconnect); if this end restarts, peers redial with backoff and
+// recover automatically, and archiving resumes appending.
 
 #ifndef APOLLO_LOGGER_CONTRACT_ROUTE_JSON
 #define APOLLO_LOGGER_CONTRACT_ROUTE_JSON ""
@@ -51,7 +54,8 @@ void on_signal(int) {
     g_run = 0;
 }
 
-// 单调毫秒（serve 泵节拍；与内核注入时钟同口径）
+// Monotonic milliseconds (serve pump tick; same contract as the
+// kernel-injected clock)
 std::uint64_t now_ms() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
@@ -84,10 +88,13 @@ int run_serve(const ServeOptions& options) {
 #endif
     }
 
-    // 归档先于链路（受理面起得来、落不下盘 = 装配错误显形）。按日滚动 +
-    // 保留份数清理（logging.md §5 collector 职责「磁盘滚动」落地；滚动语义
-    // 沿用 FileAppender 既有——关旧开新当日本名不落 rename；保留数
-    // APOLLO_LOGGER_ARCHIVE_MAX_FILES 可调，缺省 30 份，<=0 不清）。
+    // Archiving comes before the link (a receive face that comes up but cannot
+    // reach disk = assembly error made visible). Daily rotation + retention
+    // cleanup (the logging.md §5 collector "disk rotation" duty landed here;
+    // rotation semantics reuse the existing FileAppender ones -- close the old
+    // file, open the new one under its current-day name, no rename; the
+    // retention count is tunable via APOLLO_LOGGER_ARCHIVE_MAX_FILES, default
+    // 30 files, <=0 disables cleanup).
     ArchiveWriter::Config archive_config;
     archive_config.directory = options.archive_dir;
     archive_config.max_files =
@@ -104,7 +111,7 @@ int run_serve(const ServeOptions& options) {
     link::LinkManager manager(mc);
 
     link::EndpointConfig ep;
-    ep.name = "apps";  // 本端监听键（对端以各自自报名入册）
+    ep.name = "apps";  // this end's listen key (peers register under their own declared names)
     ep.host = options.host;
     ep.port = options.port;
     ep.role = link::EndpointRole::kPassive;
@@ -114,9 +121,11 @@ int run_serve(const ServeOptions& options) {
         return 1;
     }
 
-    // BI 分流 tap（logging.md §5 collector 职责——attribute-sync §8.2 的
-    // BI 旁路）：env 装配（缺省关）；预算外旁路——open 失败降级警告不拦
-    // 起机，写失败 tap 自关计数，归档主路不受影响。
+    // BI tap (logging.md §5 collector duty -- the BI bypass from
+    // attribute-sync §8.2): assembled from env (off by default); an
+    // off-budget bypass -- an open failure degrades to a warning without
+    // blocking startup, a write failure closes the tap with a counter, and
+    // the archive main path is unaffected.
     apollo::logger::BiTapConfig bi_config = apollo::logger::bi_tap_config_from_env();
     apollo::logger::BiTap bi_tap(bi_config);
     if (!bi_config.dir.empty() && !bi_tap.open()) {
@@ -124,8 +133,10 @@ int run_serve(const ServeOptions& options) {
                   << bi_config.dir << "/bi.log)" << std::endl;
     }
 
-    // 受理装配随 peer 上线（fan-out 面）；handler 只挂 930——行原文归档
-    //（保真同 follow 透传），解析仅为记账（skipped = 非结构化行）。
+    // Receive wiring happens as peers come online (fan-out face); the handler
+    // only registers 930 -- the raw line is archived (faithful passthrough,
+    // same as follow), and parsing exists purely for accounting
+    // (skipped = non-structured line).
     std::atomic<std::uint64_t> received{0};
     std::atomic<std::uint64_t> rejected{0};
     std::atomic<std::uint64_t> skipped{0};
@@ -151,13 +162,18 @@ int run_serve(const ServeOptions& options) {
                                    if (!structured) {
                                        ++skipped;
                                    }
-                                   // 逐行冲刷：采集面 durability 优先（编队日志速率
-                                   // 低，开销可忽略）——硬杀不吞缓冲，scan/follow
-                                   // 即时可见（§5 本地文件真相源同口径）。
+                                   // Flush per line: durability first on the
+                                   // collection face (fleet log rates are low,
+                                   // so the cost is negligible) -- a hard kill
+                                   // cannot swallow buffered lines, and
+                                   // scan/follow see them immediately (same
+                                   // contract as the §5 local-file source of
+                                   // truth).
                                    archive.write_line(line);
                                    if (structured) {
-                                       // BI 旁路在归档主路之后（预算外：
-                                       // 分流面任何状态不影响归档）
+                                       // BI bypass sits after the archive main
+                                       // path (off-budget: no tap state can
+                                       // affect archiving)
                                        bi_tap.observe(line, record.cat);
                                    }
                                    ++received;
@@ -194,8 +210,8 @@ int run_serve(const ServeOptions& options) {
 namespace logger {
 
 int run_serve(const ServeOptions& /*options*/) {
-    // link TCP 底座不进本批（POSIX only）：serve 在 Windows 不可用，
-    // 检索面（scan/follow）不受影响。
+    // The link TCP base is out of this batch (POSIX only): serve is
+    // unavailable on Windows; the retrieval face (scan/follow) is unaffected.
     std::cerr << "logger serve: requires the link TCP base (POSIX only)" << std::endl;
     return 1;
 }

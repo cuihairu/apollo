@@ -3,7 +3,7 @@
 
 namespace apollo::net {
 
-// RpcClient 实现
+// RpcClient implementation
 RpcClient::RpcClient(const std::string& serverAddr, int serverPort)
     : serverAddr_(serverAddr), serverPort_(serverPort) {
 }
@@ -27,9 +27,9 @@ bool RpcClient::Connect() {
     running_ = true;
     receiveThread_ = std::thread([this]() {
         while (running_) {
-            // 接收响应消息
+            // receive response messages
             Buffer buffer;
-            // TODO: 实现完整的消息接收逻辑
+            // TODO: implement complete message receive logic
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     });
@@ -69,7 +69,7 @@ void RpcClient::RemoveCallback(uint64_t requestId) {
     callbacks_.erase(requestId);
 }
 
-// RpcServer 实现
+// RpcServer implementation
 RpcServer::RpcServer(int port) : port_(port) {
 }
 
@@ -137,7 +137,7 @@ void RpcServer::AcceptLoop() {
     while (running_) {
         auto client = serverSocket_->Accept();
         if (client) {
-            // 为每个连接创建处理线程
+            // create a handler thread for each connection
             handlerThreads_.emplace_back([this, client = std::move(client)]() mutable {
                 HandleConnection(std::move(client));
             });
@@ -153,15 +153,15 @@ void RpcServer::HandleConnection(std::unique_ptr<Socket> client) {
     }
 
     while (running_) {
-        // 接收请求
+        // receive requests
         Buffer buffer;
-        // TODO: 实现完整的请求接收和处理逻辑
+        // TODO: implement complete request receive and handling logic
 
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
 
-// RpcServiceManager 实现
+// RpcServiceManager implementation
 void RpcServiceManager::RegisterService(uint32_t serviceId,
                                        std::shared_ptr<google::protobuf::Service> service) {
     if (!service) {
@@ -173,7 +173,7 @@ void RpcServiceManager::RegisterService(uint32_t serviceId,
     std::string serviceName = std::string(descriptor->full_name());
     serviceIds_[serviceName] = serviceId;
 
-    // 注册方法ID
+    // register method IDs
     for (int i = 0; i < descriptor->method_count(); ++i) {
         const auto* method = descriptor->method(i);
         methodIds_[{serviceName, std::string(method->name())}] = static_cast<uint32_t>(i);

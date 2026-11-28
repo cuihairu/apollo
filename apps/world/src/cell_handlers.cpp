@@ -21,17 +21,17 @@ namespace world_app {
 
 namespace protocol = apollo::protocol;
 
-// P1-3：Scene 持有 AOI 后内核侧直接消费 SceneAoi（Vec3/查询面）
+// P1-3: with the Scene owning AOI, the kernel side consumes SceneAoi directly (Vec3 / query surface)
 using apollo::game::world::SceneAoi;
 
 namespace {
 
-// 本 TU 沿用的日志出口别名（LAY-001 拆分面；单一定义见 cell_app.cpp）
+// Log outlet alias kept in this TU (LAY-001 split surface; single definition in cell_app.cpp)
 apollo::core::log::Logger& worldLog() {
     return cell_detail::world_log();
 }
 
-// P2-1b：契约枚举 → Scene 实体类型串（core::Entity 以字符串承载类型语义）
+// P2-1b: contract enum → Scene entity type string (core::Entity carries type semantics as a string)
 const char* entity_type_name(protocol::EntityType type) {
     switch (type) {
         case protocol::EntityType::PLAYER:   return "PLAYER";
@@ -50,35 +50,40 @@ std::vector<uint8_t> CellApp::handleCellCreateEntity(const std::vector<uint8_t>&
 
     auto msg = protocol::MessageCodec::decodeBody<protocol::CellCreateEntity>(bodyData);
 
-    // P2-1b：实体集合归 Scene（EntityManager 删除）。玩家实体经 attach 路径
-    // 入 avatars_（AOI 随 scene.enter）；非玩家实体 spawn_entity 入 entities_，
-    // 随 Scene::tick 六阶段驱动 on_update。空间路由沿 spaceToScene_（跨境同款），
-    // 未知空间落默认 scene；位置承载随 NPC AOI 玩法批（现读方为零，不设存储）。
+    // P2-1b: entity collections belong to the Scene (EntityManager removed). Player entities
+    // enter avatars_ via the attach path (AOI follows scene.enter); non-player entities are
+    // spawned into entities_ via spawn_entity and driven by on_update through the six-stage
+    // Scene::tick. Space routing uses spaceToScene_ (same for cross-border); unknown spaces
+    // fall back to the default scene. Position carrying comes with the NPC AOI gameplay batch
+    // (currently no readers, so no storage is set up).
     auto* scene = world_->find_scene(resolve_scene_id(msg.spaceId));
 
     if (scene) {
         if (msg.entityType == protocol::EntityType::PLAYER) {
-            // P0-2：双 id 复用收敛。消息面（CellCreateEntity）尚无独立 player_id
-            // 字段——这是契约缺陷，P2-3 修文补字段；P0 代码侧先把身份显式化：
-            //   玩家身份 = 创建请求当下携带的唯一玩家号（现为 entity 号派生，
-            //   修文后替换为 msg.playerId）；实体身份独立强分型；
-            //   不再把 entity_id 兼任 session_id。
+            // P0-2: converge the dual-id reuse. The message surface (CellCreateEntity) has no
+            // separate player_id field yet — a contract defect that P2-3 amends by adding it.
+            // On the P0 code side, make identities explicit first:
+            //   player identity = the unique player number carried by the create request
+            //   (currently derived from the entity id, to be replaced by msg.playerId after
+            //   the amendment); entity identity gets its own strong type;
+            //   entity_id no longer doubles as session_id.
             const auto session_id = header.sessionId;
             const auto player_id = static_cast<protocol::PlayerID>(msg.entityId);
-            // L99：落点空间随请求（旧代码忽略 msg.spaceId 一律落默认空间）
+            // L99: follow the request's landing space (old code ignored msg.spaceId and
+            // always landed in the default space)
             attachPlayerWorldSession(session_id, player_id, msg.entityId,
                                      {msg.position.x, msg.position.y, msg.position.z},
                                      msg.spaceId);
         } else {
-            // P2-1b：非玩家实体入 Scene 实体集合（随 Scene::tick 驱动）
+            // P2-1b: non-player entities join the Scene entity collection (driven by Scene::tick)
             scene->spawn_entity(std::make_shared<apollo::game::core::Entity>(
                 apollo::game::core::EntityId(msg.entityId),
                 entity_type_name(msg.entityType)));
         }
     }
 
-    // 返回确认（简化）
-    return {};  // 空响应表示成功
+    // Return an acknowledgement (simplified)
+    return {};  // empty response means success
 }
 
 std::vector<uint8_t> CellApp::handleCellDestroyEntity(const std::vector<uint8_t>& request) {
@@ -87,14 +92,15 @@ std::vector<uint8_t> CellApp::handleCellDestroyEntity(const std::vector<uint8_t>
 
     auto msg = protocol::MessageCodec::decodeBody<protocol::CellDestroyEntity>(bodyData);
 
-    // P1-3：AOI 出列由 detach 路径 scene.leave 承担（Scene 持有 AOI）
+    // P1-3: AOI removal is handled by scene.leave on the detach path (the Scene owns AOI)
     detachPlayerWorldSession(header.sessionId, msg.entityId);
-    // P2-1b：非玩家实体自 Scene 实体集合出列（玩家实体在 avatars_，由 detach 收口）
+    // P2-1b: non-player entities are removed from the Scene entity collection
+    // (player entities live in avatars_ and are closed out by detach)
     if (auto* scene = find_scene_by_entity(msg.entityId)) {
         scene->despawn_entity(apollo::game::core::EntityId(msg.entityId));
     }
 
-    return {};  // 空响应表示成功
+    return {};  // empty response means success
 }
 
 std::vector<uint8_t> CellApp::handleCellEntityMove(const std::vector<uint8_t>& request) {
@@ -103,18 +109,19 @@ std::vector<uint8_t> CellApp::handleCellEntityMove(const std::vector<uint8_t>& r
 
     auto msg = protocol::MessageCodec::decodeBody<protocol::CellEntityMove>(bodyData);
 
-    // P1-3 AOI 收敛：Scene 持有的 SceneAoi 随动；P2-1b 起实体必属 Scene
-    //（含非玩家，见 handleCellCreateEntity），无场景归属即不存在
+    // P1-3 AOI convergence: the Scene-owned SceneAoi follows the move; from P2-1b on,
+    // every entity (including non-players, see handleCellCreateEntity) must belong to a
+    // Scene — no scene ownership means it does not exist.
     if (auto* scene = find_scene_by_entity(msg.entityId)) {
         const auto entity_id = apollo::game::core::EntityId(msg.entityId);
         scene->aoi().move(entity_id,
                           SceneAoi::Vec3{msg.newPos.x, msg.newPos.y, msg.newPos.z});
 
-        // 广播移动消息给视野内玩家（viewer set 驱动，见 broadcastToViewers）
+        // Broadcast the move to in-view players (viewer-set driven, see broadcastToViewers)
         broadcastToViewers(msg.entityId, request);
     }
 
-    return {};  // 空响应表示成功
+    return {};  // empty response means success
 }
 
 std::vector<uint8_t> CellApp::handleCellCrossBorder(const std::vector<uint8_t>& request) {
@@ -122,18 +129,22 @@ std::vector<uint8_t> CellApp::handleCellCrossBorder(const std::vector<uint8_t>& 
     std::vector<uint8_t> bodyData(request.begin() + sizeof(protocol::MessageHeader), request.end());
     auto msg = protocol::MessageCodec::decodeBody<protocol::CellCrossBorder>(bodyData);
 
-    // P1-1 重写：走 scene_transfer 流程模块替换旧「字段搬运 + 瞬时 complete」
-    // 路径（六差距收口）；D16 起走 execute_migration_transfer 迁移路径——
-    // 完整运行态随迁 + 五步逐步确认（源冻结→目标准备→条件提交→路由投影→
-    // 目标激活/源清理），替换 D15 离场重建（易失态清零）路径。
+    // P1-1 rewrite: use the scene_transfer flow module in place of the old
+    // "field copying + instant complete" path (closing six gaps); from D16 on, use the
+    // execute_migration_transfer path — full runtime state migrates plus five-step staged
+    // confirmation (source freeze → target prepare → conditional commit → route projection →
+    // target activation / source cleanup), replacing the D15 departure-and-rebuild path
+    // that cleared volatile state.
     const auto route = spaceToScene_.find(static_cast<std::uint64_t>(msg.toSpace));
     if (route == spaceToScene_.end()) {
-        // 目标 space 无路由（差距 ⑥ 显式驳回面；跨 cell 转移随 P3 部署面）
+        // No route for the target space (gap 6 explicit rejection surface;
+        // cross-cell transfer comes with the P3 deployment surface)
         return {};
     }
 
-    // 玩家身份定位：优先按会话；缺失时经 Scene 的 Avatar 容器由实体号
-    // 反查（P0-2 强分型，不再把实体号当玩家号传）
+    // Locate the player identity: prefer the session; if missing, reverse-look up by entity
+    // id through the Scene's Avatar container (P0-2 strong typing — the entity id is no
+    // longer passed as a player id)
     auto session = worldSessionManager_->find_session(header.sessionId);
     apollo::game::core::PlayerId player_id{};
     if (session) {
@@ -163,16 +174,21 @@ std::vector<uint8_t> CellApp::handleCellCrossBorder(const std::vector<uint8_t>& 
     apollo::game::world::SceneTransferRequest transfer;
     transfer.player_id = player_id;
     transfer.target_scene_id = route->second;
-    // 落点：跨边界请求携带的位置（契约口径——坐标易失态不带走，以
-    // 请求落点进场；服务端权威可改）
+    // Landing point: the position carried by the cross-border request (contract terms —
+    // volatile coordinates are not carried over; enter at the requested landing point;
+    // the server may authoritatively change it)
     transfer.landing = SceneAoi::Vec3{msg.position.x, msg.position.y, msg.position.z};
 
-    // D16：显式换场走迁移路径——完整运行态随迁（实体 ID/血量/输入序号
-    // 水位），源冻结→目标准备→条件提交→路由投影→目标激活/源清理逐步确认
+    // D16: explicit scene changes take the migration path — the full runtime state moves
+    // (entity id / HP / input sequence watermark), with staged confirmation through
+    // source freeze → target prepare → conditional commit → route projection →
+    // target activation / source cleanup
     const auto outcome =
         apollo::game::world::execute_migration_transfer(*world_, *worldSessionManager_, transfer);
     if (!outcome.ok()) {
-        // 驳回/取消/提交后不一致面：单进程阶段仅可观察日志；错误下发随网关面（P1-6）
+        // Rejection / cancellation / post-commit inconsistency surface: at the
+        // single-process stage only log observation is available; error delivery comes
+        // with the gateway surface (P1-6)
         worldLog().warning("scene migration rejected: player="
                        + std::to_string(player_id.value()) + " target_scene="
                        + std::to_string(transfer.target_scene_id) + " result="
@@ -190,20 +206,20 @@ std::vector<uint8_t> CellApp::handleCombatSkillCast(const std::vector<uint8_t>& 
 
     auto msg = protocol::MessageCodec::decodeBody<protocol::CombatSkillCast>(bodyData);
 
-    // 处理技能逻辑（P2-1b：在场判定 = 实体归属某 Scene）
+    // Handle skill logic (P2-1b: presence check = entity belongs to some Scene)
     const bool caster_present = find_scene_by_entity(msg.casterId) != nullptr;
     const bool target_present = find_scene_by_entity(msg.targetId) != nullptr;
 
     if (caster_present && target_present) {
-        // 简化伤害计算
+        // Simplified damage calculation
         protocol::CombatDamage damageMsg;
         damageMsg.targetId = msg.targetId;
-        damageMsg.damage = -10;  // 固定伤害
+        damageMsg.damage = -10;  // fixed damage
         damageMsg.sourceId = msg.casterId;
 
         auto damageData = protocol::MessageCodec::encode(damageMsg);
 
-        // 广播伤害
+        // Broadcast damage
         broadcastToViewers(msg.targetId, damageData);
 
         worldLog().info("Skill cast: " + std::to_string(msg.casterId) + " -> "
@@ -215,16 +231,17 @@ std::vector<uint8_t> CellApp::handleCombatSkillCast(const std::vector<uint8_t>& 
 }
 
 void CellApp::broadcastToViewers(EntityID entity_id, const std::vector<uint8_t>& message) {
-    // P1-3：viewer set 驱动——接收集合 = 实体所在 Scene 的 SceneAoi 视野
-    // 查询（AOI 归 scene、scene_id 隔离）。下发面：每 viewer 按其会话号重编
-    // 帧头（body 原样）走 939 client_deliver 网关下行；无会话 viewer（NPC
-    // 等非玩家实体）自然落过。
+    // P1-3: viewer-set driven — the recipient set is the SceneAoi view query of the
+    // Scene the entity lives in (AOI belongs to the scene, isolated by scene_id).
+    // Delivery surface: for each viewer, re-encode the frame header with that viewer's
+    // session id (body unchanged) over the 939 client_deliver gateway downlink; viewers
+    // without a session (NPCs and other non-player entities) simply fall through.
     apollo::game::world::Scene* scene = find_scene_by_entity(entity_id);
     if (scene == nullptr) {
         return;
     }
     if (message.size() < sizeof(protocol::MessageHeader)) {
-        return;  // 残帧不广播
+        return;  // do not broadcast a truncated frame
     }
     const auto header = protocol::MessageCodec::parseHeader(message);
     const std::vector<uint8_t> body(message.begin() + sizeof(protocol::MessageHeader),
@@ -273,8 +290,9 @@ std::uint64_t CellApp::session_of_entity(EntityID entity_id,
 }
 
 apollo::game::world::Scene* CellApp::find_scene_by_entity(EntityID entity_id) {
-    // 玩家实体 → Avatar 实体号反查；非玩家实体 → Scene 实体集合直查
-    //（P0-2 强分型 + P2-1b 实体集合归 Scene；实体号唯一归属一个 scene）
+    // Player entity → reverse look-up by Avatar entity id; non-player entity → direct
+    // lookup in the Scene entity collection (P0-2 strong typing + P2-1b collections
+    // belong to the Scene; an entity id belongs to exactly one scene)
     const auto avatar_entity_id = apollo::game::core::EntityId(entity_id);
     for (apollo::game::world::Scene* scene : world_->scenes()) {
         if (scene == nullptr) {

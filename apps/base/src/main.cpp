@@ -45,15 +45,18 @@ int main(int argc, char** argv) {
         config.m1RouteJson = APOLLO_SERVICE_ROUTE_JSON;
         database::ClientConfig storage;
         storage.route_json = config.m1RouteJson;
-        // 锚点全量重报面（L19 资料归属切换：自 WorldApp 迁入）。
-        // --report-port 0 = 关；开启时 component 号必给（wire 拒 0）。
+        // Anchor full re-report face (L19 data ownership switch: migrated in
+        // from WorldApp).
+        // --report-port 0 = off; when on, the component id is mandatory
+        // (wire rejects 0).
         std::string reportHost = "127.0.0.1";
         std::uint16_t reportPort = 0;
         std::uint64_t reportComponent = 0;
         std::uint32_t reportZone = 0;
         std::uint64_t reportIntervalMs = 0;
-        // login 服务注册拨号（L123 拨号次切片）：port 0 = 关。Base 无内建
-        // 数值身份——开启注册时逻辑 ID 必须显式给（--service-logical-id）。
+        // Login service-register dial (L123 dial sub-slice): port 0 = off.
+        // Base has no built-in numeric identity — when registration is on,
+        // the logical id must be given explicitly (--service-logical-id).
         std::string serviceRegisterHost = "127.0.0.1";
         std::uint16_t serviceRegisterPort = 0;
         std::uint64_t serviceLogicalId = 0;
@@ -102,8 +105,10 @@ int main(int argc, char** argv) {
         if (!base.m1_listen_port()) throw std::runtime_error("Base listener unavailable");
         std::cout << "base ready port=" << base.m1_listen_port() << std::endl;
 
-        // login 服务注册拨号（L123 拨号次切片）：装配失败降级警告不拦启动
-        //（同 cell 注册面/World 管理侧惯例）；泵在主循环 20ms 拍内驱动。
+        // Login service-register dial (L123 dial sub-slice): assembly failure
+        // degrades to a warning without blocking startup (the same convention
+        // as the cell register face / World management side); the pump is
+        // driven inside the main loop's 20ms beat.
         std::unique_ptr<login::M1ServiceRegisterClient> serviceRegister;
         if (serviceRegisterPort != 0) {
             login::M1ServiceRegisterClientConfig src;
@@ -133,8 +138,9 @@ int main(int argc, char** argv) {
                     .count());
         };
 
-        // 恢复相位全量重报（P3-1 增量③）：启动即报 + 周期刷新（幂等
-        // intake；interval 0 = 仅启动期一报）。承载域 zone 由部署给定。
+        // Recovery-phase full re-report (P3-1 increment ③): report at startup
+        // + periodic refresh (idempotent intake; interval 0 = the startup
+        // report only). The bearer-domain zone is given by deployment.
         apollo::net::discovery::UdpBeaconTransport reportTransport;
         std::unique_ptr<apollo::game::session::FleetReporter> reporter;
         if (reportPort != 0) {

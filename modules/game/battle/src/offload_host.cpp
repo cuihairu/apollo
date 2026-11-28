@@ -20,8 +20,10 @@ bool InstanceOffloadHost::request_spawn(const InstanceSpawnRequest& request) {
     if (request.instance_id == 0 || instances_.count(request.instance_id) != 0) {
         return false;
     }
-    // 先记账后发包：受理回执可能同步回流（内存桩直呼），条目须先存在才能
-    // 承接；发不出则撤账，不留空悬 Requesting。
+    // Record before sending: the acceptance reply may flow back synchronously
+    // (in-memory stub calls directly), so the entry must exist first to
+    // receive it; if the send fails, undo the record rather than leave a
+    // dangling Requesting entry.
     instances_.emplace(request.instance_id, InstanceState{});
     const OffloadEnvelope envelope{apollo::contract::gen::MsgId::instance_spawn_request,
                                    encode(request)};
@@ -87,7 +89,9 @@ bool InstanceOffloadHost::on_envelope(const OffloadEnvelope& envelope) {
         if (it == instances_.end() || it->second.phase != InstancePhase::Running) {
             return false;
         }
-        // 投影水位严格递增（attribute-sync seq 纪律同源）：重复/倒退整包拒。
+        // Projection watermark strictly increases (same source as the
+        // attribute-sync seq discipline): duplicate/regressed frames are
+        // rejected whole.
         if (sync.snapshot_seq <= it->second.snapshot_seq) {
             return false;
         }
@@ -103,11 +107,12 @@ bool InstanceOffloadHost::on_envelope(const OffloadEnvelope& envelope) {
         if (it == instances_.end() || it->second.phase != InstancePhase::Running) {
             return false;
         }
-        // 平行数组长度必须相等（923 字段纪律）
+        // Parallel arrays must have equal length (923 field discipline)
         if (result.player_ids.size() != result.scores.size()) {
             return false;
         }
-        // 落回出账（单向：只出不进，不回写实例）
+        // Falls through to the outbound account (one-way: output only, never
+        // written back into the instance)
         if (result_sink_ != nullptr) {
             for (std::size_t i = 0; i < result.player_ids.size(); ++i) {
                 result_sink_->on_reward(static_cast<std::uint64_t>(result.player_ids[i]),
@@ -118,7 +123,7 @@ bool InstanceOffloadHost::on_envelope(const OffloadEnvelope& envelope) {
         return true;
     }
     default:
-        return false; // 919/921 是下行族，上行不受理
+        return false; // 919/921 belong to the downlink family; not accepted uplink-side
     }
 }
 

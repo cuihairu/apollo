@@ -1,24 +1,31 @@
 #pragma once
 //
-// GameConnection — L2 会话层 + L3 逻辑门面（net-abstraction.md §2/§3/§4）。
+// GameConnection -- L2 session layer + L3 logic facade (net-abstraction.md §2/§3/§4).
 //
-// 游戏逻辑唯一入口：send/subscribe/state/close，隐藏链路建立/握手/帧定界/
-// 心跳/seq-ack/水位/跨线程迁移。链路底座 = InterServerLink（L1 载体），
-// 本类在其上加客户端会话面。
+// The sole entry point for game logic: send/subscribe/state/close, hiding link
+// establishment, handshake, frame framing, heartbeat, seq-ack, watermarks, and
+// cross-thread handoff. The link base is InterServerLink (the L1 carrier); this
+// class adds a client-side session surface on top of it.
 //
-// L2 会话面：
-//   - 四通道队列（§4.1）：movement（不可靠，同 id 只发最新）/ attributes
-//     （可靠有序，LOW 可 trim）/ events（可靠有序，不丢）/ control（独立
-//     小预算，永不冻结）。水位判据 = 各通道环字节占用（§4.2）。
-//   - 三返回码（§2）：kAccepted / kTrimmedLow（入队但同通道低优先级帧被
-//     丢弃腾位）/ kBackPressured（拒收，调用方自行降级）。
-//   - 场景线程投递（§3 线程模型）：pump 只入队，handler 由 owning 线程
-//     drain_inbound() 执行——游戏逻辑无锁的前提。
-//   - Resuming（§2/§3）：同 epoch 重连 + resume 窗口内 → kResuming →
-//     on_resume（missing_seq 范围）→ kActive；过期/对端重启 = 全新会话。
+// L2 session surface:
+//   - Four channel queues (§4.1): movement (unreliable, latest frame per id) /
+//     attributes (reliable ordered, LOW may be trimmed) / events (reliable
+//     ordered, never dropped) / control (independent small budget, never
+//     frozen). Watermark criterion = per-channel ring bytes used (§4.2).
+//   - Three return codes (§2): kAccepted / kTrimmedLow (enqueued but same-channel
+//     low-priority frames were dropped to make room) / kBackPressured (rejected;
+//     the caller degrades on its own).
+//   - Scene-thread delivery (§3 thread model): pump only enqueues; handlers run
+//     on the owning thread via drain_inbound() -- the prerequisite for lock-free
+//     game logic.
+//   - Resuming (§2/§3): reconnect in the same epoch within the resume window ->
+//     kResuming -> on_resume (missing_seq range) -> kActive; expired / peer
+//     restart = brand-new session.
 //
-// 过渡面注记：四通道环每次 pump 刷入链路队列（链路自身水位仍作传输背压
-// 兜底）；真 L2-on-L0（IO 线程直刷环）随客户端传输批收敛。
+// Transitional note: each pump flushes the four channel rings into link queues
+// (the link's own watermark still serves as the transport-backpressure
+// backstop); true L2-on-L0 (IO thread flushing rings directly) will converge
+// with the client transport batch.
 
 #include <cstdint>
 #include <deque>
@@ -36,51 +43,53 @@
 
 namespace apollo::net::gameconnection {
 
-// §4.1 四通道（映射 link SendClass：movement→kDroppable，其余→kReliable）。
+// §4.1 four channels (map to link SendClass: movement->kDroppable, others->kReliable).
 enum class Channel {
-    kMovement,    // 不可靠，同 id 只发最新（带时间戳取最新）
-    kAttributes,  // 可靠有序，LOW 可 trim
-    kEvents,      // 可靠有序，不丢，满了压水位
-    kControl,     // 可靠，独立小队列保证饿不死
+    kMovement,    // Unreliable; only the latest per id (timestamp picks newest)
+    kAttributes,  // Reliable ordered; LOW may be trimmed
+    kEvents,      // Reliable ordered, never dropped; full ring pushes watermark
+    kControl,     // Reliable; independent small queue prevents starvation
 };
 
-// 通道内优先级（attributes 的 trim/拒收分级行为依据）。
+// Intra-channel priority (basis for attributes' trim/reject tiering).
 enum class Priority {
     kLow,
     kNormal,
     kHigh,
 };
 
-// §2 会话状态。kResuming = 断线重连恢复窗口（re-attach 握手期 + resume
-// 回调执行中）；kClosed 含链路 kIdle（未挂传输）。
+// §2 session states. kResuming = reconnect recovery window (re-attach handshake
+// plus resume callback execution); kClosed includes link kIdle (no transport attached).
 enum class SessionState {
-    kHandshaking,  // 握手未完成（无 resume 候选）
-    kActive,       // 握手完成，业务可收发
-    kResuming,     // 重连恢复窗口
-    kClosed,       // 断连/未挂传输
+    kHandshaking,  // Handshake not complete (no resume candidate)
+    kActive,       // Handshake complete; traffic can be sent/received
+    kResuming,     // Reconnect recovery window
+    kClosed,       // Disconnected / no transport attached
 };
 
-// §2 三返回码：入队 / 入队但同通道低优先级帧被丢弃腾位（结果统计上报）/
-// 拒收（调用方自行降级，如跳过本次同步帧）。
+// §2 three return codes: enqueued / enqueued but same-channel low-priority frames
+// dropped to make room (reported in result stats) / rejected (caller degrades on
+// its own, e.g. skips this sync frame).
 enum class SendCode {
     kAccepted,
     kTrimmedLow,
     kBackPressured,
 };
 
-// L2 会话配置：四通道环容量 + 投递队列深度 + resume 窗口。
+// L2 session config: four channel ring capacities + delivery queue depth + resume window.
 struct SessionConfig {
     std::uint64_t movement_capacity_bytes = 64 * 1024;
     std::uint64_t attributes_capacity_bytes = 256 * 1024;
     std::uint64_t events_capacity_bytes = 256 * 1024;
     std::uint64_t control_capacity_bytes = 16 * 1024;
-    std::uint32_t inbound_queue_depth = 256;  // 场景线程投递队列深度（溢出丢最旧）
-    std::uint64_t resume_ttl_ms = 30000;      // resume 窗口（0 = 禁用恢复）
+    std::uint32_t inbound_queue_depth = 256;  // Scene-thread delivery queue depth (drop oldest on overflow)
+    std::uint64_t resume_ttl_ms = 30000;      // Resume window (0 = recovery disabled)
 };
 
-// §2 resume 回调负载：missing_seq 范围 = 断线时「已发出未确认」的 reliable
-// seq 区间（链路同 epoch 重发已保证传输恰一次；上层据范围决定快照补发，
-// attribute-sync §6）。
+// §2 resume callback payload: the missing_seq range = the reliable seq interval
+// "sent but unacked" at disconnect (link same-epoch retransmission already
+// guarantees exactly-once delivery; the upper layer decides snapshot resend based
+// on the range, attribute-sync §6).
 struct ResumeInfo {
     std::uint32_t first_missing_seq = 0;
     std::uint32_t last_missing_seq = 0;
@@ -88,17 +97,17 @@ struct ResumeInfo {
 };
 
 struct SessionSink {
-    std::function<void()> on_active;   // 握手完成（全新或恢复后均发）
-    std::function<void(const ResumeInfo&)> on_resume;  // 仅恢复成功路径
+    std::function<void()> on_active;   // Handshake complete (fires for new and recovered sessions)
+    std::function<void(const ResumeInfo&)> on_resume;  // Successful recovery path only
     std::function<void(apollo::net::link::LinkDownReason)> on_closed;
 };
 
 struct SessionStats {
-    std::uint64_t trimmed_low_dropped = 0;   // TRIMMED_LOW 腾位丢弃帧数
-    std::uint64_t movement_overwritten = 0;  // movement 同 id 覆盖数
-    std::uint64_t movement_dropped = 0;      // movement 环满丢最旧数
-    std::uint64_t inbound_dropped = 0;       // 投递队列溢出丢帧数
-    std::uint64_t resumes = 0;               // resume 成功次数
+    std::uint64_t trimmed_low_dropped = 0;   // Frames dropped to make room (TRIMMED_LOW)
+    std::uint64_t movement_overwritten = 0;  // movement same-id overwrites
+    std::uint64_t movement_dropped = 0;      // movement oldest-dropped on full ring
+    std::uint64_t inbound_dropped = 0;       // Frames dropped on delivery-queue overflow
+    std::uint64_t resumes = 0;               // Successful resumes
 };
 
 class GameConnection {
@@ -110,55 +119,57 @@ public:
     GameConnection(const GameConnection&) = delete;
     GameConnection& operator=(const GameConnection&) = delete;
 
-    // 挂已连传输（连接器/监听器产出）。断线重连 = 再 attach。
+    // Attach a connected transport (from a connector/listener). Reconnect = attach again.
     void attach(std::unique_ptr<apollo::net::link::ILinkTransport> transport,
                 std::uint64_t now_ms);
 
-    // 宿主泵：四通道环刷入链路（链路背压即停，留环下拍再刷）→ 读传输/
-    // 拆帧/入投递队列/心跳与 cut 计时。返回 false = 链路已断。
+    // Host pump: flush channel rings into the link (stop on link backpressure,
+    // leave the remainder in the ring for the next pump) -> read transport /
+    // split frames / enqueue for delivery / heartbeat and cut timing. false = link down.
     bool pump(std::uint64_t now_ms);
 
-    // 场景线程投递：owning 线程调用，执行 pump 期积压的 handler（§3 线程
-    // 模型：回调只发生在场景线程）。溢出丢最旧（计数 session_stats）。
+    // Scene-thread delivery: called on the owning thread, runs handlers queued
+    // during pump (§3 thread model: callbacks only happen on the scene thread).
+    // Overflow drops the oldest (counted in session_stats).
     void drain_inbound();
 
-    // 唯一发送入口。channel 定四通道语义；priority 参与 attributes 的
-    // trim/拒收分级（§4.2 行为表）。
+    // Sole send entry point. channel selects the four-channel semantics;
+    // priority participates in attributes' trim/reject tiering (§4.2 behavior table).
     SendCode send(std::uint16_t msg_id, const std::vector<std::uint8_t>& payload,
                   Channel ch, Priority p);
     SendCode send(std::uint16_t msg_id, const std::uint8_t* payload, std::size_t size,
                   Channel ch, Priority p);
 
-    // 订阅（handler 由 owning 线程 drain_inbound() 执行，不在 pump 线程）。
+    // Subscribe (handler runs on the owning thread via drain_inbound(), not the pump thread).
     void subscribe(std::uint16_t msg_id, apollo::net::link::Dispatcher::Handler handler);
 
-    // 路由表与域白名单（装配期注入；不装 = 默认开放）。
+    // Route table and domain whitelist (injected at assembly time; none set = open by default).
     void set_route_table(const apollo::net::link::RouteTable* table);
     void allow_domain(std::string domain);
 
-    // 会话事件面（on_resume 仅同 epoch 重连 + 窗口内成功路径）。
+    // Session event surface (on_resume only on a same-epoch reconnect that succeeds within the window).
     void set_session_sink(SessionSink sink);
 
     SessionState state() const;
 
-    // 主动断连。
+    // Explicit disconnect.
     void close(const std::string& reason);
 
-    // 内部访问（测试/装配用）。
+    // Internal access (for tests / assembly).
     apollo::net::link::InterServerLink& link() { return link_; }
     const apollo::net::link::InterServerLink::Stats& stats() const { return link_.stats(); }
     const SessionStats& session_stats() const { return session_stats_; }
-    // 各通道环字节占用（§4.2 水位判据可见性）。
+    // Per-channel ring bytes used (exposes the §4.2 watermark criterion).
     std::uint64_t channel_bytes(Channel ch) const;
 
 private:
     struct Pending {
         std::uint16_t msg_id;
         Priority priority = Priority::kNormal;
-        std::vector<std::uint8_t> payload;  // 业务载荷（不含 id 信封）
+        std::vector<std::uint8_t> payload;  // Application payload (excluding id envelope)
     };
 
-    static constexpr std::size_t kWField = 2;  // u16 msg id 信封
+    static constexpr std::size_t kWField = 2;  // u16 msg id envelope
     static std::uint64_t wire_size(std::size_t body_size) {
         return apollo::net::link::kFrameHeaderSize + apollo::net::link::kFrameTailSize +
                kWField + body_size;
@@ -173,8 +184,8 @@ private:
 
     SendCode admit_movement(std::uint16_t msg_id, Pending&& f);
     SendCode admit_attributes(ChannelQueue& q, Priority p, std::uint64_t sz, Pending&& f);
-    // events / control FIFO：freeze_at_cut = events（§4.2 reliable 冻结行），
-    // control 豁免。
+    // events / control FIFO: freeze_at_cut = events (§4.2 reliable freeze row);
+    // control is exempt.
     SendCode admit_fifo(ChannelQueue& q, Pending&& f, bool freeze_at_cut);
     void flush_channels();
     bool forward_front(ChannelQueue& q, apollo::net::link::SendClass cls);
@@ -188,7 +199,8 @@ private:
 
     ChannelQueue queues_[4];  // kMovement/kAttributes/kEvents/kControl
 
-    // 场景线程投递队列（pump 线程生产、owning 线程消费——本类跨线程面）。
+    // Scene-thread delivery queue (produced by pump thread, consumed by owning
+    // thread -- this class's cross-thread surface).
     struct Inbound {
         std::uint16_t msg_id;
         std::vector<std::uint8_t> payload;
@@ -197,11 +209,11 @@ private:
     std::deque<Inbound> inbound_queue_;
     std::unordered_map<std::uint16_t, apollo::net::link::Dispatcher::Handler> handlers_;
 
-    // resume 记账（断线时快照，重连握手完成后判定）。
+    // Resume bookkeeping (snapshotted at disconnect, decided after the reconnect handshake).
     std::uint64_t last_pump_ms_ = 0;
     bool ever_up_ = false;
     bool resume_pending_ = false;
-    bool resuming_now_ = false;  // on_resume 回调执行窗口内（state() 观测面）
+    bool resuming_now_ = false;  // Inside the on_resume callback (as seen by state())
     std::uint64_t epoch_at_down_ = 0;
     std::uint64_t down_ms_ = 0;
     std::uint32_t missing_lo_ = 0;

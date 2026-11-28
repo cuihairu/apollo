@@ -6,12 +6,13 @@ namespace apollo::game::world {
 
 Scene* World::create_scene(const SceneDescriptor& descriptor) {
     if (!descriptor.is_valid()) {
-        return nullptr;  // 未绑定地图资产的 descriptor 拒绝建场
+        return nullptr;  // reject scene creation for a descriptor with no map asset bound
     }
 
     const auto scene_id = next_scene_id_++;
     auto scene = std::make_unique<Scene>(scene_id, descriptor.map_name);
-    // AOI 网格随 descriptor 初始化（宽度/高度/网格/视野半径来自地图资产声明）
+    // Initialize the AOI grid from the descriptor (width/height/grid/view
+    // radius all come from the map asset declaration)
     scene->aoi() = SceneAoi(descriptor.width, descriptor.height, descriptor.grid_size,
                             descriptor.view_radius);
 
@@ -31,8 +32,10 @@ bool World::destroy_scene(std::uint64_t scene_id) {
         if (!instance->is_destroyed()) return false;
         instances_.erase(instance->id());
     }
-    // 先摘顺序表再删场：scenes_.erase 即析构 Scene，反向次序会在顺序表
-    // 里解引用悬垂指针比 scene_id（use-after-free，sanitizer 树实抓）
+    // Remove from the order list before deleting the scene: scenes_.erase
+    // destructs the Scene right away, and doing it the other way round would
+    // dereference a dangling pointer while comparing scene_id in the order
+    // list (use-after-free, caught live on the sanitizer tree)
     for (auto order_it = scene_order_.begin(); order_it != scene_order_.end(); ++order_it) {
         if (*order_it && (*order_it)->scene_id() == scene_id) {
             scene_order_.erase(order_it);
@@ -52,7 +55,7 @@ const std::vector<Scene*>& World::scenes() const noexcept {
 
 InstancePtr World::create_instance(std::uint64_t scene_id, const std::string& name) {
     if (scenes_.count(scene_id) == 0 || find_instance_by_scene(scene_id)) {
-        return nullptr;  // 场景不存在
+        return nullptr;  // scene does not exist
     }
     const auto instance_id = next_instance_id_++;
     auto instance = std::make_shared<Instance>(instance_id, scene_id, name);

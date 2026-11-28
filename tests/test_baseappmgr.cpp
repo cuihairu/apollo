@@ -18,12 +18,13 @@ namespace {
         } \
     } while (0)
 
-// baseappmgr（调度面）目录裁决与路由解析测试。
-// 纯内存目录操作，不启动网络。
+// baseappmgr (scheduling face) directory adjudication and route resolution
+// tests.
+// Purely in-memory directory operations; no network started.
 bool test_baseappmgr_directory_and_route() {
     std::cout << "Running: test_baseappmgr_directory_and_route..." << std::endl;
 
-    online_directory::OnlineDirectory mgr(0); // 不 start()，只测目录方法
+    online_directory::OnlineDirectory mgr(0); // no start(); directory methods only
 
     apollo::game::base::SessionBinding binding;
     binding.session_id = 9001;
@@ -51,7 +52,7 @@ bool test_baseappmgr_directory_and_route() {
     TEST_ASSERT(resolvedAssignment->route_version == 1, "route version resolved");
     TEST_ASSERT(resolvedAssignment->instance_id == 200, "instance id resolved");
 
-    // 按 session 反查（playerId=0 时走目录解析）
+    // Reverse lookup by session (playerId=0 routes through directory resolution)
     const auto resolvedBySession = mgr.resolveWorldAssignment(0, 9001);
     TEST_ASSERT(resolvedBySession.has_value(), "assignment resolved via session");
     TEST_ASSERT(resolvedBySession->world_id == 3, "world id resolved via session");
@@ -74,8 +75,9 @@ bool test_baseappmgr_directory_and_route() {
     return true;
 }
 
-// 准入闸门（P3-1 增量③：恢复相位排他——gate 关闭期 bindSession/assignWorld
-// 拒新，开放后恢复；未设闸门恒放行）。
+// Admission gate (P3-1 increment 3: restore-phase exclusivity — while the
+// gate is closed, bindSession/assignWorld reject new entries, resuming once
+// open; with no gate set, always admitted).
 bool test_baseappmgr_admission_gate() {
     std::cout << "Running: test_baseappmgr_admission_gate..." << std::endl;
 
@@ -87,7 +89,7 @@ bool test_baseappmgr_admission_gate() {
     apollo::game::base::WorldAssignment assignment;
     assignment.world_id = 3;
 
-    // 无闸门：恒放行
+    // No gate: always admitted
     TEST_ASSERT(mgr.bindSession(2001, binding), "no gate: bind admitted");
     TEST_ASSERT(mgr.assignWorld(2001, assignment), "no gate: assign admitted");
     TEST_ASSERT(mgr.unbindSession(9101), "cleanup bind");
@@ -95,13 +97,13 @@ bool test_baseappmgr_admission_gate() {
     bool open = false;
     mgr.set_admission_gate([&open]() { return open; });
 
-    // 恢复相位排他：拒新
+    // Restore-phase exclusivity: new entries rejected
     TEST_ASSERT(!mgr.bindSession(2002, binding), "closed gate: bind rejected");
     TEST_ASSERT(!mgr.assignWorld(2002, assignment), "closed gate: assign rejected");
     TEST_ASSERT(!mgr.findPlayerBySession(9101).has_value(),
                 "rejected bind left no locator entry");
 
-    // 收敛开放：恢复放行
+    // Converged open: resuming admission
     open = true;
     TEST_ASSERT(mgr.bindSession(2002, binding), "open gate: bind admitted");
     TEST_ASSERT(mgr.assignWorld(2002, assignment), "open gate: assign admitted");
@@ -110,9 +112,11 @@ bool test_baseappmgr_admission_gate() {
     return true;
 }
 
-// 更新排空闸（backup-revive §8 路1 缺口接线：排空指令 → apollo::game::base::WorldAssignment/
-// 落点指派跳过更新窗内的进程）：drain 置位期 bindSession/assignWorld 拒新，
-// 关闭后恢复；与恢复相位准入闸共用闸门语义（§9.6），排空不挡查询。
+// Update drain gate (backup-revive §8 route 1 gap wiring: drain command →
+// apollo::game::base::WorldAssignment placement assignment skips processes
+// inside the update window): while drain is set, bindSession/assignWorld
+// reject new entries, resuming once cleared; shares gate semantics with the
+// restore-phase admission gate (§9.6), but drain does not block queries.
 bool test_baseappmgr_update_drain() {
     std::cout << "Running: test_baseappmgr_update_drain..." << std::endl;
 
@@ -124,12 +128,13 @@ bool test_baseappmgr_update_drain() {
     apollo::game::base::WorldAssignment assignment;
     assignment.world_id = 3;
 
-    // 排空前：恒放行
+    // Before drain: always admitted
     TEST_ASSERT(!mgr.drain_active(), "drain flag starts off");
     TEST_ASSERT(mgr.bindSession(3001, binding), "before drain: bind admitted");
     TEST_ASSERT(mgr.assignWorld(3001, assignment), "before drain: assign admitted");
 
-    // 排空置位：拒新落点/新绑定（更新窗内编队不接新玩家）
+    // Drain set: new placements/new bindings rejected (a formation inside the
+    // update window takes no new players)
     mgr.set_drain(true);
     TEST_ASSERT(mgr.drain_active(), "drain flag on");
     binding.session_id = 9202;
@@ -138,7 +143,7 @@ bool test_baseappmgr_update_drain() {
     TEST_ASSERT(!mgr.findPlayerBySession(9202).has_value(),
                 "rejected bind left no locator entry");
 
-    // 排空关闭：恢复放行（已有条目不受排空影响）
+    // Drain cleared: resuming admission (existing entries unaffected by drain)
     mgr.set_drain(false);
     TEST_ASSERT(!mgr.drain_active(), "drain flag off");
     TEST_ASSERT(mgr.bindSession(3002, binding), "drain off: bind admitted");
@@ -150,8 +155,9 @@ bool test_baseappmgr_update_drain() {
     return true;
 }
 
-// §6 死亡行窗口处置透传（G-1 收尾批遗留项）：进程壳 → 目录批量反查 +
-// 窗口满扫描。供数走 intake（restore-not-kick 面，增量③）。
+// §6 dead-row window disposition passthrough (leftover from the G-1 close-out
+// batch): process shell → bulk directory reverse lookup + window-full sweep.
+// Data flows via intake (restore-not-kick face, increment 3).
 bool test_baseappmgr_window_disposition_passthrough() {
     std::cout << "Running: test_baseappmgr_window_disposition_passthrough..."
               << std::endl;
@@ -182,7 +188,8 @@ namespace base = apollo::game::base;
     TEST_ASSERT(mgr.intake_directory_full_report(report) == 4, "intake 4 条");
     TEST_ASSERT(mgr.directory().size() == 4, "目录 4 条目");
 
-    // Zone 行反查：zone2 → 3 条进窗口；反查键 0 拒绝
+    // Zone-row reverse lookup: zone2 → 3 entries enter the window; lookup key
+    // 0 rejected
     TEST_ASSERT(mgr.suspend_zone_sessions(2, 100, 50) == 3, "zone2 挂起 3 条");
     TEST_ASSERT(mgr.suspend_zone_sessions(0, 100, 50) == 0, "zone=0 不处置");
     TEST_ASSERT(mgr.directory().find(3001)->state ==
@@ -192,12 +199,13 @@ namespace base = apollo::game::base;
                     session::PlayerDirectory::EntryState::Online,
                 "zone3 条目不受牵连");
 
-    // gateway 行反查：gw9 → 3004 进窗口
+    // Gateway-row reverse lookup: gw9 → 3004 enters the window
     TEST_ASSERT(mgr.suspend_gateway_sessions(9, 100, 50) == 1, "gw9 挂起 1 条");
     TEST_ASSERT(mgr.suspend_gateway_sessions(0, 100, 50) == 0, "gateway=0 不处置");
 
-    // 窗口满扫描：未到期无终结，到期 4 条全终结（resume 面 1001 例已在
-    // player_directory 契约单测覆盖）
+    // Window-full sweep: before expiry nothing is finalized; at expiry all 4
+    // are finalized (the resume-face 1001 case is already covered by the
+    // player_directory contract unit tests)
     TEST_ASSERT(mgr.sweep_suspended(149) == 0, "窗口内 sweep 无终结");
     TEST_ASSERT(mgr.sweep_suspended(150) == 4, "到期 sweep 终结 4 条");
     TEST_ASSERT(mgr.directory().size() == 0, "目录清空");
@@ -207,8 +215,10 @@ namespace base = apollo::game::base;
     return true;
 }
 
-// ---- 玩家迁移编排真链路（P0-2 路 2 ①③④；两 zone 真 M1 面 + mgr 编排）。
-// Windows 桩树 M1 面缺席——护栏跳过（base_avatar 真链路组同款）。
+// ---- Player migration orchestration real chain (P0-2 route 2 (1)(3)(4);
+// two zones with real M1 faces + mgr orchestration).
+// The Windows stub tree lacks M1 faces — guard skips it (same as the
+// base_avatar real-chain group).
 #if !defined(_WIN32)
 bool test_baseappmgr_migrate_player() {
     std::cout << "Running: test_baseappmgr_migrate_player..." << std::endl;
@@ -217,7 +227,7 @@ bool test_baseappmgr_migrate_player() {
     namespace session = apollo::game::session;
 namespace base = apollo::game::base;
 
-    // 隔离数据目录护栏
+    // Isolated data-directory guard
     struct Dir {
         std::string path;
         explicit Dir(std::string p) : path(std::move(p)) {
@@ -231,7 +241,7 @@ namespace base = apollo::game::base;
         }
     } oldDir("baseappmgr_mig_old_data"), newDir("baseappmgr_mig_new_data");
 
-    // 空闲端口探针（同存活取双端口，拿完即关）
+    // Idle port probe (bind two ports while alive, close immediately after)
     std::uint16_t srcM1 = 0, dstM1 = 0;
     {
         apollo::net::link::TcpListener a, b;
@@ -246,7 +256,7 @@ namespace base = apollo::game::base;
         cfg.workerThreads = 1;
         cfg.autoSaveIntervalMs = 10;
         cfg.host = "127.0.0.1";
-        cfg.port = 39107;  // 旧 REP 面已退役，占位端口
+        cfg.port = 39107;  // old REP face retired, placeholder port
         cfg.dataDir = dir + "/players";
         cfg.journalPath = dir + "/journal/persist.log";
         cfg.m1Port = m1port;
@@ -256,7 +266,8 @@ namespace base = apollo::game::base;
         return cfg;
     };
 
-    // 老 zone：播种 + 激活（脏锚——① freeze 排段后 ② 快照才 flush 到位）
+    // Old zone: seed + activate (dirty anchor — (1) freeze drains the segment
+    // first, then (2) the snapshot flushes)
     player_store::PlayerStoreConfig oldCfg = zoneCfg(oldDir.path, srcM1);
     {
         player_store::PlayerData seed;
@@ -280,14 +291,15 @@ namespace base = apollo::game::base;
         oldZone.findAvatar(42)->mark_dirty("migrate_drill");
     }
 
-    // 新 zone：空载起（承接 937 + 现场拉 935/936）
+    // New zone: starts empty (accepts 937 + pulls 935/936 in place)
     player_store::PlayerStoreConfig newCfg = zoneCfg(newDir.path, dstM1);
     player_store::PlayerStore newZone(newCfg);
     newZone.start();
     TEST_ASSERT(newZone.m1_listen_port() == dstM1, "new zone m1 face up");
 
-    // mgr：条目（epoch=1, zone=0）+ 快照发布捕获桩（拨出面用域内同一份
-    // 契约路由表——set_m1_face 存的 route json）
+    // mgr: entry (epoch=1, zone=0) + snapshot-publish capture stub (the dial
+    // face uses the same in-domain contract route table — the route json
+    // stored by set_m1_face)
     online_directory::OnlineDirectory mgr(0);
     mgr.set_m1_face(0, APOLLO_BASEAPP_CONTRACT_ROUTE_JSON);
     std::atomic<int> snapshotCalls{0};
@@ -309,7 +321,8 @@ namespace base = apollo::game::base;
     }
     TEST_ASSERT(mgr.directory().find(42)->anchor_epoch == 1, "entry epoch 1");
 
-    // 编排：① 933 → ③ 937（新 zone 现场拉）→ ④ 改指 + 立即推
+    // Orchestration: (1) 933 → (3) 937 (new zone pulls in place) →
+    // (4) rehome + push immediately
     const auto res = mgr.migratePlayer(42, "127.0.0.1", srcM1,
                                        "127.0.0.1", dstM1, 5);
     TEST_ASSERT(res.ok, std::string("migration ok: ") + res.error_message);
@@ -319,7 +332,8 @@ namespace base = apollo::game::base;
                 "step timings monotonic");
     TEST_ASSERT(snapshotCalls.load() >= 1, "snapshot pushed immediately (§9.2-4)");
 
-    // 老侧：Transferring 停留（⑤ 老进程摘除随排空退场——批记边界）
+    // Old side: stays in Transferring ((5) old-process removal exits with the
+    // drain — batch-noted boundary)
     {
         auto avatar = oldZone.findAvatar(42);
         TEST_ASSERT(avatar != nullptr
@@ -327,7 +341,8 @@ namespace base = apollo::game::base;
                     "old side stays Transferring");
         TEST_ASSERT(!avatar->needs_save(), "old side journal drained");
     }
-    // 新侧：接权生效（Online + binding + home zone + 档案落盘）
+    // New side: authority handover effective (Online + binding + home zone +
+    // profile flushed to disk)
     {
         auto avatar = newZone.findAvatar(42);
         TEST_ASSERT(avatar != nullptr
@@ -341,15 +356,17 @@ namespace base = apollo::game::base;
         TEST_ASSERT(reader.loadPlayer(42, migrated) && migrated.level == 6,
                     "flushed profile landed");
     }
-    // 目录：改指 + epoch 键推进（旧 epoch 回执拒已在 test_moved_epoch_bump
-    // 目录单测覆盖——mgr 无 resume 透传，双锚裁决在 zone 侧）
+    // Directory: rehomed + epoch key advanced (rejection of stale-epoch
+    // acknowledgments is covered by the test_moved_epoch_bump directory unit
+    // test — mgr has no resume passthrough; dual-anchor adjudication is on the
+    // zone side)
     {
         const auto* entry = mgr.directory().find(42);
         TEST_ASSERT(entry != nullptr && entry->zone_id == 5
                         && entry->anchor_epoch == 2,
                     "directory rehomed with new epoch");
     }
-    // 前置拒绝：未知玩家 / zone=0
+    // Precondition rejections: unknown player / zone=0
     TEST_ASSERT(!mgr.migratePlayer(999, "127.0.0.1", srcM1,
                                    "127.0.0.1", dstM1, 5).ok,
                 "unknown player rejected");
@@ -357,9 +374,11 @@ namespace base = apollo::game::base;
                                    "127.0.0.1", dstM1, 0).ok,
                 "target zone 0 rejected");
 
-    // 编排命令入口（942→943 dispatch 路；fleetctl 同一帧形）：
-    // 未知玩家经 942 进 → 943 出（ok=false + error 透传，request_id 回显）；
-    // 坏帧（截 body）→ ErrorMessage 同族惯例
+    // Orchestration command entry (942→943 dispatch route; same frame shape
+    // as fleetctl):
+    // unknown player enters via 942 → exits via 943 (ok=false + error
+    // passthrough, request_id echoed);
+    // bad frame (truncated body) → ErrorMessage per the same-family convention
     {
         migration::MigrateRequest req{8801, 999, "127.0.0.1", srcM1,
                                       "127.0.0.1", dstM1, 5};
@@ -374,7 +393,7 @@ namespace base = apollo::game::base;
     {
         auto frame = migration::encodeFrame(migration::MigrateRequest{
             8802, 42, "127.0.0.1", srcM1, "127.0.0.1", dstM1, 5});
-        frame.resize(frame.size() - 3);  // 截 body
+        frame.resize(frame.size() - 3);  // truncate body
         auto reply = mgr.dispatchRequest(frame);
         auto header = protocol::MessageCodec::parseHeader(reply);
         TEST_ASSERT(header.type

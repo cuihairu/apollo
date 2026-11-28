@@ -1,6 +1,6 @@
 /**
  * @file crypto_checksum.cpp
- * @brief Adler-32/CRC/累加和校验
+ * @brief Adler-32/CRC/checksum sum
  */
 
 #include "apollo/utils/crypto.h"
@@ -10,7 +10,7 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// Checksum 实现
+// Checksum implementation
 //==============================================================================
 
 uint32_t Checksum::adler32(const void* data, size_t size, uint32_t initial) {

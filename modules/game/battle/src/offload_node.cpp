@@ -21,7 +21,7 @@ bool InstanceOffloadNode::on_envelope(const OffloadEnvelope& envelope) {
     }
     switch (envelope.msg) {
     case apollo::contract::gen::MsgId::instance_spawn_request: {
-        // 单 scene 单开进程：一次受理，二拉拒（§1.3 副本进程行）
+        // One process per scene: accept once, reject a second spawn (§1.3 replica process row)
         if (spawned_) {
             return false;
         }
@@ -34,8 +34,10 @@ bool InstanceOffloadNode::on_envelope(const OffloadEnvelope& envelope) {
         runtime_ = std::make_unique<apollo::game::battle::BattleRuntime>(
             request.instance_id, world_seed_, this);
         spawned_ = true;
-        // ack-on-accept（ADR-017）：受理点回执即回，无同步就绪回包——
-        // 就绪经目录 Advertise 可见（骨架期由宿主 notify_ready 钩子承载）
+        // ack-on-accept (ADR-017): the reply goes out at the acceptance point,
+        // with no synchronous ready round-trip — readiness becomes visible via
+        // the directory Advertise (during the skeleton phase carried by the
+        // host's notify_ready hook)
         InstanceSpawnReply reply;
         reply.instance_id = instance_id_;
         reply.accepted = true;
@@ -51,12 +53,13 @@ bool InstanceOffloadNode::on_envelope(const OffloadEnvelope& envelope) {
             input.instance_id != instance_id_) {
             return false;
         }
-        // 输入对齐实例 tick 轴：排队待拍（tick() 消费到拍输入）
+        // Inputs are aligned to the instance tick axis: queued to await their
+        // tick (tick() consumes inputs due at the tick)
         inbox_.push_back(std::move(input));
         return true;
     }
     default:
-        return false; // 920/922/923 是上行族，实例侧不受理
+        return false; // 920/922/923 belong to the uplink family; not accepted instance-side
     }
 }
 
@@ -64,7 +67,8 @@ bool InstanceOffloadNode::ensure_begun() {
     if (begun_) {
         return true;
     }
-    // 参战玩家按输入首现懒入场（enter 段收集）；BattleRuntime 拒重复入场
+    // Participants join lazily on first appearance in an input (collected by
+    // the enter segment); BattleRuntime rejects duplicate entry
     for (const auto& queued : inbox_) {
         runtime_->enter_player(static_cast<std::uint64_t>(queued.player_id));
     }
@@ -79,21 +83,24 @@ bool InstanceOffloadNode::tick(std::uint64_t tick) {
     const bool repeated_tick =
         last_tick_ >= 0 && static_cast<std::uint64_t>(last_tick_) >= tick;
     if (!spawned_ || finished_ || abandoned_ || repeated_tick) {
-        return false; // 拍号严格递增（回放时间轴纪律，clock-and-time）
+        return false; // tick numbers strictly increase (replay timeline discipline, clock-and-time)
     }
     if (!ensure_begun()) {
-        // 尚无参战者：空拍容忍（入拍等待），拍号仍前进
+        // No participants yet: empty ticks are tolerated (waiting for entry),
+        // but the tick number still advances
         last_tick_ = static_cast<std::int64_t>(tick);
         return true;
     }
 
-    // 消费到拍输入，拍后迟到丢弃；opcodes 展开 = 每 opcode 一条运行时输入
+    // Consume inputs due at the tick; late arrivals after the tick are
+    // dropped; opcodes expand = one runtime input per opcode
     std::vector<apollo::game::battle::BattleInput> inputs;
     std::vector<BattleInputMsg> remaining;
     remaining.reserve(inbox_.size());
     for (auto& queued : inbox_) {
         if (queued.tick < static_cast<std::int64_t>(tick)) {
-            continue; // 迟到丢弃（错误面语义随玩法批；骨架期静默）
+            continue; // dropped as late (error-surface semantics arrive with the
+                      // gameplay batch; silent during the skeleton phase)
         }
         if (queued.tick > static_cast<std::int64_t>(tick)) {
             remaining.push_back(std::move(queued));
@@ -112,7 +119,8 @@ bool InstanceOffloadNode::tick(std::uint64_t tick) {
     runtime_->tick(static_cast<std::uint32_t>(tick), inputs);
     last_tick_ = static_cast<std::int64_t>(tick);
 
-    // 每拍出投影（易失态投影编码随 battle-determinism 定型，骨架期恒空）
+    // Emit a projection each tick (volatile-state projection encoding is
+    // settled by battle-determinism; empty during the skeleton phase)
     BattleStateSync sync;
     sync.instance_id = instance_id_;
     sync.tick = last_tick_;
@@ -129,9 +137,10 @@ bool InstanceOffloadNode::settle() {
         return false;
     }
     if (!ensure_begun()) {
-        return false; // 无参战者不成战斗（begin 语义同 runtime）
+        return false; // no participants means no battle (begin semantics same as runtime)
     }
-    // 五段收尾：Rewarding 段经本类 on_reward 捕获（player_id 全序，含 0 分）
+    // Five-stage closeout: the Rewarding stage is captured via on_reward here
+    // (player_id in full order, including zero scores)
     runtime_->finish();
     finished_ = true;
 
@@ -143,7 +152,8 @@ bool InstanceOffloadNode::settle() {
     result.scores = result_scores_;
     return send_msg(uplink_, apollo::contract::gen::MsgId::battle_result,
                     encode(result));
-    // 自灭：finished_ = true，实例条目由宿主收割（teardown = 结算后自灭 §3）
+    // Self-retire: finished_ = true; the host reaps the instance entry
+    // (teardown = self-retire after settlement, §3)
 }
 
 void InstanceOffloadNode::abandon() {

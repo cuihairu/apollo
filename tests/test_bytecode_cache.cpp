@@ -1,17 +1,17 @@
-// Lua 字节码缓存测试（scripting-lua.md §3.5）。
+// Lua bytecode cache tests (scripting-lua.md §3.5).
 //
-// 覆盖：
-//   - manifest 行解析（合法/坏 hex/字段缺失/注释行）
-//   - 缓存命中（"b" 装载 + cache_hits 计数）
-//   - 三失效规则回退：源 hash 变 / 格式签名变 / 产物损坏
-//   - 产物过 hash 闸但 "b" 装载失败 → 兜底回退源码
-//   - 清单缺失 / 清单无该条目 → 回退（计 miss）
-//   - env 未设：缓存面零计数（统计只反映缓存面本身）
-//   - load_contract 走缓存（§3.4 × §3.5 交汇）
+// Coverage:
+//   - manifest line parsing (valid / bad hex / missing fields / comment lines)
+//   - cache hit ("b" load + cache_hits count)
+//   - three invalidation-rule fallbacks: source hash change / format signature change / artifact corruption
+//   - artifact passes the hash gate but "b" load fails -> backstop fallback to source
+//   - manifest missing / no entry in manifest -> fallback (counted as miss)
+//   - env unset: zero counters on the cache face (stats reflect only the cache face itself)
+//   - load_contract goes through the cache (intersection of §3.4 x §3.5)
 //
-// 测试内自产 .luac + manifest（luaL_loadbufferx + lua_dump，与 lua_precompile
-// 工具同路径）；cache 目录每用例独立，落盘全程 binary 模式（Windows 文本
-// 模式 CRLF 坑），remove_all 前所有句柄已闭合。
+// The test produces its own .luac + manifest (luaL_loadbufferx + lua_dump, same path as the
+// lua_precompile tool); each case has its own cache directory, everything is written in binary mode
+// (Windows text-mode CRLF pitfall), and all handles are closed before remove_all.
 
 #include <lua.hpp>
 
@@ -67,7 +67,7 @@ void write_manifest(const fs::path& dir, const std::string& text) {
     ASSERT_NO_FATAL_FAILURE(write_bytes(dir / "manifest", bytes));
 }
 
-// 与 lua_precompile 工具同路径的自产产物：源编译 → dump。
+// Self-produced artifact via the same path as the lua_precompile tool: compile source -> dump.
 std::vector<std::uint8_t> compile_chunk(const char* name, const std::string& src) {
     lua_State* L = luaL_newstate();
     EXPECT_NE(L, nullptr);
@@ -83,7 +83,7 @@ std::vector<std::uint8_t> compile_chunk(const char* name, const std::string& src
     return bytes;
 }
 
-// 合法 manifest 条目行（三元组全对 → 命中面）。
+// Valid manifest entry line (all three fields correct -> hit face).
 std::string manifest_line(const char* name, const std::string& src,
                           const std::vector<std::uint8_t>& bc) {
     std::string line = std::string(name) + '\t';
@@ -98,7 +98,7 @@ std::string manifest_line(const char* name, const std::string& src,
 
 void cleanup_dir(const fs::path& dir) {
     std::error_code ec;
-    fs::remove_all(dir, ec);  // 句柄全闭合后调用（Windows 存活期坑）
+    fs::remove_all(dir, ec);  // Call after all handles are closed (Windows handle-lifetime pitfall)
 }
 
 ScriptConfig make_config() {
@@ -110,7 +110,7 @@ ScriptConfig make_config() {
 
 }  // namespace
 
-// ── manifest 解码面 ──────────────────────────────────────
+// ---- manifest decoding face ----
 
 TEST(BytecodeCache, ParseManifestLine) {
     ManifestEntry e;
@@ -120,16 +120,16 @@ TEST(BytecodeCache, ParseManifestLine) {
     EXPECT_EQ(e.bytecode_hash, 0xfedcba9876543210ULL);
     EXPECT_EQ(e.format_sig, "55/4/8/8/8");
 
-    EXPECT_FALSE(parse_manifest_line("boot\tzzzz\t0123456789abcdef\tsig", e));   // 坏 hex
-    EXPECT_FALSE(parse_manifest_line("boot\t0123456789abcdef\tsig", e));         // 3 字段
-    EXPECT_FALSE(parse_manifest_line("\t0123456789abcdef\t0123456789abcdef\tsig", e)); // 空名
-    EXPECT_FALSE(parse_manifest_line("boot\t0123456789abcdef\t0123456789abcdef\t", e)); // 空 sig
-    EXPECT_FALSE(parse_manifest_line("# comment", e));                            // 注释行
+    EXPECT_FALSE(parse_manifest_line("boot\tzzzz\t0123456789abcdef\tsig", e));   // Bad hex
+    EXPECT_FALSE(parse_manifest_line("boot\t0123456789abcdef\tsig", e));         // 3 fields
+    EXPECT_FALSE(parse_manifest_line("\t0123456789abcdef\t0123456789abcdef\tsig", e)); // Empty name
+    EXPECT_FALSE(parse_manifest_line("boot\t0123456789abcdef\t0123456789abcdef\t", e)); // Empty sig
+    EXPECT_FALSE(parse_manifest_line("# comment", e));                            // Comment line
 
     EXPECT_EQ(to_hex(0xdeadbeefULL), "00000000deadbeef");
 }
 
-// ── 命中面 ──────────────────────────────────────────────
+// ---- hit face ----
 
 TEST(BytecodeCache, CacheHitCountsAndRuns) {
     const std::string src = "result = (41 + 1) == 42";
@@ -146,7 +146,7 @@ TEST(BytecodeCache, CacheHitCountsAndRuns) {
         EXPECT_TRUE(rt.get_global_bool("result"));
         EXPECT_EQ(rt.stats().cache_hits, 1u);
         EXPECT_EQ(rt.stats().cache_misses, 0u);
-        // 同 chunk 再装载 = 再命中。
+        // Loading the same chunk again = another hit.
         EXPECT_TRUE(rt.call_string("boot", src));
         EXPECT_EQ(rt.stats().cache_hits, 2u);
     }
@@ -154,21 +154,21 @@ TEST(BytecodeCache, CacheHitCountsAndRuns) {
     cleanup_dir(dir);
 }
 
-// ── 三失效规则回退 ──────────────────────────────────────
+// ---- three invalidation-rule fallbacks ----
 
 TEST(BytecodeCache, SourceHashMismatchFallsBack) {
     const std::string src = "result = true";
     fs::path dir = make_cache_dir("srch");
     const auto bc = compile_chunk("boot", src);
     ASSERT_NO_FATAL_FAILURE(write_bytes(dir / "boot.luac", bc));
-    // 清单源 hash 对应另一份源（源变未重跑管线）。
+    // The manifest source hash corresponds to a different source (source changed without rerunning the pipeline).
     ASSERT_NO_FATAL_FAILURE(
         write_manifest(dir, manifest_line("boot", "result = false", bc) + "\n"));
 
     set_env(kBytecodeCacheEnv, dir.string().c_str());
     {
         ScriptRuntime rt(make_config());
-        EXPECT_TRUE(rt.call_string("boot", src));  // 回退源码编译，语义不变
+        EXPECT_TRUE(rt.call_string("boot", src));  // Falls back to compiling source; semantics unchanged
         EXPECT_TRUE(rt.get_global_bool("result"));
         EXPECT_EQ(rt.stats().cache_hits, 0u);
         EXPECT_EQ(rt.stats().cache_misses, 1u);
@@ -182,7 +182,7 @@ TEST(BytecodeCache, BytecodeCorruptedFallsBack) {
     fs::path dir = make_cache_dir("corrupt");
     const auto bc = compile_chunk("boot", src);
     ASSERT_NO_FATAL_FAILURE(write_manifest(dir, manifest_line("boot", src, bc) + "\n"));
-    // 产物损坏（清单 hash 对，文件不对——落盘面损坏/篡改）。
+    // Corrupted artifact (manifest hash matches, file does not -- on-disk damage/tampering).
     const std::string garbage = "\x1bLua\x55" "truncated-garbage";
     ASSERT_NO_FATAL_FAILURE(write_bytes(
         dir / "boot.luac",
@@ -205,7 +205,7 @@ TEST(BytecodeCache, FormatSignatureMismatchFallsBack) {
     fs::path dir = make_cache_dir("fmtsig");
     const auto bc = compile_chunk("boot", src);
     ASSERT_NO_FATAL_FAILURE(write_bytes(dir / "boot.luac", bc));
-    // 格式签名来自另一 Lua 构建（版本/尺寸集不同）。
+    // Format signature comes from another Lua build (different version/size set).
     std::string line = manifest_line("boot", src, bc);
     line = line.substr(0, line.rfind('\t') + 1) + "999/1/2/4/8";
     ASSERT_NO_FATAL_FAILURE(write_manifest(dir, line + "\n"));
@@ -221,13 +221,13 @@ TEST(BytecodeCache, FormatSignatureMismatchFallsBack) {
     cleanup_dir(dir);
 }
 
-// ── 未命中面 ──────────────────────────────────────────────
+// ---- miss face ----
 
 TEST(BytecodeCache, InvalidBytecodeFallsBackAfterHash) {
     const std::string src = "result = true";
     fs::path dir = make_cache_dir("bload");
-    // hash 闸自洽（清单 hash = 文件 hash），但文件不是合法 bytecode——
-    // "b" 装载失败 → 兜底回退源码（装载永不因缓存失败）。
+    // Hash gate is self-consistent (manifest hash = file hash), but the file is not valid bytecode --
+    // "b" load fails -> backstop fallback to source (loading never fails because of the cache).
     const std::string garbage = "this is not bytecode at all";
     const std::vector<std::uint8_t> bytes(garbage.begin(), garbage.end());
     ASSERT_NO_FATAL_FAILURE(write_bytes(dir / "boot.luac", bytes));
@@ -251,7 +251,7 @@ TEST(BytecodeCache, InvalidBytecodeFallsBackAfterHash) {
 }
 
 TEST(BytecodeCache, ManifestMissingFallsBack) {
-    fs::path dir = make_cache_dir("nomanifest");  // 目录在、manifest 不在
+    fs::path dir = make_cache_dir("nomanifest");  // Directory present, manifest absent
     set_env(kBytecodeCacheEnv, dir.string().c_str());
     {
         ScriptRuntime rt(make_config());
@@ -273,7 +273,7 @@ TEST(BytecodeCache, EntryMissingCountsMiss) {
     set_env(kBytecodeCacheEnv, dir.string().c_str());
     {
         ScriptRuntime rt(make_config());
-        EXPECT_TRUE(rt.call_string("boot", src));  // 清单无 "boot" 条目
+        EXPECT_TRUE(rt.call_string("boot", src));  // No "boot" entry in the manifest
         EXPECT_EQ(rt.stats().cache_hits, 0u);
         EXPECT_EQ(rt.stats().cache_misses, 1u);
     }
@@ -290,7 +290,7 @@ TEST(BytecodeCache, EnvUnsetMeansNoCacheStats) {
     EXPECT_EQ(rt.stats().cache_misses, 0u);
 }
 
-// ── §3.4 × §3.5 交汇：契约表装载走缓存 ───────────────────
+// ---- §3.4 x §3.5 intersection: contract table loading goes through the cache ----
 
 TEST(BytecodeCache, LoadContractUsesCache) {
     const std::string src = R"(

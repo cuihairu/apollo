@@ -9,20 +9,20 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 支持的通信类型
+// Supported transport types
 //==============================================================================
 
 enum class TransportType : uint8_t {
     Unknown     = 0,
-    SharedMemory = 1,  // 共享内存
+    SharedMemory = 1,  // shared memory
     UnixSocket  = 2,  // Unix Domain Socket
     Tcp         = 3,  // TCP Socket
     Udp         = 4,  // UDP Socket
-    Pipe        = 5,  // 命名管道 (Windows)
-    File        = 6   // 文件映射
+    Pipe        = 5,  // named pipe (Windows)
+    File        = 6   // file mapping
 };
 
-// TransportType 转字符串
+// TransportType to string
 inline const char* transportToString(TransportType type) {
     switch (type) {
         case TransportType::SharedMemory: return "shm";
@@ -45,7 +45,7 @@ inline TransportType transportFromString(const std::string& str) {
     return TransportType::Unknown;
 }
 
-// 通信类型位掩码（用于组合多种类型）
+// Transport-type bitmask (for combining several types)
 enum class TransportMask : uint8_t {
     None          = 0b000000,
     SharedMemory  = 0b000001,
@@ -57,7 +57,7 @@ enum class TransportMask : uint8_t {
     All           = 0b111111
 };
 
-// 运算符重载
+// Operator overloads
 inline TransportMask operator|(TransportMask a, TransportMask b) {
     return static_cast<TransportMask>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
 }
@@ -71,49 +71,49 @@ inline bool hasTransport(TransportMask mask, TransportType type) {
 }
 
 //==============================================================================
-// 优先级定义（本地优先）
+// Priority definitions (local first)
 //==============================================================================
 
 enum class EndpointPriority : uint8_t {
-    SharedMemory  = 1,  // 最高优先级：同进程共享内存
-    UnixSocket    = 2,  // 同机 Unix Socket
+    SharedMemory  = 1,  // highest priority: same-process shared memory
+    UnixSocket    = 2,  // same-host Unix socket
     LocalTcp       = 3,  // localhost TCP
-    SameSubnet     = 4,  // 同子网 TCP
-    CrossSubnet    = 5,  // 跨子网 TCP
-    Remote         = 6   // 远程
+    SameSubnet     = 4,  // same-subnet TCP
+    CrossSubnet    = 5,  // cross-subnet TCP
+    Remote         = 6   // remote
 };
 
 //==============================================================================
-// 服务ID 编码（64位 long 分段）
+// Service-ID encoding (64-bit long, segmented)
 //==============================================================================
 /*
- * 64位服务ID 分段设计：
+ * 64-bit service-ID layout:
  *
- * Bit 63-56 (8位):  数据中心/机房 ID
- * Bit 55-48 (8位):  服务器/主机 ID
- * Bit 47-40 (8位):  进程/服务类型 ID
- * Bit 39-32 (8位):  实例编号
- * Bit 31-16 (16位): 端口号
- * Bit 15-0  (16位): 序列号/校验
+ * Bit 63-56 (8 bits):  data-center ID
+ * Bit 55-48 (8 bits):  server/host ID
+ * Bit 47-40 (8 bits):  process/service-type ID
+ * Bit 39-32 (8 bits):  instance number
+ * Bit 31-16 (16 bits): port number
+ * Bit 15-0  (16 bits): sequence/checksum
  *
- * 示例: 0x01 02 03 04 1F90 0001
- *        --  --  --  -- ---- ----
- *        DC  Host Type Inst Port Seq
+ * Example: 0x01 02 03 04 1F90 0001
+ *          --  --  --  -- ---- ----
+ *          DC  Host Type Inst Port Seq
  *
- * 通过 ID 可以快速判断：
- * - 数据中心是否相同（Bit 63-56）
- * - 主机是否相同（Bit 55-48）
- * - 是否本地服务（DC + Host 都为 0 表示本地）
- * - 端口号（Bit 31-16）
+ * The ID supports quick checks of:
+ * - whether the data center matches (Bit 63-56)
+ * - whether the host matches (Bit 55-48)
+ * - whether it is a local service (DC + Host both 0 means local)
+ * - the port number (Bit 31-16)
  */
 
 struct ServiceId {
-    uint8_t  dataCenter = 0;   // 数据中心 ID (0-255)
-    uint8_t  host = 0;         // 主机 ID (0-255, 0 表示本地)
-    uint8_t  serviceType = 0;   // 服务类型 ID
-    uint8_t  instance = 0;      // 实例编号
-    uint16_t port = 0;         // 端口号
-    uint16_t sequence = 0;      // 序列号
+    uint8_t  dataCenter = 0;   // data-center ID (0-255)
+    uint8_t  host = 0;         // host ID (0-255, 0 means local)
+    uint8_t  serviceType = 0;   // service-type ID
+    uint8_t  instance = 0;      // instance number
+    uint16_t port = 0;         // port number
+    uint16_t sequence = 0;      // sequence number
 
     uint64_t toUint64() const {
         return (static_cast<uint64_t>(dataCenter) << 56) |
@@ -135,21 +135,21 @@ struct ServiceId {
         return id;
     }
 
-    // 判断是否本地服务
+    // Whether this is a local service
     bool isLocal() const {
         return dataCenter == 0 && host == 0;
     }
 
-    // 获取优先级
+    // Get the priority
     EndpointPriority getPriority() const {
         if (isLocal()) {
-            // 本地服务根据支持的传输类型进一步细分
+            // Local services subdivide further by supported transport
             return EndpointPriority::LocalTcp;
         }
         return EndpointPriority::Remote;
     }
 
-    // 生成字符串表示
+    // Generate the string form
     std::string toString() const {
         char buf[32];
         snprintf(buf, sizeof(buf), "%02X%02X%02X%02X%04X%04X",
@@ -159,32 +159,32 @@ struct ServiceId {
 };
 
 //==============================================================================
-// 扩展的端点地址信息（五元组）
+// Extended endpoint address info (five-tuple)
 //==============================================================================
 
 struct EndpointAddress {
-    // 源地址（服务端）
-    std::string serverHost;      // 服务器地址
-    uint16_t serverPort = 0;     // 服务器端口
+    // Source address (server)
+    std::string serverHost;      // server address
+    uint16_t serverPort = 0;     // server port
 
-    // 目标地址（客户端，用于反向连接）
+    // Target address (client, for reverse connections)
     std::string clientHost;
     uint16_t clientPort = 0;
 
-    // 传输协议
+    // Transport protocol
     std::string protocol = "tcp";  // tcp, udp, unix
 
-    // Unix Socket 路径
+    // Unix socket path
     std::string unixPath;
 
-    // 共享内存名称
+    // Shared-memory name
     std::string shmName;
 
-    // 判断是否本地可达
+    // Whether locally reachable
     bool isLocalAccessible(const std::string& localHost = "127.0.0.1") const {
-        // 1. 共享内存：总是本地
-        // 2. Unix Socket：总是本地
-        // 3. TCP: 检查是否 localhost 或 0.0.0.0
+        // 1. Shared memory: always local
+        // 2. Unix socket: always local
+        // 3. TCP: check whether localhost or 0.0.0.0
         if (protocol == "unix" || !shmName.empty()) return true;
         return serverHost == "127.0.0.1" ||
                serverHost == "localhost" ||
@@ -192,7 +192,7 @@ struct EndpointAddress {
                serverHost == localHost;
     }
 
-    // 获取连接字符串（用于 Channel）
+    // Get the connection string (for Channel)
     std::string getConnectionString() const {
         if (protocol == "unix") {
             return "unix://" + unixPath;
@@ -205,33 +205,33 @@ struct EndpointAddress {
 };
 
 //==============================================================================
-// 扩展的服务端点信息
+// Extended service endpoint info
 //==============================================================================
 
 struct ServiceEndpointEx : public ServiceEndpoint {
-    // 支持的传输类型掩码
+    // Supported-transport bitmask
     TransportMask transportMask = TransportMask::Tcp;
 
-    // 各传输类型的地址信息
-    EndpointAddress shmAddress;      // 共享内存地址
-    EndpointAddress unixAddress;     // Unix Socket 地址
-    EndpointAddress tcpAddress;      // TCP 地址
+    // Address info per transport type
+    EndpointAddress shmAddress;      // shared-memory address
+    EndpointAddress unixAddress;     // Unix socket address
+    EndpointAddress tcpAddress;      // TCP address
 
-    // 扩展信息
-    std::string pid;                 // 进程 ID（用于验证）
-    uint32_t startTime = 0;           // 服务启动时间
+    // Extended info
+    std::string pid;                 // process ID (for validation)
+    uint32_t startTime = 0;           // service start time
 
-    // 部署信息
-    std::string dataCenter;          // 数据中心
-    std::string rack;                // 机架
-    std::string host;                // 主机名
-    uint8_t hostId = 0;              // 主机ID
+    // Deployment info
+    std::string dataCenter;          // data center
+    std::string rack;                // rack
+    std::string host;                // host name
+    uint8_t hostId = 0;              // host ID
 
-    // 优先级（计算得出）
+    // Priority (computed)
     EndpointPriority priority = EndpointPriority::Remote;
 
     //==========================================================================
-    // 根据 ServiceId 生成 ID
+    // Generate an ID from a ServiceId
     //==========================================================================
 
     static std::string generateId(const ServiceId& sid) {
@@ -244,20 +244,20 @@ struct ServiceEndpointEx : public ServiceEndpoint {
     }
 
     //==========================================================================
-    // 获取最佳连接地址（本地优先）
+    // Get the best connection address (local first)
     //==========================================================================
 
     EndpointAddress getBestAddress(const std::string& localHost = "127.0.0.1") const {
-        // 优先级顺序
-        // 1. 共享内存
+        // Priority order
+        // 1. Shared memory
         if (hasTransport(transportMask, TransportType::SharedMemory)) {
-            // 检查是否可访问（同一进程或同主机）
+            // Check accessibility (same process or same host)
             if (shmAddress.isLocalAccessible(localHost)) {
                 return shmAddress;
             }
         }
 
-        // 2. Unix Socket
+        // 2. Unix socket
         if (hasTransport(transportMask, TransportType::UnixSocket)) {
             if (unixAddress.isLocalAccessible(localHost)) {
                 return unixAddress;
@@ -269,12 +269,12 @@ struct ServiceEndpointEx : public ServiceEndpoint {
             return tcpAddress;
         }
 
-        // 4. 远程 TCP
+        // 4. Remote TCP
         return tcpAddress;
     }
 
     //==========================================================================
-    // 获取特定类型的地址
+    // Get the address for a specific type
     //==========================================================================
 
     EndpointAddress getAddress(TransportType type) const {
@@ -288,7 +288,7 @@ struct ServiceEndpointEx : public ServiceEndpoint {
     }
 
     //==========================================================================
-    // 判断是否支持某种传输类型
+    // Whether a transport type is supported
     //==========================================================================
 
     bool supportsTransport(TransportType type) const {
@@ -296,14 +296,14 @@ struct ServiceEndpointEx : public ServiceEndpoint {
     }
 
     //==========================================================================
-    // 计算本地优先级
+    // Compute the local priority
     //==========================================================================
 
     void calculatePriority(const std::string& localDataCenter = "0",
                            const std::string& localHost = "0",
                            const std::string& localSubnet = "") {
         if (dataCenter == localDataCenter && host == localHost) {
-            // 同主机
+            // Same host
             if (hasTransport(transportMask, TransportType::SharedMemory)) {
                 priority = EndpointPriority::SharedMemory;
             } else if (hasTransport(transportMask, TransportType::UnixSocket)) {
@@ -312,25 +312,25 @@ struct ServiceEndpointEx : public ServiceEndpoint {
                 priority = EndpointPriority::LocalTcp;
             }
         } else if (dataCenter == localDataCenter) {
-            // 同数据中心
+            // Same data center
             priority = EndpointPriority::SameSubnet;
         } else {
-            // 跨数据中心
+            // Cross data center
             priority = EndpointPriority::CrossSubnet;
         }
     }
 
     //==========================================================================
-    // 序列化/反序列化
+    // Serialize / deserialize
     //==========================================================================
 
-    // 转换为 JSON（包含所有扩展信息）
+    // Convert to JSON (carrying all extended info)
     std::string toJsonEx() const;
 
-    // 从 JSON 解析
+    // Parse from JSON
     static ServiceEndpointEx fromJsonEx(const std::string& json);
 
-    // 从基础 ServiceEndpoint 转换
+    // Convert from a base ServiceEndpoint
     static ServiceEndpointEx fromBase(const ServiceEndpoint& base) {
         ServiceEndpointEx ex;
         ex.id = base.id;
@@ -344,7 +344,7 @@ struct ServiceEndpointEx : public ServiceEndpoint {
         return ex;
     }
 
-    // 转换为基础 ServiceEndpoint
+    // Convert to a base ServiceEndpoint
     ServiceEndpoint toBase() const {
         ServiceEndpoint base;
         base.id = id;
@@ -360,12 +360,12 @@ struct ServiceEndpointEx : public ServiceEndpoint {
 };
 
 //==============================================================================
-// 本地优先端点选择器
+// Local-first endpoint selector
 //==============================================================================
 
 class LocalFirstSelector {
 public:
-    // 配置
+    // Configuration
     struct Config {
         std::string localDataCenter = "0";
         std::string localHost = "0";
@@ -374,20 +374,22 @@ public:
         bool preferUnixSocket = true;
     };
 
-    // 不用 `= Config{}` 默认实参：NSDMI 类在 GCC 下作为默认实参于外围类
-    // 未完结时不可用（编译错误），双构造等价且各编译器可移植
+    // No `= Config{}` default argument: an NSDMI class is unavailable as a
+    // default argument in GCC while the enclosing class is incomplete
+    // (compile error); the dual constructors are equivalent and portable
+    // across compilers
     LocalFirstSelector()
         : config_() {}
     explicit LocalFirstSelector(const Config& config)
         : config_(config) {}
 
-    // 从端点列表中选择最佳端点
+    // Select the best endpoint from a list
     ServiceEndpointEx select(const std::vector<ServiceEndpointEx>& endpoints) const;
 
-    // 过滤出本地可达的端点
+    // Filter down to locally reachable endpoints
     std::vector<ServiceEndpointEx> filterLocal(const std::vector<ServiceEndpointEx>& endpoints) const;
 
-    // 按优先级排序
+    // Sort by priority
     std::vector<ServiceEndpointEx> sortByPriority(std::vector<ServiceEndpointEx> endpoints) const;
 
 private:
@@ -395,26 +397,26 @@ private:
 };
 
 //==============================================================================
-// 在 ServiceEndpoint 基础上扩展元数据字段
+// Extended metadata fields on top of ServiceEndpoint
 //==============================================================================
 
-// 扩展元数据键名
+// Extended metadata key names
 namespace MetaKeys {
-    constexpr const char* TRANSPORTS = "transports";        // 支持的传输类型 "shm|unix|tcp"
-    constexpr const char* SHM_PATH = "shm_path";          // 共享内存路径
-    constexpr const char* UNIX_PATH = "unix_path";        // Unix Socket 路径
-    constexpr const char* DATA_CENTER = "datacenter";     // 数据中心
-    constexpr const char* RACK = "rack";                   // 机架
-    constexpr const char* HOST = "host";                   // 主机名
-    constexpr const char* HOST_ID = "host_id";             // 主机ID
-    constexpr const char* PID = "pid";                    // 进程ID
-    constexpr const char* START_TIME = "start_time";       // 启动时间
-    constexpr const char* PRIORITY = "priority";           // 优先级
-    constexpr const char* WEIGHT = "weight";               // 权重
-    constexpr const char* VERSION = "version";             // 版本号
+    constexpr const char* TRANSPORTS = "transports";        // supported transports "shm|unix|tcp"
+    constexpr const char* SHM_PATH = "shm_path";          // shared-memory path
+    constexpr const char* UNIX_PATH = "unix_path";        // Unix socket path
+    constexpr const char* DATA_CENTER = "datacenter";     // data center
+    constexpr const char* RACK = "rack";                   // rack
+    constexpr const char* HOST = "host";                   // host name
+    constexpr const char* HOST_ID = "host_id";             // host ID
+    constexpr const char* PID = "pid";                    // process ID
+    constexpr const char* START_TIME = "start_time";       // start time
+    constexpr const char* PRIORITY = "priority";           // priority
+    constexpr const char* WEIGHT = "weight";               // weight
+    constexpr const char* VERSION = "version";             // version
 }
 
-// 在 metadata 中设置传输类型
+// Set transport types in metadata
 inline void setTransports(ServiceEndpoint& endpoint, TransportMask mask) {
     std::vector<std::string> types;
     if (hasTransport(mask, TransportType::SharedMemory)) types.push_back("shm");
@@ -431,7 +433,7 @@ inline void setTransports(ServiceEndpoint& endpoint, TransportMask mask) {
     endpoint.metadata[MetaKeys::TRANSPORTS] = value;
 }
 
-// 从 metadata 读取传输类型
+// Read transport types from metadata
 inline TransportMask parseTransports(const ServiceEndpoint& endpoint) {
     auto it = endpoint.metadata.find(MetaKeys::TRANSPORTS);
     if (it == endpoint.metadata.end()) return TransportMask::Tcp;
@@ -439,7 +441,7 @@ inline TransportMask parseTransports(const ServiceEndpoint& endpoint) {
     TransportMask mask = TransportMask::None;
     std::string value = it->second;
 
-    // 简单解析
+    // Simple parsing
     if (value.find("shm") != std::string::npos)
         mask = mask | TransportMask::SharedMemory;
     if (value.find("unix") != std::string::npos)

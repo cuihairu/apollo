@@ -1,18 +1,25 @@
 #pragma once
 
-// 日志 push 客户端（L4：logging.md §5 collector 形态的发送面——各进程
-// logger 双出口的第二出口传输适配器；ADR-013「push 留接口」的落地面）。
+// Log push client (L4: the send face of the logging.md §5 collector shape —
+// the transport adapter for the second outlet of each process's dual-outlet
+// logger; the landing face of ADR-013's "keep the push interface" decision).
 //
-// 断连降级（logging.md §5 失败语义）：内部有界队列缓冲（collector 挂 =
-// 只写本地），重连后按序补投；队列顶格丢新计数（本地文件恒为真相源，
-// 丢推不丢账）。收集永不构成运行依赖：push 不阻塞、不抛、零业务反馈。
+// Disconnect degradation (logging.md §5 failure semantics): an internal
+// bounded queue buffers frames (collector down = local writes only), then
+// re-delivers in order after reconnect; the queue drops newest when full and
+// counts it (the local file is always the source of truth; a dropped push
+// never loses the ledger). Collection never constitutes a runtime dependency:
+// push does not block, does not throw, and gives no business feedback.
 //
-// 线程纪律：push 供 logger 写路径任意线程调用（互斥入队即回）；链路
-// 收发/重连/补投全在内部泵线程（单写者）。链路面 = InterServerLink
-// active 端点 → collector（apps/logger serve）。
+// Threading discipline: push may be called from any thread on the logger write
+// path (it enqueues under the mutex and returns); all link traffic,
+// reconnects, and re-delivery happen on the internal pump thread (single
+// writer). Link face = InterServerLink active endpoint → collector
+// (apps/logger serve).
 //
-// Windows：link TCP 底座不进本批（POSIX only）——退空件（push 恒落地，
-// 本地文件照写），调用面无 #if。
+// Windows: the link TCP base is not part of this batch (POSIX only) — degrades
+// to a stub (push always lands; the local file is still written), no #if at
+// call sites.
 
 #include <atomic>
 #include <cstddef>
@@ -32,10 +39,10 @@ namespace apollo::net::logpush {
 
 struct LogPushClientConfig {
     std::string host = "127.0.0.1";
-    std::uint16_t port = 9102;    // collector serve 监听口
-    std::string route_json;       // 契约路由 JSON 路径（空 = start 失败显形）
-    std::string self_name;        // 本进程组件名（握手身份 = proc 键同源）
-    std::size_t queue_cap = 4096; // 断连缓冲上限（顶格丢新）
+    std::uint16_t port = 9102;    // collector serve listen port
+    std::string route_json;       // Contract route JSON path (empty = start fails visibly)
+    std::string self_name;        // This process's component name (handshake identity shares the proc key source)
+    std::size_t queue_cap = 4096; // Disconnect buffer cap (drops newest when full)
     std::uint32_t pump_interval_ms = 50;
 };
 
@@ -47,18 +54,19 @@ public:
     LogPushClient(const LogPushClient&) = delete;
     LogPushClient& operator=(const LogPushClient&) = delete;
 
-    // 装配（路由表缺失/坏路径 = false 降级为本地-only，不 throw）
+    // Assembly (missing route table / bad path = false, degrading to local-only, no throw)
     bool start();
     void stop();
 
-    // logger 写路径调用面：入队即回（顶格丢新 = false）。行内容 = 结构化
-    // 行原文（六键 logfmt，structured.h 契约）。
+    // Call face for the logger write path: enqueue and return (returns false
+    // when the queue is full and the newest frame is dropped). Line content =
+    // the raw structured line (six-key logfmt, structured.h contract).
     bool push(std::string structured_line);
 
-    // 观察面
+    // Observation face
     bool connected() const;
-    std::uint64_t pushed() const;   // 已被链路受理（含断连排队）
-    std::uint64_t dropped() const;  // 顶格拒收
+    std::uint64_t pushed() const;   // Accepted by the link (including disconnect-queued frames)
+    std::uint64_t dropped() const;  // Rejected because the queue was full
     std::size_t queued() const;
 
 private:
@@ -66,7 +74,7 @@ private:
 
     LogPushClientConfig config_;
     std::deque<std::string> queue_;
-    mutable std::mutex queue_mutex_;  // queued() 观测面 const 锁
+    mutable std::mutex queue_mutex_;  // const lock for the queued() observation face
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> pushed_{0};
     std::atomic<std::uint64_t> dropped_{0};

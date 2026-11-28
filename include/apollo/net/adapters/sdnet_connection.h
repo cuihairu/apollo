@@ -11,12 +11,13 @@ namespace apollo {
 namespace net {
 namespace adapters {
 
-// ========== SDNet 具体实现类 ==========
+// ========== SDNet concrete implementation classes ==========
 
 /**
- * @brief SDNet 连接实现
+ * @brief SDNet connection implementation
  *
- * 包装 ISSConnection 接口，实现 Apollo 的 Connection 抽象
+ * Wraps the ISSConnection interface, implementing Apollo's Connection
+ * abstraction
  */
 class SDNetConnection : public Connection {
 public:
@@ -35,10 +36,10 @@ public:
     }
 
     ~SDNetConnection() override {
-        // 由 SDNet 管理生命周期，不在这里释放
+        // Lifetime is managed by SDNet; do not release here
     }
 
-    // Connection 接口实现
+    // Connection interface implementation
     bool isConnected() const override {
         return nativeConnection_ && nativeConnection_->IsConnected();
     }
@@ -65,7 +66,7 @@ public:
     }
 
     void disconnect(const char* reason) override {
-        (void)reason; // SDNet 不支持断开原因
+        (void)reason; // SDNet does not support disconnect reasons
         if (nativeConnection_) {
             nativeConnection_->Disconnect();
         }
@@ -121,7 +122,7 @@ public:
         return receivedBytes_;
     }
 
-    // SDNet 特定方法
+    // SDNet-specific methods
     SSCP::ISSConnection* getNativeConnection() const { return nativeConnection_; }
     void setNativeConnection(SSCP::ISSConnection* conn) {
         nativeConnection_ = conn;
@@ -147,9 +148,9 @@ private:
 };
 
 /**
- * @brief SDNet 数据包解析器适配器
+ * @brief SDNet packet parser adapter
  *
- * 将抽象接口适配到 ISSPacketParser
+ * Adapts the abstract interface onto ISSPacketParser
  */
 class SDNetPacketParser : public SSCP::ISSPacketParser {
 public:
@@ -158,15 +159,15 @@ public:
     SDNetPacketParser() : parseCallback_(nullptr) {}
     ~SDNetPacketParser() override = default;
 
-    // ISSPacketParser 接口实现
+    // ISSPacketParser interface implementation
     SSCP::INT32 ParsePacket(const char* pBuf, SSCP::UINT32 dwLen) override {
         if (parseCallback_) {
             return parseCallback_(pBuf, dwLen);
         }
-        // 默认实现: 简单的长度前缀协议
+        // Default implementation: simple length-prefix protocol
         if (dwLen < 4) return 0;
         SSCP::UINT32 packetLen = *reinterpret_cast<const SSCP::UINT32*>(pBuf);
-        if (packetLen > 64 * 1024) return -1; // 最大包大小限制
+        if (packetLen > 64 * 1024) return -1; // max packet size cap
         if (dwLen < 4 + packetLen) return 0;
         return static_cast<SSCP::INT32>(4 + packetLen);
     }

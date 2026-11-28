@@ -1,14 +1,14 @@
-// Base 业务受理面（958/959）真实进程链验收（P1 基础业务与结算迁入）：
-// 独立 PlayerStore 宿主（M1 受理面，StoreHost 纯 store 位——无报告面）+
-// StoreDial 真拨（同 migration 族底座，握手只验 route_version）：
-//   1. 常规落账：adoptPlayer 建锚 → 958 → accepted=1，锚点 exp 累入分值
-//      （progress 读数断言，非日志——与 AvatarRewardSink 语义对齐）；
-//   2. 无锚点玩家 → accepted=0（挂账语义，不抛不崩）；
-//   3. 冻结（933 真拨 → Transferring）后 958 → accepted=0（迟到结算
-//      拒绝——跨域双记防线）；
-//   4. SettlementLedger 业务受理装配：sink = 958/959 wire → apply Ok +
-//      双投 AlreadyApplied（幂等归调用方账本，二次不达 wire）；
-//   5. 受理面停 → AvatarUnavailable 挂账（传输不可达同挂账语义）。
+// Base business admission face (958/959) real-process chain acceptance (P1 core business and settlement migration):
+// standalone PlayerStore host (M1 admission face; StoreHost in the pure store slot -- no report face) +
+// StoreDial genuine dialing (same underlay as the migration family; the handshake only verifies route_version):
+//   1. Normal ledger entry: adoptPlayer creates the anchor -> 958 -> accepted=1, and the score accumulates into the anchor's exp
+//      (asserted via the progress reading, not logs -- aligned with AvatarRewardSink semantics);
+//   2. Player without an anchor -> accepted=0 (deferred semantics, no throw and no crash);
+//   3. After a freeze (933 genuine dial -> Transferring), 958 -> accepted=0 (late settlement
+//      rejected -- cross-domain double-credit defense);
+//   4. SettlementLedger wired to the business admission face: sink = 958/959 wire -> apply Ok +
+//      double-apply AlreadyApplied (idempotence lives in the caller's ledger; the second attempt never reaches the wire);
+//   5. Admission face down -> AvatarUnavailable deferral (unreachable transport follows the same deferral semantics).
 
 #include "apollo/game/social/party.hpp"
 #include "apollo/game/world/world.hpp"
@@ -78,8 +78,8 @@ business::ScoreCreditReply fire_credit(player_store::StoreDial& dial,
     return rep;
 }
 
-// 账本业务受理 sink：与 WorldApp 装配同款（958/959 全帧进出；面不可达/
-// 回包畸形/受理拒绝一律挂账——fire_credit 的强断言只用于在线步）。
+// Ledger business admission sink: same wiring as the WorldApp assembly (958/959 full frames in and out; unreachable face /
+// malformed reply / admission rejection all defer -- fire_credit's strong assertions are only for the online step).
 SettlementLedger::ApplyError wire_sink(player_store::StoreDial& dial,
                                        std::uint64_t& seq,
                                        std::uint64_t player_id,
@@ -95,7 +95,7 @@ SettlementLedger::ApplyError wire_sink(player_store::StoreDial& dial,
     business::ScoreCreditReply rep;
     apollo::protocol::SessionID sid = 0;
     if (!reply || !business::decodeFrame(*reply, rep, sid)) {
-        return SettlementLedger::ApplyError::AvatarUnavailable;  // 传输不可达
+        return SettlementLedger::ApplyError::AvatarUnavailable;  // transport unreachable
     }
     return rep.accepted ? SettlementLedger::ApplyError::Ok
                         : SettlementLedger::ApplyError::AvatarUnavailable;
@@ -107,13 +107,13 @@ void base_business_wire() {
     player_store::PlayerStoreConfig store_config;
     store_config.host = "127.0.0.1";
     store_config.m1Enabled = true;
-    store_config.m1Port = 0;  // 内核分配（拨号面读回）
+    store_config.m1Port = 0;  // kernel-assigned (read back by the dialing face)
     store_config.m1SelfName = "base";
     store_config.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
     store_config.dataDir = (files.path / "players").string();
     store_config.journalPath = (files.path / "journal/persist.log").string();
 
-    StoreHost base(store_config, 0, 0, 0, 0);  // 纯 store 位（无报告面）
+    StoreHost base(store_config, 0, 0, 0, 0);  // pure store slot (no report face)
     require(base.store->m1_listen_port() != 0, "base store did not listen");
 
     player_store::StoreDial dial(APOLLO_TEST_ROUTE_JSON, "world", "base",
@@ -121,7 +121,7 @@ void base_business_wire() {
     require(dial.ready(), "store dial did not assemble");
     require(dial.waitUp(), "store dial did not reach base face");
 
-    // ---- 1. 常规落账（锚点 exp 累入分值）----
+    // ---- 1. Normal ledger entry (score accumulates into the anchor's exp) ----
     require(base.store->adoptPlayer(7, "", 7001, 5, 2), "player 7 adopt failed");
     {
         const auto rep = fire_credit(dial, 1, 7, 120, 2);
@@ -132,7 +132,7 @@ void base_business_wire() {
                 "credited score did not land on avatar exp");
     }
 
-    // ---- 2. 无锚点玩家 → accepted=0 ----
+    // ---- 2. Player without an anchor -> accepted=0 ----
     {
         const auto rep = fire_credit(dial, 2, 999, 50, 2);
         require(!rep.accepted, "score credit on unknown player accepted");
@@ -140,7 +140,7 @@ void base_business_wire() {
                 "unaccepted credit reply missing reason");
     }
 
-    // ---- 3. 冻结（933）→ 迟到结算拒绝（Transferring 不落——跨域双记防线）----
+    // ---- 3. Freeze (933) -> late settlement rejected (nothing lands while Transferring -- cross-domain double-credit defense) ----
     require(base.store->adoptPlayer(8, "", 7002, 6, 2), "player 8 adopt failed");
     {
         migration::FreezeRequest freeze;
@@ -158,12 +158,12 @@ void base_business_wire() {
         require(!rep.accepted, "score credit on transferring avatar accepted");
     }
 
-    // ---- 4. SettlementLedger 业务受理装配：settlement_id 穿透 + 幂等 ----
-    //（L132：稳定玩法/结算 ID 随 begin 定账——重试/回执丢失重放不变）
+    // ---- 4. SettlementLedger wired to business admission: settlement_id passes through + idempotence ----
+    // (L132: the stable gameplay/settlement ID is fixed at begin -- unchanged by retries or lost-reply replays)
     require(base.store->adoptPlayer(9, "", 7003, 7, 2), "player 9 adopt failed");
     {
         SettlementLedger ledger;
-        ledger.begin({9}, 9001);  // 账本不持锚点解析（资料归属在 Base，唯一落账路径 = 业务请求）
+        ledger.begin({9}, 9001);  // the ledger does not resolve anchors (data ownership is in Base; the only ledger-entry path = a business request)
         std::uint64_t seq = 100;
         ledger.set_business_sink([&](std::uint64_t player_id, std::int64_t score,
                                      std::uint64_t settlement_id) {
@@ -179,7 +179,7 @@ void base_business_wire() {
         const auto snap = ledger.snapshot();
         require(snap.applied == 1 && snap.pending == 0 && snap.complete,
                 "ledger snapshot wrong after business apply");
-        // 回执丢失重放（同结算 ID、新 request_id）：Base 幂等——受理不双记
+        // Lost-reply replay (same settlement ID, new request_id): Base is idempotent -- acceptance does not double-credit
         const auto dup = fire_credit(dial, 101, 9, 80, 2, 9001);
         require(dup.accepted && dup.duplicate && dup.settlement_id == 9001,
                 "replayed settlement id not flagged duplicate");
@@ -187,8 +187,8 @@ void base_business_wire() {
                 "replayed settlement id double credited exp");
     }
 
-    // ---- 5. D12「database 已写、回执丢失 → 同结算 ID 重试不重复」持久闭环 ----
-    //（L132 结算幂等核心：环随档案落盘 = 与 exp 同一持久单元，重放命中不双记）
+    // ---- 5. D12 "database already wrote, reply lost -> retrying the same settlement ID does not double-credit" persistent closed loop ----
+    // (the core of L132 settlement idempotence: the ring persists with the archive = one persistence unit with exp, so a replay hit does not double-credit)
     require(base.store->adoptPlayer(11, "", 7004, 8, 2), "player 11 adopt failed");
     {
         const auto first = fire_credit(dial, 300, 11, 100, 2, 4242);
@@ -197,20 +197,20 @@ void base_business_wire() {
         const auto avatar = base.store->findAvatar(11);
         require(avatar != nullptr && avatar->progress("exp") == 100,
                 "first settlement did not land exp");
-        base.store->flushDirtyAvatars("test_d12");  // 环随档落盘（同一持久单元）
-        // 回执丢失重放（新 request_id、同结算 ID）→ duplicate，exp 不双记
+        base.store->flushDirtyAvatars("test_d12");  // the ring persists with the archive (same persistence unit)
+        // Lost-reply replay (new request_id, same settlement ID) -> duplicate, and exp is not double-credited
         const auto replay = fire_credit(dial, 301, 11, 100, 2, 4242);
         require(replay.accepted && replay.duplicate && replay.settlement_id == 4242,
                 "lost-reply replay not flagged duplicate");
         require(avatar->progress("exp") == 100,
                 "lost-reply replay double credited exp");
-        // 持久断言：档案 JSON 携带环（Base 重启后同结算 ID 重放仍不双记）
+        // Persistence assertion: the archive JSON carries the ring (after a Base restart, replaying the same settlement ID still does not double-credit)
         std::ifstream in((files.path / "players" / "player_11.json").string());
         const std::string profile((std::istreambuf_iterator<char>(in)),
                                   std::istreambuf_iterator<char>());
         require(profile.find("4242") != std::string::npos,
                 "settled ring not persisted to profile json");
-        // 迁移接权（937 adopt 同口径）：档案 JSON → 新域锚点播种环 → 重放不双记
+        // Migration takeover (same terms as the 937 adopt): archive JSON -> the new-zone anchor seeds the ring -> replay does not double-credit
         require(base.store->adoptPlayer(11, profile, 8001, 8, 2),
                 "player 11 re-adopt failed");
         const auto replay2 = fire_credit(dial, 302, 11, 100, 2, 4242);
@@ -220,7 +220,7 @@ void base_business_wire() {
                 "re-adopted avatar double credited exp");
     }
 
-    // ---- 6. 受理面停 → AvatarUnavailable 挂账（分值保留不丢）----
+    // ---- 6. Admission face down -> AvatarUnavailable deferral (the score is retained, nothing is lost) ----
     {
         SettlementLedger ledger;
         ledger.begin({10});
@@ -229,7 +229,7 @@ void base_business_wire() {
                                      std::uint64_t settlement_id) {
             return wire_sink(dial, seq, player_id, score, settlement_id);
         });
-        base.store->stop();  // Base 受理面退场（真死亡拓扑：面关）
+        base.store->stop();  // the Base admission face goes away (real death topology: face closed)
         require(ledger.apply(10, 90) ==
                     SettlementLedger::ApplyError::AvatarUnavailable,
                 "ledger apply on down base face not deferred");
@@ -240,17 +240,17 @@ void base_business_wire() {
     dial.shutdown();
 }
 
-// D19 真实新旧业务解码兼容（958/959 字段演进样本：请求+回执加
-// settlement_id、回执加 duplicate；旧形 = 4 字段）——真拨真 Base 受理面：
-//   1. 旧写新读：旧形请求帧新端解码受理（settlement_id=0 落「旧口径不记
-//      重放」环语义）；旧形回执帧新端解码受理（duplicate=false）；
-//   2. 新写旧读：新形帧对旧端实现快照（decodeFrameLegacyStrict：公共前部
-//      + done()）整帧拒——不静默截断、不误受理；
-//   3. 未升级客户端（旧形请求 → 新 Base）：回执按请求帧形回带旧形（旧端
-//      严格解码整帧通过）；exp 照落；重复旧形请求不误判 duplicate（0=旧
-//      口径不记重放，逐笔照落）；冻结（Transferring）与无锚点状态转换
-//      回旧形 accepted=0（挂账语义不变）；
-//   4. 帧纪律：旧形 body 尾部未知余字节（未来形）新端整帧拒，不默认吞。
+// D19 real old/new business decode compatibility (958/959 field-evolution sample: request+reply gain
+// settlement_id, reply gains duplicate; the legacy shape = 4 fields) -- dialing a real Base admission face:
+//   1. Legacy writes, new reads: a legacy-shaped request frame is accepted by the new decoder (settlement_id=0 falls into the
+//      "legacy terms record no replay" ring semantics); a legacy-shaped reply frame is accepted by the new decoder (duplicate=false);
+//   2. New writes, legacy reads: a new-shaped frame is rejected whole-frame by the legacy implementation snapshot
+//      (decodeFrameLegacyStrict: common prefix + done()) -- no silent truncation, no mistaken acceptance;
+//   3. Non-upgraded client (legacy-shaped request -> new Base): the reply echoes the legacy shape back, matching the request frame's shape (the legacy side's
+//      strict whole-frame decode passes); exp still lands; repeated legacy-shaped requests are not misjudged as duplicates (0 = legacy terms
+//      record no replay, each entry lands as-is); the frozen (Transferring) and no-anchor state transitions
+//      return the legacy shape accepted=0 (deferral semantics unchanged);
+//   4. Frame discipline: unknown trailing bytes after a legacy-shaped body (a future shape) are rejected whole-frame by the new side, not swallowed by default.
 void base_business_wire_d19_compat() {
     TemporaryDirectory files;
 
@@ -274,14 +274,14 @@ void base_business_wire_d19_compat() {
     require(base.store->adoptPlayer(21, "", 7101, 9, 2), "player 21 adopt failed");
     require(base.store->adoptPlayer(22, "", 7102, 10, 2), "player 22 adopt failed");
 
-    // ---- 1. 旧写新读（帧级：旧形字节 → 新端解码器）----
+    // ---- 1. Legacy writes, new reads (frame level: legacy-shaped bytes -> new decoder) ----
     {
         business::ScoreCreditRequest legacy_req;
         legacy_req.request_id = 1;
         legacy_req.player_id = 21;
         legacy_req.score = 40;
         legacy_req.source_zone_id = 2;
-        legacy_req.settlement_id = 999;  // 编码面丢弃（旧形无此字段）
+        legacy_req.settlement_id = 999;  // dropped by the encoder (the legacy shape has no such field)
         const auto legacy_frame = business::encodeFrameLegacy(legacy_req);
         business::ScoreCreditRequest parsed;
         apollo::protocol::SessionID sid = 0;
@@ -291,7 +291,7 @@ void base_business_wire_d19_compat() {
                     parsed.score == 40 && parsed.source_zone_id == 2 &&
                     parsed.settlement_id == 0,
                 "legacy request decoded fields wrong (settlement_id must default 0)");
-        // 旧端快照对旧形帧照常受理（两侧互通基线）
+        // The legacy snapshot still accepts legacy-shaped frames (the baseline for interop between both sides)
         business::ScoreCreditRequest legacy_parsed;
         require(business::decodeFrameLegacyStrict(legacy_frame, legacy_parsed, sid),
                 "legacy request frame rejected by legacy snapshot decoder");
@@ -301,8 +301,8 @@ void base_business_wire_d19_compat() {
         legacy_rep.request_id = 1;
         legacy_rep.player_id = 21;
         legacy_rep.accepted = true;
-        legacy_rep.settlement_id = 777;  // 编码面丢弃
-        legacy_rep.duplicate = true;     // 编码面丢弃
+        legacy_rep.settlement_id = 777;  // dropped by the encoder
+        legacy_rep.duplicate = true;     // dropped by the encoder
         const auto legacy_frame = business::encodeFrameLegacy(legacy_rep);
         business::ScoreCreditReply parsed;
         apollo::protocol::SessionID sid = 0;
@@ -312,7 +312,7 @@ void base_business_wire_d19_compat() {
                 "legacy reply decoded fields wrong (defaults must be 0/false)");
     }
 
-    // ---- 2. 新写旧读（帧级：新形字节 → 旧端实现快照整帧拒）----
+    // ---- 2. New writes, legacy reads (frame level: new-shaped bytes -> whole-frame rejection by the legacy snapshot) ----
     {
         business::ScoreCreditRequest req;
         req.request_id = 2;
@@ -337,7 +337,7 @@ void base_business_wire_d19_compat() {
                 "new reply frame must be rejected by legacy snapshot decoder");
     }
 
-    // ---- 3. 未升级客户端 × 新 Base（真拨：旧形请求 → 旧形回执回带）----
+    // ---- 3. Non-upgraded client x new Base (genuine dial: legacy-shaped request -> legacy-shaped reply echoed back) ----
     {
         business::ScoreCreditRequest legacy_req;
         legacy_req.request_id = 3;
@@ -346,7 +346,7 @@ void base_business_wire_d19_compat() {
         legacy_req.source_zone_id = 2;
         const auto reply = dial.call(business::encodeFrameLegacy(legacy_req));
         require(reply.has_value(), "d19 legacy credit wire: no reply");
-        // 回执是旧形：新端与旧端快照都整帧解过
+        // The reply is legacy-shaped: both the new decoder and the legacy snapshot decode the whole frame
         business::ScoreCreditReply rep;
         apollo::protocol::SessionID sid = 0;
         require(business::decodeFrame(*reply, rep, sid),
@@ -363,7 +363,7 @@ void base_business_wire_d19_compat() {
         const auto avatar = base.store->findAvatar(21);
         require(avatar != nullptr && avatar->progress("exp") == 40,
                 "legacy credit did not land exp");
-        // 旧口径无稳定结算 ID：重复旧形请求逐笔照落（0=不记重放环）
+        // Legacy terms have no stable settlement ID: repeated legacy-shaped requests each land as-is (0 = no replay-recording ring)
         legacy_req.request_id = 4;
         legacy_req.score = 5;
         const auto reply2 = dial.call(business::encodeFrameLegacy(legacy_req));
@@ -375,13 +375,13 @@ void base_business_wire_d19_compat() {
                 "legacy repeat wrongly flagged duplicate");
         require(avatar->progress("exp") == 45,
                 "legacy repeat did not accumulate (old-style must not dedupe)");
-        // 新形请求回执仍是全字段（回带按帧形判不按值判——settlement_id=0
-        // 的新形请求也得全字段回执）
+        // A new-shaped request still gets a full-field reply (echo is decided by frame shape, not value -- even a new-shaped request
+        // with settlement_id=0 gets a full-field reply)
         business::ScoreCreditRequest new_req;
         new_req.request_id = 5;
         new_req.player_id = 21;
         new_req.score = 1;
-        new_req.source_zone_id = 2;  // settlement_id = 0（显式旧值、新形帧）
+        new_req.source_zone_id = 2;  // settlement_id = 0 (explicit legacy value in a new-shaped frame)
         const auto reply3 = dial.call(business::encodeFrame(new_req));
         require(reply3.has_value(), "d19 zero-id new-shape wire: no reply");
         business::ScoreCreditReply rep3;
@@ -391,7 +391,7 @@ void base_business_wire_d19_compat() {
                 "zero-id new-shape reply must carry full fields (frame-shape echo)");
     }
 
-    // ---- 3b. 状态转换兼容：冻结（Transferring）与无锚点 → 旧形 accepted=0 ----
+    // ---- 3b. State-transition compatibility: frozen (Transferring) and no-anchor -> legacy-shaped accepted=0 ----
     {
         migration::FreezeRequest freeze;
         freeze.player_id = 22;
@@ -418,14 +418,14 @@ void base_business_wire_d19_compat() {
                 "frozen legacy reply must stay legacy-shaped");
 
         legacy_req.request_id = 7;
-        legacy_req.player_id = 31337;  // 无锚点
+        legacy_req.player_id = 31337;  // no anchor
         reply = dial.call(business::encodeFrameLegacy(legacy_req));
         require(reply.has_value(), "d19 unknown legacy wire: no reply");
         require(business::decodeFrame(*reply, rep, sid) && !rep.accepted,
                 "unknown player legacy credit must defer");
     }
 
-    // ---- 3c. 新 World × 新 Base：全字段回执 + settlement_id 幂等照旧 ----
+    // ---- 3c. New World x new Base: full-field replies + settlement_id idempotence as before ----
     {
         business::ScoreCreditRequest req;
         req.request_id = 8;
@@ -446,7 +446,7 @@ void base_business_wire_d19_compat() {
         const auto avatar = base.store->findAvatar(21);
         require(avatar != nullptr && avatar->progress("exp") == 66,
                 "new-shape credit did not land exp");
-        // 同结算 ID 重放 → duplicate 不双记（既有 L132 语义不回归）
+        // Replay of the same settlement ID -> duplicate with no double-credit (no regression of the existing L132 semantics)
         req.request_id = 9;
         reply = dial.call(business::encodeFrame(req));
         require(reply.has_value() && business::decodeFrame(*reply, rep, sid) &&
@@ -455,7 +455,7 @@ void base_business_wire_d19_compat() {
         require(avatar->progress("exp") == 66, "settlement replay double credited");
     }
 
-    // ---- 4. 帧纪律：旧形 body 尾部未知余字节（未来形）整帧拒 ----
+    // ---- 4. Frame discipline: unknown trailing bytes after a legacy-shaped body (a future shape) are rejected whole-frame ----
     {
         business::ScoreCreditRequest legacy_req;
         legacy_req.request_id = 10;
@@ -464,7 +464,7 @@ void base_business_wire_d19_compat() {
         legacy_req.source_zone_id = 2;
         auto body = business::encodeBodyLegacy(legacy_req);
         body.push_back(0xAB);
-        body.push_back(0xCD);  // 未知未来字段残片（header.length 计入）
+        body.push_back(0xCD);  // remnants of an unknown future field (counted in header.length)
         const auto frame =
             business::encodeLegacyFrame(std::move(body), business::ScoreCreditRequest::TYPE, 0);
         business::ScoreCreditRequest parsed;
@@ -476,16 +476,15 @@ void base_business_wire_d19_compat() {
     dial.shutdown();
 }
 
-// D12 逐 Base 结算选路（同区多 Base 部分成功切片）真链路：真 OnlineDirectory
-// M1 控制面（917/918 分派直通）× 两独立 StoreHost 异端点（A/B）——
-//   1. 落点行带归属 Base 端点（assignWorld 真裁决）：登记玩家经 917/918 解析
-//      后逐玩家拨 958——A 归属玩家落 A、B 归属玩家落 B，exp 各归各账；
-//   2. 同玩家重发命中端点缓存（不重解析）；目录无册玩家落单 Base 兜底；
-//   3. 端点迁移补齐：归属 Base 停面 → 首拨失败（挂账语义）；目录改指后重
-//      拨新端点落账（失败已清缓存——重解析生效）；同 settlement_id 重放 Base
-//      幂等不双记；
-//   4. 旧口径零回归：目录面未配（port 0）= 恒走单 Base 兜底，异端锚点
-//      误投被 Base 锚点校验拒绝（跨 Base 双记防线——不幻值不落账）。
+// D12 per-Base settlement routing (partial-success slice with multiple Bases in one zone) real chain: a real OnlineDirectory
+// M1 control face (917/918 dispatch passthrough) x two independent StoreHosts at distinct endpoints (A/B) --
+//   1. The routing row carries the owning Base endpoint (a real assignWorld verdict): registered players are resolved via 917/918
+//      and then dialed per player over 958 -- A-owned players land on A, B-owned players land on B, with exp booked to each its own ledger;
+//   2. A repeated send for the same player hits the endpoint cache (no re-resolution); players not registered in the directory fall back to a single Base;
+//   3. Endpoint-migration catch-up: the owning Base's face goes down -> the first dial fails (deferral semantics); after the directory is repointed, a
+//      redial to the new endpoint lands the entry (the failure cleared the cache -- re-resolution takes effect); replaying the same settlement_id is Base-idempotent with no double-credit;
+//   4. Zero regression of legacy terms: directory face unconfigured (port 0) = always use the single-Base backstop, and a misdirected anchor at the wrong endpoint
+//      is rejected by the Base anchor check (cross-Base double-credit defense -- no phantom value and no ledger entry).
 void settlement_base_router_multi_base() {
     TemporaryDirectory files;
     player_store::PlayerStoreConfig store_a;
@@ -510,20 +509,20 @@ void settlement_base_router_multi_base() {
     StoreHost base_b(store_b, 0, 0, 0, 0);
     require(base_b.store->m1_listen_port() != 0, "router base B did not listen");
 
-    // 真 OnlineDirectory + M1 控制面（ephemeral；drain 未置——assign 受理）。
+    // Real OnlineDirectory + M1 control face (ephemeral; drain not set -- assign is admitted).
     online_directory::OnlineDirectory directory(0);
     directory.set_m1_face(0, APOLLO_TEST_ROUTE_JSON);
     directory.start();
     require(directory.listenPort() != 0, "router directory face did not listen");
 
-    // 锚点分置两 Base（101/103 在 A；104/102 在 B——102 随迁移演进入籍 B）。
+    // Anchors distributed across two Bases (101/103 on A; 104/102 on B -- 102 joined B as migration evolved).
     require(base_a.store->adoptPlayer(101, "", 7101, 5, 2), "adopt 101 failed");
     require(base_a.store->adoptPlayer(103, "", 7103, 5, 2), "adopt 103 failed");
     require(base_b.store->adoptPlayer(104, "", 7104, 5, 2), "adopt 104 failed");
     require(base_b.store->adoptPlayer(102, "", 7102, 5, 2), "adopt 102 failed");
 
-    // 目录名册：bind + assign（resolve 门槛 = binding+assignment 双全——
-    // 登录实拨归属 Base 端点随落点成行；101/103 → A、104/102 → B）。
+    // Directory roster: bind + assign (the resolve threshold = both binding and assignment present --
+    // the login's real dial to the owning Base endpoint becomes a row along with the routing verdict; 101/103 -> A, 104/102 -> B).
     const auto seed_assignment = [&directory](std::uint64_t player_id,
                                               const std::string& host,
                                               std::uint16_t port) {
@@ -550,7 +549,7 @@ void settlement_base_router_multi_base() {
     config.route_json = APOLLO_TEST_ROUTE_JSON;
     config.self_name = "world";
     config.default_host = "127.0.0.1";
-    config.default_port = base_a.store->m1_listen_port();  // 单 Base 兜底 = A
+    config.default_port = base_a.store->m1_listen_port();  // single-Base backstop = A
     config.directory_host = "127.0.0.1";
     config.directory_port = directory.listenPort();
     player_store::SettlementBaseRouter router(std::move(config));
@@ -567,7 +566,7 @@ void settlement_base_router_multi_base() {
         return req;
     };
 
-    // ---- 1. 逐玩家选路：A 归属落 A、B 归属落 B（不串账）----
+    // ---- 1. Per-player routing: A-owned lands on A, B-owned lands on B (no cross-booking) ----
     require(router.send(101, make_req(101, 120, 9001)),
             "router per-player credit to A not accepted");
     require(router.send(104, make_req(104, 90, 9002)),
@@ -586,12 +585,12 @@ void settlement_base_router_multi_base() {
     }
     require(router.resolve_count() == 2, "first sends did not resolve via 917/918");
 
-    // ---- 2. 端点缓存命中不重解析；目录无册玩家落单 Base 兜底 ----
+    // ---- 2. Endpoint cache hit without re-resolution; directory-unregistered players use the single-Base backstop ----
     require(router.send(101, make_req(101, 30, 9003)),
             "router cached credit to A not accepted");
     require(router.resolve_count() == 2 && router.cache_hit_count() == 1,
             "known player re-resolved directory instead of cache hit");
-    // 103 无册：解析 miss（计数涨）落兜底 A——不入缓存（目录缺席非归属）
+    // 103 not registered: resolution miss (counter rises) falls back to A -- not cached (directory absence is not ownership)
     require(router.send(103, make_req(103, 40, 9004)),
             "router unassigned player fallback not accepted");
     {
@@ -603,12 +602,12 @@ void settlement_base_router_multi_base() {
                 "fallback credit did not land on default base A");
     }
 
-    // ---- 3. 端点迁移补齐：B 停面 → 首拨挂账；目录改指 A 后重拨落账；
-    //         同 settlement_id 重放 Base 幂等不双记 ----
-    base_b.store->stop();  // B 归属端点退场（真死亡拓扑：面关）
+    // ---- 3. Endpoint-migration catch-up: B's face goes down -> the first dial defers; after the directory is repointed to A, a redial lands;
+    //         replaying the same settlement_id is Base-idempotent with no double-credit ----
+    base_b.store->stop();  // B's owning endpoint goes away (real death topology: face closed)
     require(!router.send(102, make_req(102, 60, 9005)),
             "credit on down base endpoint reported accepted");
-    // 目录改指（端点迁移完成：归属 B → A）
+    // Directory repointed (endpoint migration complete: ownership B -> A)
     {
         apollo::game::base::WorldAssignment moved;
         moved.world_id = 2;
@@ -633,8 +632,8 @@ void settlement_base_router_multi_base() {
                 "player 102 credited on the dead/old base B");
     }
 
-    // ---- 4. 旧口径零回归：目录面未配 = 恒单 Base 兜底；异端锚点误投被
-    //         Base 锚点校验拒（跨 Base 双记防线）----
+    // ---- 4. Zero regression of legacy terms: directory face unconfigured = always the single-Base backstop; a misdirected anchor at the wrong endpoint is
+    //         rejected by the Base anchor check (cross-Base double-credit defense) ----
     player_store::SettlementBaseRouter::Config single;
     single.route_json = APOLLO_TEST_ROUTE_JSON;
     single.self_name = "world";
@@ -645,7 +644,7 @@ void settlement_base_router_multi_base() {
             "single-base fallback credit not accepted");
     require(single_router.resolve_count() == 1,
             "single-base fallback attempted directory resolution");
-    // 104 归属 B（锚点不在 A）：兜底端 A 拒（accepted=0）——不幻值不落账
+    // 104 is owned by B (anchor not on A): the fallback endpoint A rejects (accepted=0) -- no phantom value and no ledger entry
     require(!single_router.send(104, make_req(104, 20, 9007)),
             "misrouted credit on A accepted despite anchor on B");
     {
@@ -659,20 +658,20 @@ void settlement_base_router_multi_base() {
     directory.stop();
 }
 
-// D12 #2 服务级多 Base 部分成功真链路（L133 编排切片）：SquadInstanceService
-// 装配真 SettlementBaseRouter 业务缝（生产 CellApp 同款——958 带稳定结算 ID
-// 经 917/918 逐玩家拨归属 Base）× 两独立 StoreHost × 真 OnlineDirectory ×
-// 恢复记录面（D13）：
-//   1. 多 Base 分别确认：B 归属成员先落 B 逐玩家选路，恢复记录逐成员记
-//      intent+confirm——各 Base 各自收口，互不等待；
-//   2. 部分成功：B 停面 → A 归属成员照常落 A 独立确认（B 故障不拖 A），
-//      B 归属成员挂账（AvatarUnavailable）——意图先于业务面落记录，挂账
-//      不丢应发分值；
-//   3. 账本补账纪律：retry 只重提挂账成员——已确认成员不再发业务请求
-//      （缝调用计数不前进）；
-//   4. 恢复补齐：端点迁移（目录改指 + 重锚）后周期重驱动（记录面路径，
-//      跨重启语义）补齐挂账成员——全部确认记录 done 删除；账本路径随后
-//      重提同结算 ID，Base 去重环收口不双记。
+// D12 #2 service-level multi-Base partial success on a real chain (L133 orchestration slice): SquadInstanceService
+// assembles a real SettlementBaseRouter business seam (same as the production CellApp -- 958 carries a stable settlement ID
+// and is dialed per player to the owning Base over 917/918) x two independent StoreHosts x a real OnlineDirectory x
+// a recovery record face (D13):
+//   1. Confirmation split across Bases: the B-owned member lands on B first via per-player routing, and the recovery record notes per-member
+//      intent+confirm -- each Base closes out its own book and neither waits for the other;
+//   2. Partial success: B's face goes down -> A-owned members still land on A and confirm independently (a B failure does not drag A),
+//      while B-owned members defer (AvatarUnavailable) -- the intent is recorded before the business face, so a deferral
+//      does not lose the score due to be sent;
+//   3. Ledger catch-up discipline: retry only re-submits deferred members -- confirmed members send no further business request
+//      (the seam call counter does not advance);
+//   4. Recovery catch-up: after endpoint migration (directory repointed + re-anchor), the periodic redrive (the record-face path,
+//      with cross-restart semantics) catches up deferred members -- the record is deleted once all confirmations are done; the ledger path later
+//      re-submits the same settlement ID, and the Base dedup ring closes it out without double-credit.
 void squad_settlement_multi_base_partial_success() {
     TemporaryDirectory files;
 
@@ -703,9 +702,9 @@ void squad_settlement_multi_base_partial_success() {
     directory.start();
     require(directory.listenPort() != 0, "settlement directory face did not listen");
 
-    constexpr std::uint64_t kLeader = 100;   // 归属 A
-    constexpr std::uint64_t kMemberB = 101;  // 归属 B
-    constexpr std::uint64_t kMemberC = 102;  // 归属 B
+    constexpr std::uint64_t kLeader = 100;   // owned by A
+    constexpr std::uint64_t kMemberB = 101;  // owned by B
+    constexpr std::uint64_t kMemberC = 102;  // owned by B
 
     require(base_a.store->adoptPlayer(kLeader, "", 7100, 5, 2),
             "settlement adopt leader failed");
@@ -740,13 +739,13 @@ void squad_settlement_multi_base_partial_success() {
     config.route_json = APOLLO_TEST_ROUTE_JSON;
     config.self_name = "world";
     config.default_host = "127.0.0.1";
-    config.default_port = base_a.store->m1_listen_port();  // 单 Base 兜底 = A
+    config.default_port = base_a.store->m1_listen_port();  // single-Base backstop = A
     config.directory_host = "127.0.0.1";
     config.directory_port = directory.listenPort();
     player_store::SettlementBaseRouter router(std::move(config));
 
-    // 服务装配（受理即开账前完成）：稳定结算 ID 盐 + 恢复记录面 + 真路由
-    // 业务缝（生产 CellApp 同款：958 带结算 ID，router false = 挂账）。
+    // Service assembly (completed before the first admission opens the ledger): stable settlement ID salt + recovery record face + a real routing
+    // business seam (same as the production CellApp: 958 carries the settlement ID, router false = defer).
     apollo::game::social::PartyManager parties;
     apollo::game::world::World world;
     auto* party = parties.create(1, kLeader);
@@ -787,8 +786,8 @@ void squad_settlement_multi_base_partial_success() {
     const auto sid = squad_instance::compose_settlement_id(9, launch.instance_id);
     require(sid != 0, "settlement id composed to zero");
 
-    // ---- 1. 多 Base 分别确认：B 归属成员落 B（逐玩家选路），记录记
-    //         intent+confirm——A 面零锚点零分值 ----
+    // ---- 1. Confirmation split across Bases: the B-owned member lands on B (per-player routing), and the record notes
+    //         intent+confirm -- zero anchors and zero score on the A side ----
     require(service.credit_settlement(1, kMemberB, 30) ==
                 SettlementLedger::ApplyError::Ok,
             "member B credit via router not accepted");
@@ -809,8 +808,8 @@ void squad_settlement_multi_base_partial_success() {
                 "record did not capture member B intent+confirm");
     }
 
-    // ---- 2. 部分成功：B 停面——A 成员独立确认不拖带；B 成员挂账不丢
-    //         意图（intent 先于业务面落记录）----
+    // ---- 2. Partial success: B's face goes down -- A members confirm independently without being dragged; B members defer without losing
+    //         their intent (the intent is recorded before the business face) ----
     base_b.store->stop();
     require(service.credit_settlement(1, kLeader, 50) ==
                 SettlementLedger::ApplyError::Ok,
@@ -837,16 +836,16 @@ void squad_settlement_multi_base_partial_success() {
                 "pending member intent not preserved while base down");
     }
 
-    // ---- 3. 账本补账纪律：retry 只重提挂账成员——已确认成员缝调用计数
-    //         不前进（不重发业务请求）----
+    // ---- 3. Ledger catch-up discipline: retry only re-submits deferred members -- confirmed members' seam call count
+    //         does not advance (no business request re-sent) ----
     require(service.retry_settlement(1) == 0,
             "retry against down base reported progress");
     require(sink_calls.at(kLeader) == 1 && sink_calls.at(kMemberB) == 1 &&
                 sink_calls.at(kMemberC) == 2,
             "retry re-sent confirmed members instead of pending only");
 
-    // ---- 4. 恢复补齐：端点迁移（目录改指 + 重锚）→ 周期重驱动补齐不
-    //         双记 → 记录 done 删除；账本路径重提命中 Base 去重环 ----
+    // ---- 4. Recovery catch-up: endpoint migration (directory repointed + re-anchor) -> the periodic redrive catches up without
+    //         double-credit -> the record is deleted as done; the ledger path's re-submission hits the Base dedup ring ----
     {
         apollo::game::base::WorldAssignment moved;
         moved.world_id = 2;
@@ -872,8 +871,8 @@ void squad_settlement_multi_base_partial_success() {
             "member C exp wrong on A after redrive (missing or double credit)");
     require(base_b.store->findAvatar(kMemberB)->progress("exp") == 30,
             "member B exp changed after unrelated redrive");
-    // 记录面路径不触账本：账本挂账成员由补账路径收口——同结算 ID 重提命中
-    // Base 去重环（duplicate 回执照受理），分值不双记。
+    // The record-face path does not touch the ledger: ledger-deferred members are closed out by the catch-up path -- re-submitting the
+    // same settlement ID hits the Base dedup ring (a duplicate reply still counts as accepted), and the score is not double-credited.
     require(service.retry_settlement(1) == 1,
             "ledger retry did not close the outstanding member");
     require(base_a.store->findAvatar(kMemberC)->progress("exp") == 20 &&

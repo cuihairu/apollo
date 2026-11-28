@@ -1,21 +1,33 @@
-// cell 执行内核独立宿主测试（L98 首切片：执行/管理分离——执行内核
-// CellApp 可独立构造、独立 tick，无传输无管理面）。
+// Cell execution-kernel standalone host test (L98 first slice: execution vs
+// management split — the execution kernel CellApp can be constructed standalone
+// and ticked standalone, with no transport and no management plane).
 //
-// 直编源惯例（同 world_app_acceptance_tests）：只编 cell_app.cpp + 协议源，
-// 不依赖 WorldApp / M1LinkServer——接缝（IM1Egress + pre/post tick 钩子）
-// 即断言面。覆盖：
-//   1. 维护闸：start 前 / stop 后 submitIntent 拒收，onIntent 拒收即时回
-//      2001；受理成功不回包（延时应答随 tick 边界消费后按 request_id 回带）；
-//   2. tick 边界执行（单写者纪律）：submit 即刻探测会话无绑定、无回执，
-//      tick 后绑定显形 + 延时应答 code 0 + 移动广播经下行出口逐会话重编帧头；
-//   3. 顶格拒收（ADR-016）：突发 4×cap 必现拒收、队列不越界、stop 尾扫清空；
-//   4. 停机 G-3 尾扫：stop() join 前残余意图执行完毕（确定性结果）；
-//   5. 多执行核同进程隔离（L100 方向）：双 CellApp 各自 world/会话/下行独立；
-//   6. Space ↔ Scene 显式映射（L99 首切片）：多空间路由、跨空间 AOI 隔离、
-//      跨空间转移走 spaceToScene_ 路由表、未知空间回落默认 scene。
-//   7. 声明 Space × 小队副本同进程共存（L102 承接切片）：config.spaces 声明
-//      面上复用既有副本全流程，实例临时 Scene 独立自建自毁不占 Space 路由，
-//      声明 Space 的路由/scene/旁观者全程不受扰动。
+// Direct-compile source convention (same as world_app_acceptance_tests): compile
+// only cell_app.cpp + protocol sources, no dependency on WorldApp / M1LinkServer
+// — the seams (IM1Egress + pre/post tick hooks) are the assertion surface.
+// Coverage:
+//   1. Maintenance gate: submitIntent rejected before start / after stop;
+//      onIntent rejection immediately answers 2001; acceptance success sends no
+//      reply (the deferred ack rides the tick boundary and is sent back keyed
+//      by request_id after consumption);
+//   2. Tick-boundary execution (single-writer discipline): right after submit
+//      the session is unbound with no ack; after tick the binding materializes
+//      + deferred ack code 0 + move broadcasts re-addressed per session through
+//      the downlink egress;
+//   3. At-cap rejection (ADR-016): a 4x-cap burst is guaranteed partially
+//      rejected, the queue never exceeds cap, and the stop tail scan drains it;
+//   4. Shutdown G-3 tail scan: residual intents finish executing before stop()
+//      joins (deterministic result);
+//   5. Multi execution-kernel isolation in one process (L100 direction): two
+//      CellApps keep their world/sessions/downlink independent;
+//   6. Explicit Space <-> Scene mapping (L99 first slice): multi-space routing,
+//      cross-space AOI isolation, cross-space transfer through the spaceToScene_
+//      route table, and unknown spaces falling back to the default scene.
+//   7. Declared Space x squad instance coexisting in one process (L102 follow-up
+//      slice): the config.spaces declaration reuses the full existing instance
+//      flow; the instance temp Scene is self-built and self-destroyed without
+//      occupying a Space route; the declared Space's route/scene/spectators are
+//      never disturbed.
 
 #include "world_app/cell_app.hpp"
 #include "apollo/protocol/messages.hpp"
@@ -46,7 +58,8 @@ namespace {
 
 namespace protocol = apollo::protocol;
 
-// 测试侧 M1 出口缝：真收下行帧与延时应答（断言事实源，不只看日志）。
+// Test-side M1 egress seam: actually capture downlink frames and deferred acks
+// (the assertion source of truth, not just logs).
 struct FakeEgress final : public world_app::IM1Egress {
     mutable std::mutex mutex;
     std::vector<std::pair<std::uint64_t, std::int32_t>> acks;   // (request_id, code)
@@ -66,7 +79,8 @@ struct FakeEgress final : public world_app::IM1Egress {
     }
 };
 
-// 有界轮询（Linux 绿不担保 macOS 绿：每拍 sleep >= 2ms——macos-ci-yield-polls）。
+// Bounded polling (green on Linux does not guarantee green on macOS: sleep
+// >= 2ms per tick — macos-ci-yield-polls).
 bool wait_until(const std::function<bool()>& cond, std::chrono::milliseconds timeout,
                 std::chrono::milliseconds tick = std::chrono::milliseconds(2)) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -116,7 +130,8 @@ world_app::IntentEnvelope make_move_intent(std::uint64_t entity_id,
     return intent;
 }
 
-// L99 映射面：带显式 space 的创建帧（默认 make_create_frame 固定 spaceId=1）
+// L99 mapping face: create frame with an explicit space (the default
+// make_create_frame pins spaceId=1)
 std::vector<uint8_t> make_create_frame_in_space(std::uint64_t entity_id,
                                                 protocol::SessionID session_id,
                                                 protocol::EntityType entity_type,
@@ -176,7 +191,8 @@ std::size_t ack_count(const FakeEgress& e) {
     return e.acks.size();
 }
 
-// 某会话收到的移动广播帧数（跨 space 可见集隔离的观测面：AOI 不跨 scene）
+// Number of move broadcast frames received by a session (observation surface
+// for cross-space visibility-set isolation: AOI does not cross scenes)
 std::size_t move_frame_count(const FakeEgress& e, std::uint64_t session_id) {
     std::lock_guard<std::mutex> lock(e.mutex);
     std::size_t count = 0;
@@ -193,7 +209,8 @@ std::size_t move_frame_count(const FakeEgress& e, std::uint64_t session_id) {
     return count;
 }
 
-// 第二空间显式登记用 descriptor（与默认 space 尺寸口径一致；map_id 独立）
+// Descriptor used to explicitly register the second space (same size contract
+// as the default space; map_id is independent)
 apollo::game::world::SceneDescriptor second_space_descriptor() {
     apollo::game::world::SceneDescriptor descriptor;
     descriptor.map_id = 2;
@@ -205,10 +222,12 @@ apollo::game::world::SceneDescriptor second_space_descriptor() {
     return descriptor;
 }
 
-// ---- 小队流程驱动面（L102 共存切片）：意图直投 + 下行帧解析 ----
+// ---- Squad flow driver surface (L102 coexistence slice): direct intent
+// injection + downlink frame parsing ----
 
-// 下行帧解包（会话 + 类型 + 去 header body）：副本族回执的事实源解析面，
-// 同 test_world_drain 的 ClientFace 口径搬到 FakeEgress 上。
+// Downlink frame unpacking (session + type + body without header): the
+// source-of-truth parsing surface for instance-family acks, ported from the
+// ClientFace contract in test_world_drain onto FakeEgress.
 struct DeliveredFrame {
     std::uint64_t session_id;
     std::uint16_t type;
@@ -230,7 +249,8 @@ std::vector<DeliveredFrame> take_frames(const FakeEgress& e, std::uint16_t type)
     return out;
 }
 
-// 泛型帧等待：类型 Msg 的任一已收帧满足 pred（帧只增不消费，重复扫描幂等）
+// Generic frame wait: any received frame of type Msg satisfies pred (frames
+// are append-only and never consumed; repeated scans are idempotent)
 template <typename Msg, typename Pred>
 bool wait_frame(const FakeEgress& e, Pred&& pred, std::chrono::milliseconds timeout) {
     return wait_until(
@@ -257,7 +277,8 @@ world_app::IntentEnvelope make_squad_intent(protocol::MessageType type,
     return intent;
 }
 
-// 维护闸 + tick 边界执行 + 延时应答 + 下行重编帧头（内核级全链）。
+// Maintenance gate + tick-boundary execution + deferred ack + downlink
+// re-headering (kernel-level full chain).
 bool test_cell_kernel_gate_and_tick_execution() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -265,34 +286,40 @@ bool test_cell_kernel_gate_and_tick_execution() {
     FakeEgress egress;
     cell.set_egress(&egress);
 
-    // start 前：维护闸关 → 拒收；onIntent 拒收即时回 2001
+    // Before start: maintenance gate closed -> rejected; onIntent rejection
+    // immediately replies 2001
     TEST_ASSERT(!cell.submitIntent(make_create_player_intent(1, 77)), "pre-start gated");
     world_app::IntentEnvelope gated = make_create_player_intent(1, 77, 2001);
     cell.onIntent(std::move(gated));
     TEST_ASSERT(ack_seen(egress, 2001, 2001), "maintenance gate immediate ack");
 
     cell.start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // 首拍 settle
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // first-tick settle
 
-    // 受理成功不入队应答（ADR-017 延时应答随执行）；意图入队不待 tick
+    // Acceptance success queues no ack (ADR-017: the deferred ack rides
+    // execution); the intent is enqueued without waiting for a tick
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(42, 77, 3001)),
                 "create accepted");
     TEST_ASSERT(cell.pendingIntentCount() == 1, "intent queued, not applied");
     TEST_ASSERT(cell.resolveIntentPlayer(77) == 0, "no session before tick (single writer)");
     TEST_ASSERT(ack_count(egress) == 1, "no deferred ack before tick");
 
-    // tick 边界执行：会话绑定显形 + 延时应答 code 0
+    // Tick-boundary execution: session binding materializes + deferred ack
+    // code 0
     TEST_ASSERT(wait_until([&] { return cell.resolveIntentPlayer(77) == 42; },
                            std::chrono::seconds(3)),
                 "session bound at tick boundary");
     TEST_ASSERT(cell.pendingIntentCount() == 0, "queue drained");
-    // 会话表先于回执显形（create_session 早于 sendAck）——回执断言用有界
-    // 轮询（同 wait_until 纪律），不做单点采样（高载下单点必现假红）
+    // The session table materializes before the ack (create_session precedes
+    // sendAck) — assert the ack with bounded polling (same wait_until
+    // discipline), not a single sample (a single sample is guaranteed to
+    // produce a false red under high load)
     TEST_ASSERT(wait_until([&] { return ack_seen(egress, 3001, 0); },
                            std::chrono::seconds(3)),
                 "deferred ack code 0 after consumption");
 
-    // 移动广播经下行出口逐会话重编帧头（mover 收己方回传）
+    // Move broadcast re-headered per session through the downlink egress (the
+    // mover receives its own echo)
     TEST_ASSERT(cell.submitIntent(make_move_intent(42, 77)), "move accepted");
     TEST_ASSERT(wait_until([&] {
                     std::lock_guard<std::mutex> lock(egress.mutex);
@@ -313,15 +340,16 @@ bool test_cell_kernel_gate_and_tick_execution() {
             "move broadcast re-addressed to own session");
 
     cell.stop();
-    // stop 后：维护闸关
+    // After stop: maintenance gate closed
     TEST_ASSERT(!cell.submitIntent(make_create_player_intent(43, 77)), "post-stop gated");
     return true;
 }
 
-// 顶格拒收（ADR-016）：突发 4×cap 必现拒收、队列不越界、stop 尾扫清空。
+// At-cap rejection (ADR-016): a 4x-cap burst is guaranteed partially rejected,
+// the queue never exceeds cap, and the stop tail scan drains it.
 bool test_cell_kernel_overload_backpressure() {
     world_app::WorldAppConfig config;
-    config.tickRateMs = 1000;  // 突发窗口内内核至多 drain 一次
+    config.tickRateMs = 1000;  // kernel drains at most once inside the burst window
     world_app::CellApp cell(config);
     cell.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -342,29 +370,30 @@ bool test_cell_kernel_overload_backpressure() {
     TEST_ASSERT(rejected > 0, "overflow rejected");
     TEST_ASSERT(cell.pendingIntentCount() <= kCap, "queue bounded at cap");
 
-    // G-3：stop 关闸 → 尾扫 drain → 队列清空
+    // G-3: stop closes the gate -> tail-scan drain -> queue emptied
     cell.stop();
     TEST_ASSERT(cell.pendingIntentCount() == 0, "queue drained on stop tail scan");
     return true;
 }
 
-// 停机 G-3 尾扫：stop() join 前残余意图执行完毕（确定性——tick 或尾扫，
-// 终态一致）。
+// Shutdown G-3 tail scan: residual intents finish executing before stop()
+// joins (deterministic — tick or tail scan, the final state is the same).
 bool test_cell_kernel_shutdown_tail_scan() {
     world_app::WorldAppConfig config;
-    config.tickRateMs = 1000;  // 收窄 tick 窗口，尾扫为执行主体
+    config.tickRateMs = 1000;  // narrow tick window so the tail scan does the execution
     world_app::CellApp cell(config);
     cell.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(55, 90)), "queued");
-    cell.stop();  // 立即停：tick 大概率未到，尾扫承担执行
+    cell.stop();  // stop immediately: tick most likely has not fired; tail scan executes
     TEST_ASSERT(cell.pendingIntentCount() == 0, "tail scan drained");
     TEST_ASSERT(cell.resolveIntentPlayer(90) == 55, "residual intent executed on stop");
     return true;
 }
 
-// 多执行核同进程隔离（L100 方向）：双 CellApp 各自 world/会话/下行独立。
+// Multiple execution kernels isolated in one process (L100 direction): two
+// CellApps keep their world/sessions/downlink independent.
 bool test_cell_kernel_two_instances_isolated() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -399,16 +428,19 @@ bool test_cell_kernel_two_instances_isolated() {
     return true;
 }
 
-// ---- L99 首切片：Space ↔ Scene 显式映射 + 三 ID 域分开 ----
+// ---- L99 first slice: explicit Space <-> Scene mapping + three ID domains ----
 //
-// 口径（docs bigworld-apollo-mapping §2/§6）：Space 对应现有 Scene 的空间语义
-//（不叠同义容器）；space_id 是内核路由键（spaceToScene_），scene_id 由 world
-// 自增分配——两域数值独立，映射是真实的表而不是恒等别名。分区 ID 今日退化
-// 为 scene_id（每 Space 单全幅 Cell），执行进程身份 = 本进程；跨进程拆分随
-// L101/L102 注册批落地，本批不动。
+// Contract (docs bigworld-apollo-mapping §2/§6): Space maps to the spatial
+// semantics of the existing Scene (not a synonym container stacked on top);
+// space_id is the kernel routing key (spaceToScene_), scene_id is allocated by
+// world incrementally — the two domains are numerically independent and the
+// mapping is a real table, not an identity alias. The partition ID today
+// degrades to scene_id (one full-space Cell per Space) and the executor process
+// identity = this process; the cross-process split lands with the L101/L102
+// registration batches, untouched here.
 
-// 多空间路由与跨空间可见集隔离：space 1 与 space 7 各落各的 scene，
-// AOI 广播不跨空间。
+// Multi-space routing and cross-space visibility-set isolation: space 1 and
+// space 7 each land in their own scene; AOI broadcast does not cross spaces.
 bool test_cell_kernel_multi_space_routing_and_isolation() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -416,7 +448,8 @@ bool test_cell_kernel_multi_space_routing_and_isolation() {
     FakeEgress egress;
     cell.set_egress(&egress);
 
-    // start 前显式登记第二空间（单线程注册窗，同 ctor 时序合法）
+    // Register the second space explicitly before start (single-threaded
+    // registration window, legal with the same timing as ctor)
     const auto space7_scene = cell.add_space(7, second_space_descriptor());
     TEST_ASSERT(space7_scene != 0, "second space scene created");
     TEST_ASSERT(space7_scene != 7, "scene id independent of space id (not identity alias)");
@@ -428,13 +461,15 @@ bool test_cell_kernel_multi_space_routing_and_isolation() {
     TEST_ASSERT(cell.scene_id_of_space(7) == space7_scene, "route table holds created scene");
     TEST_ASSERT(cell.scene_id_of_space(1) != cell.scene_id_of_space(7),
                 "default and second space map to distinct scenes");
-    // 路由存在查询（撤销面「真持有」判据）：本表命中为 true，未知空间为
-    // false——不回落默认（scene_id_of_space 的未知回落语义不适合作持有判据）。
+    // Route-existence query ("actually holds" criterion for the revocation
+    // surface): a hit in this table is true, an unknown space is false — no
+    // fallback to default (the unknown-fallback semantics of scene_id_of_space
+    // do not work as a holds test).
     TEST_ASSERT(cell.hosts_space(7), "hosts the declared second space");
     TEST_ASSERT(cell.hosts_space(1), "hosts the default space");
     TEST_ASSERT(!cell.hosts_space(999), "never-hosted space not present");
 
-    // 各空间一玩家：A 落默认 space 1，B 落 space 7
+    // One player per space: A lands in default space 1, B lands in space 7
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(42, 77)), "A create accepted");
     TEST_ASSERT(cell.submitIntent(make_create_player_intent_in_space(900, 88, 7)),
                 "B create accepted");
@@ -445,14 +480,15 @@ bool test_cell_kernel_multi_space_routing_and_isolation() {
                            std::chrono::seconds(3)),
                 "B bound in second space");
 
-    // B 移动：只有 B 自己收到（A 在另一空间的 scene，AOI 不跨空间）
+    // B moves: only B itself receives it (A is in another space's scene; AOI
+    // does not cross spaces)
     TEST_ASSERT(cell.submitIntent(make_move_intent(900, 88)), "B move accepted");
     TEST_ASSERT(wait_until([&] { return move_frame_count(egress, 88) >= 1; },
                            std::chrono::seconds(3)),
                 "B receives own move");
     TEST_ASSERT(move_frame_count(egress, 77) == 0, "A sees nothing across spaces");
 
-    // 对称：A 移动也到不了 B
+    // Symmetric: A's move cannot reach B either
     TEST_ASSERT(cell.submitIntent(make_move_intent(42, 77)), "A move accepted");
     TEST_ASSERT(wait_until([&] { return move_frame_count(egress, 77) >= 1; },
                            std::chrono::seconds(3)),
@@ -463,8 +499,9 @@ bool test_cell_kernel_multi_space_routing_and_isolation() {
     return true;
 }
 
-// 跨空间转移走 spaceToScene_ 路由表：跨境 toSpace=7 落第二空间 scene，
-// 转移后与 B 同空间互相可见。
+// Cross-space transfer through the spaceToScene_ route table: a cross-border
+// toSpace=7 lands in the second space's scene; after transfer A and B are in
+// the same space and mutually visible.
 bool test_cell_kernel_cross_space_transfer() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -477,7 +514,7 @@ bool test_cell_kernel_cross_space_transfer() {
     cell.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
-    // A 落默认空间，B 落 space 7
+    // A lands in the default space, B lands in space 7
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(42, 77)), "A create accepted");
     TEST_ASSERT(cell.submitIntent(make_create_player_intent_in_space(900, 88, 7)),
                 "B create accepted");
@@ -488,12 +525,14 @@ bool test_cell_kernel_cross_space_transfer() {
                            std::chrono::seconds(3)),
                 "B bound");
 
-    // 转移前：B 移动到不了 A（跨空间）
+    // Before transfer: B's move cannot reach A (cross-space)
     TEST_ASSERT(move_frame_count(egress, 77) == 0, "A blind to B before transfer");
 
-    // A 跨境到 space 7：路由表解析目标 scene，scene_transfer 走完
+    // A crosses the border to space 7: the route table resolves the target
+    // scene and scene_transfer completes
     TEST_ASSERT(cell.submitIntent(make_xborder_intent(42, 77, 7)), "cross-border accepted");
-    // 转移完成的观测面：A 与 B 同空间后 B 的移动抵达 A
+    // Observation surface for transfer completion: after A and B share a
+    // space, B's move reaches A
     TEST_ASSERT(cell.submitIntent(make_move_intent(900, 88)), "B move accepted");
     TEST_ASSERT(wait_until([&] { return move_frame_count(egress, 77) >= 1; },
                            std::chrono::seconds(3)),
@@ -503,7 +542,9 @@ bool test_cell_kernel_cross_space_transfer() {
     return true;
 }
 
-// 未知空间回落默认 scene（旧「空间无关全落全局表」行为等价保持；不登记路由）
+// Unknown space falls back to the default scene (equivalent preservation of
+// the old "space-agnostic, all land in the global table" behavior; no route
+// registered)
 bool test_cell_kernel_unknown_space_falls_back_to_default() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -520,7 +561,8 @@ bool test_cell_kernel_unknown_space_falls_back_to_default() {
                 "session bound via fallback");
     TEST_ASSERT(cell.space_count() == 1, "unknown space not registered as route");
 
-    // 回落 = 落默认 scene：移动广播正常（avatar 确在默认空间 scene 内）
+    // Fallback = landing in the default scene: move broadcast works normally
+    // (the avatar is genuinely inside the default space's scene)
     TEST_ASSERT(cell.submitIntent(make_move_intent(42, 77)), "move accepted");
     TEST_ASSERT(wait_until([&] { return move_frame_count(egress, 77) >= 1; },
                            std::chrono::seconds(3)),
@@ -530,10 +572,12 @@ bool test_cell_kernel_unknown_space_falls_back_to_default() {
     return true;
 }
 
-// L100 多 Space 默认接线：config.spaces 声明面——start 装配窗逐条登记
-//（add_space 同幂等语义），默认 Space 不受影响；声明 Space 为 Instance-less
-//（批㉑口径，实例随玩法副本流程自建）。CLI 入口另在装配拒绝重复/非法 id，
-// config API 层只测内核幂等。
+// L100 multi-Space default wiring: the config.spaces declaration surface —
+// the start assembly window registers each entry (same idempotent semantics as
+// add_space) and the default Space is untouched; declared Spaces are
+// Instance-less (batch-21 contract: instances build themselves along the
+// gameplay instance flow). The CLI entry separately rejects duplicate/illegal
+// ids at assembly; this config API layer only tests kernel idempotency.
 bool test_config_declared_spaces() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -544,7 +588,8 @@ bool test_config_declared_spaces() {
     cell.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
-    // 声明面装配：默认 + 7 + 8 三路由；scene id 域独立且互异
+    // Declaration-surface assembly: three routes (default + 7 + 8); the
+    // scene id domain is independent and all ids distinct
     TEST_ASSERT(cell.space_count() == 3, "default plus two declared spaces");
     const auto s1 = cell.scene_id_of_space(1);
     const auto s7 = cell.scene_id_of_space(7);
@@ -552,10 +597,13 @@ bool test_config_declared_spaces() {
     TEST_ASSERT(s1 != 0 && s7 != 0 && s8 != 0, "all declared routes resolved");
     TEST_ASSERT(s1 != s7 && s7 != s8 && s1 != s8, "scene ids distinct across spaces");
 
-    // 会话落点证明（仅线程安全观测面——egress 可见性 + 转移链；scene 直读
-    // 非跨线程观测面）：A 落 space 7、B 落 space 8，跨声明空间互盲；A 7→8
-    // 转移成功 = A 确在 space 7 scene（config 声明 Space 对路由/落点面与
-    // add_space 手工登记完全同权）
+    // Proof of session placement (thread-safe observation surfaces only —
+    // egress visibility + transfer chain; reading scene directly is not a
+    // cross-thread observation surface): A lands in space 7, B lands in space
+    // 8, mutually blind across declared spaces; A's 7->8 transfer succeeding
+    // proves A was genuinely in the space 7 scene (config-declared Spaces have
+    // exactly the same authority as manual add_space on the route/placement
+    // surface)
     TEST_ASSERT(cell.submitIntent(make_create_player_intent_in_space(51, 81, 7, 4001)),
                 "create in declared space 7 accepted");
     TEST_ASSERT(cell.submitIntent(make_create_player_intent_in_space(52, 82, 8, 4002)),
@@ -567,7 +615,7 @@ bool test_config_declared_spaces() {
                            std::chrono::seconds(3)),
                 "B bound in declared space 8");
     TEST_ASSERT(cell.submitIntent(make_move_intent(51, 81)), "A move accepted");
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));  // 让移动先落地
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));  // let the move land first
     TEST_ASSERT(move_frame_count(egress, 82) == 0, "B blind to A across declared spaces");
     TEST_ASSERT(cell.submitIntent(make_xborder_intent(51, 81, 8)),
                 "A transfer 7 to 8 accepted");
@@ -578,7 +626,8 @@ bool test_config_declared_spaces() {
 
     cell.stop();
 
-    // 重复声明幂等（config API 同 add_space 口径：重复登记不重建 scene）
+    // Duplicate declaration is idempotent (config API follows the add_space
+    // contract: duplicate registration does not rebuild the scene)
     world_app::WorldAppConfig dup;
     dup.tickRateMs = 20;
     dup.spaces = {{7, "first"}, {7, "second"}};
@@ -591,10 +640,13 @@ bool test_config_declared_spaces() {
     return true;
 }
 
-// L101 失联策略切片：内核冻结面——冻结 = tick 边界停模拟推进（意图消费
-// 暂停、已受理意图保序滞留）+ 关受理闸（新输入拒收）；解冻恢复闸并让滞留
-// 意图在 tick 边界执行 + 延时回执。泵/钩子照跑（听 World 复核解冻）由
-// cell_register_tests 的生产客户端例覆盖，本例钉内核语义。
+// L101 lost-link strategy slice: kernel freeze surface — freeze = stop
+// simulation advancement at the tick boundary (intent consumption paused,
+// accepted intents held in order) + close the acceptance gate (new input
+// rejected); unfreeze restores the gate and lets held intents execute at the
+// tick boundary with deferred acks. The pump/hooks continuing to run (waiting
+// for World to re-check and unfreeze) is covered by the production-client case
+// in cell_register_tests; this case pins the kernel semantics.
 bool test_cell_kernel_freeze_face() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -602,25 +654,28 @@ bool test_cell_kernel_freeze_face() {
     FakeEgress egress;
     cell.set_egress(&egress);
     cell.start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // 首拍 settle
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // first-tick settle
 
-    // 冻结即关闸：新输入拒收（IO 层关闭新受理——§4 失联策略）
+    // Freeze closes the gate: new input rejected (the IO layer closes new
+    // acceptance — §4 lost-link strategy)
     cell.set_frozen(true);
     TEST_ASSERT(cell.frozen(), "frozen flag visible");
     TEST_ASSERT(!cell.submitIntent(make_create_player_intent(9, 70, 5001)),
                 "gate closed while frozen");
 
-    // 已受理意图滞留不执行：冻结拍不消费队列（模拟推进暂停）、无延时回执
+    // Accepted intents are held without execution: frozen ticks do not consume
+    // the queue (simulation advancement paused), no deferred ack
     cell.set_frozen(false);
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(55, 90, 5002)),
                 "intent accepted before freeze");
     cell.set_frozen(true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));  // > 5 拍（20ms tick）
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));  // > 5 ticks (20ms tick)
     TEST_ASSERT(cell.resolveIntentPlayer(90) == 0, "held intent not executed while frozen");
     TEST_ASSERT(cell.pendingIntentCount() == 1, "intent held in queue, in order");
     TEST_ASSERT(ack_count(egress) == 0, "no deferred ack while frozen");
 
-    // 解冻：闸随 running 恢复，滞留意图在 tick 边界执行 + 延时回执补上
+    // Unfreeze: the gate reopens with running, held intents execute at the
+    // tick boundary and deferred acks are sent
     cell.set_frozen(false);
     TEST_ASSERT(!cell.frozen(), "unfrozen");
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(8, 71, 5003)),
@@ -639,32 +694,35 @@ bool test_cell_kernel_freeze_face() {
     return true;
 }
 
-// D13 重试节奏接线（gameLoop → driveSettlementRedrive → 服务 maybe_redrive
-// _pending）：启用（settlementRedriveMs > 0）时内核线程每拍触发钩子（调用
-// 计数自增）；冻结拍不触发（钩子在 !frozen_ 段内）；关闭（= 0）不触发。
-// 节奏门 + Base 链路门的门控语义在服务单测（squad_instance_tests
-// squad_settlement_redrive_cadence）覆盖——本用例只钉「钩子接进 gameLoop」
-// 与「冻结/关闭即停」。
+// D13 retry-cadence wiring (gameLoop -> driveSettlementRedrive -> service
+// maybe_redrive_pending): when enabled (settlementRedriveMs > 0), the kernel
+// thread fires the hook each tick (call count increments); frozen ticks do not
+// fire it (the hook sits in the !frozen_ section); disabled (= 0) does not fire.
+// The gating semantics of the cadence gate + Base chain gate are covered in the
+// service unit test (squad_instance_tests squad_settlement_redrive_cadence) —
+// this case only pins "hook wired into gameLoop" and "stop when frozen or
+// disabled".
 bool test_cell_settlement_redrive_hook() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 5;
-    config.settlementRedriveMs = 1;  // 每拍节奏（快窗断言钩子连续触发）
+    config.settlementRedriveMs = 1;  // per-tick cadence (fast window asserts the hook fires repeatedly)
     world_app::CellApp cell(config);
     FakeEgress egress;
     cell.set_egress(&egress);
     cell.start();
 
-    // 启用 + 未冻结：钩子随 game 拍触发
+    // Enabled + not frozen: the hook fires with game ticks
     TEST_ASSERT(wait_until([&] { return cell.settlementRedriveCalls() >= 2; },
                            std::chrono::seconds(3)),
                 "redrive hook fires each tick while enabled");
     const auto before_freeze = cell.settlementRedriveCalls();
-    // 冻结拍不触发（模拟推进暂停：玩法拍/重驱动一并停）
+    // Frozen ticks do not fire (simulation advancement paused: gameplay tick
+    // and redrive stop together)
     cell.set_frozen(true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // > 拍窗
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // > tick window
     TEST_ASSERT(cell.settlementRedriveCalls() == before_freeze,
                 "redrive hook stops while frozen");
-    // 解冻恢复触发
+    // Unfreeze resumes firing
     cell.set_frozen(false);
     TEST_ASSERT(wait_until(
                     [&] { return cell.settlementRedriveCalls() > before_freeze; },
@@ -673,7 +731,8 @@ bool test_cell_settlement_redrive_hook() {
 
     cell.stop();
 
-    // 关闭（settlementRedriveMs = 0 = 仅启动扫描一次）：钩子不触发
+    // Disabled (settlementRedriveMs = 0 = scan once on startup only): the hook
+    // does not fire
     world_app::WorldAppConfig disabled;
     disabled.tickRateMs = 5;
     disabled.settlementRedriveMs = 0;
@@ -688,10 +747,14 @@ bool test_cell_settlement_redrive_hook() {
     return true;
 }
 
-// L108 回收首切片：内核撤销面 remove_space——默认 Space 拒撤、未知空间幂
-// 等 0、占用中（scene 有 avatar）拒撤保路由、清场后撤销 = 摘路由 + 销毁空
-// scene。撤销面在生产里由 962 监听在 pre-tick 泵上下文调用（内核线程），
-// 本例经 post-tick 钩子在同上下文驱动（同纪律——测试线程不碰内核状态）。
+// L108 recycle first slice: kernel revocation surface remove_space — the
+// default Space refuses revocation, unknown spaces are idempotent 0, an
+// occupied scene (with avatars) refuses revocation and keeps the route, and
+// revoking after the space is vacated = remove the route + destroy the empty
+// scene. In production the revocation surface is invoked by the 962 listener
+// in the pre-tick pump context (kernel thread); this case drives it in the
+// same context via the post-tick hook (same discipline — the test thread never
+// touches kernel state).
 bool test_cell_kernel_remove_space() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -699,7 +762,8 @@ bool test_cell_kernel_remove_space() {
     FakeEgress egress;
     cell.set_egress(&egress);
 
-    // start 前注册窗：登记 space 7 + 默认/未知空间的撤销面语义
+    // Registration window before start: register space 7 + the revocation
+    // surface semantics for default/unknown spaces
     const auto space7_scene = cell.add_space(7, second_space_descriptor());
     TEST_ASSERT(space7_scene != 0, "space 7 scene created");
     TEST_ASSERT(cell.remove_space(1) == 0, "default space refuses revoke");
@@ -711,23 +775,25 @@ bool test_cell_kernel_remove_space() {
     cell.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
-    // 占用中拒撤：玩家在 space 7（post-tick 每拍尝试撤销面，记录首个结果）
+    // Occupied refuses revocation: player in space 7 (post-tick tries the
+    // revocation surface every tick, records the first result)
     TEST_ASSERT(cell.submitIntent(make_create_player_intent_in_space(51, 91, 7, 6001)),
                 "create in space 7 accepted");
     TEST_ASSERT(wait_until([&] { return cell.resolveIntentPlayer(91) == 51; },
                            std::chrono::seconds(3)),
                 "player bound in space 7");
-    std::atomic<int> revoke_seen{0};  // 0 = 拒撤（占用中），非 0 = 撤销的 scene id
+    std::atomic<int> revoke_seen{0};  // 0 = revoke refused (occupied), non-zero = revoked scene id
     cell.set_post_tick([&](double) {
         const auto r = cell.remove_space(7);
         int expected = 0;
         revoke_seen.compare_exchange_strong(expected, static_cast<int>(r));
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));  // > 5 拍
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));  // > 5 ticks
     TEST_ASSERT(revoke_seen.load() == 0, "occupied space refuses revoke");
     TEST_ASSERT(cell.space_count() == 2, "route kept while occupied");
 
-    // 清场（跨境回默认 space）→ 撤销成功：摘路由 + 销毁空 scene（幂等 0）
+    // Vacate (cross-border back to the default space) -> revoke succeeds:
+    // remove the route + destroy the empty scene (idempotent 0)
     TEST_ASSERT(cell.submitIntent(make_xborder_intent(51, 91, 1, 7)),
                 "player vacates space 7 via border");
     TEST_ASSERT(wait_until([&] { return revoke_seen.load() != 0; },
@@ -742,10 +808,13 @@ bool test_cell_kernel_remove_space() {
     return true;
 }
 
-// 撤销待重试面（L108 占用联动切片）：request_space_revoke 受理跨线程只入
-// 队，gameLoop tick 边界重试——占用中被拒的撤销在玩家跨境腾空后自动成功，
-// 无需第二次显式调用。观测面经 post_tick 钩子（内核线程）读 space_count，
-// 测试线程不碰内核状态（同 remove_space 例纪律）。
+// Pending-revoke retry surface (L108 occupancy-linkage slice):
+// request_space_revoke only enqueues on the cross-thread surface; the gameLoop
+// tick boundary retries — a revoke refused while occupied automatically
+// succeeds once the player vacates across the border, with no second explicit
+// call. The observation surface reads space_count via the post_tick hook
+// (kernel thread); the test thread never touches kernel state (same discipline
+// as the remove_space case).
 bool test_cell_kernel_pending_revoke_retry() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -756,8 +825,9 @@ bool test_cell_kernel_pending_revoke_retry() {
     const auto space7_scene = cell.add_space(7, second_space_descriptor());
     TEST_ASSERT(space7_scene != 0, "space 7 scene created");
     TEST_ASSERT(!cell.request_space_revoke(1), "default space revoke refused");
-    // 未知空间受理入队（跨线程面不读内核态），消费 tick 边界按「无路由」
-    // 出表丢弃——start 后首拍内归零
+    // Unknown space is accepted and enqueued (the cross-thread surface does
+    // not read kernel state); consumption at the tick boundary drops it from
+    // the table as "no route" — zeroed within the first tick after start
     TEST_ASSERT(cell.request_space_revoke(999), "unknown space id accepted");
     TEST_ASSERT(cell.pending_revoke_count() == 1, "pending holds unknown id");
 
@@ -778,7 +848,7 @@ bool test_cell_kernel_pending_revoke_retry() {
     cell.set_post_tick([&](double) {
         route_count.store(static_cast<int>(cell.space_count()));
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // > 5 拍
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // > 5 ticks
     TEST_ASSERT(route_count.load() == 2, "occupied keeps route under retry");
     TEST_ASSERT(cell.pending_revoke_count() == 1, "still pending while occupied");
 
@@ -793,8 +863,10 @@ bool test_cell_kernel_pending_revoke_retry() {
     return true;
 }
 
-// 取消待撤面：World 重认领（962 ready=1 回推）优先于陈旧撤销——占用中
-// 的待撤被取消后，腾空不再触发撤销，路由保持。
+// Cancel-pending-revoke surface: World re-claim (962 ready=1 pushback) takes
+// priority over a stale revocation — once a pending revoke on an occupied
+// space is cancelled, vacating no longer triggers revocation and the route
+// stays.
 bool test_cell_kernel_cancel_space_revoke() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -815,7 +887,7 @@ bool test_cell_kernel_cancel_space_revoke() {
     TEST_ASSERT(cell.pending_revoke_count() == 1, "one pending before cancel");
     cell.cancel_space_revoke(7);
     TEST_ASSERT(cell.pending_revoke_count() == 0, "cancel clears pending");
-    cell.cancel_space_revoke(7);  // 重复取消 = no-op 不崩不回退
+    cell.cancel_space_revoke(7);  // repeated cancel = no-op, no crash, no rollback
 
     std::atomic<int> route_count{-1};
     cell.set_post_tick([&](double) {
@@ -823,19 +895,24 @@ bool test_cell_kernel_cancel_space_revoke() {
     });
     TEST_ASSERT(cell.submitIntent(make_xborder_intent(62, 72, 1, 7)),
                 "player vacates space 7 via border");
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));  // > 5 拍
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));  // > 5 ticks
     TEST_ASSERT(route_count.load() == 2, "cancelled revoke keeps route after vacate");
 
     cell.stop();
     return true;
 }
 
-// L102 承接切片：声明 Space × 小队副本同进程共存。config.spaces 声明面上
-// 走完整副本流程（建队→入队→launch→enter×3→start→击杀满额→结算销毁）：
-// 实例临时 Scene 与两个 Space scene 三域互异、生命周期内不占 Space 路由表，
-// 结算销毁只回收临时 Scene——声明 Space 的路由/scene/在场旁观者全程不动。
-// 内核态（路由数/实例绑定/scene 在场性）经 post_tick 钩子在内核线程快照
-//（同 remove_space 例纪律）；协议面断言取 FakeEgress 下行帧（事实源）。
+// L102 follow-up slice: declared Space x squad instance coexisting in one
+// process. On the config.spaces declaration surface the full instance flow runs
+// (create party -> join -> launch -> enter x3 -> start -> all kills -> settle
+// and destroy): the instance temp Scene and the two Space scenes are distinct
+// across three ID domains, the temp Scene does not occupy a Space route during
+// its lifetime, and teardown only reclaims the temp Scene — the declared
+// Space's route/scene/present spectators are untouched throughout. Kernel state
+// (route count / instance binding / scene presence) is snapshotted in the
+// kernel thread via the post_tick hook (same discipline as the remove_space
+// case); protocol-surface assertions use FakeEgress downlink frames (source of
+// truth).
 bool test_declared_space_squad_flow_isolation() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -844,10 +921,11 @@ bool test_declared_space_squad_flow_isolation() {
     FakeEgress egress;
     cell.set_egress(&egress);
 
-    // 内核线程观测面：路由数 / 实例绑定 scene（sticky）/ scene 在场性
-    std::atomic<std::uint64_t> party_hint{0};  // 测试线程从 PARTY_RESULT 回填
+    // Kernel-thread observation surface: route count / instance-bound scene
+    // (sticky) / scene presence
+    std::atomic<std::uint64_t> party_hint{0};  // backfilled by the test thread from PARTY_RESULT
     std::atomic<std::size_t> route_count{0};
-    std::atomic<std::uint64_t> instance_scene{0};  // 最近一次可见的实例 scene id
+    std::atomic<std::uint64_t> instance_scene{0};  // most recently seen instance scene id
     std::atomic<bool> binding_alive{false};
     std::atomic<bool> instance_scene_present{false};
     cell.set_post_tick([&](double) {
@@ -873,7 +951,8 @@ bool test_declared_space_squad_flow_isolation() {
     TEST_ASSERT(default_scene != 0 && aux_scene != 0 && default_scene != aux_scene,
                 "declared route resolved");
 
-    // 名册：默认空间三人小队（77/78/79）+ space 7 旁观者（88）
+    // Roster: three-player squad in the default space (77/78/79) + a
+    // spectator in space 7 (88)
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(101, 77)), "leader spawn");
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(102, 78)), "member spawn");
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(103, 79)), "member spawn");
@@ -888,7 +967,8 @@ bool test_declared_space_squad_flow_isolation() {
                            std::chrono::seconds(3)),
                 "roster and observer bound");
 
-    // 建队（队长 77）：服务端分配 party_id（契约 23 语义）
+    // Create party (leader 77): the server assigns party_id (contract 23
+    // semantics)
     TEST_ASSERT(cell.submitIntent(make_squad_intent(
                     protocol::MessageType::PARTY_CREATE_REQUEST,
                     protocol::MessageCodec::encode(protocol::PartyCreateRequest{}, 77),
@@ -917,7 +997,7 @@ bool test_declared_space_squad_flow_isolation() {
     TEST_ASSERT(party_id != 0, "party id parsed from downlink");
     party_hint.store(party_id, std::memory_order_release);
 
-    // 入队 ×2：成员 78/79
+    // Join x2: members 78/79
     for (const auto session : {std::uint64_t{78}, std::uint64_t{79}}) {
         protocol::PartyJoinRequest join;
         join.partyId = party_id;
@@ -937,7 +1017,8 @@ bool test_declared_space_squad_flow_isolation() {
                     "party join acked");
     }
 
-    // launch（mapId 0 = 服务端默认资产）：实例临时 Scene 自建
+    // launch (mapId 0 = server default asset): the instance temp Scene is
+    // self-built
     protocol::SquadLaunch launch;
     launch.partyId = party_id;
     TEST_ASSERT(cell.submitIntent(make_squad_intent(
@@ -974,7 +1055,7 @@ bool test_declared_space_squad_flow_isolation() {
     TEST_ASSERT(launch_scene == temp_scene, "wire scene id matches binding");
     TEST_ASSERT(route_count.load() == 2, "instance adds no space route");
 
-    // enter ×3 → start → Running（phase 3）带首波怪
+    // enter x3 -> start -> Running (phase 3) with the first monster wave
     for (const auto session :
          {std::uint64_t{77}, std::uint64_t{78}, std::uint64_t{79}}) {
         protocol::SquadEnter enter;
@@ -1010,7 +1091,7 @@ bool test_declared_space_squad_flow_isolation() {
                     },
                     std::chrono::seconds(3)),
                 "squad start acked");
-    std::set<std::uint64_t> monster_ids;  // 帧只增不消费：按 id 去重收全波
+    std::set<std::uint64_t> monster_ids;  // frames are append-only: dedupe by id to collect the full wave
     TEST_ASSERT(wait_until(
                     [&] {
                         for (const auto& f :
@@ -1030,7 +1111,8 @@ bool test_declared_space_squad_flow_isolation() {
                 "instance running with host wave");
     TEST_ASSERT(monster_ids.size() == 3, "host goal wave spawned");
 
-    // 共存期隔离面：路由不变、临时 Scene 存活、旁观者照常且收不到副本流量
+    // Isolation surface during coexistence: routes unchanged, temp Scene
+    // alive, the spectator served as usual yet receiving no instance traffic
     TEST_ASSERT(route_count.load() == 2, "routes intact while instance live");
     TEST_ASSERT(instance_scene_present.load(), "temp scene alive while running");
     TEST_ASSERT(cell.submitIntent(make_move_intent(900, 88)), "observer move accepted");
@@ -1056,7 +1138,8 @@ bool test_declared_space_squad_flow_isolation() {
                     "instance traffic never reaches space 7 observer");
     }
 
-    // 击杀满额（三怪）→ 目标达成 → 结算 → Destroyed 终态回执 + 绑定释放
+    // All kills (three monsters) -> goal reached -> settle -> Destroyed final
+    // state broadcast + binding released
     for (const auto monster : monster_ids) {
         protocol::SquadKill kill;
         kill.partyId = party_id;
@@ -1090,7 +1173,8 @@ bool test_declared_space_squad_flow_isolation() {
                            std::chrono::seconds(3)),
                 "temp scene destroyed after settle (reclaimed)");
 
-    // 回收边界：只收临时 Scene——声明 Space 路由/scene/旁观者原样
+    // Recycle boundary: only the temp Scene is reclaimed — the declared
+    // Space's route/scene/spectator stay as-is
     TEST_ASSERT(route_count.load() == 2, "declared space route untouched by teardown");
     TEST_ASSERT(cell.find_scene(aux_scene) != nullptr, "space 7 scene survives");
     TEST_ASSERT(cell.resolveIntentPlayer(88) == 900, "observer session intact");
@@ -1105,10 +1189,13 @@ bool test_declared_space_squad_flow_isolation() {
     return true;
 }
 
-// L100 承接切片后续接线（批㉕ 收尾半片）：声明名回查 + 分配（962）应用面
-// 装配——声明 Space 经撤路由→重认领重建时保留声明名，不静默回退成
-// space-<id> 缺省名。声明名回查/装配是纯 config 域（无内核态）；撤路由与
-// 重建在 post_tick（内核线程上下文）内做并读 scene 名，测试线程不碰内核态。
+// L100 follow-up slice, later wiring (batch-25 closing half): declared-name
+// lookup + assignment (962) application-surface assembly — a declared Space
+// keeps its declared name through the drop-route -> re-claim rebuild, never
+// silently falling back to the space-<id> default name. Declared-name
+// lookup/assembly is a pure config domain (no kernel state); the route drop
+// and rebuild happen in post_tick (kernel-thread context) and read the scene
+// name there — the test thread never touches kernel state.
 bool test_declared_space_reassignment_keeps_name() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -1117,7 +1204,8 @@ bool test_declared_space_reassignment_keeps_name() {
     FakeEgress egress;
     cell.set_egress(&egress);
 
-    // 声明名回查面：已声明命中；默认/未知返回空（调用方走缺省名）
+    // Declared-name lookup surface: declared ids hit; default/unknown return
+    // empty (the caller falls back to the default name)
     TEST_ASSERT(world_app::declared_space_name(config, 7) == "aux",
                 "declared name resolved");
     TEST_ASSERT(world_app::declared_space_name(config, 1).empty(),
@@ -1125,7 +1213,8 @@ bool test_declared_space_reassignment_keeps_name() {
     TEST_ASSERT(world_app::declared_space_name(config, 99).empty(),
                 "unknown space undeclared");
 
-    // 分配（962）应用面装配：声明名保留；未声明走 space-<id> 缺省
+    // Assignment (962) application-surface assembly: the declared name is
+    // kept; undeclared ids take the space-<id> default
     const auto desc7 =
         world_app::space_descriptor_for(
             config, 7, world_app::declared_space_name(config, 7));
@@ -1135,11 +1224,12 @@ bool test_declared_space_reassignment_keeps_name() {
             config, 99, world_app::declared_space_name(config, 99));
     TEST_ASSERT(desc99.map_name == "space-99", "assignment descriptor default fallback");
 
-    // 撤路由→重认领（962 重建路径同式）：重建 scene 名仍为声明名（非
-    // space-7 缺省）。engine：先撤一次，下一拍按 desc7 重建。
+    // Drop route -> re-claim (same shape as the 962 rebuild path): the rebuilt
+    // scene's name is still the declared name (not the space-7 default).
+    // Engine: revoke once, then rebuild from desc7 on the next tick.
     std::mutex rebuilt_mutex;
     std::string rebuilt_name;
-    std::atomic<int> step{0};  // 0=待撤 1=已撤待重建 2=已重建
+    std::atomic<int> step{0};  // 0=pending revoke 1=revoked, awaiting rebuild 2=rebuilt
     cell.set_post_tick([&](double) {
         const int s = step.load();
         if (s == 0) {
@@ -1150,11 +1240,13 @@ bool test_declared_space_reassignment_keeps_name() {
                 }
                 return;
             }
-            return;  // 未知/兜底必读默认 scene——声明路由未即显形，等拍
+            return;  // unknown/backoff must read the default scene — the declared route has not materialized yet, wait for the tick
         }
         if (s == 1) {
-            // 路由已撤（remove 后 scene_id_of_space 回落默认 scene）；直接按
-            // 声明名装配的 descriptor 重建（962 应用面同式）。
+            // Route removed (after remove, scene_id_of_space falls back to
+            // the default scene); rebuild directly from the descriptor
+            // assembled with the declared name (same shape as the 962
+            // application surface).
             const auto sid = cell.add_space(7, desc7);
             auto* scene = cell.find_scene(sid);
             std::lock_guard<std::mutex> lock(rebuilt_mutex);
@@ -1162,7 +1254,7 @@ bool test_declared_space_reassignment_keeps_name() {
             step.store(2);
             return;
         }
-        // s == 2：已重建，后续拍不再动
+        // s == 2: rebuilt, later ticks do nothing
     });
     cell.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -1179,23 +1271,30 @@ bool test_declared_space_reassignment_keeps_name() {
     return true;
 }
 
-// ---- L108 ID 域切分：Space / Cell 分区 / 执行进程三域分开 ----
+// ---- L108 ID domain split: Space / Cell partition / executor process ----
 //
-// 断言：Space ID 是路由键（7），scene ID 是 world 自增域（≠7），执行进程
-// 身份取 config.cellId（本例 42）。分区 ID 当前退化 = scene id（每 Space
-// 单全幅 Cell），但不等于 Space ID，也不等于执行进程 ID。start 前注册窗
-// 合法（add_space 可先建路由）；但 default_scene_id()/partition_id_of_space()
-// 是内核线程上下文访问器（单写者纪律），启动后须经 pre/post tick 钩子在内
-// 核线程内读取——未知空间回落默认 scene 的断言也须在内核线程上下文求值。
+// Assertions: Space ID is the route key (7), scene ID belongs to the world
+// incremental domain (!= 7), and the executor process identity comes from
+// config.cellId (42 here). The partition ID currently degrades to the scene id
+// (one full-space Cell per Space), but is neither the Space ID nor the
+// executor process ID. The registration window before start is legal
+// (add_space can create a route first); however default_scene_id() /
+// partition_id_of_space() are kernel-thread-context accessors (single-writer
+// discipline) and after startup must be read inside the kernel thread via
+// pre/post tick hooks — the unknown-space-falls-back-to-default-scene
+// assertion must also be evaluated in kernel-thread context.
 bool test_id_domains_are_separate() {
     world_app::WorldAppConfig config;
     config.cellId = 42;
     world_app::CellApp cell(config);
 
-    // 启动后（内核线程上下文）采集回落断言所需事实：默认 scene 非零 + 未
-    // 知空间 999 回落默认分区。经 post_tick 钩子在内核线程读（单写者纪律），
-    // 免测试线程跨线程读 defaultSceneId_/spaceToScene_。钩子只记账不断言
-    // （断言失败无法从 void lambda 传播），测试线程 wait 后统一判定。
+    // After startup, collect the facts needed for the fallback assertions in
+    // kernel-thread context: the default scene is non-zero + unknown space 999
+    // falls back to the default partition. Read them in the kernel thread via
+    // the post_tick hook (single-writer discipline), avoiding a cross-thread
+    // read of defaultSceneId_/spaceToScene_ by the test thread. The hook only
+    // records facts without asserting (an assert failure cannot propagate out
+    // of a void lambda); the test thread waits and judges uniformly.
     std::atomic<bool> fallback_seen{false};
     std::atomic<std::uint64_t> fallback_default{0};
     std::atomic<std::uint64_t> fallback_partition{0};
@@ -1205,7 +1304,7 @@ bool test_id_domains_are_separate() {
         }
         const auto default_id = cell.default_scene_id();
         if (default_id == 0) {
-            return;  // 默认 scene 未落地，等下一拍
+            return;  // default scene not materialized yet, wait for the next tick
         }
         fallback_default.store(default_id);
         fallback_partition.store(cell.partition_id_of_space(999));
@@ -1224,8 +1323,10 @@ bool test_id_domains_are_separate() {
     TEST_ASSERT(cell.partition_id_of_space(7) != cell.executor_id(),
                 "partition id independent of executor id");
     cell.start();
-    // 回落断言在 post_tick 内核线程上下文采集（ensureDefaultScene 在 start()
-    // 内同步落地，首拍即求值；wait_until 替代固定 sleep——断言所需才等）。
+    // Fallback assertions are collected in the post_tick kernel-thread context
+    // (ensureDefaultScene materializes synchronously inside start(), so it is
+    // evaluated on the first tick; wait_until replaces a fixed sleep — wait
+    // only as long as the assertion needs).
     TEST_ASSERT(wait_until([&] { return fallback_seen.load(); },
                            std::chrono::seconds(3)),
                 "unknown-space fallback observed in kernel thread");
@@ -1239,31 +1340,34 @@ bool test_id_domains_are_separate() {
     return true;
 }
 
-// 畸形意图（残帧头 / 合法帧头+残 body）不得炸内核 tick——drain 逐意图消
-// 费，坏意图丢弃（已出队，不堵队列），同拍与后续好意图照常执行。坏意图无
-// 延时回执（受理已成功，执行面丢弃）：请求方按超时口径收敛。
+// Malformed intents (truncated frame header / valid header + truncated body)
+// must not blow up the kernel tick — drain consumes intent by intent and drops
+// the bad ones (already dequeued, not blocking the queue); good intents in the
+// same and later ticks execute normally. A bad intent gets no deferred ack
+// (acceptance already succeeded; the execution surface drops it): the
+// requester converges by the timeout contract.
 bool test_cell_kernel_malformed_intent_drained() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 1000;
     world_app::CellApp cell(config);
     cell.start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // 首拍 settle
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // first-tick settle
 
-    // 坏一：整帧垃圾（parseHeader 即拒）
+    // Bad one: whole-frame garbage (parseHeader rejects immediately)
     world_app::IntentEnvelope garbage_frame;
     garbage_frame.type = protocol::MessageType::CELL_CREATE_ENTITY;
     garbage_frame.frame = {'n', 'o', 't', ' ', 'j', 's', 'o', 'n'};
     garbage_frame.session_id = 88;
     TEST_ASSERT(cell.submitIntent(std::move(garbage_frame)), "garbage frame queued");
 
-    // 坏二：合法帧头 + 残 body（decodeBody 才炸）
+    // Bad two: valid header + corrupted body (blows up only in decodeBody)
     auto corrupted = make_create_player_intent(999, 88);
     for (std::size_t i = sizeof(protocol::MessageHeader); i < corrupted.frame.size(); ++i) {
         corrupted.frame[i] = 0x7a;
     }
     TEST_ASSERT(cell.submitIntent(std::move(corrupted)), "corrupt body queued");
 
-    // 好：同拍后续玩家意图必须照常生效
+    // Good: a later player intent in the same tick must still take effect
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(43, 89)), "good queued");
     TEST_ASSERT(cell.pendingIntentCount() == 3, "three intents queued");
 
@@ -1272,7 +1376,7 @@ bool test_cell_kernel_malformed_intent_drained() {
                 "good intent executed despite bad ones");
     TEST_ASSERT(cell.pendingIntentCount() == 0, "bad intents consumed, not stuck");
 
-    // 受理面未被污染：后续好意图照常执行
+    // Acceptance surface not polluted: later good intents still execute
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(44, 90)),
                 "accepts again after malformed batch");
     TEST_ASSERT(wait_until([&] { return cell.resolveIntentPlayer(90) == 44; },
@@ -1282,9 +1386,12 @@ bool test_cell_kernel_malformed_intent_drained() {
     return true;
 }
 
-// 顶号（D10 case 4 唯一资料写入者）：同玩家重登顶号后旧会话撤销——旧会话
-// 号的模拟输入/结算不再解析到玩家（仅新会话可写）。旧会话号经
-// resolveIntentPlayer 归 0（意图消费面丢旧会话输入），新会话号照常解析。
+// Session takeover (D10 case 4, the single authoritative data writer): when
+// the same player re-logs and takes over, the old session is revoked —
+// simulation input/settlement on the old session id no longer resolve to the
+// player (only the new session may write). The old session id resolves to 0
+// via resolveIntentPlayer (the intent-consumption surface drops old-session
+// input); the new session id resolves normally.
 bool test_cell_relogin_supersedes_old_session() {
     world_app::WorldAppConfig config;
     config.tickRateMs = 20;
@@ -1292,16 +1399,19 @@ bool test_cell_relogin_supersedes_old_session() {
     FakeEgress egress;
     cell.set_egress(&egress);
     cell.start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // 首拍 settle
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // first-tick settle
 
-    // 首登：session 77 挂玩家 42（Avatar 入默认 scene）
+    // First login: session 77 bound to player 42 (Avatar enters the default
+    // scene)
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(42, 77)), "first login accepted");
     TEST_ASSERT(wait_until([&] { return cell.resolveIntentPlayer(77) == 42; },
                            std::chrono::seconds(3)),
                 "first session bound");
 
-    // 重登顶号：同玩家 42 新 session 88（旧网关仍活、旧会话未 detach）——
-    // 顶号后旧会话 77 撤销：新会话 88 落表解析、旧会话号归 0
+    // Takeover: same player 42 with new session 88 (old gateway still alive,
+    // old session not detached) — after takeover old session 77 is revoked:
+    // new session 88 lands in the table and resolves, the old session id
+    // resolves to 0
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(42, 88)), "relogin accepted");
     TEST_ASSERT(wait_until([&] { return cell.resolveIntentPlayer(88) == 42; },
                            std::chrono::seconds(3)),
@@ -1309,8 +1419,9 @@ bool test_cell_relogin_supersedes_old_session() {
     TEST_ASSERT(cell.resolveIntentPlayer(77) == 0,
                 "superseded session no longer resolves (old writes blocked)");
 
-    // 顶号幂等：同玩家再顶一次（session 99）——旧新会话 88 亦撤销，单活跃
-    // 会话不变量持续
+    // Takeover is idempotent: the same player takes over once more (session
+    // 99) — the now-old session 88 is revoked too; the single-active-session
+    // invariant holds
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(42, 99)), "re-relogin accepted");
     TEST_ASSERT(wait_until([&] { return cell.resolveIntentPlayer(99) == 42; },
                            std::chrono::seconds(3)),
@@ -1329,18 +1440,22 @@ bool test_cell_session_id_reuse_cross_player() {
     FakeEgress egress;
     cell.set_egress(&egress);
     cell.start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // 首拍 settle
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // first-tick settle
 
-    // 首登：session 77 挂玩家 42（Avatar 入默认 scene）
+    // First login: session 77 bound to player 42 (Avatar enters the default
+    // scene)
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(42, 77)), "first login accepted");
     TEST_ASSERT(wait_until([&] { return cell.resolveIntentPlayer(77) == 42; },
                            std::chrono::seconds(3)),
                 "first session bound");
 
-    // 会话号复用（网关重启归基址重发旧号）：玩家 43 拿同一号 77——旧主 42
-    // 的会话行被撤（create_session 撞号），旧主 Avatar 出 scene（撤行后
-    // find_by_player 已查不到 42、走不了既有顶号出列路径，必须就地出列否则
-    // 42 重登被 Scene::enter 重复拒入卡死）。
+    // Session id reuse (gateway restart resets to base and re-sends old ids):
+    // player 43 takes the same id 77 — the old owner 42's session row is
+    // revoked (create_session id collision), and the old owner's Avatar leaves
+    // the scene (after the row removal, find_by_player can no longer find 42
+    // and cannot take the existing takeover-dequeue path, so it must leave in
+    // place, otherwise 42's re-login deadlocks on repeated Scene::enter
+    // rejections).
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(43, 77)), "reuse accepted");
     TEST_ASSERT(wait_until([&] { return cell.resolveIntentPlayer(77) == 43; },
                            std::chrono::seconds(3)),
@@ -1350,7 +1465,8 @@ bool test_cell_session_id_reuse_cross_player() {
                     scene->get_avatar(apollo::game::core::PlayerId(42)) == nullptr,
                 "evicted player's avatar left the scene (not orphaned)");
 
-    // 被撤玩家 42 换新号重登：不再被旧 Avatar 滞留卡死，新 Avatar 可入场
+    // The revoked player 42 re-logs with a fresh id: no longer deadlocked by
+    // the stale Avatar, the new Avatar can enter the scene
     TEST_ASSERT(cell.submitIntent(make_create_player_intent(42, 55)), "re-login accepted");
     TEST_ASSERT(wait_until([&] { return cell.resolveIntentPlayer(55) == 42; },
                            std::chrono::seconds(3)),
@@ -1367,7 +1483,7 @@ bool test_cell_session_id_reuse_cross_player() {
 } // namespace
 
 int main() {
-    setvbuf(stdout, nullptr, _IONBF, 0);  // abort 时块缓冲吞行误判定位面（orders_tests 坑账）
+    setvbuf(stdout, nullptr, _IONBF, 0);  // on abort, block buffering swallows lines and misleads fault localization (orders_tests pitfall ledger)
     int passed = 0;
     int failed = 0;
 

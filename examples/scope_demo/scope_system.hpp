@@ -11,9 +11,9 @@
 
 namespace apollo {
 
-// ========== 基础接口定义 ==========
+// ========== Basic interface definitions ==========
 
-// Scope 基接口
+// Base Scope interface
 class IScope {
 public:
     virtual ~IScope() = default;
@@ -24,7 +24,7 @@ public:
     virtual size_t Size() const = 0;
 };
 
-// Bean 定义
+// Bean definition
 struct BeanDefinition {
     std::string name;
     std::string typeName;
@@ -32,7 +32,7 @@ struct BeanDefinition {
     std::function<std::shared_ptr<void>()> factory;
 };
 
-// ========== Singleton Scope 实现 ==========
+// ========== Singleton Scope implementation ==========
 
 class SingletonScope : public IScope {
 private:
@@ -71,7 +71,7 @@ public:
     }
 };
 
-// ========== Prototype Scope 实现 ==========
+// ========== Prototype Scope implementation ==========
 
 class PrototypeScope : public IScope {
 public:
@@ -86,7 +86,7 @@ public:
     }
 
     void Remove(const std::string& beanName) override {
-        // Prototype 不缓存对象
+        // Prototype does not cache objects
     }
 
     size_t Size() const override {
@@ -94,7 +94,7 @@ public:
     }
 };
 
-// ========== Thread Scope 实现 ==========
+// ========== Thread Scope implementation ==========
 
 class ThreadScope : public IScope {
 private:
@@ -108,7 +108,7 @@ private:
         }
     };
 
-    // C++11 thread_local 支持
+    // C++11 thread_local support
     static thread_local ThreadLocalData threadLocal_;
 
 public:
@@ -144,17 +144,17 @@ public:
         return threadLocal_.objects.size();
     }
 
-    // 获取当前线程的对象数量
+    // Get the number of objects in the current thread
     static size_t GetCurrentThreadSize() {
         std::lock_guard<std::mutex> lock(threadLocal_.mutex);
         return threadLocal_.objects.size();
     }
 };
 
-// thread_local 成员定义
+// thread_local member definition
 thread_local ThreadScope::ThreadLocalData ThreadScope::threadLocal_;
 
-// ========== Scope 管理器 ==========
+// ========== Scope manager ==========
 
 class ScopeManager {
 private:
@@ -199,7 +199,7 @@ public:
     }
 };
 
-// ========== 简化的应用上下文 ==========
+// ========== Simplified application context ==========
 
 class ApplicationContext {
 private:

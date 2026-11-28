@@ -1,6 +1,6 @@
 /**
  * @file service_discovery.cpp
- * @brief 服务发现基础实现
+ * @brief Basic service discovery implementation
  */
 
 #include "apollo/ipc/service_discovery.h"
@@ -11,16 +11,16 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 辅助函数
+// Helper functions
 //==============================================================================
 
 namespace {
 
-// 生成服务 ID
+// Generate a service ID
 std::string generateServiceId(const std::string& serviceName,
                               const std::string& host,
                               uint16_t port) {
-    // 格式: serviceName-host:port-timestamp
+    // Format: serviceName-host:port-timestamp
     char buf[256];
     snprintf(buf, sizeof(buf), "%s-%s:%u-%lu",
              serviceName.c_str(), host.c_str(), port,
@@ -28,14 +28,14 @@ std::string generateServiceId(const std::string& serviceName,
     return std::string(buf);
 }
 
-// 随机数生成器
+// Random number generator
 thread_local std::random_device rd;
 thread_local std::mt19937 gen(rd());
 
 } // anonymous namespace
 
 //==============================================================================
-// ServiceEndpoint 实现
+// ServiceEndpoint implementation
 //==============================================================================
 
 bool ServiceEndpoint::isExpired(int64_t heartbeatTimeoutMs) const {
@@ -44,7 +44,7 @@ bool ServiceEndpoint::isExpired(int64_t heartbeatTimeoutMs) const {
 }
 
 //==============================================================================
-// ILoadBalancer 实现
+// ILoadBalancer implementation
 //==============================================================================
 
 class RoundRobinBalancer : public ILoadBalancer {
@@ -106,7 +106,7 @@ public:
             return ServiceEndpoint{};
         }
 
-        // 计算总权重
+        // Compute the total weight
         int totalWeight = 0;
         for (const auto& we : weightedEndpoints_) {
             totalWeight += we.effectiveWeight;
@@ -116,7 +116,7 @@ public:
             return ServiceEndpoint{};
         }
 
-        // 随机选择
+        // Random selection
         std::uniform_int_distribution<int> dist(1, totalWeight);
         int random = dist(gen);
 
@@ -124,7 +124,7 @@ public:
         for (auto& we : weightedEndpoints_) {
             sum += we.effectiveWeight;
             if (random <= sum) {
-                // 降低有效权重
+                // Decrease the effective weight
                 we.currentWeight--;
                 if (we.currentWeight < 0) {
                     we.currentWeight = 0;
@@ -175,7 +175,7 @@ public:
             return ServiceEndpoint{};
         }
 
-        // 选择连接数最少的
+        // Select the endpoint with the fewest connections
         auto it = std::min_element(endpoints_.begin(), endpoints_.end(),
             [](const ServiceEndpoint& a, const ServiceEndpoint& b) {
                 return a.activeConnections < b.activeConnections;
@@ -200,7 +200,7 @@ private:
 };
 
 //==============================================================================
-// LoadBalancer 工厂
+// LoadBalancer factory
 //==============================================================================
 
 std::unique_ptr<ILoadBalancer> LoadBalancer::create(
@@ -226,7 +226,7 @@ std::unique_ptr<ILoadBalancer> LoadBalancer::create(
 }
 
 //==============================================================================
-// ServiceDiscoveryConfig 实现
+// ServiceDiscoveryConfig implementation
 //==============================================================================
 
 ServiceDiscoveryConfig::ServiceDiscoveryConfig()
@@ -238,7 +238,7 @@ ServiceDiscoveryConfig::ServiceDiscoveryConfig()
 }
 
 //==============================================================================
-// DiscoveryEvent 转字符串
+// DiscoveryEvent to string
 //==============================================================================
 
 const char* discoveryEventToString(DiscoveryEvent event) {

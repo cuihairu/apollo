@@ -15,15 +15,15 @@ namespace player_store {
 namespace fs = std::filesystem;
 
 //==============================================================================
-// PlayerData 序列化（P1-4：fromJson/toJson 全字段对称；定义自 base_server.cpp
-// 归位——PlayerData 声明在本文件对应的 database_service.hpp）
+// PlayerData serialization (P1-4: fromJson/toJson symmetric on every field; the definition moved here from
+// base_server.cpp - PlayerData is declared in the database_service.hpp matching this file)
 //==============================================================================
 
-// L69 档案面修复：旧实现裸写字符串不转义——特殊字符用户名产出歧义档案，
-// 含 "exp": 片段甚至污染字段解析（stof/stoi 抛异常炸读档方）。改走
-// nlohmann：序列化真转义、反序列化类型化容忍（缺字段 = 结构体默认值，
-// 未知字段忽略）；非法 JSON 抛异常由调用面兜底（loadPlayer 如实失败、
-// journal 脏条目保留，不静默默认档）。
+// L69 profile-face fix: the old implementation wrote strings unescaped - special-character usernames produced ambiguous
+// profiles, and fragments containing "exp": could even poison field parsing (stof/stoi threw and blew up the reader).
+// Switched to nlohmann: serialization truly escapes, deserialization is typed and tolerant (missing field = struct
+// default, unknown field ignored); invalid JSON throws and the calling face backstops it (loadPlayer fails honestly,
+// journal dirty entries are kept, no silent default profile).
 std::string PlayerData::toJson() const {
     nlohmann::json j;
     j["playerId"] = playerId;
@@ -39,7 +39,7 @@ std::string PlayerData::toJson() const {
     j["z"] = runtime.z;
     j["writeGen"] = writeGen;
     j["homeZoneId"] = homeZoneId;
-    j["settledIds"] = settledIds;  // 已结算去重环（L132；空环写空数组）
+    j["settledIds"] = settledIds;  // settled dedup ring (L132; an empty ring is written as an empty array)
     return j.dump();
 }
 
@@ -125,7 +125,7 @@ bool DatabaseService::writePlayerFile(const PlayerData& data) {
         }
     }
 
-    // 原子替换：崩溃不留半文件
+    // atomic replace: a crash never leaves half a file
     std::error_code ec;
     fs::rename(tmp, path, ec);
     if (ec) {
@@ -146,7 +146,7 @@ bool DatabaseService::loadPlayer(PlayerID playerId, PlayerData& outData) {
         }
     }
 
-    // 磁盘档案（P1-4 真链路 load 侧）；不存在即失败——不再凭空 bootstrap
+    // profile on disk (P1-4 real-path load side); missing = failure - no more fabricating a bootstrap profile
     std::ifstream in(playerPath(playerId));
     if (!in) {
         return false;
@@ -161,9 +161,9 @@ bool DatabaseService::loadPlayer(PlayerID playerId, PlayerData& outData) {
     try {
         data = PlayerData::fromJson(os.str());
     } catch (const std::exception&) {
-        return false;  // 垃圾/损坏档案如实失败，不静默默认档
+        return false;  // garbage/corrupt profiles fail honestly, no silent default profile
     }
-    data.playerId = playerId;  // 路径即权威，防载荷缺失
+    data.playerId = playerId;  // the path is authoritative, guarding against a missing payload
 
     {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -252,7 +252,7 @@ void DatabaseService::saveBatch(const std::vector<PlayerData>& players) {
 SaveQueue::SaveQueue(int workerThreads, std::size_t maxPending)
     : workers_(static_cast<std::size_t>(workerThreads))
     , maxPending_(maxPending) {
-    // 每线程一槽：同玩家任务按 playerId 固定归槽，槽内单线程 = 玩家域串行
+    // one slot per thread: tasks for the same player are pinned to a slot by playerId, so within a slot it is single-threaded =
     const std::size_t slotCount = workers_.empty() ? 1u : workers_.size();
     slots_.assign(slotCount, {});
     inflight_.assign(slotCount, 0u);
@@ -269,13 +269,13 @@ bool SaveQueue::enqueue(const SaveTask& task) {
             return false;
         }
         const std::size_t slot = task.playerId % slots_.size();
-        // 同玩家已有未落盘任务（排队或在途）：合并跳过。在途任务 + 新任务
-        // 并行写同档 = 旧快照覆盖新数据的破口；跳过者保持脏位由下轮再取
+        // the player already has an unpersisted task (queued or in flight): merge-skip. An in-flight task + a new task
+        // writing the same profile in parallel = a breach where a stale snapshot overwrites newer data; the skipped one keeps its dirty bit for the next round
         if (!pendingPlayers_.insert(task.playerId).second) {
             return false;
         }
-        // 有界队列：排队+在途总数达上限即拒收（背压）。载荷已在 journal
-        // 留段（write-ahead），拒绝不丢数据——drain 回放或下轮 flush 重取
+        // bounded queue: when queued + in flight reaches the cap, refuse admission (backpressure). The payload already has a
+        // journal segment (write-ahead), so rejection loses no data - drain replays it, or the next flush picks it up
         if (maxPending_ != 0 && pendingTotal_ >= maxPending_) {
             pendingPlayers_.erase(task.playerId);
             return false;
@@ -351,21 +351,21 @@ void SaveQueue::workerLoop(std::size_t slot) {
 
             task = std::move(slots_[slot].front());
             slots_[slot].pop_front();
-            ++inflight_[slot];  // 出队转在途：占位不变（pendingTotal_ 计排队+在途，完成时才释放）
+            ++inflight_[slot];  // dequeue -> in flight: the reservation stays (pendingTotal_ counts queued + in flight, released only on completion)
         }
 
-        // P1-4 真链路落盘分支：worker 未设置时视为成功（空转兼容）
+        // P1-4 real-path persistence branch: with no worker set, treat as success (idle-compatible)
         const bool ok = worker_ ? worker_(task.data) : true;
         if (task.callback) {
             task.callback(ok);
         }
 
-        // 在途清零后放行同玩家下一任务（先出临界区执行落盘，再回临界区
-        // 释放槽位并唤醒同槽等待者）
+        // after clearing in-flight, release the next task for the same player (leave the critical section to persist, then re-enter it
+        // to release the slot and wake others waiting on that slot)
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             --inflight_[slot];
-            --pendingTotal_;  // 落盘完成，释放容量占位
+            --pendingTotal_;  // persistence complete, release the capacity reservation
             pendingPlayers_.erase(task.playerId);
         }
         queueCV_.notify_all();

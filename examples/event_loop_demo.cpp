@@ -1,6 +1,6 @@
 /**
  * @file event_loop_demo.cpp
- * @brief 事件循环、心跳和重连机制示例
+ * @brief Event loop, heartbeat, and reconnection mechanisms example
  */
 
 #include "apollo/net/event_loop.h"
@@ -25,7 +25,7 @@ using namespace apollo;
 using namespace apollo::net;
 
 //==============================================================================
-// 网络初始化
+// Network initialization
 //==============================================================================
 
 struct NetworkInitializer {
@@ -43,7 +43,7 @@ struct NetworkInitializer {
 };
 
 //==============================================================================
-// 示例 1: 基本事件循环
+// Example 1: basic event loop
 //==============================================================================
 
 void basicEventLoopDemo() {
@@ -55,14 +55,14 @@ void basicEventLoopDemo() {
         return;
     }
 
-    // 添加一个定时器
+    // Add a timer
     auto timerId = loop.addTimer(1000, []() {
         std::cout << "Timer fired!" << std::endl;
     });
 
     std::cout << "Starting event loop for 3 seconds..." << std::endl;
 
-    // 在独立线程中运行事件循环
+    // Run the event loop on a separate thread
     std::thread loopThread([&]() {
         loop.run();
     });
@@ -76,7 +76,7 @@ void basicEventLoopDemo() {
 }
 
 //==============================================================================
-// 示例 2: 周期性定时器
+// Example 2: periodic timer
 //==============================================================================
 
 void periodicTimerDemo() {
@@ -104,7 +104,7 @@ void periodicTimerDemo() {
 }
 
 //==============================================================================
-// 示例 3: 在事件循环中执行任务
+// Example 3: execute tasks in the event loop
 //==============================================================================
 
 void executeInLoopDemo() {
@@ -117,7 +117,7 @@ void executeInLoopDemo() {
         loop.run();
     });
 
-    // 从其他线程提交任务
+    // Submit a task from another thread
     for (int i = 0; i < 5; ++i) {
         loop.executeInLoopAsync([i]() {
             std::cout << "Task " << i << " executed in event loop thread" << std::endl;
@@ -132,7 +132,7 @@ void executeInLoopDemo() {
 }
 
 //==============================================================================
-// 示例 4: 心跳管理器
+// Example 4: heartbeat manager
 //==============================================================================
 
 void heartbeatManagerDemo() {
@@ -143,14 +143,14 @@ void heartbeatManagerDemo() {
 
     HeartbeatManager heartbeat(&loop);
 
-    // 创建一个模拟 socket
+    // Create a simulated socket
 #ifdef _WIN32
-    socket_t testSock = 1;  // Windows 使用句柄
+    socket_t testSock = 1;  // Windows uses a handle
 #else
     socket_t testSock = 10;
 #endif
 
-    // 添加心跳检测 (1秒间隔)
+    // Add heartbeat detection (1-second interval)
     heartbeat.addHeartbeat(testSock, 1000,
         [](socket_t sockfd) {
             std::cout << "Sending heartbeat to socket " << sockfd << std::endl;
@@ -164,7 +164,7 @@ void heartbeatManagerDemo() {
         loop.run();
     });
 
-    // 模拟接收数据，更新心跳
+    // Simulate receiving data and update the heartbeat
     for (int i = 0; i < 5; ++i) {
         heartbeat.updateHeartbeat(testSock);
         std::cout << "Received data, updated heartbeat" << std::endl;
@@ -179,7 +179,7 @@ void heartbeatManagerDemo() {
 }
 
 //==============================================================================
-// 示例 5: 重连管理器
+// Example 5: reconnection manager
 //==============================================================================
 
 void reconnectManagerDemo() {
@@ -193,13 +193,13 @@ void reconnectManagerDemo() {
     int attempts = 0;
     bool connected = false;
 
-    // 添加重连任务 (1秒间隔，最多5次)
+    // Add a reconnect task (1-second interval, at most 5 attempts)
     auto reconnectId = reconnect.addReconnect("127.0.0.1", 8080, 1000, 5,
         [&attempts, &connected]() -> bool {
             attempts++;
             std::cout << "Reconnection attempt " << attempts << std::endl;
 
-            // 模拟第3次成功
+            // Simulate success on the third attempt
             if (attempts >= 3) {
                 connected = true;
                 std::cout << "Reconnection successful!" << std::endl;
@@ -214,7 +214,7 @@ void reconnectManagerDemo() {
         loop.run();
     });
 
-    // 等待重连完成
+    // Wait for reconnection to finish
     while (!connected && attempts < 5) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
@@ -228,7 +228,7 @@ void reconnectManagerDemo() {
 }
 
 //==============================================================================
-// 示例 6: 事件循环统计
+// Example 6: event loop statistics
 //==============================================================================
 
 void eventLoopStatsDemo() {
@@ -239,7 +239,7 @@ void eventLoopStatsDemo() {
     config.enableStats = true;
     loop.init(config);
 
-    // 添加多个定时器
+    // Add multiple timers
     loop.addPeriodicTimer(100, []() {});
     loop.addPeriodicTimer(250, []() {});
     loop.addPeriodicTimer(500, []() {});
@@ -262,7 +262,7 @@ void eventLoopStatsDemo() {
 }
 
 //==============================================================================
-// 示例 7: Socket 事件监听 (模拟)
+// Example 7: socket event listening (simulated)
 //==============================================================================
 
 void socketEventDemo() {
@@ -271,7 +271,7 @@ void socketEventDemo() {
     EventLoop loop;
     loop.init();
 
-    // 创建一个简单的 UDP socket 用于演示
+    // Create a simple UDP socket for the demo
 #ifdef _WIN32
     SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 #else
@@ -283,11 +283,11 @@ void socketEventDemo() {
         return;
     }
 
-    // 绑定到端口
+    // Bind to a port
     struct sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(0);  // 任意端口
+    addr.sin_port = htons(0);  // Any port
 
 #ifdef _WIN32
     if (bind(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
@@ -303,18 +303,18 @@ void socketEventDemo() {
         return;
     }
 
-    // 添加 socket 监听
+    // Add socket listening
     loop.addSocket(sock, EventType::READ, [](socket_t sockfd, EventType events) {
         if (HasEvent(events, EventType::READ)) {
             std::cout << "Socket " << sockfd << " is readable" << std::endl;
-            // 这里可以读取数据
+            // Data could be read here
         }
     });
 
     std::cout << "Socket event monitoring started..." << std::endl;
 
     std::thread loopThread([&]() {
-        // 运行 1 秒后停止
+        // Run for 1 second and then stop
         std::this_thread::sleep_for(std::chrono::seconds(1));
         loop.stop();
     });
@@ -332,7 +332,7 @@ void socketEventDemo() {
 }
 
 //==============================================================================
-// 主函数
+// Main function
 //==============================================================================
 
 int main() {
@@ -340,7 +340,7 @@ int main() {
     std::cout << "     Apollo 事件循环示例" << std::endl;
     std::cout << "==============================================" << std::endl;
 
-    // 初始化网络
+    // Initialize the network
     static NetworkInitializer netInit;
 
     try {

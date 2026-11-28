@@ -1,14 +1,15 @@
-// ScriptRuntime §3.2 Phase A 两段式热替换测试（scripting-lua.md §3.2：
-// 工作线程预加载 + owning 面 O(1) 换表；docs/zh/modules/script.md 契约面）。
+// ScriptRuntime §3.2 Phase A two-stage hot swap tests (scripting-lua.md
+// §3.2: worker-thread preload + O(1) table swap on the owning face;
+// docs/zh/modules/script.md for the contract face).
 //
-// 覆盖：
-//   - prepare → commit 往返（产物字节 + hash + 版本/审计入账）
-//   - 预备面四类拒载（编译/求值/冒烟/缺依赖）原因原文回传
-//   - 预备镜像拓扑序：依赖模块须先经 prepare 备齐（直接 swap 的不算）
-//   - commit 交接完整性：空产物/调包（hash 不符）拒载 + fault 入账
-//   - commit 冒烟不重跑（预备面已验，owning 面零自检成本）
-//   - owning 面依赖在位校验（commit 顺序纪律）
-//   - commit 成功 → 冷冻区 → rollback 还原（一次替换对一次回滚）
+// Coverage:
+//   - prepare → commit round trip (artifact bytes + hash + version/audit accounting)
+//   - Four prepare-face load refusals (compile/eval/smoke/missing dependency) with the reason text relayed verbatim
+//   - Topological order of the prepare mirror: dependency modules must be prepared first (a direct swap does not count)
+//   - Commit handoff integrity: empty artifact/tampering (hash mismatch) refused + fault accounted
+//   - Commit does not rerun smoke (already checked on the prepare face; zero self-check cost on the owning face)
+//   - Owning-face presence check for dependencies (commit ordering discipline)
+//   - Successful commit → frozen zone → rollback restore (one swap pairs with one rollback)
 
 #include <cstdint>
 #include <string>
@@ -38,7 +39,7 @@ return {
 
 }  // namespace
 
-// ── 往返与入账 ────────────────────────────────────────────
+// ── Round trip and accounting ───────────────────────────
 
 TEST(ScriptPhaseA, PrepareCommitRoundTrip) {
     ScriptRuntime rt(phase_a_config());
@@ -48,14 +49,14 @@ TEST(ScriptPhaseA, PrepareCommitRoundTrip) {
     EXPECT_EQ(p.version, 1u);
     EXPECT_FALSE(p.bytecode.empty());
     EXPECT_NE(p.bytecode_hash, 0u);
-    EXPECT_FALSE(rt.has_module("math"));  // 预备不碰活跃区
+    EXPECT_FALSE(rt.has_module("math"));  // prepare never touches the active zone
     EXPECT_EQ(rt.module_version("math"), 0u);
 
     EXPECT_TRUE(rt.commit_module(p));
     EXPECT_TRUE(rt.has_module("math"));
     EXPECT_EQ(rt.module_version("math"), 1u);
     std::string out;
-    EXPECT_TRUE(rt.eval_debug("x = math.add(2, 3)", out));  // 表已换入活跃区
+    EXPECT_TRUE(rt.eval_debug("x = math.add(2, 3)", out));  // table swapped into the active zone
     EXPECT_EQ(rt.get_global_string("x"), "5");
     EXPECT_EQ(rt.stats().reload_success, 1u);
     EXPECT_EQ(rt.stats().reload_failed, 0u);
@@ -76,7 +77,7 @@ TEST(ScriptPhaseA, ActiveModulesTrackPreparedVersions) {
     EXPECT_EQ(modules.at("b"), 9u);
 }
 
-// ── 预备面拒载（原因原文） ────────────────────────────────
+// ── Prepare-face load refusals (verbatim reason text) ───
 
 TEST(ScriptPhaseA, PrepareCompileError) {
     ScriptRuntime rt(phase_a_config());
@@ -84,7 +85,7 @@ TEST(ScriptPhaseA, PrepareCompileError) {
     EXPECT_FALSE(p.ok());
     EXPECT_FALSE(p.error.empty());
     EXPECT_TRUE(p.bytecode.empty());
-    EXPECT_TRUE(rt.reload_history().empty());  // 预备失败不入 owning 审计环
+    EXPECT_TRUE(rt.reload_history().empty());  // prepare failures never enter the owning audit ring
 }
 
 TEST(ScriptPhaseA, PrepareEvalError) {
@@ -109,7 +110,7 @@ TEST(ScriptPhaseA, CommitWithoutPrepareRejects) {
     p.name = "ghost";
     p.version = 1;
     p.bytecode = garbage;
-    p.bytecode_hash = 0;  // 故意错配（真值也拒：内容非产物）
+    p.bytecode_hash = 0;  // deliberately mismatched (also rejects the true value: content is not an artifact)
     std::vector<ScriptFaultEvent> faults;
     rt.set_fault_sink([&](const ScriptFaultEvent& e) { faults.push_back(e); });
     EXPECT_FALSE(rt.commit_module(p));
@@ -126,7 +127,7 @@ TEST(ScriptPhaseA, BytecodeHashMismatch) {
     ScriptRuntime rt(phase_a_config());
     PreparedModule p = rt.prepare_module({"tamper", 1, {}}, kBody);
     ASSERT_TRUE(p.ok());
-    p.bytecode[p.bytecode.size() / 2] ^= 0xFF;  // 调包一个字节
+    p.bytecode[p.bytecode.size() / 2] ^= 0xFF;  // tamper with one byte
     EXPECT_FALSE(rt.commit_module(p));
     EXPECT_FALSE(rt.has_module("tamper"));
     auto history = rt.reload_history();
@@ -134,7 +135,7 @@ TEST(ScriptPhaseA, BytecodeHashMismatch) {
     EXPECT_NE(history.back().reason.find("tampered"), std::string::npos);
 }
 
-// ── 预备镜像拓扑序 ────────────────────────────────────────
+// ── Prepare-mirror topological order ─────────────────────
 
 TEST(ScriptPhaseA, PrepareMissingDepOnPreparer) {
     ScriptRuntime rt(phase_a_config());
@@ -142,11 +143,12 @@ TEST(ScriptPhaseA, PrepareMissingDepOnPreparer) {
     EXPECT_FALSE(p.ok());
     EXPECT_NE(p.error.find("missing dependency on preparer: base"),
               std::string::npos);
-    EXPECT_FALSE(rt.has_module("app"));  // 未 commit，活跃区干净
+    EXPECT_FALSE(rt.has_module("app"));  // not committed, active zone clean
 }
 
 TEST(ScriptPhaseA, PrepareRejectsDepsNotPrepared) {
-    // 控制面纪律：直接 swap 的模块不在预备镜像内——依赖方仍须先经 prepare。
+    // Control-face discipline: a directly swapped module is not in the prepare
+// mirror — the dependent module must still go through prepare first.
     ScriptRuntime rt(phase_a_config());
     ASSERT_TRUE(rt.swap_module({"base", 1, {}}, kBody));
     PreparedModule p = rt.prepare_module({"app", 1, {"base"}}, kBody);
@@ -172,7 +174,7 @@ return { v = base.v + 1, smoke = function() return true end }
     EXPECT_EQ(rt.module_version("app"), 2u);
     std::string out;
     EXPECT_TRUE(rt.eval_debug("v = app.v", out));
-    EXPECT_EQ(rt.get_global_string("v"), "2");  // 依赖表已就位
+    EXPECT_EQ(rt.get_global_string("v"), "2");  // dependency table in place
 }
 
 TEST(ScriptPhaseA, CommitValidatesDepsOnOwningSide) {
@@ -181,15 +183,16 @@ TEST(ScriptPhaseA, CommitValidatesDepsOnOwningSide) {
     ASSERT_TRUE(base.ok());
     PreparedModule app = rt.prepare_module({"app", 1, {"base"}}, kBody);
     ASSERT_TRUE(app.ok());
-    // 反序 commit：依赖未进活跃区 → 拒载（旧表不动、预备镜像不受影响）。
+    // Reverse-order commit: dependency not in the active zone → refusal (old
+// table untouched, prepare mirror unaffected).
     EXPECT_FALSE(rt.commit_module(app));
     EXPECT_EQ(rt.stats().reload_failed, 1u);
     EXPECT_TRUE(rt.commit_module(base));
-    EXPECT_TRUE(rt.commit_module(app));  // 同产物重试即过（幂等交接）
+    EXPECT_TRUE(rt.commit_module(app));  // retry with the same artifact passes (idempotent handoff)
     EXPECT_EQ(rt.module_version("app"), 1u);
 }
 
-// ── commit 冒烟不重跑 ─────────────────────────────────────
+// ── Commit does not rerun smoke ───────────────────────────
 
 TEST(ScriptPhaseA, CommitSkipsSmoke) {
     ScriptRuntime rt(phase_a_config());
@@ -202,13 +205,13 @@ return {
     PreparedModule p = rt.prepare_module({"counter", 1, {}}, src);
     ASSERT_TRUE(p.ok()) << p.error;
     EXPECT_TRUE(rt.commit_module(p));
-    // owning 面只跑了模块体一次（smoke 若在 commit 重跑会变 2）。
+    // Owning face ran the module body only once (a smoke rerun at commit would make it 2).
     std::string out;
     EXPECT_TRUE(rt.eval_debug("smoke_runs", out));
     EXPECT_EQ(out, "1");
 }
 
-// ── 冷冻区与回滚 ──────────────────────────────────────────
+// ── Frozen zone and rollback ────────────────────────────
 
 TEST(ScriptPhaseA, CommitSuccessThenRollback) {
     ScriptRuntime rt(phase_a_config());
@@ -226,7 +229,7 @@ return { f = function() return 'new' end, smoke = function() return true end }
     EXPECT_EQ(out, "new");
 
     EXPECT_TRUE(rt.rollback_module("m"));
-    EXPECT_EQ(rt.module_version("m"), 1u);  // 冷冻区换回
+    EXPECT_EQ(rt.module_version("m"), 1u);  // frozen zone swapped back in
     EXPECT_TRUE(rt.eval_debug("m.f()", out));
     EXPECT_EQ(out, "old");
     auto history = rt.reload_history();

@@ -313,7 +313,7 @@ TEST(module_manifest_fields) {
     ASSERT_EQ(manifest.layer, "core");
     ASSERT_TRUE(!manifest.description.empty());
 
-    // 静态单例：两次取回同一实例
+    // Static singleton: two lookups return the same instance
     ASSERT_TRUE(&apollo::core::core_manifest() == &manifest);
 
     return true;
@@ -340,7 +340,8 @@ TEST(file_appender_write_and_resume) {
         first_path = appender.getCurrentFilePath();
     }
 
-    // 同日重启续接：新实例扫描既有轮转文件取 max 序号 +1，不覆写旧文件
+    // Same-day restart resume: the new instance scans existing rotated files
+    // and takes max sequence +1, never overwriting old files
     FileAppender resumed(config);
     const std::string resumed_path = resumed.getCurrentFilePath();
     ASSERT_TRUE(resumed_path != first_path);
@@ -370,8 +371,8 @@ TEST(file_appender_rotation_cleanup) {
     config.baseName = "clean";
     config.extension = "log";
     config.rotationMode = LogRotationMode::BySize;
-    config.maxFileSize = 64;   // 小文件强制轮转
-    config.maxFiles = 2;       // 只保留 2 个
+    config.maxFileSize = 64;   // small files force rotation
+    config.maxFiles = 2;       // keep only 2
 
     {
         FileAppender appender(config);
@@ -379,7 +380,7 @@ TEST(file_appender_rotation_cleanup) {
             appender.append(LogRecord(apollo::core::log::LogLevel::Info,
                                       "cleanup rotation record 0123456789"));
         }
-        appender.rotate();  // 手动轮转同样触发清理
+        appender.rotate();  // manual rotation also triggers cleanup
         appender.flush();
     }
 
@@ -411,8 +412,9 @@ TEST(file_appender_level_filter) {
     config.rotationMode = LogRotationMode::None;
 
     FileAppender appender(config);
-    // isEnabled 为位掩码口径（IAppender::hasLevel）：掩码含 Error 才放行 Error，
-    // 与阈值语义（Warning 及以上）不同
+    // isEnabled uses bitmask terms (IAppender::hasLevel): Error passes only
+    // when the mask contains Error, unlike threshold semantics (Warning and
+    // above)
     appender.setLevel(apollo::core::log::LogLevel::Warning |
                       apollo::core::log::LogLevel::Error);
 
@@ -441,7 +443,7 @@ TEST(file_appender_structured_output) {
     config.baseName = "structured";
     config.extension = "log";
     config.rotationMode = LogRotationMode::None;
-    config.structuredOutput = true;   // §5.1 logfmt 行契约
+    config.structuredOutput = true;   // §5.1 logfmt line contract
 
     FileAppender appender(config);
     appender.append(LogRecord(apollo::core::log::LogLevel::Info, "hello"));
@@ -451,7 +453,7 @@ TEST(file_appender_structured_output) {
     ASSERT_TRUE(content.rfind("ts=", 0) == 0);
     ASSERT_TRUE(content.find("level=INFO") != std::string::npos);
     ASSERT_TRUE(content.find("msg=hello") != std::string::npos);
-    // 结构化模式不落人读格式
+    // Structured mode does not emit the human-readable format
     ASSERT_TRUE(content.find("[INFO]") == std::string::npos);
 
     fs::remove_all(dir, ec);
@@ -480,7 +482,7 @@ TEST(file_appender_set_config_reopen) {
 
     FileAppenderConfig config_b = config_a;
     config_b.directory = dir_b;
-    appender.setConfig(config_b);   // 换目录重开，续接口径与构造一致
+    appender.setConfig(config_b);   // reopening in a new directory, resume terms match the constructor
     appender.append(LogRecord(apollo::core::log::LogLevel::Info, "after_switch"));
     appender.flush();
 
@@ -488,7 +490,7 @@ TEST(file_appender_set_config_reopen) {
     ASSERT_TRUE(path_b.find("test_logs_core_reopen_b") != std::string::npos);
     ASSERT_TRUE(read_file(path_b).find("after_switch") != std::string::npos);
 
-    // 旧目录文件原样保留，未被覆写
+    // Old-directory files are kept as-is, not overwritten
     bool old_kept = false;
     for (const auto& entry : fs::directory_iterator(dir_a)) {
         if (read_file(entry.path().string()).find("before_switch") !=
@@ -667,7 +669,8 @@ TEST(di_tags) {
 TEST(di_eager_lazy) {
     apollo::core::di::ApplicationContextBuilder builder;
 
-    // DI 注入按类型解析 bean——计数器本身作为 bean，服务以 bean 引用注入
+    // DI injection resolves beans by type — the counter itself is a bean and
+    // services are injected with a reference to it
     struct CounterService {
         int count = 0;
     };
@@ -753,7 +756,8 @@ TEST(di_get_all) {
 }
 
 namespace di_test_flags {
-// 文件作用域旗标：shutdown 连 flags bean 一起销毁，不能把旗标放 bean 里读
+// File-scope flags: shutdown destroys the flags bean along with everything
+// else, so the flags must not live inside a bean that gets read
 static bool lc_constructed = false;
 static bool lc_destroyed = false;
 }
@@ -807,7 +811,8 @@ TEST(di_context_move) {
 // ============================================================================
 
 TEST(config_integration) {
-    // 局部实例：global_config 无 clear()，全链路用可弃置的局部 registry
+    // Local instance: global_config has no clear(), so the whole path uses a
+    // disposable local registry
     apollo::core::config::ConfigRegistry cfg;
 
     cfg.set("app.name", "Apollo");
@@ -863,7 +868,7 @@ TEST(di_with_config_integration) {
     cfg.set("di.db.host", "localhost");
     cfg.set("di.cache.enabled", true);
 
-    // Use config in DI——服务默认构造时从 global_config 读取
+    // Use config in DI — services read from global_config on default construction
     apollo::core::di::ApplicationContextBuilder builder;
 
     struct ConfiguredService {

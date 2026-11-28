@@ -48,16 +48,19 @@ std::size_t SquadInstanceService::ingest_restored_settlement_records() {
     if (!record_store_) return 0;
     std::size_t pending = 0;
     for (const auto& record : record_store_->load_all()) {
-        // 恢复扫描（D13 §2.2 故障注入 3「进程重启」）：pending = 未持久确认
-        // 的唯一记录——保留待重试/对账，计数供宿主日志；cancelled/done 只
-        // 留档（done 已删、cancelled 不发奖励），不驱动、不自动重发。
+        // Recovery sweep (D13 §2.2 fault injection 3 "process restart"): pending is
+        // the only record not durably confirmed yet - kept for retry/reconciliation,
+        // counted for host logs; cancelled/done are archive-only (done is deleted,
+        // cancelled pays no rewards) and are never driven or auto-resent.
         if (record.lifecycle != SettlementLifecycle::Pending) continue;
         ++pending;
-        // pending 自动重驱动（D13）：intent 已知（分值已定）而未确认的成员
-        // 重发 958——同结算 ID，Base 去重环兜底不双记（已发不重发、未发补
-        // 齐）；业务面暂不可受理（离线/迁移/传输不可达）挂账保留待下次扫描。
-        // 无业务面（未装配）或成员无 intent（奖励未裁决 = 人工修复面）不
-        // 自动驱动，记录保留。
+        // Automatic redrive of pending (D13): members whose intent (score) is known
+        // but unconfirmed get 958 resent - same settlement ID, with Base's dedup loop
+        // as a backstop against double crediting (paid members are not repaid, unpaid
+        // ones are topped up); if the business face cannot accept for now (offline,
+        // migrating, transport unreachable), the entry stays pending for the next sweep.
+        // With no business face (not wired) or no member intent (reward not adjudicated
+        // = manual repair surface), nothing is driven automatically and the record stays.
         if (!business_sink_) continue;
         std::size_t confirmed = record.confirmed.size();
         for (const auto& [player, score] : record.intent) {
@@ -68,7 +71,7 @@ std::size_t SquadInstanceService::ingest_restored_settlement_records() {
                 ++confirmed;
             }
         }
-        // 全部所需持久确认完成才删唯一记录（D13 §2.1）。
+        // Delete the sole record only after all required durable confirmations (D13 §2.1).
         if (!record.members.empty() && confirmed == record.members.size()) {
             (void)record_store_->complete(record.settlement_id);
         }
@@ -79,13 +82,15 @@ std::size_t SquadInstanceService::ingest_restored_settlement_records() {
 std::size_t SquadInstanceService::maybe_redrive_pending(
     std::chrono::milliseconds interval,
     std::chrono::steady_clock::time_point now, bool link_ready) {
-    // 关闭（宿主仅启动扫描一次）或未装配恢复记录面：无事可做。链路未起
-    // 也跳过且不推进节奏——Base 延后恢复后首次链路即起的拍即补扫（不拖
-    // tick，不把网络超时当支付失败）。
+    // Disabled (host starts only one sweep) or recovery record face not wired: nothing
+    // to do. Skip while the link is down without advancing the cadence - the first tick
+    // with a live link after Base's delayed recovery runs the catch-up sweep (no tick
+    // dragging, no treating network timeouts as payment failures).
     if (interval.count() <= 0 || !record_store_ || !link_ready) return 0;
-    // 节奏门（重试节奏）：距上次实际扫盘 >= interval 才再扫——挂账待补的
-    // pending 记录按节奏补齐，不依赖重启。steady_clock 单调（宿主 game 拍
-    // 每 tick 注入 now，测试注合成时刻）。
+    // Cadence gate (retry pacing): sweep again only if >= interval has elapsed since
+    // the last actual sweep - pending entries awaiting top-up are completed on schedule,
+    // not by restart alone. steady_clock is monotonic (the host injects now every game
+    // tick; tests inject a synthetic time).
     if (last_redrive_ && now - *last_redrive_ < interval) {
         return 0;
     }
@@ -109,7 +114,7 @@ std::vector<SettlementRepairEntry> SquadInstanceService::settlement_repair_entri
 
 bool SquadInstanceService::adjudicate_settlement_score(
     std::uint64_t settlement_id, std::uint64_t player_id, std::int64_t score) {
-    if (!record_store_) return false;  // 无恢复记录面（未装配）——无裁决落点
+    if (!record_store_) return false;  // No recovery record face (not wired) - nowhere to land an adjudication
     return record_store_->adjudicate(settlement_id, player_id, score);
 }
 
@@ -146,8 +151,10 @@ SquadInstanceService::EnterError SquadInstanceService::enter(std::uint64_t party
         binding->members.end();
     if (!in_roster) return EnterError::NotRoster;
 
-    // D11 准入凭证（启用准入面后必持）：身份/期限/目标/单次消费/名册快照
-    // 五关。校验不核销——核销待副本进入成功（进入失败不烧凭证）。
+    // D11 admission credential (mandatory once the admission face is enabled): five
+    // gates - identity / expiry / target / single consumption / roster snapshot.
+    // Verification does not consume - consumption waits for successful instance entry
+    // (a failed entry does not burn the credential).
     std::uint64_t credential_id = 0;
     if (admission_credential_face_) {
         auto* party = parties_.find(party_id);
@@ -166,18 +173,18 @@ SquadInstanceService::EnterError SquadInstanceService::enter(std::uint64_t party
 
     auto* instance = local_world_->find_instance(binding->instance_id);
     if (!instance) return EnterError::NoBinding;
-    // 首进驱动建场：Create→Initialize→Waiting（成员可预进），失败即拒。
+    // First entry drives setup: Create->Initialize->Waiting (members may pre-enter); reject on failure.
     if (instance->state() == apollo::game::world::Instance::State::Create) {
         if (!instance->initialize() || !instance->ready())
             return EnterError::StateRejected;
     }
-    // 准入窗口 = Waiting/Running；结算期及终态拒绝迟到进入。
+    // Admission window = Waiting/Running; late entry is rejected during settlement and in terminal states.
     if (instance->state() != apollo::game::world::Instance::State::Waiting &&
         instance->state() != apollo::game::world::Instance::State::Running)
         return EnterError::StateRejected;
     if (!instance->enter(apollo::game::core::PlayerId{player_id}))
         return EnterError::Duplicate;
-    // D11 单次消费：副本进入成功才核销（重复使用判据）。
+    // D11 single consumption: consume only after a successful instance entry (the reuse criterion).
     if (admission_credential_face_ && credential_id != 0)
         admission_credential_face_->consume(credential_id);
     return EnterError::Ok;
@@ -195,7 +202,7 @@ SquadInstanceService::EnterError SquadInstanceService::start_gameplay(
 
     auto* instance = local_world_->find_instance(binding->instance_id);
     if (!instance) return EnterError::NoBinding;
-    // 全员到齐才准启动：受理快照成员须全部在场。
+    // Start only when everyone is present: all members from the accepted snapshot must be inside.
     for (const auto member : binding->members) {
         if (!instance->has_player(apollo::game::core::PlayerId{member}))
             return EnterError::NotAllEntered;
@@ -218,11 +225,13 @@ SquadInstanceService::LeaveError SquadInstanceService::leave(std::uint64_t party
     if (!instance) return LeaveError::NoBinding;
     if (!instance->leave(apollo::game::core::PlayerId{player_id}))
         return LeaveError::NotInInstance;
-    // D11 准入凭证重臂：退出后重进走 enter 准入窗口（凭证期内单次消费权
-    // 恢复；未退出期间的凭证期内重放仍判重复使用）。
+    // D11 admission credential rearm: re-entry after leaving goes through the enter
+    // admission window (the single-consumption right is restored within the validity
+    // period; a replay within that period without an intervening leave still counts as
+    // reuse).
     if (admission_credential_face_)
         admission_credential_face_->rearm(player_id, binding->instance_id);
-    // 全员退出（掉线同口径）= 失败判定：Running 期无人可续。
+    // Everyone left (disconnects count the same) = failure verdict: nobody remains to continue in Running.
     if (instance->state() == apollo::game::world::Instance::State::Running &&
         instance->player_count() == 0) {
         fail_running(*binding, instance);
@@ -236,9 +245,9 @@ bool SquadInstanceService::abort(std::uint64_t party_id) {
     if (binding->world_id != local_world_id_ || !local_world_) return false;
     auto* instance = local_world_->find_instance(binding->instance_id);
     if (!instance) return false;
-    // 前置结算相位（Create..Running）才可取消收尾；结算期走 dismiss。
+    // Only pre-settlement phases (Create..Running) may cancel and close out; during settlement use dismiss.
     if (!instance->cancel()) return false;
-    // D13 失败取消：唯一记录置 cancelled（不发成功奖励，已发部分随记录保留）。
+    // D13 failure cancel: mark the sole record cancelled (no success rewards; the already-paid part stays with the record).
     if (record_store_) (void)record_store_->cancel(binding->instance_id);
     return evict_and_release(*binding);
 }
@@ -247,10 +256,11 @@ void SquadInstanceService::fail_running(const ActiveSquadInstance& binding,
                                         apollo::game::world::Instance* instance) {
     if (auto it = gameplay_.find(binding.instance_id); it != gameplay_.end())
         it->second.all_exited = true;
-    // D13 失败取消：唯一记录置 cancelled——不发成功奖励（已发部分随记录
-    // 保留进后续处理状态，不静默删）。
+    // D13 failure cancel: mark the sole record cancelled - no success rewards (the
+    // already-paid part is kept with the record for downstream handling, never silently
+    // deleted).
     if (record_store_) (void)record_store_->cancel(binding.instance_id);
-    // 失败线：取消流程不发成功奖励（battle 随 cancel 复位，无结算事件流）。
+    // Failure path: cancellation pays no success rewards (battle resets with cancel; no settlement event stream).
     instance->cancel();
 }
 
@@ -258,11 +268,11 @@ bool SquadInstanceService::evict_and_release(const ActiveSquadInstance& binding)
     auto* instance = local_world_ ? local_world_->find_instance(binding.instance_id)
                                   : nullptr;
     if (!instance) return false;
-    // 移出玩家：按受理名册逐一移出（destroy 前置约束）。
+    // Remove players one by one per the accepted roster (a precondition for destroy).
     for (const auto member : binding.members) {
         instance->leave(apollo::game::core::PlayerId{member});
     }
-    // 结算链按当前相位推进至终态（Finishing→Rewarding→Draining→Destroyed）。
+    // Advance the settlement chain from its current phase to the terminal state (Finishing->Rewarding->Draining->Destroyed).
     const auto advanced = [&]() {
         if (instance->state() == apollo::game::world::Instance::State::Finishing &&
             !instance->settle())
@@ -276,8 +286,8 @@ bool SquadInstanceService::evict_and_release(const ActiveSquadInstance& binding)
         return instance->state() == apollo::game::world::Instance::State::Destroyed;
     }();
     if (!advanced) return false;
-    // 双回收（release 内触发 closing 钩子→销毁 Instance 与临时 Scene；
-    // 实体/AOI 随 Scene 释放），账面清除。
+    // Double reclamation (release triggers the closing hook -> destroys the Instance and
+    // the temporary Scene; entities/AOI are released with the Scene), clearing the books.
     return release(binding.instance_id);
 }
 
@@ -290,8 +300,9 @@ SquadInstanceService::GameplayError SquadInstanceService::resolve_running(
         return GameplayError::NotLocal;
     auto* inst = local_world_->find_instance((*binding)->instance_id);
     if (!inst) return GameplayError::NoBinding;
-    // 目标、刷怪、击杀与超时判定只在 Running 玩法期受理；
-    // 结算期（Finishing 起）及终态一律拒绝迟到输入。
+    // Goals, spawning, kill reports and timeout checks are accepted only during Running
+    // gameplay; late inputs are rejected during settlement (from Finishing on) and in
+    // terminal states.
     if (inst->state() != apollo::game::world::Instance::State::Running)
         return GameplayError::NotRunning;
     *instance = inst;
@@ -326,7 +337,7 @@ SquadInstanceService::GameplayError SquadInstanceService::spawn_wave(
     auto& state = gameplay_[binding->instance_id];
     if (!state.goal_set) return GameplayError::NoGoal;
     if (count == 0) return GameplayError::InvalidRequest;
-    // 配额封顶：副本内怪物总量不超出目标所需。
+    // Quota cap: total monsters inside the instance never exceed what the goal requires.
     if (state.spawned + count > state.goal.monsters_to_defeat)
         return GameplayError::WaveTooLarge;
     auto* scene = local_world_->find_scene(binding->scene_id);
@@ -358,13 +369,14 @@ SquadInstanceService::GameplayError SquadInstanceService::report_monster_defeate
     if (auto* scene = local_world_->find_scene(binding->scene_id))
         scene->despawn_entity(monster_id);
     ++state.defeated;
-    // 击杀 → battle 输入（分值正路径）：随下一拍 Instance::tick 进入输入序。
+    // Kill -> battle input (the positive score path): enters the input sequence with the next Instance::tick.
     apollo::game::battle::BattleInput input;
     input.player_id = reporter_player_id;
-    input.opcode = 1;  // 攻击命中（骨架期唯一判定语义）
+    input.opcode = 1;  // Attack hit (the only verdict semantics in the skeleton phase)
     state.pending_battle_inputs.push_back(input);
-    // 目标完成判定成立：finish 随下一拍（advance_tick 段）——本拍先让击杀
-    // 分值进入 battle 输入序，随后结算，命中的分值不丢。
+    // Goal completion holds: finish happens on the next tick (in advance_tick) - this
+    // tick first feeds the kill score into the battle input sequence, then settles, so
+    // the hit's score is not lost.
     if (state.defeated >= state.goal.monsters_to_defeat) state.goal_met = true;
     return GameplayError::Ok;
 }
@@ -378,9 +390,10 @@ SquadInstanceService::GameplayError SquadInstanceService::advance_tick(
         return resolved;
     }
     auto& state = gameplay_[binding->instance_id];
-    // 已受理击杀的 battle 输入随首拍进入（instance 玩法时钟的下一 tick）。
-    // 输入的 tick 戳记在入拍时打——判定段按 (in.tick == tick_index) 过滤，
-    // 入队时刻的拍号未知，不能提前定。
+    // Battle inputs for accepted kills enter with the first tick (the next tick of the
+    // instance gameplay clock). Input tick stamps are set as they ride that tick - the
+    // verdict stage filters on (in.tick == tick_index), and the tick number is unknown
+    // at enqueue time, so it cannot be assigned earlier.
     auto battle_inputs = std::move(state.pending_battle_inputs);
     state.pending_battle_inputs.clear();
     for (std::uint64_t i = 0; i < ticks; ++i) {
@@ -393,13 +406,13 @@ SquadInstanceService::GameplayError SquadInstanceService::advance_tick(
             instance->tick(delta_seconds);
         }
     }
-    // 目标完成（成功线）：分值已入 battle 输入序，Instance 进入结算阶段。
+    // Goal reached (success path): the score is in the battle input sequence; the Instance enters settlement.
     if (state.goal_met && !state.timed_out) instance->finish();
-    // 超时（失败线）：取消流程不发成功奖励，同样进入结算阶段。
+    // Timeout (failure path): cancellation pays no success rewards; settlement likewise begins.
     if (state.goal_set && !state.timed_out && state.goal.timeout_ticks != 0 &&
         instance->tick_count() - state.goal_base_ticks >= state.goal.timeout_ticks) {
         state.timed_out = true;
-        // D13 失败取消（超时）：唯一记录置 cancelled——不发成功奖励。
+        // D13 failure cancel (timeout): mark the sole record cancelled - no success rewards.
         if (record_store_) (void)record_store_->cancel(binding->instance_id);
         instance->cancel();
     }
@@ -433,9 +446,10 @@ SettlementLedger::ApplyError SquadInstanceService::credit_settlement(
     std::uint64_t party_id, std::uint64_t player_id, std::int64_t score) {
     const auto* binding = find_by_party(party_id);
     if (!binding) return SettlementLedger::ApplyError::UnknownPlayer;
-    // D03「一次 Instance 只有一个提交结算者」：结算写权随副本归属 World——
-    // 远端 World 持有绑定但无本地实例，非归属进程不得经显式奖励口落账
-    // （与 enter/start/abort/dismiss 的同款 NotLocal 守卫对称）。
+    // D03 "one Instance has only one settlement submitter": settlement write authority
+    // follows the instance's owning World - a remote World can hold a binding without a
+    // local instance, so a non-owning process must not post credits through the explicit
+    // reward entry point (symmetric with the NotLocal guards in enter/start/abort/dismiss).
     if (binding->world_id != local_world_id_ || !local_world_)
         return SettlementLedger::ApplyError::UnknownPlayer;
     const auto it = settlements_.find(binding->instance_id);
@@ -446,8 +460,9 @@ SettlementLedger::ApplyError SquadInstanceService::credit_settlement(
 std::size_t SquadInstanceService::retry_settlement(std::uint64_t party_id) {
     const auto* binding = find_by_party(party_id);
     if (!binding) return 0;
-    // 同结算写权守卫：非归属 World 不得补账（远端挂账由归属方自己的
-    // 重驱动路径承接——本进程连本地实例都没有，不可造第二提交者）。
+    // Same settlement write-authority guard: a non-owning World must not top up credits
+    // (remote pending credits are handled by the owner's own redrive path - this process
+    // has no local instance at all and must not create a second submitter).
     if (binding->world_id != local_world_id_ || !local_world_) return 0;
     const auto it = settlements_.find(binding->instance_id);
     return it == settlements_.end() ? 0 : it->second->retry();
@@ -457,8 +472,9 @@ void SquadInstanceService::restore_settlement(
     std::uint64_t party_id, const std::vector<std::uint64_t>& applied_players) {
     const auto* binding = find_by_party(party_id);
     if (!binding) return;
-    // 恢复回填同为结算写权面：非归属 World 不回填（避免远端进程凭旧档
-    // 痕迹在本进程造成已落假象）。
+    // Restore backfill is also a settlement write-authority surface: a non-owning World
+    // does not backfill (a remote process must not use stale archive traces to create a
+    // false impression of posted credits here).
     if (binding->world_id != local_world_id_ || !local_world_) return;
     if (const auto it = settlements_.find(binding->instance_id); it != settlements_.end())
         it->second->restore(applied_players);
@@ -479,7 +495,7 @@ bool SquadInstanceService::dismiss(std::uint64_t party_id) {
     if (binding->world_id != local_world_id_ || !local_world_) return false;
     auto* instance = local_world_->find_instance(binding->instance_id);
     if (!instance) return false;
-    // 仅入结算后可收尾；玩法期（Create..Running）返回 false（策略收尾走 abort）。
+    // Close out only after entering settlement; gameplay phases (Create..Running) return false (policy close-out uses abort).
     switch (instance->state()) {
         case apollo::game::world::Instance::State::Finishing:
         case apollo::game::world::Instance::State::Rewarding:
@@ -508,7 +524,7 @@ LaunchError SquadInstanceService::validate(const LaunchRequest& request,
 }
 
 std::optional<std::uint32_t> SquadInstanceService::pick_world() const {
-    // 本地优先：省一次跨进程派生；否则按 world_id 升序取首个空位。
+    // Prefer local: saves one cross-process spawn; otherwise take the first free slot in ascending world_id order.
     if (const auto it = worlds_.find(local_world_id_);
         it != worlds_.end() && it->second.used < it->second.max_instances) {
         return local_world_id_;
@@ -521,8 +537,9 @@ std::optional<std::uint32_t> SquadInstanceService::pick_world() const {
 
 LaunchResult SquadInstanceService::launch(const LaunchRequest& request) {
     LaunchResult result;
-    // 排空闸（P4 更新排空批）：闭合期停分新副本——既有副本照常服务至
-    // 结算销毁；分配端按 Draining 重选 World 或取消预留。
+    // Drain gate (P4 update drain batch): stop allocating new instances during closure -
+    // existing instances keep serving until settled and destroyed; the allocator picks
+    // another World or cancels the reservation when it sees Draining.
     if (drain_.load(std::memory_order_acquire)) {
         result.error = LaunchError::Draining;
         return result;
@@ -543,7 +560,7 @@ LaunchResult SquadInstanceService::launch(const LaunchRequest& request) {
             result.error = LaunchError::SpawnRejected;
             return result;
         }
-        // 独立 Instance 配独立临时 Scene：一 scene 至多挂一 instance（P2 口径）。
+        // One dedicated temporary Scene per Instance: at most one instance per scene (P2 contract).
         apollo::game::world::SceneDescriptor descriptor;
         descriptor.map_id = request.map_id;
         descriptor.map_name =
@@ -567,26 +584,36 @@ LaunchResult SquadInstanceService::launch(const LaunchRequest& request) {
             result.error = LaunchError::SpawnRejected;
             return result;
         }
-        // 受理即开账：结算名册 = 受理快照成员；battle 结算段经账本
-        // （IRewardSink 单向口）→ 返回业务请求（958/959）入 Base 锚点
-        // 长期态（P2-4 幂等落账；todo L84 跨界纪律：本地不持锚点指针）。
+        // Acceptance opens the ledger: the settlement roster equals the accepted snapshot
+        // members; the battle settlement stage goes through the ledger (IRewardSink,
+        // one-way port) -> returned business requests (958/959) land in Base's anchor
+        // long-term state (P2-4 idempotent posting; todo L84 cross-boundary discipline:
+        // no local anchor pointer).
         auto ledger = std::make_unique<SettlementLedger>();
-        // 稳定玩法/结算 ID = (盐 << 32) | 实例号（L132 结算幂等键 + 模拟代次
-        // 域：实例号是进程内裸计数重启归 1，直用会跨代次撞号致 Base 去重环
-        // 误判 duplicate 静默漏奖；盐融进程化身——同副本同玩家重试/回执丢失
-        // 重放不变，跨 cell/跨进程代次必异；未装配盐 = 旧口径 instance_id
-        // 直用。battle seed 仍与 Instance 同 id，确定性可复算）。
+        // Stable gameplay/settlement ID = (salt << 32) | instance number (L132 settlement
+        // idempotency key plus a simulation-generation domain: the instance number is a
+        // bare in-process counter that resets to 1 on restart, so using it directly would
+        // collide across generations and make Base's dedup loop silently drop rewards as
+        // duplicates; the salt folds in the process incarnation - retries and replay after
+        // a lost receipt stay the same for the same instance and player, but differ across
+        // cells and process generations; with no salt configured the legacy contract uses
+        // instance_id directly). The battle seed still matches the Instance id for
+        // deterministic recomputation.
         const auto settlement_id =
             compose_settlement_id(settlement_id_salt_, instance->id());
         ledger->begin(members, settlement_id);
-        // D13 结算恢复记录：开账即建唯一意图记录（pending）——结算意图持久
-        // 面（应发什么/发到哪一步/终局态）。确认位逐玩家随落账写入；全部
-        // 所需确认完成才删记录（D13 §2.1）；失败取消置 cancelled。
+        // D13 settlement recovery record: opening the ledger creates the sole intent
+        // record (pending) - the durable settlement intent surface (what to pay, how far
+        // it got, terminal state). Confirmation bits are written per player as credits
+        // post; the record is deleted only when all required confirmations are done
+        // (D13 §2.1); failure cancellation marks it cancelled.
         if (record_store_) {
             (void)record_store_->open(settlement_id, request.party_id,
                                       local_world_id_, instance->id(), members);
-            // 意图面（D13 pending 自动重驱动）：分值刚定（结算段裁决）即记
-            // 持久意图——重启后未确认成员据此重驱动（重发 958 同结算 ID）。
+            // Intent surface (D13 automatic redrive of pending): as soon as a score is
+            // decided (settlement-stage adjudication) the intent is persisted - after a
+            // restart unconfirmed members are redriven from it (958 resent with the same
+            // settlement ID).
             ledger->set_intent_sink(
                 [store = record_store_.get(), sid = settlement_id](
                     std::uint64_t player_id, std::int64_t score) {
@@ -597,28 +624,33 @@ LaunchResult SquadInstanceService::launch(const LaunchRequest& request) {
                  ledger_ptr = ledger.get()](std::uint64_t player_id,
                                             std::int64_t score) {
                     (void)store->confirm(sid, player_id, score);
-                    // 全部所需持久确认完成 → done 并删唯一记录（账本
-                    // snapshot 为权威：全部名册成员 applied 即 complete）。
+                    // All required durable confirmations done -> mark done and delete the
+                    // sole record (the ledger snapshot is authoritative: complete means
+                    // every roster member is applied).
                     if (ledger_ptr->snapshot().complete) {
                         (void)store->complete(sid);
                     }
                 });
         }
-        // 业务受理面（P1 结算迁入）：落账唯一路径 = 受理 wire 返回业务
-        // 请求（958/959）；未装配 = 无落账路径，全挂账不落。
+        // Business acceptance surface (P1 settlement migration): the only posting path
+        // is a business request (958/959) returned by the accepted wire; not wired = no
+        // posting path, everything stays pending and unposted.
         if (business_sink_) {
             ledger->set_business_sink(business_sink_);
         }
-        // 去重凭据面（真实奖励持久化）：落账先持久提交 (小队, 玩家, 分值)
-        // 凭据，提交失败挂账不落。
+        // Dedup credential surface (real reward persistence): posting first durably
+        // commits a (party, player, score) credential; if the commit fails, the credit
+        // stays pending and unposted.
         if (credential_store_) {
             ledger->set_credential_sink(
                 [store = credential_store_.get(), party_id = request.party_id](
                     std::uint64_t player_id, std::int64_t score) {
                     return store->record_applied(party_id, player_id, score);
                 });
-            // 代次延续（重启装载）：崩溃前已落账玩家回填已落标记——重放
-            // 不双记；标记回写凭据（代次二再崩不丢）；挂起标记消费。
+            // Generation continuity (load on restart): backfill applied markers for
+            // players already credited before the crash - replay does not double-credit;
+            // markers are written back into credentials (surviving a second crash) and
+            // pending markers are consumed.
             if (const auto rit = pending_restore_marks_.find(request.party_id);
                 rit != pending_restore_marks_.end()) {
                 std::vector<std::uint64_t> applied;
@@ -632,9 +664,10 @@ LaunchResult SquadInstanceService::launch(const LaunchRequest& request) {
                 pending_restore_marks_.erase(rit);
             }
         }
-        // battle 与 instance 同生：enter 段收参战者（Instance::enter 转发）、
-        // tick 段随 Instance 玩法时钟推进、finish 段结算落账；seed 取
-        // instance_id（确定性可复算基线，玩法数值随玩法批）。
+        // battle lives and dies with the instance: the enter stage collects participants
+        // (forwarded through Instance::enter), tick advances with the Instance gameplay
+        // clock, and finish settles and posts credits; the seed is instance_id (a
+        // deterministic recomputation baseline, gameplay numbers follow the gameplay batch).
         auto battle = std::make_unique<apollo::game::battle::BattleRuntime>(
             instance->id(), instance->id(), ledger.get());
         if (!instance->attach_battle(std::move(battle))) {
@@ -669,7 +702,7 @@ LaunchResult SquadInstanceService::launch(const LaunchRequest& request) {
     for (const auto member : binding.members) busy_members_.insert(member);
     party_to_instance_[binding.party_id] = binding.instance_id;
     ++worlds_[result.world_id].used;
-    // D11 准入凭证签发：受理收口按受理快照逐成员签发（有期限、单次消费）。
+    // D11 admission credential issuance: issued per member at acceptance close-out from the accepted snapshot (expiring, single-use).
     if (admission_credential_face_) {
         admission_credential_face_->issue_for(
             binding.party_id, binding.instance_id,
@@ -686,8 +719,9 @@ bool SquadInstanceService::release(std::uint64_t instance_id) {
         if (!local_world_) return false;
         auto* instance = local_world_->find_instance(instance_id);
         if (!instance || !instance->is_destroyed()) return false;
-        // closing 钩子在 Scene/Instance 回收前触发：宿主在此销毁私有脚本
-        // 状态并摘除副本内残留（钩子见 set_instance_closing）。
+        // The closing hook fires before Scene/Instance reclamation: the host destroys its
+        // private script state here and removes anything left inside the instance (see
+        // set_instance_closing for the hook).
         if (instance_closing_) instance_closing_(instance_id);
         if (!local_world_->destroy_instance(instance_id)) return false;
     }
@@ -733,9 +767,9 @@ void SquadInstanceService::erase_binding(
     }
     gameplay_.erase(it->second.instance_id);
     settlements_.erase(it->second.instance_id);
-    // 凭据生命周期 = 结算代次：终局回收（重启装载的挂起标记同队已消费）
+    // Credential lifetime = settlement generation: reclaimed at the terminal state (pending markers from restart load are consumed for the same party)
     if (credential_store_) credential_store_->erase(it->second.party_id);
-    // D11 入场准入凭证：副本终态随绑定回收（同结算凭据的世代口径）。
+    // D11 entry admission credentials: reclaimed with the binding when the instance reaches a terminal state (same generation contract as settlement credentials).
     if (admission_credential_face_)
         admission_credential_face_->drop_instance(it->second.instance_id);
     for (const auto member : it->second.members) busy_members_.erase(member);

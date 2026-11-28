@@ -1,8 +1,11 @@
-// LoggerApp 检索面测试（ADR-013 批 L3，logger-app.md §6）：
-//   结构化行读侧（写侧契约镜像）、检索过滤（proc/level/ts/cat）、
-//   目录摄取（FileAppender structuredOutput → 落盘 → ingest 全链）、
-//   push 接缝空推（v1 留接口不实现）。
-// 直编惯例同 scene_tests（无 GTest，plain-assert + main 汇总）。
+// LoggerApp retrieval-face tests (ADR-013 batch L3, logger-app.md §6):
+//   the read side of structured lines (mirroring the write-side contract),
+//   retrieval filters (proc/level/ts/cat),
+//   directory ingestion (FileAppender structuredOutput -> flush to disk ->
+//   ingest, full chain),
+//   the push seam pushing nothing (v1 keeps the interface unimplemented).
+// Direct wiring convention same as scene_tests (no GTest; plain asserts +
+// main summary).
 #include "logger/logger_app.hpp"
 #include "logger/push_sink.hpp"
 #include "logger/structured_line.hpp"
@@ -50,7 +53,7 @@ using apollo::core::log::LogLevel;
 using apollo::core::log::LogRecord;
 using apollo::core::log::to_structured_line;
 
-// ---------- 读侧：写侧行解析回读 ----------
+// ---------- Read side: write-side lines parsed back ----------
 
 bool test_parse_round_trip_plain() {
     LogContext::set_process("world");
@@ -71,7 +74,7 @@ bool test_parse_round_trip_plain() {
 }
 
 bool test_parse_round_trip_quoted_and_kv() {
-    // 值含空白/=/引号/中文 → 写侧带引号 + 转义；kv 扩展段含 src
+    // Values containing spaces/=/quotes/CJK -> the write side quotes + escapes; the kv extension section includes src
     LogContext::set_process("baseappmgr");
     LogContext::set_tick(0);
     LogRecord record(LogLevel::Warning,
@@ -89,22 +92,23 @@ bool test_parse_round_trip_quoted_and_kv() {
                 "msg escapes round trip");
     TEST_ASSERT(parsed.src() == "src/main.cpp:42", "src kv round trip");
     TEST_ASSERT(parsed.kv.size() == 2, "two kv pairs");
-    // 键由写侧清洗（[A-Za-z0-9_.] 外替 _，§5.1 键集稳定契约）；读侧保真读
+    // Keys are sanitized by the write side (anything outside [A-Za-z0-9_.] becomes _, the §5.1 stable key-set contract); the read side reads them back verbatim
     TEST_ASSERT(parsed.kv.back().first == "extra_key", "kv key sanitized");
     TEST_ASSERT(parsed.kv.back().second == "x y", "kv value round trip");
     return true;
 }
 
 bool test_parse_control_and_empty_values() {
-    // 控制符降级占位（\n → 占位后读侧原样）、空值 key=、
-    // 制表符转义还原
+    // Control characters degrade to placeholders (\n -> placeholder, read back
+    // as-is), empty values as key=,
+    // tab escapes restored
     LogRecord record(LogLevel::Error, "a\tb", "t");
     const std::string line = to_structured_line(record);
     StructuredLine parsed;
     TEST_ASSERT(parse_structured_line(line, &parsed), "tab-escaped parses");
     TEST_ASSERT(parsed.msg == "a\tb", "tab round trip");
 
-    // 空值：手工行（msg= 紧跟空白）——写侧空值不加引号
+    // Empty value: hand-written line (msg= followed directly by whitespace) -- the write side does not quote empty values
     const std::string empty_msg =
         "ts=1 level=INFO proc=p tick=0 cat=c msg= src=f:1";
     TEST_ASSERT(parse_structured_line(empty_msg, &parsed), "empty msg parses");
@@ -131,11 +135,11 @@ bool test_parse_malformed_lines() {
     TEST_ASSERT(!parse_structured_line("ts=", &parsed), "key only rejected");
     TEST_ASSERT(!parse_structured_line(
                     "ts=1 level=INFO proc=p tick=0 msg=m tick=1", &parsed),
-                "missing cat rejected");  // cat 缺席 = 六键不齐（tick 二现不算数）
+                "missing cat rejected");  // Missing cat = the six keys are incomplete (a second tick occurrence does not count)
     return true;
 }
 
-// ---------- 检索过滤 ----------
+// ---------- Retrieval filters ----------
 
 bool test_level_rank() {
     TEST_ASSERT(level_rank("DEBUG") == 0, "debug rank");
@@ -200,7 +204,7 @@ bool test_filter_dimensions() {
     return true;
 }
 
-// ---------- 目录摄取全链：FileAppender 落盘 → ingest ----------
+// ---------- Directory ingestion, full chain: FileAppender flush to disk -> ingest ----------
 
 class CollectSink final : public IPushSink {
 public:
@@ -231,7 +235,7 @@ bool test_ingest_dir_from_real_appender() {
         LogRecord warn(LogLevel::Warning, "second line", "recovery");
         warn.setLocation("a.cpp", 9, "fn");
         appender.append(warn);
-    }  // appender 析构关流——读侧在真相源落定后开始
+    }  // The appender destructor closes the stream -- the read side starts only after the source of truth is settled
 
     CollectSink sink;
     const IngestStats stats = ingest_dir(dir.string(), sink);
@@ -246,7 +250,7 @@ bool test_ingest_dir_from_real_appender() {
     TEST_ASSERT(sink.records[1].level == "WARN", "second record level");
     TEST_ASSERT(sink.records[1].src() == "a.cpp:9", "second record src");
 
-    // 非结构化行计数：混入人读行
+    // Unstructured line count: human-readable lines mixed in
     const fs::path stray = dir / "human.log";
     std::ofstream out(stray);
     out << "plain human line" << std::endl;
@@ -257,7 +261,7 @@ bool test_ingest_dir_from_real_appender() {
     TEST_ASSERT(stats2.parsed == 2, "structured lines still parsed");
     TEST_ASSERT(stats2.skipped == 1, "human line skipped");
 
-    // 缺失目录 = 空统计不炸
+    // Missing directory = empty statistics, no crash
     const IngestStats none = ingest_dir((dir / "nope").string(), sink2);
     TEST_ASSERT(none.files == 0 && none.parsed == 0, "missing dir empty stats");
 
@@ -266,14 +270,14 @@ bool test_ingest_dir_from_real_appender() {
 }
 
 bool test_null_push_sink_seam() {
-    // v1 接缝：空推实现零副作用（ADR-013 push 留接口不实现）
+    // v1 seam: the no-op push implementation has zero side effects (ADR-013 keeps push as an unimplemented interface)
     NullPushSink sink;
     sink.on_record(make_line(1, "INFO", "p", "c"));
     return true;
 }
 
 bool test_logger_app_help_runs() {
-    // run(--help) 走完参数面：exit 0（stdout 由 ctest 捕获）
+    // run(--help) walks the whole argument face: exit 0 (stdout captured by ctest)
     LoggerApp app;
     char argv0[] = "logger";
     char argv1[] = "--help";

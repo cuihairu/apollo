@@ -1,6 +1,6 @@
 /**
  * @file benchmark_sections.h
- * @brief 基准段共享计时器与入口声明（benchmark 拆分单元共用）
+ * @brief Shared benchmark-section timers and entry declarations (shared by benchmark split units)
  */
 
 #pragma once
@@ -11,12 +11,12 @@
 #include <iostream>
 #include <string>
 
-// 类体沿用拆分前全文件的 using（调用点保持不限定名）
+// The class body keeps the using declarations from the pre-split whole file (call sites stay unqualified)
 using namespace std;
 using namespace std::chrono;
 
 //==============================================================================
-// 性能测试辅助类
+// Performance test helper class
 //==============================================================================
 
 class Benchmark {
@@ -39,12 +39,12 @@ public:
     };
 
     static Result run(const string& name, int iterations, auto&& func) {
-        // 预热
+        // Warm-up
         for (int i = 0; i < std::min(100, iterations / 10); ++i) {
             func();
         }
 
-        // 正式测试
+        // Measured run
         auto start = high_resolution_clock::now();
 
         for (int i = 0; i < iterations; ++i) {
@@ -76,7 +76,7 @@ public:
 };
 
 //==============================================================================
-// 基准段入口（各拆分单元定义，main 按 CLI 选段调用）
+// Benchmark section entries (defined by each split unit; main calls one based on the CLI selection)
 //==============================================================================
 
 void benchmarkBasicOperations();

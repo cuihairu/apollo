@@ -1,21 +1,21 @@
-// 登录全链路 e2e（L174）：认证 → gateway 会话 → Base 经 database 激活 →
-// World 准入/分配 → cell 创建实体。
+// Login end-to-end chain (L174): authentication -> gateway session -> Base activation via database ->
+// World admission/assignment -> cell entity creation.
 //
-// 进程内真实现直编（login_m1_admission / gateway_base_activation /
-// gateway_push_downlink 各缝已分别验收——本批把四段串成一条真实链路）：
-//   1. base = StoreHost（PlayerStore M1 面）+ 播种档案；
-//   2. login = LoginServer（m1Enabled 准入面 + worldStoreM1Port=base 面 +
-//      OnlineDirectory 内建目录——World 准入分配落目录）；
-//   3. world+cell = CellHost（WorldApp 管理面 + cell 注册客户端）；
-//   4. gateway = GatewayServer（loginM1Port=login 准入面 + baseM1Port=base
-//      面 + worldM1Port=world 管理面）；
-//   5. 真实 TCP 客户端连 gateway → PING 建会话 → login 端 LOGIN_REQUEST
-//      认证签发 loginTicket（真实会话）→ gateway.authenticateSession 经
-//      login M1 准入 + base 激活 + 目录 World 准入 → 客户端发
-//      CELL_CREATE_ENTITY → gateway → world → cell 创建实体。
-// 断言事实源：cell.resolveIntentPlayer(会话) == 玩家号（实体入 AOI）、
-// base 锚点 Online + SessionBinding 已写、login 会话有效。
-// Windows：link TCP/M1 底座不进批，用例本体空转。
+// In-process real implementations wired directly (each seam — login_m1_admission / gateway_base_activation /
+// gateway_push_downlink — accepted separately; this batch strings the four stages into one real chain):
+//   1. base = StoreHost (PlayerStore M1 face) + seeded profile;
+//   2. login = LoginServer (m1Enabled admission face + worldStoreM1Port=base face +
+//      built-in OnlineDirectory — World admission assignment lands in the directory);
+//   3. world+cell = CellHost (WorldApp management face + cell registration client);
+//   4. gateway = GatewayServer (loginM1Port=login admission face + baseM1Port=base
+//      face + worldM1Port=world management face);
+//   5. Real TCP client connects to gateway -> PING creates session -> login-side LOGIN_REQUEST
+//      authenticates and issues loginTicket (real session) -> gateway.authenticateSession goes through
+//      login M1 admission + base activation + directory World admission -> client sends
+//      CELL_CREATE_ENTITY -> gateway -> world -> cell creates entity.
+// Asserted sources of truth: cell.resolveIntentPlayer(session) == player id (entity in AOI),
+// Base anchor Online + SessionBinding written, login session valid.
+// Windows: TCP/M1 link base is not part of this batch; the test body is a no-op.
 
 #include "gateway/gateway_server.hpp"
 #include "login/login_server.hpp"
@@ -207,7 +207,7 @@ protocol::CellCreateEntity make_player_spawn(std::uint64_t player_id,
     return msg;
 }
 
-// ---- base / login / world+cell / gateway 装配 ----
+// ---- base / login / world+cell / gateway assembly ----
 
 player_store::PlayerStoreConfig base_store_config(const std::filesystem::path& dir) {
     player_store::PlayerStoreConfig config;
@@ -225,12 +225,12 @@ login::LoginConfig login_config() {
     login::LoginConfig config;
     config.host = "127.0.0.1";
     config.m1Enabled = true;
-    config.m1Port = 0;                 // 准入面内核分配（admissionPort 读回）
+    config.m1Port = 0;                 // kernel assigns admission face port (read back via admissionPort)
     config.m1RouteJson = kRouteJson;
     config.m1OnlineDirectoryHost = "127.0.0.1";
-    config.directoryEnabled = true;    // 内建 OnlineDirectory（World 准入分配）
-    config.directoryPort = 0;          // 内核分配
-    config.directoryEpochPath.clear(); // 不附持久化（进程内链路不涉盘）
+    config.directoryEnabled = true;    // built-in OnlineDirectory (World admission assignment)
+    config.directoryPort = 0;          // kernel-assigned
+    config.directoryEpochPath.clear(); // no persistence attached (in-process chain stays off disk)
     return config;
 }
 
@@ -255,17 +255,17 @@ gateway::GatewayConfig gateway_config(std::uint16_t world_m1_port,
     return config;
 }
 
-// ---- 完整链路：真实 TCP 客户端 → gateway → (login 准入 / base 激活 /
+// ---- Full chain: real TCP client -> gateway -> (login admission / base activation /
 //      world+cell) ----
 bool login_chain_creates_cell_entity() {
     TemporaryDirectory files;
 
-    // ① base：PlayerStore M1 面 + 播种 player1（login 认证用户 1001）。
+    // 1. base: PlayerStore M1 face + seed player1 (login authenticates user 1001).
     StoreHost base(base_store_config(files.path), 0, 0, 0, 0);
     TEST_ASSERT(base.store->m1_listen_port() != 0, "base face did not listen");
     TEST_ASSERT(base.store->adoptPlayer(1001, "", 0, 0, 2), "seed player 1001 profile");
 
-    // ② login：准入面 + base 客户端面 + 内建 OnlineDirectory（World 准入）。
+    // 2. login: admission face + base client face + built-in OnlineDirectory (World admission).
     auto lconfig = login_config();
     lconfig.worldStoreM1Host = "127.0.0.1";
     lconfig.worldStoreM1Port = base.store->m1_listen_port();
@@ -276,9 +276,9 @@ bool login_chain_creates_cell_entity() {
     TEST_ASSERT(wait_until([&] { return login.baseActivationReady(); }, 3000),
                 "login base activation link up");
 
-    // ⑥a 占一个 login 会话号（dummy）：使后续真实登录的 login 会话号 ≠
-    // gateway 会话号（两者编号空间独立）——证明准入以 ticket 跨端凭证为
-    // 准，不依赖编号巧合对齐。
+    // 6a. Occupy a login session slot (dummy) so the later real login's login session id differs from the
+    // gateway session id (the two id spaces are independent) — proves admission relies on the ticket
+    // as the cross-end credential, not on coincidental id alignment.
     protocol::LoginRequest dummyReq;
     dummyReq.username = "player1";
     dummyReq.password = "pass1";
@@ -291,7 +291,7 @@ bool login_chain_creates_cell_entity() {
                                   dummyResp.end()), parsedDummy);
     TEST_ASSERT(parsedDummy.success, "dummy login accepted");
 
-    // ③ world + cell：管理面 + cell 注册客户端。
+    // 3. world + cell: management face + cell registration client.
     world_app::WorldAppConfig wconfig;
     wconfig.worldId = 1;
     wconfig.host = "127.0.0.1";
@@ -309,14 +309,14 @@ bool login_chain_creates_cell_entity() {
     cell.pump_until_registered();
     TEST_ASSERT(cell.registered(), "cell registered with world");
 
-    // ④ gateway：login 准入 + base 激活 + world M1 三面全接。
+    // 4. gateway: all three faces wired — login admission + base activation + world M1.
     auto gconfig = gateway_config(world->m1Link().listenPort(),
                                   login.admissionPort(),
                                   base.store->m1_listen_port());
     gateway::GatewayServer gateway(gconfig);
     gateway.start();
 
-    // ⑤ 真实客户端连 gateway → PING 建会话。
+    // 5. Real client connects to gateway -> PING creates session.
     TcpTestClient client;
     TEST_ASSERT(client.connect("127.0.0.1", gconfig.port), "tcp client connects");
     protocol::Ping ping;
@@ -328,11 +328,13 @@ bool login_chain_creates_cell_entity() {
     const auto session_id = header_of(reply).sessionId;
     TEST_ASSERT(session_id != 0, "gateway session created");
 
-    // 布局/路由代次 stamp 前置（L120 拓扑+路由生产者接线）：login 的初始
-    // 落点（preparePlayerOnline 在 LOGIN_REQUEST 处理时写目录）从目录登记表
-    // 取布局代次与位置路由水位——须在 login 请求前注入 (world=1, space=1)
-    // 的 968 投影（拓扑 71 / 归属版本 5），否则登录时登记表仍空 = 未声明 0。
-    // 归属版本用 5（≠ 旧硬编码 1）：route_version 断言靠它分辨真生产者。
+    // Pre-stamp layout/route generation (L120 topology + route producer wiring): login's initial
+    // placement (preparePlayerOnline writes the directory while handling LOGIN_REQUEST) reads the layout
+    // generation and position route watermark from the directory registry — inject the 968 projection for
+    // (world=1, space=1) before the login request (topology 71 / assignment version 5); otherwise the
+    // registry is still empty at login time = undeclared 0.
+    // Use assignment version 5 (different from the old hardcoded 1): the route_version assertion uses it
+    // to distinguish a real producer.
     login::SpacePositionProjection proj;
     proj.world_id = 1;
     proj.space_id = 1;
@@ -341,14 +343,14 @@ bool login_chain_creates_cell_entity() {
     proj.topology_version = 71;
     proj.management_epoch = 3;
     proj.ready = true;
-    proj.cell_host = "10.0.0.9";  // L122 直连端点发现面：归属 cell M1 监听端点
+    proj.cell_host = "10.0.0.9";  // L122 direct endpoint discovery face: owning cell M1 listen endpoint
     proj.cell_port = 9200;
     TEST_ASSERT(login.positionProjectionRegistry()->apply_projection(proj, 0) ==
                     login::ProjectionVerdict::kApplied,
                 "projection injected before login");
 
-    // ⑥ login 端认证签发 loginTicket（真实会话：player1/pass1 → 1001；
-    // 此时 login 会话号 = 2，gateway 会话号 = 1，编号不同）。
+    // 6. Login side authenticates and issues loginTicket (real session: player1/pass1 -> 1001;
+    // at this point login session id = 2, gateway session id = 1 — ids differ).
     protocol::LoginRequest loginReq;
     loginReq.username = "player1";
     loginReq.password = "pass1";
@@ -368,33 +370,33 @@ bool login_chain_creates_cell_entity() {
     TEST_ASSERT(parsedLogin.gatewayHost == "127.0.0.1", "gateway host in response");
     TEST_ASSERT(parsedLogin.gatewayPort != 0, "gateway port in response");
 
-    // ⑦ gateway 准入（经 login M1 真实校验 ticket）+ base 激活 + 目录 World 准入。
+    // 7. Gateway admission (real ticket validation via login M1) + base activation + directory World admission.
     TEST_ASSERT(wait_until([&] { return gateway.baseActivationReady(); }, 3000),
                 "base activation link up");
-    // 假 ticket 必须被 login 真准入面拒（面在场 = 无权威确认不放行）。
+    // A bogus ticket must be rejected by the real login admission face (face present = no pass without authoritative confirmation).
     TEST_ASSERT(!gateway.authenticateSession(session_id, 1001, "t-bogus"),
                 "bogus login ticket rejected");
     TEST_ASSERT(gateway.authenticateSession(session_id, 1001, parsedLogin.loginTicket),
                 "gateway auth accepted with real login ticket");
-    // 登录落点携带登记表布局代次（不再恒 0 未声明）。
+    // Login placement carries the registry layout generation (no longer always 0/undeclared).
     const auto assigned =
         login.onlineDirectory()->resolveWorldAssignment(1001);
     TEST_ASSERT(assigned.has_value(), "assignment recorded");
     TEST_ASSERT(assigned->topology_version == 71,
                 "admission stamps layout epoch from projection registry");
-    // 路由版本不再是假值 1：= 投影归属版本水位（L120 路由生产者接线）。
+    // Route version is no longer the fake value 1: it equals the projection assignment version watermark (L120 route producer wiring).
     TEST_ASSERT(assigned->route_version == 5,
                 "admission stamps position route watermark from projection registry");
-    // 落点携带归属 cell 直连端点（L122 网关→cell 直连端点发现面）。
+    // Placement carries the owning cell's direct endpoint (L122 gateway->cell direct endpoint discovery face).
     TEST_ASSERT(assigned->cell_host == "10.0.0.9" && assigned->cell_port == 9200,
                 "admission stamps direct cell endpoint from projection registry");
-    // D12 逐 Base 结算选路：落点携带登录实拨归属 Base 的 M1 端点（目录
-    // 承载域；cell 结算面据此逐玩家拨 958）。
+    // D12 per-Base settlement routing: placement carries the M1 endpoint of the Base actually dialed at login
+    // (directory-bearing domain; the cell settlement face uses it to dial 958 per player).
     TEST_ASSERT(assigned->base_host == "127.0.0.1" &&
                     assigned->base_port == lconfig.worldStoreM1Port,
                 "admission stamps dialed base endpoint for settlement routing");
 
-    // ⑧ 客户端发 CELL_CREATE_ENTITY → gateway → world → cell 创建实体。
+    // 8. Client sends CELL_CREATE_ENTITY -> gateway -> world -> cell creates entity.
     client.sendAll(frame_bytes(2, 0,
         protocol::MessageCodec::encode(make_player_spawn(1001), session_id)));
     TEST_ASSERT(wait_until(
@@ -402,7 +404,7 @@ bool login_chain_creates_cell_entity() {
                     8000),
                 "cell spawned player entity");
 
-    // 断言 base 锚点 Online + SessionBinding 已写（gateway 激活面已做）。
+    // Assert Base anchor Online + SessionBinding written (done by the gateway activation face).
     const auto avatar = base.store->findAvatar(1001);
     TEST_ASSERT(avatar != nullptr, "avatar loaded at base");
     TEST_ASSERT(avatar->state() == apollo::game::base::AvatarState::Online,
@@ -420,25 +422,25 @@ bool login_chain_creates_cell_entity() {
     return true;
 }
 
-// D10 用例 1（L125 多网关身份批）：两网关并行在线（gatewayId 77/88），两
-// 客户端同时登录。缺口三项在此实测：
-//   1. 网关 M1 self_name 按进程区分（"gateway-77"/"gateway-88"）——World
-//      被动端对端槽位不再互挤（旧恒 "gateway" 时第二网关挤掉第一网关）。
-//   2. 会话/请求号身份域基址分家（gateway_id<<32|1）——两网关首个会话
-//      均号 1 亦合法（跨网关身份 = gateway_id + session_id），不互覆。
-//   3. World 按 932 入站对端记 会话/请求 → 网关 peer，下行/回执按所属
-//      网关寻路（非单租户 gateway_link）。
-// 断言：两会话各自有效、实体各自入 AOI、base 锚点各自绑定所属网关。
+// D10 case 1 (L125 multi-gateway identity batch): two gateways online in parallel (gatewayId 77/88),
+// two clients logging in at the same time. The three gaps are exercised here:
+//   1. Gateway M1 self_name is distinct per process ("gateway-77"/"gateway-88") — World's passive-side
+//      peer slots no longer overwrite each other (with the old constant name the second gateway evicted the first).
+//   2. Session/request id identity-domain bases are split (gateway_id<<32|1) — both gateways' first
+//      session being id 1 is legal (cross-gateway identity = gateway_id + session_id); no overwriting.
+//   3. World records session/request -> gateway peer per 932 inbound peer, routing downlinks/receipts
+//      to the owning gateway (not a single-tenant gateway_link).
+// Assertions: both sessions valid, each entity in AOI, each Base anchor bound to its own gateway.
 bool login_chain_two_gateway_concurrent() {
     TemporaryDirectory files;
 
-    // ① base：PlayerStore M1 面 + 播种 player1/player2。
+    // 1. base: PlayerStore M1 face + seed player1/player2.
     StoreHost base(base_store_config(files.path), 0, 0, 0, 0);
     TEST_ASSERT(base.store->m1_listen_port() != 0, "base face did not listen");
     TEST_ASSERT(base.store->adoptPlayer(1001, "", 0, 0, 2), "seed player 1001 profile");
     TEST_ASSERT(base.store->adoptPlayer(1002, "", 0, 0, 2), "seed player 1002 profile");
 
-    // ② login：准入面 + base 客户端面 + 内建 OnlineDirectory。
+    // 2. login: admission face + base client face + built-in OnlineDirectory.
     auto lconfig = login_config();
     lconfig.worldStoreM1Host = "127.0.0.1";
     lconfig.worldStoreM1Port = base.store->m1_listen_port();
@@ -449,7 +451,7 @@ bool login_chain_two_gateway_concurrent() {
     TEST_ASSERT(wait_until([&] { return login.baseActivationReady(); }, 3000),
                 "login base activation link up");
 
-    // ③ world + cell：管理面 + cell 注册客户端（两网关共宿同一 world/cell）。
+    // 3. world + cell: management face + cell registration client (both gateways share the same world/cell).
     world_app::WorldAppConfig wconfig;
     wconfig.worldId = 1;
     wconfig.host = "127.0.0.1";
@@ -467,7 +469,7 @@ bool login_chain_two_gateway_concurrent() {
     cell.pump_until_registered();
     TEST_ASSERT(cell.registered(), "cell registered with world");
 
-    // 布局/路由代次投影（同单网关批）：两玩家同落 (world=1, space=1, cell=21)。
+    // Layout/route generation projection (same as the single-gateway case): both players land in (world=1, space=1, cell=21).
     login::SpacePositionProjection proj;
     proj.world_id = 1;
     proj.space_id = 1;
@@ -482,7 +484,7 @@ bool login_chain_two_gateway_concurrent() {
                     login::ProjectionVerdict::kApplied,
                 "projection injected before login");
 
-    // ④ 两网关（gatewayId 77/88）：各自 login 准入 + base 激活 + world M1。
+    // 4. Two gateways (gatewayId 77/88): each with login admission + base activation + world M1.
     auto g1config = gateway_config(world->m1Link().listenPort(),
                                    login.admissionPort(), base.store->m1_listen_port(), 77);
     auto g2config = gateway_config(world->m1Link().listenPort(),
@@ -492,7 +494,7 @@ bool login_chain_two_gateway_concurrent() {
     g1.start();
     g2.start();
 
-    // ⑤ 两客户端分别连两网关 → PING 建会话。
+    // 5. Two clients each connect to their own gateway -> PING creates sessions.
     TcpTestClient c1;
     TcpTestClient c2;
     TEST_ASSERT(c1.connect("127.0.0.1", g1config.port), "client1 connects to g1");
@@ -508,10 +510,10 @@ bool login_chain_two_gateway_concurrent() {
     TEST_ASSERT(c2.recvLinkFrame(reply2), "ping pong received on g2");
     const auto session2 = header_of(reply2).sessionId;
     TEST_ASSERT(session1 != 0 && session2 != 0, "both gateway sessions created");
-    // 身份域基址分家：会话号携带网关身份域（gateway_id<<32），跨网关不互撞。
+    // Identity-domain bases are split: session ids carry the gateway identity domain (gateway_id<<32), so they cannot collide across gateways.
     TEST_ASSERT(session1 != session2, "sessions across gateways are distinct");
 
-    // ⑥ login 端认证签发两票（player1→1001，player2→1002）。
+    // 6. Login side authenticates and issues two tickets (player1 -> 1001, player2 -> 1002).
     protocol::LoginRequest loginReq1;
     loginReq1.username = "player1";
     loginReq1.password = "pass1";
@@ -539,7 +541,7 @@ bool login_chain_two_gateway_concurrent() {
     TEST_ASSERT(!parsedLogin1.loginTicket.empty() && !parsedLogin2.loginTicket.empty(),
                 "both login tickets issued");
 
-    // ⑦ 两网关并行准入（各自经 login M1 真校验 + base 激活 + 目录 World 准入）。
+    // 7. Both gateways admit in parallel (each via real login M1 validation + base activation + directory World admission).
     TEST_ASSERT(wait_until([&] { return g1.baseActivationReady(); }, 3000),
                 "g1 base activation link up");
     TEST_ASSERT(wait_until([&] { return g2.baseActivationReady(); }, 3000),
@@ -556,12 +558,12 @@ bool login_chain_two_gateway_concurrent() {
     TEST_ASSERT(assigned2->topology_version == 71 && assigned2->route_version == 5,
                 "assignment2 stamps layout/route epoch");
 
-    // ⑧ 两客户端各自发 CELL_CREATE_ENTITY → 各自网关 → world → cell。
+    // 8. Each client sends CELL_CREATE_ENTITY -> its own gateway -> world -> cell.
     c1.sendAll(frame_bytes(2, 0,
         protocol::MessageCodec::encode(make_player_spawn(1001), session1)));
     c2.sendAll(frame_bytes(2, 0,
         protocol::MessageCodec::encode(make_player_spawn(1002), session2)));
-    // 互不覆盖：两会话各自解析到各自玩家（旧单键槽位时 1/2 相撞）。
+    // No overwriting: each session resolves to its own player (with the old single-key slot, sessions 1/2 collided).
     TEST_ASSERT(wait_until(
                     [&] { return cell.resolveIntentPlayer(session1) == 1001; }, 8000),
                 "cell spawned player 1001 (g1 session)");
@@ -569,7 +571,7 @@ bool login_chain_two_gateway_concurrent() {
                     [&] { return cell.resolveIntentPlayer(session2) == 1002; }, 8000),
                 "cell spawned player 1002 (g2 session)");
 
-    // ⑨ base 锚点各自 Online + 各自绑定所属网关。
+    // 9. Each Base anchor Online + each bound to its own gateway.
     const auto avatar1 = base.store->findAvatar(1001);
     const auto avatar2 = base.store->findAvatar(1002);
     TEST_ASSERT(avatar1 != nullptr && avatar2 != nullptr, "both avatars loaded at base");
@@ -594,14 +596,14 @@ bool login_chain_two_gateway_concurrent() {
     return true;
 }
 
-// ---- D14 #4 远端销毁回执（L134 两 cell 回收确认批）----
-// World 管理面裸帧客户端（963 cell_retire_request → 966 回执；970
-// space_create_request → 971 回执，L134 动态创建分配路径批）：release 只在
-// 过期/缩容路径触发、动态创建只在真实 970 命令触发（World 状态单写者在 M1
-// 泵线程——不直调 beginCellRetire/铸造路径）。自泵线程 + 966/971 按
-// request_id 收账。
+// ---- D14 #4 remote destroy receipt (L134 two-cell reclaim confirmation batch) ----
+// World management-face raw-frame client (963 cell_retire_request -> 966 reply; 970
+// space_create_request -> 971 reply, L134 dynamic-create assignment path batch): release is only
+// triggered on expiry/scale-down paths, and dynamic creation only on a real 970 command (World state
+// has a single writer on the M1 pump thread — no direct beginCellRetire/mint calls). Self-pumped thread,
+// with 966/971 accounted by request_id.
 struct WorldControlClient {
-    // 971 回执面（request_id → {space_id, cell_id, code}）。
+    // 971 reply face (request_id -> {space_id, cell_id, code}).
     struct SpaceCreateReplyView {
         std::uint64_t space_id = 0;
         std::uint64_t cell_id = 0;
@@ -746,7 +748,7 @@ struct WorldControlClient {
         return space_create_replies.count(request_id) != 0;
     }
 
-    // 空指针 = 未收到该 request_id 回执（调用方先 wait space_create_done）。
+    // Null pointer = no reply received for that request_id (caller waits on space_create_done first).
     const SpaceCreateReplyView* space_create_reply(std::uint64_t request_id) {
         std::lock_guard<std::mutex> lock(replies_mutex);
         const auto it = space_create_replies.find(request_id);
@@ -765,27 +767,28 @@ struct WorldControlClient {
     }
 };
 
-// D14 真实多 cell 分配批（L134 首切片）：真实链路两 cell 确定性分空间与
-// 路由隔离——两个真 CellApp（cell-21 声明能力 0x1、cell-22 声明 0x2）经
-// 960/961 注册，World assignSpaces {501:0x1, 503:0x2} 按能力位全覆盖裁决
-// 归属（非首就绪独占——不合格 cell 不落到缺能力的 Space 上凑数），网关按
-// 玩家目录落点空间路由到归属 cell，另一 cell 零接收（跨 cell 不误路由）。
-// 断言：501→cell-21、503→cell-22（World 权威归属表）；玩家 1001 输入到达
-// cell-21、1002 输入到达 cell-22；cell-21 无 1002、cell-22 无 1001（隔离）；
-// 两玩家各自 base 锚点在线（单 cell 模拟不受影响，D14 #5）。
+// D14 real multi-cell assignment batch (L134 first slice): deterministic space partitioning and
+// routing isolation across two cells on the real chain — two real CellApps (cell-21 declares capability
+// 0x1, cell-22 declares 0x2) register via 960/961; World assignSpaces {501:0x1, 503:0x2} decides ownership
+// by full capability-bit coverage (not first-ready-takes-all — an unqualified cell is not placed on a Space
+// lacking its capability just to fill a slot). Gateway routes by the player's directory placement space to
+// the owning cell; the other cell receives nothing (no cross-cell misrouting).
+// Assertions: 501 -> cell-21, 503 -> cell-22 (World authoritative assignment table); player 1001 input
+// reaches cell-21 and 1002 reaches cell-22; cell-21 has no 1002 and cell-22 no 1001 (isolation);
+// both players' Base anchors stay Online (single-cell simulation unaffected, D14 #5).
 bool login_chain_two_cell_space_routing() {
     TemporaryDirectory files;
 
-    // ① base：PlayerStore M1 面 + 播种 player1/player2。
+    // 1. base: PlayerStore M1 face + seed player1/player2.
     StoreHost base(base_store_config(files.path), 0, 0, 0, 0);
     TEST_ASSERT(base.store->m1_listen_port() != 0, "base face did not listen");
     TEST_ASSERT(base.store->adoptPlayer(1001, "", 0, 0, 2), "seed player 1001 profile");
     TEST_ASSERT(base.store->adoptPlayer(1002, "", 0, 0, 2), "seed player 1002 profile");
 
-    // ② login：准入面 + base 客户端面 + 内建 OnlineDirectory。初始空间 501
-    //（玩家 1001 落 501；1002 落点由本测试按 503 覆写目录——D14 场景前提
-    //「玩家进入指定 Space」，登录全局 initialSpaceId 仅为落点缺省，目录是
-    // World 准入权威、落点按玩家独立）。
+    // 2. login: admission face + base client face + built-in OnlineDirectory.
+    // (Player 1001 lands in 501; this test overwrites 1002's directory placement with 503 — D14 scenario
+    // premise: "player enters a designated Space". The global login initialSpaceId is only a placement
+    // default; the directory is authoritative for World admission and placement is per-player).
     auto lconfig = login_config();
     lconfig.initialSpaceId = 501;
     lconfig.worldStoreM1Host = "127.0.0.1";
@@ -797,21 +800,21 @@ bool login_chain_two_cell_space_routing() {
     TEST_ASSERT(wait_until([&] { return login.baseActivationReady(); }, 3000),
                 "login base activation link up");
 
-    // ③ world：Space 分配池按能力位（501 需 0x1、503 需 0x2）确定性分空间。
+    // 3. world: Space assignment pool partitions deterministically by capability bits (501 needs 0x1, 503 needs 0x2).
     world_app::WorldAppConfig wconfig;
     wconfig.worldId = 1;
     wconfig.host = "127.0.0.1";
     wconfig.m1Port = 0;
     wconfig.m1RouteJson = kRouteJson;
     wconfig.tickRateMs = 20;
-    // 池含 502（需 0x1 → 与 501 同归 cell-21，D15 显式换场「同 cell 两 Space」
-    // 落点）与临时 Instance 504:instance（需 0x2，D14 设计 §2.2「504 归 cell-22」）
+    // The pool includes 502 (needs 0x1 -> owned by cell-21 like 501, for D15's explicit-transfer "two Spaces
+    // in one cell" placement) and a temporary Instance 504:instance (needs 0x2; D14 design §2.2: "504 owned by cell-22")
     wconfig.assignSpaces = {{501, 0x1}, {502, 0x1}, {503, 0x2}, {504, 0x2}};
     auto world = std::make_unique<world_app::WorldApp>(wconfig);
     world->start();
     TEST_ASSERT(world->isRunning(), "world starts");
 
-    // ④ 两 cell 注册（cell-21 声明 0x1、cell-22 声明 0x2）→ World 按能力归属。
+    // 4. Two cells register (cell-21 declares 0x1, cell-22 declares 0x2) -> World assigns by capability.
     cell_test::CellHost cell21;
     cell21.config = wconfig;
     cell21.config.declaredCapabilities = 0x1;
@@ -830,8 +833,8 @@ bool login_chain_two_cell_space_routing() {
     cell22.pump_until_registered();
     TEST_ASSERT(cell22.registered(), "cell-22 registered with world");
 
-    // ⑤ 权威归属：501/502→cell-21、503/504→cell-22（能力位裁决，非首就绪独占
-    // ——cell-21 无 0x2 不落 503/504，cell-22 无 0x1 不落 501/502）。
+    // 5. Authoritative ownership: 501/502 -> cell-21, 503/504 -> cell-22 (decided by capability bits, not
+    // first-ready-takes-all — cell-21 lacks 0x2 so it gets no 503/504; cell-22 lacks 0x1 so no 501/502).
     TEST_ASSERT(wait_until([&] {
                     const auto* a501 = world->find_space_assignment(501);
                     const auto* a502 = world->find_space_assignment(502);
@@ -844,8 +847,8 @@ bool login_chain_two_cell_space_routing() {
                 }, 5000),
                 "world assigns 501/502->21 and 503/504->22 by capability");
 
-    // ⑥ 登录登记表投影（L120 既有注入口径：World 未直连本 login 的 968 拨号，
-    // 端点取各 cell 真实 M1 监听端点——L122 同源）。
+    // 6. Login registry projection (L120 established injection contract: World does not dial this login's 968
+    // directly; endpoints come from each cell's real M1 listen endpoint — same source as L122).
     const auto inject = [&](std::uint64_t space_id, std::uint64_t cell_id,
                             std::uint16_t port) {
         login::SpacePositionProjection proj;
@@ -864,11 +867,11 @@ bool login_chain_two_cell_space_routing() {
     TEST_ASSERT(inject(501, 21, cell21.listen_port()), "501 projection injected");
     TEST_ASSERT(inject(503, 22, cell22.listen_port()), "503 projection injected");
 
-    // ⑦ gateway：login 准入 + base 激活 + world M1 三面全接 + 目录 M1 路由面。
-    // directoryM1Port 必须接 login 内建 OnlineDirectory 的 M1 控制面
-    // （listenPort 读回真实端点）——缺省 0 = 不装配路由客户端，网关首意图
-    // 懒解析 fetchRouteSnapshot 得 nullopt → buildDefaultRoute() 空间 0，
-    // 真实按玩家空间的选路（D14 #1/#2）将退化为首就绪兜底而失真。
+    // 7. gateway: all three faces wired — login admission + base activation + world M1 — plus the directory M1 route face.
+    // directoryM1Port must connect to the built-in OnlineDirectory's M1 control face of login
+    // (read the real endpoint via listenPort) — leaving it at 0 means no route client is assembled, so the
+    // gateway's first-intent lazy resolution fetchRouteSnapshot yields nullopt -> buildDefaultRoute() space 0,
+    // and real per-player-space routing (D14 #1/#2) degrades to a first-ready backstop and becomes inaccurate.
     auto gconfig = gateway_config(world->m1Link().listenPort(),
                                   login.admissionPort(), base.store->m1_listen_port());
     gconfig.directoryM1Host = "127.0.0.1";
@@ -877,7 +880,7 @@ bool login_chain_two_cell_space_routing() {
     gateway::GatewayServer gateway(gconfig);
     gateway.start();
 
-    // ⑧ 两客户端连 gateway → PING 建会话。
+    // 8. Two clients connect to gateway -> PING creates sessions.
     TcpTestClient c1;
     TcpTestClient c2;
     TEST_ASSERT(c1.connect("127.0.0.1", gconfig.port), "client1 connects");
@@ -894,7 +897,7 @@ bool login_chain_two_cell_space_routing() {
     const auto session2 = header_of(reply2).sessionId;
     TEST_ASSERT(session1 != 0 && session2 != 0, "both gateway sessions created");
 
-    // ⑨ login 端认证签发两票（player1→1001，player2→1002）。
+    // 9. Login side authenticates and issues two tickets (player1 -> 1001, player2 -> 1002).
     protocol::LoginRequest loginReq1;
     loginReq1.username = "player1";
     loginReq1.password = "pass1";
@@ -922,11 +925,11 @@ bool login_chain_two_cell_space_routing() {
     TEST_ASSERT(!parsedLogin1.loginTicket.empty() && !parsedLogin2.loginTicket.empty(),
                 "both login tickets issued");
 
-    // ⑩ 玩家 1002 的目录落点覆写为 503（D14 场景前提「玩家进入指定 Space」
-    //——登录全局 initialSpaceId 只给 1001 的 501）。覆写须在 1002 首个模拟
-    // 输入前——网关 ensureRouteSnapshot 懒解析（首个 world 意图）即取 503。
-    // 不设 cell_id：登录流程落点亦不戳 cell_id，路由按权威空间归属（space_id
-    // → 归属 cell）裁决，本测试即验证该裁决面。
+    // 10. Overwrite player 1002's directory placement with 503 (D14 scenario premise: "player enters a designated
+    // Space" — the global login initialSpaceId only gives 1001's 501). The overwrite must happen before 1002's
+    // first simulated input — the gateway's ensureRouteSnapshot lazy resolution (first world intent) then picks 503.
+    // No cell_id is set: the login flow's placement does not stamp cell_id either; routing is decided by authoritative
+    // space ownership (space_id -> owning cell), which is what this test verifies.
     auto a2 = login.onlineDirectory()->resolveWorldAssignment(1002);
     TEST_ASSERT(a2.has_value(), "1002 assignment recorded");
     a2->space_id = 503;
@@ -935,7 +938,7 @@ bool login_chain_two_cell_space_routing() {
     TEST_ASSERT(login.onlineDirectory()->assignWorld(1002, *a2),
                 "1002 re-assigned to space 503");
 
-    // ⑪ 网关准入（login M1 真校验 + base 激活 + 目录 World 准入）。
+    // 11. Gateway admission (real login M1 validation + base activation + directory World admission).
     TEST_ASSERT(wait_until([&] { return gateway.baseActivationReady(); }, 3000),
                 "base activation link up");
     TEST_ASSERT(gateway.authenticateSession(session1, 1001, parsedLogin1.loginTicket),
@@ -943,7 +946,7 @@ bool login_chain_two_cell_space_routing() {
     TEST_ASSERT(gateway.authenticateSession(session2, 1002, parsedLogin2.loginTicket),
                 "g2 auth accepted for 1002");
 
-    // ⑫ 落点空间各归其所：1001→501、1002→503（目录按玩家独立，非全局）。
+    // 12. Placements go to their respective spaces: 1001 -> 501, 1002 -> 503 (directory is per-player, not global).
     const auto assigned1 = login.onlineDirectory()->resolveWorldAssignment(1001);
     const auto assigned2 = login.onlineDirectory()->resolveWorldAssignment(1002);
     TEST_ASSERT(assigned1.has_value() && assigned1->space_id == 501,
@@ -951,30 +954,30 @@ bool login_chain_two_cell_space_routing() {
     TEST_ASSERT(assigned2.has_value() && assigned2->space_id == 503,
                 "1002 assigned to space 503");
 
-    // ⑬ 两客户端各自发 CELL_CREATE_ENTITY → gateway → world → 归属 cell。
-    // 落点空间随请求（1001→501、1002→503）——选路按目录落点空间（网关→World
-    // 按 space 路由到归属 cell），实体入归属空间真实 scene（503 占用中是
-    // D14 #4「占用不销毁」前提）。
+    // 13. Each client sends CELL_CREATE_ENTITY -> gateway -> world -> owning cell.
+    // The placement space rides with the request (1001 -> 501, 1002 -> 503) — routing follows the directory
+    // placement space (gateway -> World routes by space to the owning cell); the entity enters the owning
+    // space's real scene (503 being occupied is the D14 #4 "occupied spaces are not destroyed" premise).
     c1.sendAll(frame_bytes(2, 0,
         protocol::MessageCodec::encode(make_player_spawn(1001, 501), session1)));
     c2.sendAll(frame_bytes(2, 0,
         protocol::MessageCodec::encode(make_player_spawn(1002, 503), session2)));
 
-    // ⑭ 断言：1001 到达 cell-21、1002 到达 cell-22（选路正确，D14 #1/#2）。
+    // 14. Assert: 1001 reaches cell-21, 1002 reaches cell-22 (routing correct, D14 #1/#2).
     TEST_ASSERT(wait_until(
                     [&] { return cell21.resolveIntentPlayer(session1) == 1001; }, 8000),
                 "cell-21 spawned player 1001");
     TEST_ASSERT(wait_until(
                     [&] { return cell22.resolveIntentPlayer(session2) == 1002; }, 8000),
                 "cell-22 spawned player 1002");
-    // ⑮ 跨 cell 隔离：cell-21 无 1002、cell-22 无 1001（不误路由，D14 #3）。
+    // 15. Cross-cell isolation: cell-21 has no 1002, cell-22 no 1001 (no misrouting, D14 #3).
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     TEST_ASSERT(cell21.resolveIntentPlayer(session2) == 0,
                 "cell-21 did not receive 1002 (isolation)");
     TEST_ASSERT(cell22.resolveIntentPlayer(session1) == 0,
                 "cell-22 did not receive 1001 (isolation)");
 
-    // ⑯ 两玩家各自 base 锚点在线（同 cell 单空间模拟不受影响，D14 #5）。
+    // 16. Each player's Base anchor is Online (single-cell single-space simulation unaffected, D14 #5).
     const auto avatar1 = base.store->findAvatar(1001);
     const auto avatar2 = base.store->findAvatar(1002);
     TEST_ASSERT(avatar1 != nullptr && avatar2 != nullptr, "both avatars loaded at base");
@@ -982,12 +985,12 @@ bool login_chain_two_cell_space_routing() {
                 avatar2->state() == apollo::game::base::AvatarState::Online,
                 "both avatars online after chain");
 
-    // ⑰ D14 #4：释放 504 → cell-22 确认远端销毁（销毁回执，L134 两 cell 回收
-    // 确认批）。经真实 963 缩容命令触发释放（World 状态单写者在 M1 泵线程，
-    // 不直调 beginCellRetire）：releaseCellSpaces → 962 ready=0 撤销标记 →
-    // cell-22 remove_space 销毁 504 → 969 cell_space_reclaim_done 回执 → World
-    // 记账即确认面。503 占用中（1002 avatar 在位）拒绝销毁保持路由、无回执
-    //——确认账只落 504（销毁的是腾空的临时 Instance）。
+    // 17. D14 #4: release 504 -> cell-22 confirms remote destroy (destroy receipt, L134 two-cell reclaim
+    // confirmation batch). The release is triggered by a real 963 scale-down command (World state single writer
+    // on the M1 pump thread — no direct beginCellRetire): releaseCellSpaces -> 962 ready=0 revoke marker ->
+    // cell-22 remove_space destroys 504 -> 969 cell_space_reclaim_done receipt -> World accounting is the
+    // confirmation face. Occupied 503 (1002's avatar present) refuses destruction, keeps routing, and emits no
+    // receipt — only 504 lands in the confirmation ledger (it is the vacated temporary Instance that is destroyed).
     WorldControlClient ctl;
     TEST_ASSERT(ctl.start(world->m1Link().listenPort()), "world control client up");
     TEST_ASSERT(ctl.wait_up(), "world control client linked");
@@ -1003,18 +1006,18 @@ bool login_chain_two_cell_space_routing() {
     TEST_ASSERT(world->find_reclaim_confirmation(503) == nullptr,
                 "occupied 503 not destroyed (no receipt)");
 
-    // ⑱ D15 显式换场真链路验证（L135）：同 cell 两 Space（501/502 均归
-    // cell-21）间离场重建换场——真实客户端经 gateway→World→cell-21 发
-    // cell_cross_border，scene_transfer 走完 prepare→begin→detach→attach→
-    // complete（离场重建 Avatar，易失态不带走），1001 从 501 的 scene 迁到
-    // 502 的 scene。失败返回面：目标 Space 不在本 cell 路由（503 归 cell-22）
-    // → prepare 显式驳回（非静默同场搬运），1001 留在 502。观测走
-    // CellHost 的内核线程采样发布面（scene 表单写者 = 内核线程）。
+    // 18. D15 explicit space-change real-chain verification (L135): leave-and-rebuild transfer between two Spaces
+    // on the same cell (501/502 both owned by cell-21) — a real client sends cell_cross_border via
+    // gateway -> World -> cell-21; scene_transfer runs prepare -> begin -> detach -> attach -> complete
+    // (Avatar rebuilt on leave, volatile state not carried over), moving 1001 from 501's scene to 502's scene.
+    // Failure path: target Space not routed by this cell (503 belongs to cell-22) -> prepare explicitly rejects
+    // (no silent in-place move), and 1001 stays in 502. Observation uses CellHost's kernel-thread sampling
+    // publication face (scene table single writer = kernel thread).
     cell21.observe_player_space(1001);
     TEST_ASSERT(wait_until([&] { return cell21.observed_space() == 501; }, 5000),
                 "1001 observed in 501 before explicit change");
     protocol::CellCrossBorder xborder;
-    xborder.entityId = 0;  // 会话在场即由会话解析玩家号（实体号仅缺失时反查）
+    xborder.entityId = 0;  // session present -> player id resolved from session (entity id only looked up if absent)
     xborder.fromSpace = 501;
     xborder.toSpace = 502;
     xborder.position = protocol::Position(10.f, 0.f, 10.f);
@@ -1022,7 +1025,7 @@ bool login_chain_two_cell_space_routing() {
         protocol::MessageCodec::encode(xborder, session1)));
     TEST_ASSERT(wait_until([&] { return cell21.observed_space() == 502; }, 8000),
                 "explicit change moved 1001 from 501 to 502 (real link)");
-    // 失败返回：目标 503 归 cell-22（本 cell 无路由）→ 驳回，1001 留在 502。
+    // Failure path: target 503 belongs to cell-22 (not routed by this cell) -> reject, 1001 stays in 502.
     protocol::CellCrossBorder rejected;
     rejected.entityId = 0;
     rejected.fromSpace = 502;
@@ -1034,12 +1037,12 @@ bool login_chain_two_cell_space_routing() {
     TEST_ASSERT(cell21.observed_space() == 502,
                 "transfer to space owned by another cell rejected (stays in 502)");
 
-    // ⑲ L134 动态创建分配路径（仍缺批）：非静态池分配——经真实 970 命令让
-    // World 铸造 space_id（单调计数避开静态池 501-504 → 首铸 505）并归属
-    // cell-21（write-ahead journal 后推 962，cell 现有分配应用面建 scene）；
-    // 已缩容（⑰ 置 retire 意图未 cancel）的 cell-22 目标拒绝（code 1，不
-    // 铸造不分配）。观测：World 权威表命中归属 21 + cell-21 真建 scene
-    //（hosts_space）+ cell-22 不持有（隔离）。
+    // 19. L134 dynamic-create assignment path (still pending batch): non-static-pool assignment — a real 970
+    // command makes World mint a space_id (monotonic counter avoiding static pool 501-504 -> first mint 505)
+    // and assign it to cell-21 (962 pushed after the write-ahead journal; the cell applies the assignment and
+    // creates the scene). A target on cell-22, already scaled down (retire intent set in step 17, not cancelled),
+    // is refused (code 1, no mint, no assignment). Observed: World authoritative table holds ownership 21 +
+    // cell-21 actually creates the scene (hosts_space) + cell-22 does not host it (isolation).
     constexpr std::uint64_t kCreateOkReq = 4301;
     constexpr std::uint64_t kCreateRefusedReq = 4302;
     TEST_ASSERT(ctl.send_space_create(kCreateOkReq, 21),
@@ -1064,8 +1067,8 @@ bool login_chain_two_cell_space_routing() {
     const auto* dyn = world->find_space_assignment(ok_reply->space_id);
     TEST_ASSERT(dyn != nullptr && dyn->cell_id == 21 && dyn->version == 1,
                 "world authoritative assignment holds minted space");
-    // scene 表单写者 = 内核线程：宿主观测走 post_tick 采样 atomic 发布
-    //（测试线程不直读 scene 表）。
+    // Scene table single writer = kernel thread: host observation goes through post_tick sampling published
+    // atomically (the test thread never reads the scene table directly).
     cell21.watch_hosts_space(ok_reply->space_id);
     cell22.watch_hosts_space(ok_reply->space_id);
     TEST_ASSERT(wait_until([&] { return cell21.watched_hosts_space(); }, 5000),
@@ -1083,18 +1086,19 @@ bool login_chain_two_cell_space_routing() {
     return true;
 }
 
-// D20 §2.1 自然排空全环真线路演练（L150 首切片）：缩容意图 → 占用 Space
-// 随活动结束自然排空（cell 侧逐拍补销）→ 回收确认；取消缩容 → 重认领资格
-// 复原（962 ready=1 自认领重建 + 970 动态铸造解禁）；cell 无通知退出 →
-// 心跳过期清扫余量回池（健康 cell 不误伤）。全程走真实 wire（963/966 缩容
-// 命令、962 分配/撤销、969 回收回执、970/971 动态铸造），World 状态单写者
-// 在 M1 泵线程不直调内部面；cell 内核态观测走 post_tick 采样发布面。
+// D20 §2.1 full natural-drain loop drill on the real chain (L150 first slice): scale-down intent ->
+// occupied Spaces drain naturally as activity ends (cell side cancels them tick by tick) -> reclaim confirmation;
+// cancel scale-down -> re-claim eligibility restored (962 ready=1 self-reclaim rebuild + 970 dynamic mint unlocked);
+// cell exits without notice -> heartbeat expiry sweep returns leftovers to the pool (healthy cells unharmed).
+// Everything goes over real wire messages (963/966 scale-down commands, 962 assignment/revocation, 969 reclaim
+// receipts, 970/971 dynamic mint); World state has a single writer on the M1 pump thread with no direct internal
+// calls; cell kernel-state observation uses the post_tick sampling publication face.
 bool login_chain_cell_natural_drain_cycle() {
     TemporaryDirectory files;
 
-    // ① base + login + world + 双 cell（骨架同 D14 双 cell 案例；占用者只
-    // 1002 一个）。world 过期窗 3000ms：CellHost 心跳 500ms，健康 cell 窗内
-    // 刷新 6 拍不误伤；退出 cell 超 1 窗即被清扫摘除。
+    // 1. base + login + world + two cells (same skeleton as the D14 two-cell case; only one occupant, 1002).
+    // World expiry window 3000ms: CellHost heartbeat 500ms; a healthy cell refreshes 6 times inside the window
+    // and is not harmed; a cell that exits for more than one window is swept out.
     StoreHost base(base_store_config(files.path), 0, 0, 0, 0);
     TEST_ASSERT(base.store->m1_listen_port() != 0, "base face did not listen");
     TEST_ASSERT(base.store->adoptPlayer(1002, "", 0, 0, 2), "seed player 1002 profile");
@@ -1116,7 +1120,7 @@ bool login_chain_cell_natural_drain_cycle() {
     wconfig.m1Port = 0;
     wconfig.m1RouteJson = kRouteJson;
     wconfig.tickRateMs = 20;
-    wconfig.cellExpiryMs = 3000;  // 演练专用短窗（缺省 30000 拖慢退出切片）
+    wconfig.cellExpiryMs = 3000;  // short window for this drill (default 30000 would slow the exit slice)
     wconfig.assignSpaces = {{501, 0x1}, {502, 0x1}, {503, 0x2}, {504, 0x2}};
     auto world = std::make_unique<world_app::WorldApp>(wconfig);
     world->start();
@@ -1172,7 +1176,7 @@ bool login_chain_cell_natural_drain_cycle() {
     gateway::GatewayServer gateway(gconfig);
     gateway.start();
 
-    // ② 1002 登录链：会话 → 认证 → 目录落点 503 → 网关准入 → spawn 占用。
+    // 2. 1002 login chain: session -> authentication -> directory placement 503 -> gateway admission -> spawn occupancy.
     TcpTestClient c2;
     TEST_ASSERT(c2.connect("127.0.0.1", gconfig.port), "client2 connects");
     protocol::Ping ping;
@@ -1215,8 +1219,9 @@ bool login_chain_cell_natural_drain_cycle() {
                     [&] { return cell22.resolveIntentPlayer(session2) == 1002; }, 8000),
                 "cell-22 spawned player 1002 (503 occupied)");
 
-    // ③ 缩容开始（963 op=1 → 966）：504 腾空即刻销毁并有 969 回执；503
-    // 占用中（1002 在位）cell 侧拒绝销毁保持路由、无回执——进入待撤表。
+    // 3. Scale-down begins (963 op=1 -> 966): vacant 504 is destroyed immediately with a 969 receipt; occupied
+    // 503 (1002 present) is refused destruction by the cell, keeps routing and emits no receipt — it enters
+    // the pending-cancel table.
     WorldControlClient ctl;
     TEST_ASSERT(ctl.start(world->m1Link().listenPort()), "world control client up");
     TEST_ASSERT(ctl.wait_up(), "world control client linked");
@@ -1232,9 +1237,9 @@ bool login_chain_cell_natural_drain_cycle() {
     TEST_ASSERT(world->find_reclaim_confirmation(503) == nullptr,
                 "occupied 503 not destroyed yet (no receipt)");
 
-    // ④ 1002 真线离场（CELL_DESTROY_ENTITY 经 gateway → World → cell-22
-    // detach：出 scene/instance → 503 腾空）→ cell 待撤表下一拍补销 503 →
-    // 969 回执 → World 确认。自然排空归零全程无 WorldDrain 命令介入。
+    // 4. 1002 leaves on the real chain (CELL_DESTROY_ENTITY via gateway -> World -> cell-22 detach: exits
+    // scene/instance -> 503 becomes vacant) -> cell's pending-cancel table cancels 503 on the next tick ->
+    // 969 receipt -> World confirms. The whole natural drain to zero involves no WorldDrain command.
     protocol::CellDestroyEntity destroyMsg;
     destroyMsg.entityId = 1002;
     c2.sendAll(frame_bytes(3, 0,
@@ -1245,10 +1250,10 @@ bool login_chain_cell_natural_drain_cycle() {
                 }, 8000),
                 "503 drains naturally after player leaves (969 received)");
 
-    // ⑤ 取消缩容（963 op=2 → 966）：资格复原——releaseCellSpaces 留在池中
-    // 的 503/504（owner=0）随全池推送由恢复资格的 cell-22 自认领（版本 +1），
-    // 962 ready=1 → cell 侧重建 scene；970 动态铸造对 cell-22 解禁（此前
-    // retire 意图拒绝 code 1 的反向面）。
+    // 5. Cancel scale-down (963 op=2 -> 966): eligibility restored — 503/504 left in the pool by releaseCellSpaces
+    // (owner=0) are self-reclaimed by the re-eligible cell-22 on the full-pool push (version +1); 962 ready=1 ->
+    // cell rebuilds the scene; 970 dynamic mint is unlocked for cell-22 (the reverse of the earlier retire-intent
+    // code-1 refusal).
     const auto* a503_before = world->find_space_assignment(503);
     TEST_ASSERT(a503_before != nullptr && a503_before->cell_id == 0,
                 "503 sits in pool (owner 0) before cancel");
@@ -1277,9 +1282,10 @@ bool login_chain_cell_natural_drain_cycle() {
                 "dynamic create allowed for recovered cell-22 (code 0)");
     const auto minted_id = minted_reply != nullptr ? minted_reply->space_id : 0;
 
-    // ⑥ cell-22 无通知退出（真停宿主）→ 心跳过期清扫（>3s 无 960）→
-    // 注册摘除 + 名下余量回池（owner=0：503/504/铸出空间；无合格 0x2 cell
-    // 认领，留池待命）；健康 cell-21 窗内心跳不断，不误伤（501 仍归属 21）。
+    // 6. cell-22 exits without notice (host really stopped) -> heartbeat-expiry sweep (>3s without a 960) ->
+    // registration removed + its remaining spaces returned to the pool (owner=0: 503/504/minted space; no
+    // eligible 0x2 cell to claim them, so they stay in the pool); healthy cell-21 keeps heartbeating within
+    // the window and is unharmed (501 still owned by 21).
     cell22.stop();
     TEST_ASSERT(wait_until([&] {
                     const auto* a503 = world->find_space_assignment(503);

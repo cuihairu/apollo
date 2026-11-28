@@ -1,7 +1,8 @@
 /**
  * @file contract_hash.cpp
- * @brief 自包含 SHA-256（FIPS 180-4）+ schema_hash 组合。
- * 不引 OpenSSL：契约工具链（sdks/gen）保持零加密库依赖（决策 #4 链接图最小化）。
+ * @brief Self-contained SHA-256 (FIPS 180-4) plus schema_hash composition.
+ * No OpenSSL: the contract toolchain (sdks/gen) keeps zero crypto-library
+ * dependencies (decision #4, minimal link graph).
  */
 
 #include "apollo/contract/contract_hash.hpp"
@@ -31,7 +32,7 @@ constexpr uint32_t kK[64] = {
 
 inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
-/// 收尾 → 64 位十六进制（computeSchemaHash/computeDomainHash 共用）
+/// Finish and render as 64-digit hex (shared by computeSchemaHash/computeDomainHash)
 std::string finishHex(Sha256& h) {
     auto digest = h.finish();
     std::ostringstream os;
@@ -111,14 +112,14 @@ void Sha256::update(const void* data, size_t len) {
 
 std::array<uint8_t, 32> Sha256::finish() {
     const uint64_t bitLen = totalLen_ * 8;
-    // 填充规则：0x80 + 0x00* + 8 字节大端位长，凑到 64 的倍数
+    // Padding rule: 0x80 + 0x00* + 8-byte big-endian bit length, padded to a multiple of 64
     const size_t padded = (bufferLen_ + 9 + 63) / 64 * 64;
     std::vector<uint8_t> padding(padded - bufferLen_, 0);
     padding[0] = 0x80;
     for (int i = 0; i < 8; ++i) {
         padding[padding.size() - 8 + i] = static_cast<uint8_t>(bitLen >> (56 - i * 8));
     }
-    // 吸收填充（不经过 update——那会污染 totalLen_）
+    // Absorb the padding directly (not through update -- that would corrupt totalLen_)
     for (size_t i = 0; i < padding.size();) {
         size_t take = std::min(sizeof(buffer_) - bufferLen_, padding.size() - i);
         std::memcpy(buffer_ + bufferLen_, padding.data() + i, take);

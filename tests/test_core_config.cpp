@@ -1,8 +1,8 @@
 /**
  * @file test_core_config.cpp
- * @brief Core config module unit tests（P3-1 配置统一收口：legacy
- * ConfigManager/ConfigNode/ConfigValue 已删——audit A8 消账，活件唯
- * ConfigRegistry；本文件即其单测）
+ * @brief Core config module unit tests (P3-1 config unification close-out: legacy
+ * ConfigManager/ConfigNode/ConfigValue deleted -- audit A8 settled, the only live
+ * piece is ConfigRegistry; this file is its unit test)
  */
 
 #include "apollo/core/config/config_registry.hpp"

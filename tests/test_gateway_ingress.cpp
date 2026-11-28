@@ -1,19 +1,19 @@
-// gateway 入口真接线测试（link 帧定界 + TCP 底座，localhost 实 socket）。
+// Real gateway ingress wiring tests (link frame framing + TCP base, real localhost sockets).
 //
-// 覆盖：
-//   1. 帧 round-trip：入站帧载荷原样达 observer；send 经出站帧原样达客户端；
-//   2. 对端 EOF → NormalClose 断开事件；
-//   3. 载荷尾校验破坏 → fatal → TransportError 断连；
-//   4. control 帧（InterServerLink 专用）→ 契约外消息断连；
-//   5. close 经投递队列收线（泵外线程调用面）；
-//   6. 未知连接 send 容忍（不崩不炸）；
-//   7. 满载拒收（超出 maxConnections 的入站在 accept 即关）；
-//   8. 慢读踢线（有界积压：出站残余超上限 → SlowConsumer 断开）；
-//   9. 投递队列有界（顶格丢最旧，帧号 drain 侧分配无序列缝）；
-//   10. GatewayServer 全链 e2e：真 TCP PING → 分发 → PONG 回包。
+// Coverage:
+//   1. Frame round-trip: inbound payload reaches the observer byte-identical; send reaches the client byte-identical via the outbound frame;
+//   2. Peer EOF -> NormalClose disconnect event;
+//   3. Corrupt payload trailer checksum -> fatal -> TransportError disconnect;
+//   4. control frame (reserved for InterServerLink) -> disconnect as a contract-violating message;
+//   5. close tears down the link via the handoff queue (call surface from a thread outside the pump);
+//   6. send on an unknown connection is tolerated (no crash, no blow-up);
+//   7. Reject at capacity (inbound connections beyond maxConnections are closed at accept);
+//   8. Slow-reader kick (bounded backlog: outbound residue over the cap -> SlowConsumer disconnect);
+//   9. Bounded handoff queue (drop the oldest at capacity; frame numbers are assigned on the drain side with no sequence gaps);
+//   10. GatewayServer full-chain e2e: real TCP PING -> dispatch -> PONG reply.
 //
-// Windows：link TCP 底座不进 M1 批（POSIX only）——TCP 用例本体空转，
-// 仅保留工厂烟囱（null 桩回退可启停）。
+// Windows: the link TCP base is not part of the M1 batch (POSIX only) - the TCP test body is a no-op,
+// keeping only the factory smoke test (the null stub fallback can start and stop).
 
 #include "gateway/gateway_server.hpp"
 #include "gateway/ingress/client_ingress_server.hpp"
@@ -110,7 +110,7 @@ private:
 
 #if !defined(_WIN32)
 
-// 阻塞式测试客户端（独立实现，不复用被测代码的收发路径）。
+// Blocking test client (standalone implementation, does not reuse the code under test's send/receive path).
 class TestClient {
 public:
     ~TestClient() { close(); }
@@ -121,7 +121,7 @@ public:
             return false;
         }
         timeval tv{};
-        tv.tv_sec = 10;  // 单收上限：CI 挂死守门
+        tv.tv_sec = 10;  // per-receive timeout: guards against CI hangs
         ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ::sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -149,7 +149,7 @@ public:
         }
     }
 
-    // 收一帧（内部用 link parser 拆流——帧格式属被测契约面，拆帧工具复用）
+    // Receive one frame (internally uses the link parser to split the stream - frame format is part of the contract under test, framing helper reused)
     bool recvFrame(std::vector<std::uint8_t>& payload) {
         apollo::net::link::FrameParser parser;
         std::uint8_t buf[4096];
@@ -167,7 +167,7 @@ public:
         }
     }
 
-    // 等连接被对端关闭（EOF/错误），有数据到达也返回 false 并丢弃
+    // Wait for the peer to close the connection (EOF/error); return false and discard even if data arrives
     bool waitEof(int timeoutMs) {
         pollfd pfd{fd_, POLLIN, 0};
         if (::poll(&pfd, 1, timeoutMs) <= 0) {
@@ -185,11 +185,11 @@ public:
         }
     }
 
-    // 底层描述符（多帧连续收取面用——recvFrame 单帧语义会丢中间缓冲）。
+    // Underlying descriptor (used for reading multiple frames consecutively - recvFrame's single-frame semantics would lose buffered data).
     int fd() const { return fd_; }
 
-    // 排空至 EOF（慢读踢线用例：踢线前已灌入大站出站残留，单帧读法读不到
-    // EOF——必须连读到对端 FIN/RST）。
+    // Drain to EOF (slow-reader kick case: a large outbound residue is injected before the kick; a single-frame read cannot reach
+// EOF - must keep reading until the peer's FIN/RST).
     bool drainToEof(int timeoutMs) {
         const auto deadline = std::chrono::steady_clock::now()
                               + std::chrono::milliseconds(timeoutMs);
@@ -206,7 +206,7 @@ public:
             if (n < 0 && errno == EINTR) {
                 continue;
             }
-            return true;  // EOF 或读错误（RST）都算收到断开
+            return true;  // Both EOF and a read error (RST) count as a disconnect received
         }
         return false;
     }
@@ -237,7 +237,7 @@ std::vector<std::uint8_t> frame_bytes(std::uint32_t seq, std::uint8_t flags,
     return out;
 }
 
-// ---- 1. 帧 round-trip：入站载荷原样达 observer；出站帧原样达客户端 ----
+// ---- 1. Frame round-trip: inbound payload reaches the observer byte-identical; outbound frame reaches the client byte-identical ----
 bool test_ingress_frame_roundtrip() {
     std::cout << "Running: test_ingress_frame_roundtrip..." << std::endl;
 
@@ -322,7 +322,7 @@ bool test_ingress_corrupt_payload_fatal() {
                 "opened");
 
     auto bytes = frame_bytes(1, 0, {0x11, 0x22, 0x33});
-    bytes[bytes.size() - 5] ^= 0xFF;  // 破坏载荷尾字节 → pcrc 不过 → fatal
+    bytes[bytes.size() - 5] ^= 0xFF;  // Corrupt the payload trailer byte -> pcrc fails -> fatal
     client.sendAll(bytes);
 
     TEST_ASSERT(pump_until(*ingress, [&] { return observer.count(EventKind::Closed) == 1; },
@@ -352,7 +352,7 @@ bool test_ingress_control_frame_rejected() {
                            2000),
                 "opened");
 
-    // control 帧是 InterServerLink 专用——客户端发出即契约外消息
+    // control frames are reserved for InterServerLink - a client sending one is a contract violation
     client.sendAll(frame_bytes(1, apollo::net::link::kFlagControl, {0x01}));
 
     TEST_ASSERT(pump_until(*ingress, [&] { return observer.count(EventKind::Closed) == 1; },
@@ -436,7 +436,7 @@ bool test_ingress_capacity_cap() {
                 "first admitted");
 
     TEST_ASSERT(second.connect("127.0.0.1", ingress->listenPort()), "second connected");
-    pump_until(*ingress, [] { return false; }, 200);  // 泵几轮：cap 拒收在 accept 面
+    pump_until(*ingress, [] { return false; }, 200);  // Pump a few rounds: cap rejection happens at accept
     TEST_ASSERT(observer.count(EventKind::Opened) == 1, "second not admitted");
     TEST_ASSERT(second.waitEof(2000), "second socket closed at accept");
 
@@ -445,7 +445,7 @@ bool test_ingress_capacity_cap() {
     return true;
 }
 
-// ---- 9. 有界积压：慢读踢线（出站残余超上限 → SlowConsumer 断开）----
+// ---- 9. Bounded backlog: slow-reader kick (outbound residue over the cap -> SlowConsumer disconnect) ----
 bool test_ingress_slow_consumer_kicked() {
     std::cout << "Running: test_ingress_slow_consumer_kicked..." << std::endl;
 
@@ -461,9 +461,9 @@ bool test_ingress_slow_consumer_kicked() {
                 "opened");
     const auto connectionId = observer.snapshot().front().connectionId;
 
-    // 客户端不读：8 MiB 出站灌压（32×256 KiB）远超内核双侧缓冲与
-    // kMaxTxBacklogBytes=2 MiB 上限——flush 余量滞留 tx，超限即踢
-    //（SlowConsumer；会话保留窗承接重连续传属上层语义，此处验收踢线事实）。
+    // Client does not read: inject 8 MiB of outbound pressure (32 x 256 KiB), far beyond both kernel buffers and the
+// kMaxTxBacklogBytes=2 MiB cap - the flush remainder stays in tx and the connection is kicked once over the cap
+// (SlowConsumer; session retention and subsequent reconnection are upper-layer semantics - this test verifies the kick itself).
     const std::vector<std::uint8_t> big(256 * 1024, 0x7C);
     for (int i = 0; i < 32; ++i) {
         ingress->send(connectionId, big);
@@ -482,7 +482,7 @@ bool test_ingress_slow_consumer_kicked() {
     return true;
 }
 
-// ---- 10. 有界积压：投递队列顶格丢最旧（帧号 drain 侧分配，无序列缝）----
+// ---- 10. Bounded backlog: handoff queue drops the oldest at capacity (frame numbers assigned on the drain side, no sequence gaps) ----
 bool test_ingress_handoff_cap_drops_oldest() {
     std::cout << "Running: test_ingress_handoff_cap_drops_oldest..." << std::endl;
 
@@ -498,8 +498,8 @@ bool test_ingress_handoff_cap_drops_oldest() {
                 "opened");
     const auto connectionId = observer.snapshot().front().connectionId;
 
-    // 不泵连投 kMaxHandoffOps+50 个带序 payload（本地序 4 字节）：最旧 50 个
-    // 被弃，保号连续——收到帧数恰为 cap，首帧序 = 50、尾帧序 = cap+49。
+    // Deliver kMaxHandoffOps+50 sequenced payloads without pumping (4-byte local sequence): the oldest 50 are
+// dropped and the retained numbers stay contiguous - exactly cap frames arrive, first sequence = 50, last = cap+49.
     constexpr std::size_t kSent = gateway::kMaxHandoffOps + 50;
     for (std::uint32_t i = 0; i < kSent; ++i) {
         std::vector<std::uint8_t> payload(4);
@@ -509,7 +509,7 @@ bool test_ingress_handoff_cap_drops_oldest() {
 
     TEST_ASSERT(pump_until(*ingress, [&] { return true; }, 0), "pumped once");
 
-    // 连收 kMaxHandoffOps 帧（独立 parser 持续喂流，不丢中间缓冲）。
+    // Receive kMaxHandoffOps frames consecutively (a standalone parser keeps feeding the stream, no intermediate buffer loss).
     apollo::net::link::FrameParser parser;
     std::vector<std::uint32_t> indices;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
@@ -549,7 +549,7 @@ bool test_gateway_server_ping_pong_e2e() {
 
     gateway::GatewayConfig config;
     config.host = "127.0.0.1";
-    config.port = 0;  // 内核分配，listenPort() 读回
+    config.port = 0;  // Kernel-assigned, read back via listenPort()
     config.sessionTimeoutMs = 60000;
     config.heartbeatCheckIntervalMs = 1000;
 
@@ -590,7 +590,7 @@ bool test_gateway_server_ping_pong_e2e() {
 bool test_ingress_factory_smoke() {
     std::cout << "Running: test_ingress_factory_smoke..." << std::endl;
 
-    // 双平台工厂可用：POSIX 返回真入口，Windows 退回 null 桩——启停均无异常。
+    // Factory works on both platforms: POSIX returns a real ingress, Windows falls back to the null stub - start/stop without exceptions.
     auto ingress = gateway::makeTcpClientIngressServer("127.0.0.1", 0, 0);
     TEST_ASSERT(ingress != nullptr, "factory returns an implementation");
     ingress->start();

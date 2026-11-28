@@ -7,42 +7,42 @@ namespace apollo {
 namespace net {
 
 /**
- * @brief 会话工厂接口
+ * @brief Session factory interface
  *
- * 负责创建会话实例
- * 不同服务器类型可以有不同的会话实现
+ * Responsible for creating session instances;
+ * different server types may use different session implementations.
  */
 class SessionFactory {
 public:
     virtual ~SessionFactory() = default;
 
     /**
-     * @brief 创建会话实例
-     * @return 会话指针，失败返回 nullptr
+     * @brief Create a session instance
+     * @return session pointer, or nullptr on failure
      */
     virtual SessionPtr createSession() = 0;
 
     /**
-     * @brief 销毁会话实例
+     * @brief Destroy a session instance
      */
     virtual void destroySession(Session* session) = 0;
 
     /**
-     * @brief 获取会话类型名称(用于调试)
+     * @brief Get the session type name (for debugging)
      */
     virtual const char* getSessionTypeName() const = 0;
 };
 
 /**
- * @brief 会话工厂智能指针类型
+ * @brief Session factory smart-pointer type
  */
 using SessionFactoryPtr = std::shared_ptr<SessionFactory>;
 
 /**
- * @brief 通用会话工厂模板
+ * @brief Generic session factory template
  *
- * 简化会话工厂的实现
- * @tparam T 会话类型，必须继承自 Session
+ * Simplifies implementing session factories.
+ * @tparam T session type, must derive from Session
  */
 template <typename T>
 class TemplateSessionFactory : public SessionFactory {

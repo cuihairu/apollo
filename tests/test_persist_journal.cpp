@@ -1,7 +1,8 @@
-// Write-behind journal 行为测试（P1-4 骨架验证）。
+// Write-behind journal behavior tests (P1-4 skeleton validation).
 //
-// 覆盖（persistence.md §5 目标模型 / attribute-sync §8.2 口径）：
-//   append 落盘 → 定额 drain → 快照压薄 → 崩溃 replay 回放 → seq 续接。
+// Coverage (persistence.md §5 target model / attribute-sync §8.2 contract):
+//   append persists -> quota drain -> snapshot compaction -> crash replay -> seq
+//   continuity.
 
 #include "apollo/data/orm/persist_journal.hpp"
 
@@ -64,7 +65,8 @@ bool test_append_and_pending() {
         TEST_ASSERT(journal.pending() == 5, "pending 计数");
         TEST_ASSERT(count_lines(path) == 5, "文件行数与 append 数一致");
         TEST_ASSERT(journal.next_sequence() == 6, "seq 单调");
-    }  // 常驻句柄先析构——Windows 句柄存活期文件不可删
+    }  // Destroy the resident handle first -- the file cannot be deleted while a
+       // Windows handle is alive.
 
     std::error_code ec;
     fs::remove(path, ec);
@@ -97,7 +99,7 @@ bool test_drain_quota_and_compact() {
             [](const apollo::data::journal::JournalEntry&) { return true; }, 100);
         TEST_ASSERT(rest == 7 && journal.pending() == 0, "余量清空");
         TEST_ASSERT(count_lines(path) == 0, "全应用后文件压薄为空");
-    }  // 同上：句柄先释放再删文件
+    }  // Same as above: release the handle before deleting the file.
 
     std::error_code ec;
     fs::remove(path, ec);
@@ -117,7 +119,7 @@ bool test_sink_failure_retains_entry() {
         TEST_ASSERT(n == 0, "首条失败即停（保序）");
         TEST_ASSERT(journal.pending() == 2, "失败条目保留待重试");
         TEST_ASSERT(count_lines(path) == 2, "文件未压薄");
-    }  // 同上：句柄先释放再删文件
+    }  // Same as above: release the handle before deleting the file.
 
     std::error_code ec;
     fs::remove(path, ec);
@@ -132,7 +134,7 @@ bool test_crash_replay_and_sequence_continuity() {
         for (int i = 0; i < 5; ++i) {
             journal.append("42", "{\"n\":" + std::to_string(i) + "}", i);
         }
-    }  // 进程「崩溃」：未 drain 即退出
+    }  // The process "crashes": it exits without draining.
 
     {
         apollo::data::journal::PersistJournal revived(path);
@@ -151,16 +153,17 @@ bool test_crash_replay_and_sequence_continuity() {
 
         TEST_ASSERT(revived.append("43", "{}", 99), "回放后可继续 append");
         TEST_ASSERT(revived.next_sequence() == 7, "新条目 seq 接续");
-    }  // 同上：句柄先释放再删文件
+    }  // Same as above: release the handle before deleting the file.
 
     std::error_code ec;
     fs::remove(path, ec);
     return true;
 }
 
-// 幽灵 inode 钉子：compact 的 tmp+rename 换 inode——常驻句柄若不随之
-// 重开，压薄后的 append 会静默写进被删文件（POSIX）或重写失败
-//（Windows 句柄锁），drain→append 链路必须跨压薄存活
+// Ghost-inode regression: compaction's tmp+rename swaps the inode. If the
+// resident handle is not reopened, a post-compaction append silently writes to
+// the unlinked file (POSIX) or fails to rewrite (Windows handle lock); the
+// drain -> append chain must survive compaction.
 bool test_append_survives_compact() {
     const auto path = make_tmp_path("ghost");
     {
@@ -187,10 +190,10 @@ bool test_append_survives_compact() {
     return true;
 }
 
-// 行格式逐位回归：seq|timestamp_ms|key|payload 单行 + '\n'，常驻句柄
-// 切换不落额外字节（Windows binary 口径同验）
-// 并发 append + drain：多写者单/多引流者下不丢条、seq 无重复、应用序
-// 与入队序一致（PlayerStore 存档串行化批——journal 类内互斥收口）。
+// Concurrency: with multiple writers and one/multiple drainer(s), no entry is
+// lost, no seq is duplicated, and the applied order matches the enqueue order
+// (PlayerStore save serialization batch -- closed out by the journal's internal
+// mutex).
 bool test_concurrent_append_and_drain() {
     const auto path = make_tmp_path("conc");
     {
@@ -232,7 +235,7 @@ bool test_concurrent_append_and_drain() {
         draining.store(false);
         drainer.join();
 
-        // 收尾排空
+        // Final drain
         journal.drain(
             [&](const apollo::data::journal::JournalEntry& e) {
                 std::lock_guard<std::mutex> lock(appliedMutex);
@@ -245,11 +248,12 @@ bool test_concurrent_append_and_drain() {
         TEST_ASSERT(journal.pending() == 0, "journal 排空");
         TEST_ASSERT(appliedSeqs.size() == 2u * kPerThread, "应用条数 == 追加条数（不丢）");
 
-        // seq 唯一（互斥下全局单调分配）
+        // Seq uniqueness (monotonic global allocation under the mutex)
         const std::set<std::uint64_t> uniq(appliedSeqs.begin(), appliedSeqs.end());
         TEST_ASSERT(uniq.size() == appliedSeqs.size(), "seq 无重复");
 
-        // drain 期间同玩家保序：单 key 应用序 == 入队序（A 线程序列单调）
+        // Same-player order preserved during drain: single-key applied order ==
+        // enqueue order (thread A's sequence is monotonic).
         std::vector<std::uint64_t> seqCopy;
         {
             std::lock_guard<std::mutex> lock(appliedMutex);
@@ -264,13 +268,16 @@ bool test_concurrent_append_and_drain() {
     return true;
 }
 
+// Byte-exact line-format regression: a single line seq|timestamp_ms|key|payload
+// plus '\n'; resident-handle switching must not emit extra bytes (the same
+// contract is verified with Windows binary mode).
 bool test_line_format_regression() {
     const auto path = make_tmp_path("format");
     {
         apollo::data::journal::PersistJournal journal(path);
         journal.open();
         journal.append("42", "{\"hp\":7}", 1000);
-    }  // 析构冲刷关闭后逐位读回
+    }  // Destructor flushes and closes; then read back byte by byte.
 
     std::ifstream in(path, std::ios::binary);
     std::ostringstream buf;

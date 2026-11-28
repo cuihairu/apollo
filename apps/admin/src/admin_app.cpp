@@ -1,4 +1,5 @@
-// AdminApp 实现：serve 受面子命令（metrics exporter，logging.md §5.1）。
+// AdminApp implementation: the serve subcommand (metrics exporter,
+// logging.md §5.1).
 
 #include "admin/admin_app.hpp"
 #include "admin/serve.hpp"

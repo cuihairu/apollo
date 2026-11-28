@@ -16,7 +16,7 @@ using apollo::utils::PasswordHash;
 
 namespace login {
 //==============================================================================
-// SessionManager 实现
+// SessionManager implementation
 //==============================================================================
 
 SessionManager::SessionManager(const LoginConfig& config)
@@ -72,13 +72,13 @@ bool SessionManager::validateSession(
     const auto& info = it->second;
     int64_t now = getCurrentTimeMs();
 
-    // 检查是否过期
+    // Check whether expired
     if (now - info.lastAccessMs > config_.sessionTimeoutMs) {
         sessions_.erase(it);
         return false;
     }
 
-    // 更新访问时间
+    // Update access time
     const_cast<SessionInfo&>(info).lastAccessMs = now;
 
     outPlayerId = info.playerId;
@@ -95,9 +95,9 @@ bool SessionManager::validateSessionByTicket(
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // L174：ticket 是跨端凭证主键——gateway 会话号与 login 会话号分属两个
-    // 编号空间，准入校验不要求一致，以 ticket 反查 login 会话（会话号仅
-    // 观测/目录追踪用）。
+    // L174: the ticket is the cross-end credential primary key -- the gateway session id and the login session id belong to two
+    // separate numbering spaces; admission validation does not require them to match and looks up the login session by ticket (the session id is only
+    // for observability/directory tracking).
     if (loginTicket.empty()) {
         return false;
     }

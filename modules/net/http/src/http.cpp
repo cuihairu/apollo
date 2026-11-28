@@ -1,6 +1,6 @@
 /**
  * @file http.cpp
- * @brief HTTP 服务器和客户端实现
+ * @brief HTTP server and client implementation
  */
 
 #include "apollo/net/http.h"
@@ -42,7 +42,7 @@ namespace net {
 namespace http {
 
 //==============================================================================
-// 网络初始化
+// Network initialization
 //==============================================================================
 
 namespace detail {
@@ -64,7 +64,7 @@ namespace detail {
 }
 
 //==============================================================================
-// 简单 Socket 连接 (用于 HTTP)
+// Simple socket connection (for HTTP)
 //==============================================================================
 
 class SimpleSocket {
@@ -76,11 +76,11 @@ public:
         close();
     }
 
-    // 禁止拷贝
+    // Copying is disabled
     SimpleSocket(const SimpleSocket&) = delete;
     SimpleSocket& operator=(const SimpleSocket&) = delete;
 
-    // 允许移动
+    // Moving is allowed
     SimpleSocket(SimpleSocket&& other) noexcept : socket_(other.socket_) {
         other.socket_ = INVALID_SOCKET_VALUE;
     }
@@ -102,12 +102,13 @@ public:
         return ::send(socket_, data, static_cast<int>(size), 0);
 #else
 #ifdef MSG_NOSIGNAL
-        // Linux：对端关闭后的 send 不发 SIGPIPE（默认杀进程），返回 EPIPE
+        // Linux: send after the peer closed does not raise SIGPIPE (which kills the
+        // process by default), it returns EPIPE
         return ::send(socket_, data, size, MSG_NOSIGNAL);
 #else
 #if defined(SO_NOSIGPIPE)
-        // macOS/BSD 无 MSG_NOSIGNAL：对 socket 置 SO_NOSIGPIPE，send 改返
-        // EPIPE（一次置位即可）
+        // macOS/BSD lack MSG_NOSIGNAL: set SO_NOSIGPIPE on the socket so send returns
+        // EPIPE instead (one-time setup)
         if (!nosigpipeSet_) {
             int on = 1;
             ::setsockopt(socket_, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
@@ -147,7 +148,7 @@ protected:
 };
 
 //==============================================================================
-// HTTP 连接接口 (简单实现)
+// HTTP connection interface (simple implementation)
 //==============================================================================
 
 class IConnection {
@@ -157,12 +158,13 @@ public:
     virtual int receive(char* buffer, size_t size) = 0;
     virtual void close() = 0;
     virtual bool isConnected() const = 0;
-    // 底层套接字描述符（连接线程 select 等待可读/收线用）
+    // Underlying socket descriptor (used by the connection thread's select for
+    // readability / line-pull)
     virtual socket_t fd() const = 0;
 };
 
 //==============================================================================
-// Socket 连接实现
+// Socket connection implementation
 //==============================================================================
 
 class SocketConnection : public IConnection {
@@ -195,7 +197,7 @@ private:
 };
 
 //==============================================================================
-// HTTP 监听器
+// HTTP listener
 //==============================================================================
 
 class Listener {
@@ -214,7 +216,7 @@ public:
             return false;
         }
 
-        // 设置 SO_REUSEADDR
+        // Set SO_REUSEADDR
         int opt = 1;
         ::setsockopt(socket_.get(), SOL_SOCKET, SO_REUSEADDR,
             reinterpret_cast<const char*>(&opt), sizeof(opt));
@@ -240,8 +242,9 @@ public:
         if (::listen(socket_.get(), backlog) != 0) {
             return false;
         }
-        // 监听套接字非阻塞：acceptLoop 无连接时以 10ms 周期检查 running_，
-        // stop() 置 running_=false 即退出（阻塞 accept 不因标志/关闭解除）
+        // Non-blocking listening socket: with no connection, acceptLoop checks
+        // running_ every 10ms; stop() sets running_=false and it exits (a
+        // blocking accept would not unblock on the flag / close)
 #ifdef _WIN32
         u_long nonBlocking = 1;
         ioctlsocket(socket_.get(), FIONBIO, &nonBlocking);
@@ -265,8 +268,9 @@ public:
             return nullptr;
         }
 
-        // macOS/BSD 的 accept() 从监听套接字继承 O_NONBLOCK（Linux 不继承）：
-        // 清回阻塞模式，连接线程 select/recv 按原语义等待
+        // macOS/BSD accept() inherits O_NONBLOCK from the listening socket (Linux
+        // does not): clear it back to blocking so the connection thread's select/recv
+        // wait with the original semantics
 #ifdef _WIN32
         u_long blocking = 0;
         ioctlsocket(clientSock, FIONBIO, &blocking);
@@ -291,7 +295,7 @@ private:
 };
 
 //==============================================================================
-// HTTP 连接器
+// HTTP connector
 //==============================================================================
 
 class Connector {
@@ -305,13 +309,13 @@ public:
     }
 
     bool connect(const std::string& host, uint16_t port, uint32_t timeoutMs) {
-        // 创建 socket
+        // Create the socket
         socket_.setSocket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         if (!socket_.isValid()) {
             return false;
         }
 
-        // 设置非阻塞模式用于超时
+        // Switch to non-blocking mode for the timeout
 #ifdef _WIN32
         u_long mode = 1;
         ioctlsocket(socket_.get(), FIONBIO, &mode);
@@ -324,13 +328,13 @@ public:
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
 
-        // 解析主机名
+        // Resolve the host name
         if (!resolveHost(host, addr)) {
             close();
             return false;
         }
 
-        // 尝试连接
+        // Attempt the connection
         int result = ::connect(socket_.get(),
             reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
 
@@ -338,15 +342,15 @@ public:
         if (result == SOCKET_ERROR_VALUE) {
             int err = WSAGetLastError();
             if (err == WSAEWOULDBLOCK) {
-                // 等待连接完成
+                // Wait for the connection to complete
                 if (waitForWrite(timeoutMs)) {
-                    // 检查连接是否成功
+                    // Check whether the connection succeeded
                     int opt = 0;
                     socklen_t optLen = sizeof(opt);
                     getsockopt(socket_.get(), SOL_SOCKET, SO_ERROR,
                         reinterpret_cast<char*>(&opt), &optLen);
                     if (opt == 0) {
-                        // 恢复阻塞模式
+                        // Restore blocking mode
                         u_long mode = 0;
                         ioctlsocket(socket_.get(), FIONBIO, &mode);
                         return true;
@@ -361,7 +365,7 @@ public:
                 socklen_t optLen = sizeof(opt);
                 getsockopt(socket_.get(), SOL_SOCKET, SO_ERROR, &opt, &optLen);
                 if (opt == 0) {
-                    // 恢复阻塞模式
+                    // Restore blocking mode
                     int flags = fcntl(socket_.get(), F_GETFL, 0);
                     fcntl(socket_.get(), F_SETFL, flags & ~O_NONBLOCK);
                     return true;
@@ -386,7 +390,8 @@ public:
         socket_.close();
     }
 
-    // 等待对端可读（带超时）。返回：>0 可读，0 超时/无事件，<0 错误
+    // Wait for the peer to be readable (with timeout). Returns: >0 readable,
+    // 0 timeout/no event, <0 error
     int waitReadable(int timeoutMs) {
         fd_set readSet;
         FD_ZERO(&readSet);
@@ -403,7 +408,7 @@ private:
     Connector() = default;
 
     bool resolveHost(const std::string& host, struct sockaddr_in& addr) {
-        // 尝试直接转换 IP 地址
+        // Try a direct IP address conversion first
 #ifdef _WIN32
         addr.sin_addr.s_addr = ::inet_addr(host.c_str());
         if (addr.sin_addr.s_addr != INADDR_NONE) {
@@ -415,8 +420,8 @@ private:
         }
 #endif
 
-        // TODO: 实现 DNS 查询
-        // 简化版：仅支持 IP 地址
+        // TODO: implement DNS lookup
+        // Simplified version: IP addresses only
         return false;
     }
 
@@ -436,7 +441,7 @@ private:
 };
 
 //==============================================================================
-// HTTP 连接
+// HTTP connection
 //==============================================================================
 
 class HttpConnection : public std::enable_shared_from_this<HttpConnection> {
@@ -454,10 +459,11 @@ public:
     void onDataReceived(const char* data, size_t size) {
         receiveBuffer_.append(data, size);
 
-        // 连接面缓冲上限（audit C2）：无 Content-Length 流式灌入或头部洪泛
-        // 也能把 receiveBuffer_ 顶到 OOM——不完整且超上限即 413 断开。
+        // Connection-side buffer cap (audit C2): a Content-Length-less streaming
+        // feed or a header flood could otherwise push receiveBuffer_ to OOM —
+        // when incomplete and over the cap, answer 413 and disconnect.
         constexpr size_t kMaxReceiveBuffer =
-            RequestParser::kMaxBodySize + 64 * 1024;  // 体上限 + 头部余量
+            RequestParser::kMaxBodySize + 64 * 1024;  // body cap + header allowance
 
         while (true) {
             size_t bytesConsumed = 0;
@@ -471,30 +477,31 @@ public:
                                              "Payload Too Large"));
                     return;
                 }
-                break; // 不完整，等待更多数据
+                break; // incomplete, wait for more data
             }
 
             receiveBuffer_ = receiveBuffer_.substr(bytesConsumed);
 
-            // 处理请求
+            // Handle the request
             Response response = handleRequest(request);
 
-            // 发送响应
+            // Send the response
             std::string responseStr = response.toString();
             if (conn_) {
                 conn_->send(responseStr.data(), responseStr.size());
             }
 
-            // 如果不需要保持连接，关闭连接
+            // Close the connection if keep-alive is not requested
             if (!request.shouldKeepAlive()) {
                 close();
             }
         }
     }
 
-    // 接收线程：select 等待可读（周期 ≤timeoutMs，其间检查 shutdown 标志）。
-    // 返回：1 可读 / 0 超时 / -1 shutdown 或错误。收线时 stop() 置 shutdown，
-    // 线程在下一 select 周期退出（原阻塞 recv 无法收线）
+    // Receiving thread: select for readability (period ≤timeoutMs, checking the
+    // shutdown flag in between). Returns: 1 readable / 0 timeout / -1 shutdown or
+    // error. On line-pull stop() sets shutdown and the thread exits on the next
+    // select cycle (the original blocking recv could not be pulled).
     int waitReadable(const std::atomic<bool>& shutdown, int timeoutMs) {
         if (!conn_) return -1;
         fd_set readSet;
@@ -530,8 +537,9 @@ private:
 
     Response handleRequest(const Request& request) {
         if (handler_) {
-            // 用户路由异常不穿出连接线程（穿出即 std::terminate 杀宿主进程，
-            // audit M2）：现场渲染 500，连接照常走 keep-alive 回收面。
+            // A user route exception must not escape the connection thread (escaping
+            // means std::terminate kills the host process, audit M2): render a 500 in
+            // place and let the connection continue through the keep-alive reclaim path.
             try {
                 return handler_(request);
             } catch (const std::exception&) {
@@ -543,7 +551,8 @@ private:
         return Response::ok("OK");
     }
 
-    // 带外响应 + 断开（413 拒绝面：原无上限协议混淆/OOM 面，audit C2）
+    // Out-of-band response + disconnect (the 413 rejection surface: the original
+    // uncapped protocol confusion / OOM surface, audit C2)
     void respondAndClose(Response response) {
         response.headers.setContentLength(response.body.size());
         const auto payload = response.toString();
@@ -559,11 +568,12 @@ private:
 };
 
 //==============================================================================
-// HTTP 服务器
+// HTTP server
 //==============================================================================
 
-// 连接注册表：connections_ + 连接线程表 + shutdown 标志，以 shared_ptr 持有，
-// 连接线程仅经此共享状态访问，server 析构后不悬空（audit P1#7）
+// Connection registry: connections_ + the connection-thread table + shutdown flag,
+// held via shared_ptr; connection threads access only through this shared state,
+// so nothing dangles after the server is destroyed (audit P1#7)
 class ConnectionRegistry {
 public:
     using HttpConnPtr = HttpConnection::Ptr;
@@ -573,8 +583,9 @@ public:
         connections_.push_back(conn);
     }
 
-    // 连接线程退出时统一移除（原 removeConnection 无人调用，每连接泄漏——
-    // audit P1#7）
+    // Removed in a unified way when the connection thread exits (the original
+    // removeConnection was never called, leaking one entry per connection —
+    // audit P1#7)
     void remove(HttpConnPtr conn) {
         std::lock_guard<std::mutex> lock(mutex_);
         connections_.erase(
@@ -582,8 +593,9 @@ public:
             connections_.end());
     }
 
-    // 启动连接线程并跟踪（joinable，stop() 收线 join）。每线程带 done 标志，
-    // acceptLoop 周期回收已结束线程防向量无限增长
+    // Start connection threads and track them (joinable, joined by stop() during
+    // line-pull). Each thread carries a done flag; acceptLoop periodically reaps
+    // finished threads to keep the vector from growing without bound.
     void spawn(std::function<void()> fn) {
         auto done = std::make_shared<std::atomic<bool>>(false);
         std::thread t([fn, done]() {
@@ -616,8 +628,8 @@ public:
         return shuttingDown_;
     }
 
-    // 收线：置 shutdown 后 join 全部连接线程（每线程 select 周期 ≤100ms 内
-    // 退出）
+    // Line-pull: set shutdown then join all connection threads (each exits within
+    // one ≤100ms select cycle)
     void joinAll() {
         std::vector<std::thread> toJoin;
         {
@@ -655,7 +667,7 @@ private:
     std::atomic<bool> shuttingDown_{false};
 };
 
-// 内置 HTTP 服务器（接口见 http.h）
+// Built-in HTTP server (interface defined in http.h)
 class BuiltinHttpServer : public HttpServer {
 public:
     BuiltinHttpServer() : running_(false) {}
@@ -705,7 +717,8 @@ public:
             acceptThread_.join();
         }
         if (registry_) {
-            // 收线：置 shutdown → 连接线程 select 周期退出 → join
+            // Line-pull: set shutdown → connection threads exit on their select
+            // cycle → join
             registry_->shutdown();
             registry_->joinAll();
         }
@@ -736,8 +749,9 @@ private:
 
             registry_->reapFinished();
 
-            // 捕获 router/registry shared_ptr：连接线程仅经共享状态访问，
-            // server 析构后不悬空（原 handler 捕获裸 this——audit P1#7）
+            // Capture shared_ptrs of router/registry: the connection thread accesses
+            // only shared state, so nothing dangles after the server is destroyed
+            // (the original handler captured a bare this — audit P1#7)
             auto router = router_;
             auto registry = registry_;
             auto httpConn = HttpConnection::create(conn);
@@ -753,8 +767,10 @@ private:
             registry->spawn([httpConn, conn, registry]() {
                 char buffer[4096];
                 while (conn && conn->isConnected()) {
-                    // select 周期等待可读（其间检查 shutdown），替代阻塞 recv：
-                    // 连接仅本线程收发，stop() 置 shutdown 后线程在周期内退出
+                    // select cycle waiting for readability (checking shutdown in
+                    // between), replacing the blocking recv: this thread is the only
+                    // one sending/receiving on the connection, so after stop() sets
+                    // shutdown it exits within the cycle
                     int wr = httpConn->waitReadable(registry->shuttingDown(), 100);
                     if (wr <= 0) break;
                     int bytesRead = conn->receive(buffer, sizeof(buffer));
@@ -762,7 +778,7 @@ private:
                     httpConn->onDataReceived(buffer, bytesRead);
                 }
                 conn->close();
-                registry->remove(httpConn);  // 统一移除（原无人调用，泄漏）
+                registry->remove(httpConn);  // unified removal (previously never called, leaked)
             });
         }
     }
@@ -780,7 +796,7 @@ std::unique_ptr<HttpServer> createHttpServer() {
 }
 
 //==============================================================================
-// HTTP 客户端
+// HTTP client
 //==============================================================================
 
 class BuiltinHttpClient : public HttpClient {
@@ -833,39 +849,39 @@ public:
             return Response::serverError("Not connected");
         }
 
-        // 构建请求
+        // Build the request
         std::ostringstream oss;
         oss << toString(method) << " " << uri << " HTTP/1.1\r\n";
 
-        // 头部
+        // Headers
         if (!headers.headers.empty()) {
             for (const auto& [key, value] : headers.headers) {
                 oss << key << ": " << value << "\r\n";
             }
         }
 
-        // Host 头
+        // Host header
         if (!headers.has("Host")) {
             oss << "Host: " << host_ << "\r\n";
         }
 
-        // Connection 头
+        // Connection header
         oss << "Connection: keep-alive\r\n";
 
-        // 空行
+        // Blank line
         oss << "\r\n";
 
-        // 消息体
+        // Message body
         oss << body;
 
         std::string requestStr = oss.str();
 
-        // 发送
+        // Send
         if (connector_->send(requestStr.data(), requestStr.size()) < 0) {
             return Response::serverError("Send failed");
         }
 
-        // 接收响应
+        // Receive the response
         return receiveResponse();
     }
 
@@ -898,16 +914,16 @@ private:
         while (true) {
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
-                break;  // 超时（原无超时，对端不发即永久阻塞——audit P1#7）
+                break;  // timeout (there was no timeout: a silent peer blocked forever — audit P1#7)
             }
             if (responseData.size() >= maxResponseSize_) {
-                break;  // 响应大小上限（原无上限，可 OOM）
+                break;  // response size cap (previously uncapped, could OOM)
             }
 
             int waitMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
             if (waitMs <= 0) break;
             if (connector_->waitReadable(waitMs) <= 0) {
-                break;  // 超时或错误
+                break;  // timeout or error
             }
 
             int bytesRead = connector_->receive(buffer.data(), buffer.size());
@@ -918,40 +934,42 @@ private:
             responseData.append(buffer.data(), bytesRead);
 
             if (!headersComplete) {
-                // 查找头部结束标记
+                // Find the end-of-headers marker
                 size_t headerEnd = responseData.find("\r\n\r\n");
                 if (headerEnd != std::string::npos) {
                     headersComplete = true;
                     headerBytesReceived = headerEnd + 4;
 
-                    // 解析状态行和头部
+                    // Parse the status line and headers
                     parseResponse(responseData.substr(0, headerEnd + 4), response);
 
-                    // 获取 Content-Length
+                    // Get Content-Length
                     std::string lenStr = response.headers.get("Content-Length");
                     if (!lenStr.empty()) {
                         try {
                             const auto declared = std::stoull(lenStr);
                             if (declared > maxResponseSize_) {
-                                // 声明超上限：包永远不可能合法完整，按协议错
-                                // 回——原巨值经 headerBytesReceived+contentLength
-                                // 加法回绕可把残帧当完整成功包（audit M5）
+                                // Over-cap declaration: the packet can never be valid
+                                // and complete, so treat it as a protocol error —
+                                // previously a giant value could wrap around in
+                                // headerBytesReceived+contentLength and pass a partial
+                                // frame off as a complete success packet (audit M5)
                                 return Response::serverError("Response body too large");
                             }
                             contentLength = declared;
                         } catch (const std::exception&) {
-                            contentLength = 0;  // 垃圾值：按无体处理（audit P1#7）
+                            contentLength = 0;  // garbage value: treat as bodyless (audit P1#7)
                         }
                     }
 
-                    // 如果没有 Content-Length 或已接收完整响应
+                    // If there is no Content-Length, or a complete response was received
                     if (contentLength == 0) {
                         break;
                     }
                 }
             }
 
-            // 检查是否接收完整（减法判据防回绕——audit M5）
+            // Check for completeness (a subtraction test to prevent wraparound — audit M5)
             if (headersComplete && contentLength > 0) {
                 if (responseData.size() - headerBytesReceived >= contentLength) {
                     response.body = responseData.substr(headerBytesReceived, contentLength);
@@ -967,20 +985,22 @@ private:
         std::istringstream iss(headerData);
         std::string line;
 
-        // 状态行
+        // Status line
         if (std::getline(iss, line)) {
             if (!line.empty() && line.back() == '\r') {
                 line.pop_back();
             }
 
-            // 解析 "HTTP/1.1 200 OK"
+            // Parse "HTTP/1.1 200 OK"
             size_t pos1 = line.find(' ');
             if (pos1 != std::string::npos) {
                 size_t pos2 = line.find(' ', pos1 + 1);
                 if (pos2 != std::string::npos) {
-                    // 状态码（audit M5）：有效码域 [100,599]（RFC 1xx–5xx 类）。
-                    // 垃圾文本（stoi 抛）或越界码不得静默保持默认 200 OK——
-                    // 调用面会当成功包消费（协议混淆面），按 500 上抛失败语义。
+                    // Status code (audit M5): the valid range is [100,599] (RFC 1xx–5xx
+                    // classes). Garbage text (stoi throws) or an out-of-range code must
+                    // not silently keep the default 200 OK — the calling side would
+                    // consume it as a success packet (protocol confusion surface), so
+                    // raise it upward with 500 failure semantics.
                     try {
                         const int statusCode = std::stoi(line.substr(pos1 + 1, pos2 - pos1 - 1));
                         response.status = (statusCode >= 100 && statusCode <= 599)
@@ -993,7 +1013,7 @@ private:
             }
         }
 
-        // 头部
+        // Headers
         while (std::getline(iss, line)) {
             if (!line.empty() && line.back() == '\r') {
                 line.pop_back();
@@ -1008,7 +1028,7 @@ private:
                 std::string key = line.substr(0, colonPos);
                 std::string value = line.substr(colonPos + 1);
 
-                // 去除首尾空白
+                // Trim leading/trailing whitespace
                 size_t start = value.find_first_not_of(" \t");
                 if (start != std::string::npos) {
                     value = value.substr(start);
@@ -1024,7 +1044,8 @@ private:
     std::string host_;
     uint16_t port_ = 0;
     uint32_t responseTimeoutMs_ = 5000;
-    // 响应大小上限：对端声明超大 Content-Length 不无限累积（audit P1#7）
+    // Response size cap: a peer declaring an oversized Content-Length must not
+    // accumulate without bound (audit P1#7)
     size_t maxResponseSize_ = 16 * 1024 * 1024;
 };
 
@@ -1033,21 +1054,23 @@ std::unique_ptr<HttpClient> createHttpClient() {
 }
 
 //==============================================================================
-// 便捷函数
+// Convenience functions
 //==============================================================================
 
-// 解析 http://host[:port]/path。内置客户端能力边界（audit m1——消除
-// "可解析但不可连"接口不实面）：仅 IPv4 字面量 + TCP，无 TLS（https 拒绝）、
-// 无 DNS（域名拒绝）、无 IPv6（含 bracket 形式拒绝）——resolveHost 仅
-// inet_pton(AF_INET)（见上），能解析过的 URL 必然可发起连接；域名/IPv6
-// 随 resolveHost DNS/AF_INET6 面实现时一并放开。
-// 原 httpGet/httpPost 忽略 url 恒连 localhost:80——audit P1#7
+// Parse http://host[:port]/path. Built-in client capability boundary (audit m1 —
+// closing the "resolvable but not connectable" interface gap): IPv4 literals + TCP
+// only, no TLS (https rejected), no DNS (domains rejected), no IPv6 (including
+// bracketed forms rejected) — resolveHost only calls inet_pton(AF_INET) (see
+// above), so any URL that parses can necessarily initiate a connection; domain /
+// IPv6 will be opened up together when resolveHost gains DNS / AF_INET6 support.
+// The original httpGet/httpPost ignored the url and always connected to
+// localhost:80 — audit P1#7
 bool parseUrl(const std::string& url, std::string& host, uint16_t& port, std::string& path) {
     std::string rest = url;
     if (rest.rfind("http://", 0) == 0) {
         rest = rest.substr(7);
     } else if (rest.rfind("https://", 0) == 0) {
-        return false;  // 不支持 TLS
+        return false;  // TLS is not supported
     }
 
     size_t slash = rest.find('/');
@@ -1073,12 +1096,13 @@ bool parseUrl(const std::string& url, std::string& host, uint16_t& port, std::st
         host = authority;
     }
 
-    // 能力边界执法：仅 IPv4 字面量（域名/IPv6 会"解析成功但连不上"）
+    // Capability boundary enforcement: IPv4 literals only (a domain/IPv6 would
+    // "parse successfully but fail to connect")
     in_addr probe{};
     return !host.empty() && ::inet_pton(AF_INET, host.c_str(), &probe) == 1;
 }
 
-// 快速创建 HTTP GET 请求
+// Quickly create an HTTP GET request
 Response httpGet(const std::string& url, uint32_t timeoutMs) {
     std::string host, path;
     uint16_t port = 80;
@@ -1096,7 +1120,7 @@ Response httpGet(const std::string& url, uint32_t timeoutMs) {
     return response;
 }
 
-// 快速创建 HTTP POST 请求
+// Quickly create an HTTP POST request
 Response httpPost(const std::string& url, const std::string& body,
                   const std::string& contentType,
                   uint32_t timeoutMs) {

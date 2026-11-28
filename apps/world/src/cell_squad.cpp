@@ -23,7 +23,7 @@ namespace protocol = apollo::protocol;
 
 namespace {
 
-// 本 TU 沿用的日志出口别名（LAY-001 拆分面；单一定义见 cell_app.cpp）
+// Log outlet alias carried over in this TU (LAY-001 split face; single definition in cell_app.cpp)
 apollo::core::log::Logger& worldLog() {
     return cell_detail::world_log();
 }
@@ -79,7 +79,7 @@ void CellApp::deliverSquadStateToParty(std::uint64_t party_id) {
                             progress->monsters_alive.end());
     }
 
-    // 名册全员状态广播：会话解析得到的成员才收（离线成员随恢复面补推）
+    // Broadcast state to all roster members: only members resolved to a session receive it (offline members are pushed later via the recovery face)
     for (const auto member : binding->members) {
         const auto session = worldSessionManager_->find_by_player(
             apollo::game::core::PlayerId{member});
@@ -97,7 +97,7 @@ std::vector<uint8_t> CellApp::handlePartyCreate(const std::vector<uint8_t>& requ
                            + std::to_string(header.sessionId));
         return {};
     }
-    // 服务端分配 party_id（契约 23 语义）；首位成员即队长
+    // Server assigns party_id (contract 23 semantics); the first member is the leader
     const auto party_id = nextPartyId_++;
     const auto* party = squadParties_.create(party_id, player_id);
     deliverPartyResult(header.sessionId,
@@ -231,8 +231,9 @@ std::vector<uint8_t> CellApp::handleSquadStart(const std::vector<uint8_t>& reque
         case squad_instance::SquadInstanceService::EnterError::CredentialRosterChanged: code = 1123; break;
     }
     if (code == 0) {
-        // 宿主玩法内容（骨架）：启动即设默认目标 + 首波怪（击杀配额/波次
-        // 数值随玩法批；本批打通击杀上报→battle 分值→结算全链）
+        // Host gameplay content (skeleton): set default goal + first monster wave on launch
+        // (kill quota/wave numbers come with the gameplay batch; this batch connects the full
+        // chain of kill reporting -> battle score -> settlement).
         squad_instance::GameplayGoal goal;
         goal.monsters_to_defeat = kHostGoalMonsters;
         goal.timeout_ticks = kHostGoalTimeoutTicks;
@@ -280,9 +281,10 @@ std::vector<uint8_t> CellApp::handleSquadKill(const std::vector<uint8_t>& reques
 
 void CellApp::driveSquadGameplay(double delta_seconds) {
     if (!squadInstanceService_ || !world_) return;
-    // 逐拍推进全部本地 Running 副本（远端绑定随跨进程条目）；结算期副本
-    // 收尾（dismiss：移出玩家 → 终态链 → 双回收）。快照遍历——收尾会改
-    // 绑定表。
+    // Advance every local Running instance tick by tick (remote bindings are carried as
+    // cross-process entries); finishing instances are closed out (dismiss: remove players ->
+    // terminal-state chain -> double reclaim). Iteration over a snapshot - closeout mutates
+    // the binding table.
     for (const auto& binding : squadInstanceService_->activeBindings()) {
         if (binding.world_id != worldId_) continue;
         auto* instance = world_->find_instance(binding.instance_id);
@@ -290,12 +292,12 @@ void CellApp::driveSquadGameplay(double delta_seconds) {
         if (instance->state() == apollo::game::world::Instance::State::Running) {
             (void)squadInstanceService_->advance_tick(binding.party_id, 1, delta_seconds);
             instance = world_->find_instance(binding.instance_id);
-            if (instance == nullptr) continue;  // 失败线收尾可能已回收
+            if (instance == nullptr) continue;  // failure-path closeout may already have reclaimed it
         }
         const auto state = instance->state();
         if (state >= apollo::game::world::Instance::State::Finishing &&
             state != apollo::game::world::Instance::State::Destroyed) {
-            // 终态回执取数在 dismiss 前（binding/instance 随收尾释放）
+            // capture terminal-ack data before dismiss (binding/instance are released during closeout)
             const auto party_id = binding.party_id;
             const auto instance_id = binding.instance_id;
             const auto members = binding.members;
@@ -321,13 +323,13 @@ void CellApp::driveSquadGameplay(double delta_seconds) {
 }
 
 void CellApp::driveSettlementRedrive() {
-    // 关闭（settlementRedriveMs <= 0 = 仅启动扫描一次）：不进钩子。
+    // disabled (settlementRedriveMs <= 0 = one startup scan only): do not enter the hook.
     if (!squadInstanceService_ || config_.settlementRedriveMs <= 0) return;
-    // 接线观测面（内核线程自增；测试断言钩子已进 gameLoop）
+    // wiring observation face (incremented on the kernel thread; tests assert the hook entered gameLoop)
     settlementRedriveCalls_.fetch_add(1, std::memory_order_release);
-    // 重驱动逻辑（节奏门 + Base 链路门 + intent 重发）在服务
-    // maybe_redrive_pending 单测覆盖——本钩子只把 game 拍的 now 与拨号链
-    // 路态转进去（Base 链路未起：拨号装配缺位或 peer 不到 kUp）。
+    // Redrive logic (cadence gate + Base link gate + intent resend) is covered by the
+    // maybe_redrive_pending unit test - this hook only passes the game tick's now and the
+    // dialed link state into it (Base link not up: dial wiring absent or peer not kUp).
     (void)squadInstanceService_->maybe_redrive_pending(
         std::chrono::milliseconds(config_.settlementRedriveMs),
         std::chrono::steady_clock::now(),

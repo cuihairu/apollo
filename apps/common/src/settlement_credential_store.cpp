@@ -16,7 +16,7 @@ namespace fs = std::filesystem;
 constexpr std::string_view kPrefix = "settlement_";
 constexpr std::string_view kSuffix = ".cred";
 
-// 单份凭据读取：段数不对/非数值的脏行跳过，可解析行保留。
+// Read one credential file: skip dirty lines with the wrong field count or non-numeric values; keep parseable lines.
 std::unordered_map<std::uint64_t, std::int64_t> read_marks(const fs::path& path) {
     std::unordered_map<std::uint64_t, std::int64_t> marks;
     std::ifstream in(path, std::ios::binary);
@@ -32,7 +32,7 @@ std::unordered_map<std::uint64_t, std::int64_t> read_marks(const fs::path& path)
         probe >> player;
         probe >> score;
         if (probe.fail() || (probe >> trailing)) {
-            continue;  // 少段/多段 = 脏行
+            continue;  // Too few / too many fields = dirty line
         }
         marks[player] = score;
     }
@@ -61,7 +61,7 @@ bool SettlementCredentialStore::write_marks(
     const fs::path tmp = fs::path(dir_) /
         (std::string(kPrefix) + std::to_string(party_id) + std::string(kSuffix) + ".tmp");
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);  // binary：不落 CRLF
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);  // binary: never write CRLF
         if (!out) {
             return false;
         }
@@ -75,7 +75,7 @@ bool SettlementCredentialStore::write_marks(
             return false;
         }
     }
-    // 覆盖 rename：Windows 对已存在目标必败——先删后替
+    // Replace via rename: Windows rename onto an existing target always fails - remove first, then rename
     std::error_code ec2;
     fs::remove(target, ec2);
     fs::rename(tmp, target, ec2);
@@ -97,7 +97,7 @@ bool SettlementCredentialStore::record_applied(std::uint64_t party_id,
 bool SettlementCredentialStore::erase(std::uint64_t party_id) {
     std::error_code ec;
     fs::remove(path_for(party_id), ec);
-    return !ec;  // 凭据本不在亦视为已回收
+    return !ec;  // Absent credential also counts as already reclaimed
 }
 
 SettlementCredentialStore::Marks SettlementCredentialStore::load_all() const {
@@ -105,7 +105,7 @@ SettlementCredentialStore::Marks SettlementCredentialStore::load_all() const {
     std::error_code ec;
     fs::directory_iterator it(dir_, ec);
     if (ec) {
-        return out;  // 目录不可读（未建/被占位）= 无凭据
+        return out;  // Directory unreadable (never created / occupied) = no credentials
     }
     while (!ec && it != fs::directory_iterator()) {
         const std::string name = it->path().filename().string();
@@ -129,7 +129,7 @@ SettlementCredentialStore::Marks SettlementCredentialStore::load_all() const {
                         out[std::stoull(digits)] = std::move(marks);
                     }
                 } catch (const std::exception&) {
-                    continue;  // id 超范围 = 脏文件名
+                    continue;  // id out of range = dirty filename
                 }
             }
         }

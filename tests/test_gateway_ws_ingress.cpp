@@ -1,35 +1,35 @@
-// gateway WS/WSS 入口真接线测试（L45 批③；localhost 实 socket）。
+// gateway WS/WSS ingress real-wiring test (L45 batch 3; real sockets on localhost).
 //
-// 覆盖：
-//   1. ws 升级 round-trip：GET /game → 101（含算出的 Accept）→ masked
-//      binary 帧（载荷 = link Frame）→ observer Opened+Packet；send →
-//      无掩码 binary 帧回包（载荷 = link Frame）；
-//   2. 路径不命中 → 400 no such route + 断连，无任何 observer 事件；
-//   3. 非法升级（POST）→ 400 invalid websocket upgrade；
-//   4. 垃圾字节流（无头部终止，超 8KiB 上限）→ 400；
-//   5. ws ping → pong 回执；对端 close → close echo + NormalClose 事件；
-//   6. text 帧（契约外载荷）→ TransportError 断连；
-//   7. wss round-trip：TLS 底座上同一套升级与帧语义（自签夹具）；
-//   8. 扇入号段：TCP(基址 0) + WS(基址 1<<40) 并装，号互斥、send 各回各；
-//   9. WSS 配置缺凭据 → GatewayServer 装配即抛（不静默降级成明文）；
-//  10. GatewayServer 全链 e2e：config.wsPort 起 WS 监听，真 ws 客户端
-//      PING（netlink 帧）→ 分发 → PONG 回包（ws binary 帧）；
-//  11. 有界积压：升级后业务连接出站残余超上限 → SlowConsumer 踢线
-//      （客户端不读，8 MiB 灌压）；
-//  12. WSS 端到端（L61）：三监听并行（TCP + WS + WSS 号段互斥、明文/TLS
-//      共存），验签客户端（信任锚 + 主机名）握手通过 → 101 → 加密通道上
-//      masked binary PING → PONG 回带原时间戳；
-//  13. WSS 掉线重连：保留窗内携旧会话号重连恢复同号（登录/会话准入
-//      在 WSS 会话上落地）；
-//  14. WSS 掉线 → TCP 明文入口恢复同号会话（会话不绑定传输）；
-//  15. WSS 证书链不受信 → 握手 fatal（验签码可读），不上游戏会话面；
-//  16. WSS 主机名不符 → 握手 fatal（验签码可读），不上游戏会话面；
-//  17. WSS 凭据配置负例：文件缺失/内容非 PEM → 装配即抛，原因可读。
+// Coverage:
+//   1. ws upgrade round-trip: GET /game → 101 (with computed Accept) → masked
+//      binary frame (payload = link Frame) → observer Opened+Packet; send →
+//      unmasked binary frame back (payload = link Frame);
+//   2. unmatched path → 400 no such route + disconnect, with no observer events;
+//   3. illegal upgrade (POST) → 400 invalid websocket upgrade;
+//   4. garbage byte stream (no header terminator, over the 8 KiB cap) → 400;
+//   5. ws ping → pong acknowledgement; peer close → close echo + NormalClose event;
+//   6. text frame (out-of-contract payload) → TransportError disconnect;
+//   7. wss round-trip: same upgrade and frame semantics over the TLS transport (self-signed fixture);
+//   8. fan-in ID ranges: TCP (base 0) + WS (base 1<<40) installed together, disjoint IDs, send routed back to its own listener;
+//   9. WSS config missing credentials → GatewayServer assembly throws (no silent downgrade to plaintext);
+//  10. GatewayServer full-chain e2e: config.wsPort starts a WS listener, a real ws client
+//      PING (netlink frame) → dispatch → PONG reply (ws binary frame);
+//  11. bounded backlog: after upgrade, outbound residue on a business connection exceeds the cap → SlowConsumer kick
+//      (client does not read; 8 MiB flooded in);
+//  12. WSS end-to-end (L61): three parallel listeners (TCP + WS + WSS with disjoint ID ranges, plaintext/TLS
+//      coexisting); a verifying client (trust anchor + hostname) completes the handshake → 101 → over the encrypted channel
+//      masked binary PING → PONG echoing the original timestamp;
+//  13. WSS disconnect and reconnect: reconnect within the retention window carrying the old session ID to recover the same ID (login/session admission
+//      lands on the WSS session);
+//  14. WSS disconnect → TCP plaintext ingress recovers the same session ID (sessions are transport-independent);
+//  15. WSS untrusted certificate chain → fatal handshake (verification code readable), no game session surface;
+//  16. WSS hostname mismatch → fatal handshake (verification code readable), no game session surface;
+//  17. WSS credential config negative cases: missing file / non-PEM content → assembly throws with a readable reason.
 //
-// 不冒充已交付：协议更新验收与迁移路由刷新验收在 P3/P5 更新域与迁移域
-// 收口（本文件不含其证据）。
+// No claim of delivery: protocol-update and migration-route refresh acceptance close out in the P3/P5 update and migration domains
+// (their evidence is not in this file).
 //
-// Windows：link TCP/TLS 底座不进 M1 批（POSIX only）——用例本体空转。
+// Windows: the link TCP/TLS transport is not part of the M1 batch (POSIX only) — the test body is a no-op there.
 
 #include "gateway/gateway_server.hpp"
 #include "gateway/ingress/client_ingress_server.hpp"
@@ -140,7 +140,7 @@ private:
 
 #if !defined(_WIN32)
 
-// macOS CI 裸自旋必 flake：重试循环每拍 sleep ≥2ms。
+// Bare spinning flakes on macOS CI: the retry loop sleeps ≥2ms per tick.
 const auto kTick = std::chrono::milliseconds(2);
 
 template <typename Pred>
@@ -158,7 +158,7 @@ bool pump_until(gateway::ClientIngressServer& ingress, Pred pred, int timeoutMs)
     return pred();
 }
 
-// 泵固定时长（无 observer 事件的回执面：pong/close echo/400 已在泵内写出）。
+// Pump for a fixed duration (acknowledgement surfaces with no observer events: pong/close echo/400 are written inside the pump).
 void pump_rounds(gateway::ClientIngressServer& ingress, int durationMs) {
     pump_until(ingress, [] { return false; }, durationMs);
 }
@@ -170,7 +170,7 @@ std::vector<std::uint8_t> frame_bytes(std::uint32_t seq, std::uint8_t flags,
     return out;
 }
 
-// 空闲端口探测（GatewayConfig 层 0 = 监听关闭，测试需要真实端口）。
+// Free-port probe (port 0 means "listener disabled" at the GatewayConfig layer; the test needs a real port).
 std::uint16_t probe_free_port() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     std::uint16_t port = 0;
@@ -190,7 +190,7 @@ std::uint16_t probe_free_port() {
     return port;
 }
 
-// ---- ws 测试客户端（阻塞 socket；独立实现，不复用被测代码收发路径）----
+// ---- ws test client (blocking sockets; standalone implementation, does not reuse the code under test send/recv path) ----
 
 const char* kClientKey = "dGhlIHNhbXBsZSBub25jZQ==";
 
@@ -205,7 +205,7 @@ std::vector<std::uint8_t> upgrade_request(const std::string& method, const std::
     return {req.begin(), req.end()};
 }
 
-// 客户端 → 服务端帧（必须掩码）。
+// Client → server frame (must be masked).
 void append_masked_frame(std::vector<std::uint8_t>& out, ws::OpCode opcode, bool fin,
                          const std::uint8_t* payload, std::size_t size, std::uint8_t mask_key) {
     out.push_back((fin ? 0x80 : 0x00) | static_cast<std::uint8_t>(opcode));
@@ -241,7 +241,7 @@ public:
             return false;
         }
         timeval tv{};
-        tv.tv_sec = 10;  // 单收上限：CI 挂死守门
+        tv.tv_sec = 10;  // per-recv cap: guards against CI hangs
         ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ::sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -269,7 +269,7 @@ public:
         }
     }
 
-    // 读 HTTP 应答（头至 \r\n\r\n + Content-Length 指定的 body）。
+    // Read an HTTP response (headers up to \r\n\r\n plus the body specified by Content-Length).
     bool recvHttpResponse(std::string& response) {
         while (buf_.size() < 16 * 1024) {
             const auto terminator = std::search(buf_.begin(), buf_.end(),
@@ -306,14 +306,14 @@ public:
         return true;
     }
 
-    // 读一个服务端帧（无掩码）。
+    // Read one server frame (unmasked).
     bool recvWsFrame(std::uint8_t& opcode, std::vector<std::uint8_t>& payload) {
         for (;;) {
             if (buf_.size() >= 2) {
                 const std::uint8_t b0 = buf_[0];
                 const std::uint8_t b1 = buf_[1];
                 if ((b1 & 0x80) != 0) {
-                    return false;  // 服务端帧不掩码——掩码位即坏
+                    return false;  // server frames are unmasked — a set mask bit is invalid
                 }
                 const std::size_t len7 = b1 & 0x7F;
                 if ((len7 == 126 && buf_.size() < 4) ||
@@ -359,7 +359,7 @@ public:
         return n <= 0;
     }
 
-    // 底层描述符（慢读踢线收线面：泵 + 大块排空交替用）。
+    // underlying descriptor (slow-reader kick teardown surface: alternate pumping with large-block draining).
     int fd() const { return fd_; }
 
     void close() {
@@ -397,7 +397,7 @@ std::unique_ptr<gateway::ClientIngressServer> make_game_ws_ingress(
     return ingress;
 }
 
-// ---- 1. ws 升级 round-trip ----
+// ---- 1. ws upgrade round-trip ----
 
 bool test_ws_upgrade_roundtrip() {
     std::cout << "Running: test_ws_upgrade_roundtrip..." << std::endl;
@@ -420,7 +420,7 @@ bool test_ws_upgrade_roundtrip() {
                               + ws::compute_accept_key(kClientKey)) != std::string::npos,
                 "accept key computed");
 
-    // PING 协议包（MessageHeader+body）入 link 帧入 ws binary 帧。
+    // PING protocol packet (MessageHeader+body) into a link frame into a ws binary frame.
     apollo::protocol::Ping ping;
     ping.timestamp = 4242;
     const auto packet = apollo::protocol::MessageCodec::encode(ping, 0);
@@ -438,7 +438,7 @@ bool test_ws_upgrade_roundtrip() {
     TEST_ASSERT(events[1].payload == packet, "netlink payload intact");
     const auto connection_id = events[0].connectionId;
 
-    // 出站：send → 无掩码 binary 帧，载荷 = link Frame。
+    // outbound: send → unmasked binary frame, payload = link Frame.
     const std::vector<std::uint8_t> reply{0xAA, 0xBB, 0xCC};
     ingress->send(connection_id, reply);
     pump_rounds(*ingress, 100);
@@ -461,7 +461,7 @@ bool test_ws_upgrade_roundtrip() {
     return true;
 }
 
-// ---- 2. 路径不命中 → 400 + 断连 + 无事件 ----
+// ---- 2. unmatched path → 400 + disconnect + no events ----
 
 bool test_ws_wrong_path_rejected() {
     std::cout << "Running: test_ws_wrong_path_rejected..." << std::endl;
@@ -473,7 +473,7 @@ bool test_ws_wrong_path_rejected() {
     TEST_ASSERT(client.connect("127.0.0.1", ingress->listenPort()), "client connected");
     client.sendAll(upgrade_request("GET", "/admin"));
 
-    pump_rounds(*ingress, 300);  // 400 在泵内写出后即拆线
+    pump_rounds(*ingress, 300);  // 400 is written inside the pump, then the connection is torn down
     std::string response;
     TEST_ASSERT(client.recvHttpResponse(response), "reject response received");
     TEST_ASSERT(response.find("400") != std::string::npos, "400 status");
@@ -486,7 +486,7 @@ bool test_ws_wrong_path_rejected() {
     return true;
 }
 
-// ---- 3. 非法升级（POST）→ 400 ----
+// ---- 3. illegal upgrade (POST) → 400 ----
 
 bool test_ws_invalid_upgrade_rejected() {
     std::cout << "Running: test_ws_invalid_upgrade_rejected..." << std::endl;
@@ -512,7 +512,7 @@ bool test_ws_invalid_upgrade_rejected() {
     return true;
 }
 
-// ---- 4. 垃圾字节流（超头部上限）→ 400 ----
+// ---- 4. garbage byte stream (over the header cap) → 400 ----
 
 bool test_ws_garbage_rejected() {
     std::cout << "Running: test_ws_garbage_rejected..." << std::endl;
@@ -522,7 +522,7 @@ bool test_ws_garbage_rejected() {
 
     WsTestClient client;
     TEST_ASSERT(client.connect("127.0.0.1", ingress->listenPort()), "client connected");
-    std::vector<std::uint8_t> garbage(9 * 1024, 'x');  // 超握手头部 8KiB 上限
+    std::vector<std::uint8_t> garbage(9 * 1024, 'x');  // over the 8 KiB handshake header cap
     client.sendAll(garbage);
 
     pump_rounds(*ingress, 300);
@@ -554,7 +554,7 @@ bool test_ws_ping_close_control() {
     TEST_ASSERT(client.recvHttpResponse(response) && response.find("101") != std::string::npos,
                 "upgraded");
 
-    // ping → pong（原载荷无掩码回）。
+    // ping → pong (original payload returned unmasked).
     const std::uint8_t hb[] = "hb";
     std::vector<std::uint8_t> ping_frame;
     append_masked_frame(ping_frame, ws::OpCode::kPing, true, hb, 2, 0x55);
@@ -567,7 +567,7 @@ bool test_ws_ping_close_control() {
     TEST_ASSERT(payload.size() == 2 && payload[0] == 'h' && payload[1] == 'b',
                 "ping payload echoed");
 
-    // close(1000) → echo close + NormalClose 事件。
+    // close(1000) → close echo + NormalClose event.
     const std::uint8_t close_code[] = {0x03, 0xE8};
     std::vector<std::uint8_t> close_frame;
     append_masked_frame(close_frame, ws::OpCode::kClose, true, close_code, 2, 0x66);
@@ -587,7 +587,7 @@ bool test_ws_ping_close_control() {
     return true;
 }
 
-// ---- 6. text 帧 = 契约外载荷 → TransportError 断连 ----
+// ---- 6. text frame = out-of-contract payload → TransportError disconnect ----
 
 bool test_ws_text_frame_rejected() {
     std::cout << "Running: test_ws_text_frame_rejected..." << std::endl;
@@ -619,7 +619,7 @@ bool test_ws_text_frame_rejected() {
     return true;
 }
 
-// ---- 7. wss round-trip（TLS 底座上同一套语义）----
+// ---- 7. wss round-trip (same semantics over the TLS transport) ----
 
 bool test_wss_roundtrip() {
     std::cout << "Running: test_wss_roundtrip..." << std::endl;
@@ -641,7 +641,7 @@ bool test_wss_roundtrip() {
     std::string error;
     TEST_ASSERT(client.start("127.0.0.1", ingress->listenPort(), error), "tls client started");
 
-    // TLS 客户端读尽非阻塞缓冲（泵循环里每拍调用）。
+    // The TLS client drains the non-blocking buffer (called each tick from the pump loop).
     std::vector<std::uint8_t> stream;
     auto drain_tls = [&](std::vector<std::uint8_t>& sink) {
         std::uint8_t chunk[4096];
@@ -654,13 +654,13 @@ bool test_wss_roundtrip() {
         }
     };
 
-    // 双侧步进至 TLS 握手完成（服务端 SSL_accept 在入口泵内隐式步进）。
+    // Step both sides until the TLS handshake completes (server-side SSL_accept advances implicitly inside the ingress pump).
     const auto connected = pump_until(*ingress, [&] {
         return client.step() == tls_test_support::TlsClient::Step::kConnected;
     }, 5000);
     TEST_ASSERT(connected, "tls handshake completed");
 
-    // 升级请求（TLS 短写由泵循环消化）。
+    // upgrade request (TLS short writes are absorbed by the pump loop).
     const auto request = upgrade_request("GET", "/game");
     {
         std::size_t off = 0;
@@ -682,8 +682,8 @@ bool test_wss_roundtrip() {
         return observer.count(EventKind::Opened) == 1;
     }, 5000);
     TEST_ASSERT(upgraded, "opened over wss");
-    // 101 响应晚 Opened 一拍到端（服务端先转态再冲 TLS 记录层，慢机上一拍
-    // 竞态）：继续泵到状态行真正可见再断言——校验不弱化，只除掉同拍竞态。
+    // The 101 response arrives one tick after Opened (the server changes state before flushing the TLS record layer; on a slow machine this is a one-tick
+    // race): keep pumping until the status line is truly visible, then assert — the check is not weakened, only the same-tick race is removed.
     TEST_ASSERT(pump_until(*ingress,
                            [&] {
                                drain_tls(stream);
@@ -697,7 +697,7 @@ bool test_wss_roundtrip() {
     const std::string head(reinterpret_cast<const char*>(stream.data()),
                            std::min<std::size_t>(stream.size(), 400));
 
-    // 业务帧：netlink 帧（PING 包）入 masked binary。
+    // business frame: netlink frame (PING packet) into masked binary.
     apollo::protocol::Ping ping;
     ping.timestamp = 777;
     const auto packet = apollo::protocol::MessageCodec::encode(ping, 0);
@@ -728,16 +728,16 @@ bool test_wss_roundtrip() {
     auto events = observer.snapshot();
     TEST_ASSERT(events[1].payload == packet, "netlink payload intact over wss");
 
-    // 出站回包：send → tls 流里追加 ws binary 帧。
+    // outbound reply: send → appends a ws binary frame to the tls stream.
     const std::vector<std::uint8_t> reply{0x01, 0x02};
     ingress->send(events[0].connectionId, reply);
     const auto replied = pump_until(*ingress, [&] {
         drain_tls(stream);
-        return stream.size() >= head.size() + 2 + 6 + 2 + 4;  // 101 头 + ws 帧 + 链路帧
+        return stream.size() >= head.size() + 2 + 6 + 2 + 4;  // 101 headers + ws frame + link frame
     }, 5000);
     TEST_ASSERT(replied, "reply received over tls");
 
-    // 出站流 = 101 应答 + ws binary 帧：剥头后解帧。
+    // outbound stream = 101 response + ws binary frame: strip headers, then decode the frame.
     const auto header_end = head.find("\r\n\r\n");
     TEST_ASSERT(header_end != std::string::npos, "101 header terminator");
     std::vector<std::uint8_t> ws_bytes(stream.begin() + static_cast<long>(header_end) + 4,
@@ -756,7 +756,7 @@ bool test_wss_roundtrip() {
     return true;
 }
 
-// ---- 8. 扇入号段：TCP + WS 并装 ----
+// ---- 8. fan-in ID ranges: TCP + WS installed together ----
 
 bool test_fan_in_id_spaces() {
     std::cout << "Running: test_fan_in_id_spaces..." << std::endl;
@@ -764,7 +764,7 @@ bool test_fan_in_id_spaces() {
     RecordingObserver observer;
     const std::uint64_t ws_base = 1 * gateway::kIngressFanInIdStride;
 
-    // 号段重叠装配即抛。
+    // overlapping ID ranges throw on assembly.
     {
         std::vector<gateway::IngressFanInBinding> bad;
         bad.push_back(gateway::IngressFanInBinding{
@@ -800,7 +800,7 @@ bool test_fan_in_id_spaces() {
     TEST_ASSERT(ws_client.connect("127.0.0.1", ports[1]), "ws client connected");
     ws_client.sendAll(upgrade_request("GET", "/game"));
 
-    // TCP 客户端（裸 link 帧）。
+    // TCP client (bare link frames).
     int tcp_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     TEST_ASSERT(tcp_fd >= 0, "tcp socket");
     timeval tv{};
@@ -855,7 +855,7 @@ bool test_fan_in_id_spaces() {
     }
     TEST_ASSERT(tcp_packet_seen, "tcp packet via fan-in");
 
-    // 出站路由：各回各的监听。
+    // outbound routing: each reply goes back to its own listener.
     fan_in->send(tcp_id, tcp_payload);
     fan_in->send(ws_id, tcp_payload);
     pump_rounds(*fan_in, 100);
@@ -882,7 +882,7 @@ bool test_fan_in_id_spaces() {
                     "ws reply routed to ws listener");
     }
 
-    // 越界号容忍（迟到操作面：不崩不炸）。
+    // out-of-range ID tolerance (late-operation surface: no crash, no blowup).
     fan_in->send(ws_base + 500, {});
     fan_in->close(99999999999ULL, DisconnectReason::NormalClose);
 
@@ -893,7 +893,7 @@ bool test_fan_in_id_spaces() {
     return true;
 }
 
-// ---- 9. WSS 缺凭据 → 装配即抛 ----
+// ---- 9. WSS missing credentials → assembly throws ----
 
 bool test_wss_without_certs_throws() {
     std::cout << "Running: test_wss_without_certs_throws..." << std::endl;
@@ -901,7 +901,7 @@ bool test_wss_without_certs_throws() {
     gateway::GatewayConfig config;
     config.host = "127.0.0.1";
     config.port = 0;
-    config.wssPort = 8443;  // 未绑定（ctor 不监听），只考装配校验
+    config.wssPort = 8443;  // not bound (the ctor does not listen); only assembly validation is exercised
     bool threw = false;
     try {
         gateway::GatewayServer server(config);
@@ -915,9 +915,9 @@ bool test_wss_without_certs_throws() {
     return true;
 }
 
-// ---- 10. GatewayServer 全链 e2e：WS 上 PING → PONG ----
+// ---- 10. GatewayServer full-chain e2e: PING → PONG over WS ----
 
-// ---- 11. 有界积压：慢读踢线（升级后业务连接出站残余超上限 → SlowConsumer）----
+// ---- 11. bounded backlog: slow-reader kick (post-upgrade outbound residue exceeds cap → SlowConsumer) ----
 bool test_ws_slow_consumer_kicked() {
     std::cout << "Running: test_ws_slow_consumer_kicked..." << std::endl;
 
@@ -935,9 +935,9 @@ bool test_ws_slow_consumer_kicked() {
     TEST_ASSERT(client.recvHttpResponse(response), "101 response received");
 
     const auto connectionId = observer.snapshot().front().connectionId;
-    // 客户端不读：8 MiB 业务出站（32×256 KiB）远超内核双侧缓冲与
-    // kMaxTxBacklogBytes=2 MiB 上限——flush 余量滞留 tx，超限即踢（TCP 入口
-    // 同款纪律；closing 回执的 kStalledTxPumpLimit 兜底不受影响）。
+    // client does not read: 8 MiB of business outbound data (32 x 256 KiB) far exceeds both kernel-side buffers and the
+    // kMaxTxBacklogBytes=2 MiB cap — leftover flush data stays in tx; over the cap triggers a kick (same discipline as the TCP ingress;
+    // the kStalledTxPumpLimit backstop for closing acknowledgements is unaffected).
     const std::vector<std::uint8_t> big(256 * 1024, 0x7C);
     for (int i = 0; i < 32; ++i) {
         ingress->send(connectionId, big);
@@ -948,9 +948,9 @@ bool test_ws_slow_consumer_kicked() {
     const auto events = observer.snapshot();
     TEST_ASSERT(events.back().reason == DisconnectReason::SlowConsumer,
                 "close reason is slow consumer");
-    // 踢线后残余不滞留连接表：closing 期残余走既有停泵兜底（500 拍强拆），
-    // 连接最终真断——本批的有界积压与既有滞留兜底串成完整闭环。泵与客户端
-    // 大块排空交替（残留 64B 读法读不尽，永碰不到 EOF）。
+    // residue does not linger in the connection table after a kick: during closing it takes the existing stalled-pump backstop (forced teardown after 500 ticks),
+    // and the connection truly drops — this batch bounded backlog and the existing residue backstop form a complete closed loop. Alternate pump and client
+    // large-block drains (reading only 64 B at a time never gets through the residue, so EOF is never reached).
     bool torn_down = false;
     const auto teardown_deadline = std::chrono::steady_clock::now()
                                    + std::chrono::milliseconds(5000);
@@ -961,7 +961,7 @@ bool test_ws_slow_consumer_kicked() {
             std::uint8_t scratch[65536];
             const ssize_t n = ::recv(client.fd(), scratch, sizeof scratch, 0);
             if (n <= 0 && !(n < 0 && errno == EINTR)) {
-                torn_down = true;  // EOF 或读错误（RST）都算收到断开
+                torn_down = true;  // EOF or a read error (RST) both count as a disconnect received
                 break;
             }
         }
@@ -980,7 +980,7 @@ bool test_gateway_server_ws_e2e() {
     gateway::GatewayConfig config;
     config.host = "127.0.0.1";
     config.port = 0;
-    config.wsPort = probe_free_port();  // GatewayConfig 层 0 = 监听关闭
+    config.wsPort = probe_free_port();  // port 0 means "listener disabled" at the GatewayConfig layer
     config.sessionTimeoutMs = 60000;
     config.heartbeatCheckIntervalMs = 1000;
     TEST_ASSERT(config.wsPort != 0, "free port probed");
@@ -1032,13 +1032,13 @@ bool test_gateway_server_ws_e2e() {
     return true;
 }
 
-// ---- 12-17. WSS 端到端接入面验收（L61）：TLS 记录层上跑同一套游戏帧/会话
-//      /意图路径，三监听并行（明文 + WS + WSS 共存）；WSS 上登录/会话准入与
-//      断线重连；证书链不受信、主机名不符的客户端握手即拒（不上会话）；
-//      凭据配置负例装配即抛。协议更新与迁移路由刷新验收在 P3/P5 与迁移域
-//      收口，本文件不冒充已交付。----
+// ---- 12-17. WSS end-to-end ingress acceptance (L61): the same game frames/session
+//      /intent paths run over the TLS record layer, with three parallel listeners (plaintext + WS + WSS coexisting); login/session admission and
+//      reconnect after disconnect on WSS; clients with an untrusted chain or hostname mismatch are rejected at handshake (no session);
+//      credential config negative cases throw at assembly. Protocol-update and migration-route refresh acceptance close out in the P3/P5 update and migration domains;
+//      this file makes no claim of delivery. ----
 
-// 控序无关的心跳帧：会话号进协议头（encode 第二参），body 只带时间戳。
+// Order-independent heartbeat frame: session ID goes in the protocol header (second encode argument); the body carries only a timestamp.
 std::vector<std::uint8_t> ping_packet(uint64_t session_id) {
     apollo::protocol::Ping ping;
     ping.timestamp = 24680;
@@ -1049,8 +1049,8 @@ std::vector<std::uint8_t> http_upgrade_request() {
     return upgrade_request("GET", "/game");
 }
 
-// 加密通道上抽干到 deadline（TLS 读端 WANT_READ 视为暂无，与测试泵同拍
-// 纪律：不裸自旋，每拍 ≥2ms）。
+// Drain on the encrypted channel until the deadline (TLS read-side WANT_READ means "nothing yet"; same tick discipline as the test pump —
+// no bare spinning, ≥2ms per tick).
 bool drain_tls(tls_test_support::TlsClient& client, std::vector<std::uint8_t>& sink,
                int timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -1060,7 +1060,7 @@ bool drain_tls(tls_test_support::TlsClient& client, std::vector<std::uint8_t>& s
         if (n > 0) {
             sink.insert(sink.end(), chunk, chunk + static_cast<std::size_t>(n));
         } else if (n < 0) {
-            return false;  // EOF/错误
+            return false;  // EOF/error
         }
         if (std::chrono::steady_clock::now() >= deadline) {
             return true;
@@ -1069,7 +1069,7 @@ bool drain_tls(tls_test_support::TlsClient& client, std::vector<std::uint8_t>& s
     }
 }
 
-// 加密通道上整段写出（TLS 短写/WANT_* 由循环消化）。
+// Write the whole buffer on the encrypted channel (TLS short writes/WANT_* absorbed by the loop).
 void send_tls(tls_test_support::TlsClient& client, const std::vector<std::uint8_t>& bytes,
               int timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -1087,8 +1087,8 @@ void send_tls(tls_test_support::TlsClient& client, const std::vector<std::uint8_
     }
 }
 
-// WSS 测试客户端：TLS 记录层 + ws 帧装配/解析（与服务端语义对偶——出向掩
-// 码、入向不掩码）。fd 归 TlsClient，析构即关。
+// WSS test client: TLS record layer + ws frame assembly/parsing (dual to the server semantics — outbound masked,
+// inbound unmasked). The fd belongs to TlsClient and is closed on destruction.
 class WssTestClient {
 public:
     ~WssTestClient() { close(); }
@@ -1120,7 +1120,7 @@ public:
     bool tlsUp() const { return up_; }
     std::uint32_t verifyResult() const { return tls_.verifyResult(); }
     std::string tlsError() const { return tls_.lastError(); }
-    // 验签配置（须在 connect 之前——SSL_new 会把 ctx 的 verify 模式拷走）。
+    // verification config (must precede connect — SSL_new copies the ctx verify mode).
     bool configureVerify(const std::string& ca_pem_path, const std::string& host) {
         return tls_.configureVerify(ca_pem_path, host);
     }
@@ -1129,7 +1129,7 @@ public:
 
     bool drain(std::vector<std::uint8_t>& sink) { return drain_tls(tls_, sink, 10); }
 
-    // 读 HTTP 应答头（至 \r\n\r\n）。
+    // Read HTTP response headers (up to \r\n\r\n).
     bool recvHttpResponse(std::string& response, int timeout_ms = 5000) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         for (;;) {
@@ -1146,7 +1146,7 @@ public:
         }
     }
 
-    // 读一个服务端帧（无掩码）。
+    // Read one server frame (unmasked).
     bool recvWsFrame(std::uint8_t& opcode, std::vector<std::uint8_t>& payload,
                      int timeout_ms = 5000) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -1155,7 +1155,7 @@ public:
                 const std::uint8_t b0 = buf_[0];
                 const std::uint8_t b1 = buf_[1];
                 if ((b1 & 0x80) != 0) {
-                    return false;  // 服务端帧不掩码——掩码位即坏
+                    return false;  // server frames are unmasked — a set mask bit is invalid
                 }
                 const std::uint8_t len7 = static_cast<std::uint8_t>(b1 & 0x7F);
                 std::size_t header = 2;
@@ -1163,7 +1163,7 @@ public:
                 if (len7 == 126) {
                     if (buf_.size() < 4) {
                         header = 4;
-                        len = 0xFFFF;  // 占位：不足则回读
+                        len = 0xFFFF;  // placeholder: read more if insufficient
                     } else {
                         len = (static_cast<std::size_t>(buf_[2]) << 8) | buf_[3];
                         header = 4;
@@ -1218,7 +1218,7 @@ bool wait_until(const std::function<bool()>& pred, int timeout_ms) {
     return pred();
 }
 
-// 明文 TCP 对照客户端（跨传输恢复面：WSS 会话经 TCP 入口续接）。
+// Plaintext TCP comparison client (cross-transport recovery surface: a WSS session resumed via the TCP ingress).
 class TcpTestClient {
 public:
     ~TcpTestClient() { close(); }
@@ -1229,7 +1229,7 @@ public:
             return false;
         }
         timeval tv{};
-        tv.tv_sec = 10;  // 单收上限：CI 挂死守门
+        tv.tv_sec = 10;  // per-recv cap: guards against CI hangs
         ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ::sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -1257,7 +1257,7 @@ public:
         }
     }
 
-    // 读一个 link 帧，回载荷（协议全帧）。
+    // Read one link frame, return its payload (full protocol frame).
     bool recvLinkFrame(std::vector<std::uint8_t>& payload) {
         for (;;) {
             if (!pending_.empty()) {
@@ -1314,7 +1314,7 @@ bool test_gateway_wss_game_e2e() {
     apollo::net::tls::TlsServerContext tls_context;
     TEST_ASSERT(tls_context.load(certs.cert_path, certs.key_path).ok, "tls context loaded");
 
-    // 三监听并行：TCP 明文主入口 + WS + WSS（号段互斥分区，明文/TLS 共存）。
+    // three parallel listeners: TCP plaintext primary ingress + WS + WSS (disjoint ID partitions, plaintext/TLS coexisting).
     gateway::GatewayConfig config;
     config.host = "127.0.0.1";
     config.port = 0;
@@ -1337,8 +1337,8 @@ bool test_gateway_wss_game_e2e() {
                 "three distinct listeners coexist");
 
     WssTestClient client;
-    // 验签开面：信任锚 = 服务端证书本身（自签兼 CA）+ 主机名 localhost。
-    // 须在 connect 之前——SSL_new 会把 ctx 的 verify 模式拷走。
+    // verification enabled: trust anchor = the server certificate itself (self-signed, also CA) + hostname localhost.
+    // must precede connect — SSL_new copies the ctx verify mode.
     TEST_ASSERT(client.configureVerify(certs.cert_path, "localhost"), "verify configured");
     TEST_ASSERT(client.connect(server.wssListenPort()), "tcp connect to wss listener");
     TEST_ASSERT(client.handshake(), "tls handshake accepted (chain + host verified)");
@@ -1391,7 +1391,7 @@ bool test_gateway_wss_resume_after_drop() {
     apollo::net::tls::TlsServerContext tls_context;
     TEST_ASSERT(tls_context.load(certs.cert_path, certs.key_path).ok, "tls context loaded");
 
-    // 保留窗 20s（掉线即刻重连，窗内恢复）；心跳超时不干扰。
+    // 20s retention window (reconnect immediately after disconnect, recover within the window); heartbeat timeout does not interfere.
     gateway::GatewayConfig config;
     config.host = "127.0.0.1";
     config.port = 0;
@@ -1438,7 +1438,7 @@ bool test_gateway_wss_resume_after_drop() {
     TEST_ASSERT(torn_down, "first wss connection torn down");
     TEST_ASSERT(server.getSessionCount() == 1, "session retained for resume");
 
-    // 重连：新 TLS 连接 → 升级 → 帧头携旧会话号 = 恢复尝试（同号续走）。
+    // reconnect: fresh TLS connection → upgrade → frame header carries the old session ID = recovery attempt (continue with the same ID).
     WssTestClient second;
     TEST_ASSERT(second.configureVerify(certs.cert_path, "localhost"), "verify configured");
     TEST_ASSERT(second.connect(server.wssListenPort()), "second wss connected");
@@ -1481,7 +1481,7 @@ bool test_gateway_wss_resume_after_tcp_drop() {
     apollo::net::tls::TlsServerContext tls_context;
     TEST_ASSERT(tls_context.load(certs.cert_path, certs.key_path).ok, "tls context loaded");
 
-    // WSS 会话掉线 → 客户端改走 TCP 明文入口恢复：会话不绑定传输。
+    // WSS session drops → client switches to the TCP plaintext ingress to recover: sessions are not bound to a transport.
     gateway::GatewayConfig config;
     config.host = "127.0.0.1";
     config.port = 0;
@@ -1563,7 +1563,7 @@ bool test_gateway_wss_rejects_untrusted_chain() {
     server.start();
     TEST_ASSERT(server.wssListenPort() != 0, "wss ingress listening");
 
-    // 信任锚 = 另一张无关自签：服务端链不受信 → 握手 fatal。
+    // trust anchor = an unrelated self-signed certificate: the server chain is untrusted → fatal handshake.
     tls_test_support::TlsClient client;
     TEST_ASSERT(client.configureVerify(other.cert_path, "localhost"), "untrusted anchor bound");
     std::string error;
@@ -1584,7 +1584,7 @@ bool test_gateway_wss_rejects_untrusted_chain() {
                 "verify code = untrusted self-signed chain");
     TEST_ASSERT(!client.lastError().empty(), "failure reason readable");
 
-    // 入口侧：握不上来的连接不进入游戏会话面（无注册、无会话）。
+    // ingress side: connections that fail the handshake never reach the game session surface (no registration, no session).
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     TEST_ASSERT(server.getRegisteredConnectionCount() == 0, "no connection registered");
     TEST_ASSERT(server.getSessionCount() == 0, "no session created");
@@ -1613,7 +1613,7 @@ bool test_gateway_wss_rejects_hostname_mismatch() {
     gateway::GatewayServer server(config);
     server.start();
 
-    // 链受信（锚 = 服务端证书）但主机名与证书 subject 不符 → 握手 fatal。
+    // chain trusted (anchor = server certificate) but hostname does not match the certificate subject → fatal handshake.
     tls_test_support::TlsClient client;
     TEST_ASSERT(client.configureVerify(certs.cert_path, "other.example"),
                 "chain trusted, host bound to mismatch");
@@ -1649,7 +1649,7 @@ bool test_gateway_wss_key_config_rejected() {
     const std::string dir = "/tmp/apollo-ws-ingress-tests-" + std::to_string(::getpid());
     TEST_ASSERT(::system(("mkdir -p " + dir).c_str()) == 0, "cert dir created");
 
-    // ① 凭据文件不存在：装配即抛，原因可读。
+    // 1) credential file missing → assembly throws with a readable reason.
     {
         gateway::GatewayConfig config;
         config.wssPort = probe_free_port();
@@ -1669,7 +1669,7 @@ bool test_gateway_wss_key_config_rejected() {
                     "assembly error names tls: " + message);
     }
 
-    // ② 证书合法 + 私钥文件缺失：装载失败面可读（不是传输错误）。
+    // 2) valid certificate + missing private key file → load failure surface is readable (not a transport error).
     const auto certs = tls_test_support::generate_self_signed(dir, "accept", "localhost");
     TEST_ASSERT(certs.error.empty(), "self-signed cert generated");
     {
@@ -1691,7 +1691,7 @@ bool test_gateway_wss_key_config_rejected() {
                     "load failure surfaced: " + message);
     }
 
-    // ③ 私钥文件内容不是 PEM：装载失败原因可读（不静默降级成明文入口）。
+    // 3) private key file content is not PEM → readable load failure reason (no silent downgrade to a plaintext ingress).
     const std::string garbage_key = dir + "/garbage.key.pem";
     {
         std::FILE* key = std::fopen(garbage_key.c_str(), "wb");

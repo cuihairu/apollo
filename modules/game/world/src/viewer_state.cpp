@@ -51,7 +51,8 @@ bool ViewerState::remove(apollo::game::core::EntityId observer,
     if (it == views_.end()) {
         return false;
     }
-    // 视野可为空，登记在册不因空而注销（tracked 语义独立于视野内容）
+    // A view may be empty; being registered is not revoked just because it is
+    // empty (tracked semantics are independent of view contents)
     return it->second.erase(subject.value()) != 0;
 }
 

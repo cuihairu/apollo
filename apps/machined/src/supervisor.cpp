@@ -24,12 +24,13 @@ namespace machined {
 
 namespace {
 
-// 库面日志出口：走默认 logger（machined 主程已接文件面；测试面落 console）
+// Library-facing logging outlet: use the default logger (the machined main
+// already wires up the file sink; the test face lands on console)
 apollo::core::log::Logger& mlog() {
     return *apollo::core::log::global_log_manager().getDefaultLogger();
 }
 
-// 空白切分（骨架口径：不支持引号转义）
+// Whitespace split (baseline contract: quote escaping not supported)
 std::vector<std::string> split_args(const std::string& cmd) {
     std::vector<std::string> out;
     std::istringstream iss(cmd);
@@ -40,7 +41,7 @@ std::vector<std::string> split_args(const std::string& cmd) {
     return out;
 }
 
-// 两侧 trim（roster 列分隔值共用）
+// Trim both ends (shared by the roster pipe-delimited fields)
 std::string trim_copy(const std::string& s) {
     const auto begin = s.find_first_not_of(" \t");
     if (begin == std::string::npos) {
@@ -50,9 +51,11 @@ std::string trim_copy(const std::string& s) {
     return s.substr(begin, end - begin + 1);
 }
 
-// 纯数字判据（zone 列识别用）：非空且全为十进制数字。zone 列可省且命令
-// 面可能含 '|'（shell 管道），故第三字段非纯数字时原样归命令（两列旧格式
-// 兼容，见 supervisor.hpp roster 口径注）。
+// All-decimal-digit test (for identifying the zone column): non-empty and
+// entirely decimal digits. The zone column may be omitted and the command
+// itself may contain '|' (a shell pipe), so when the third field is not all
+// digits it is treated as part of the command (compatibility with the legacy
+// two-column format, see the roster contract note in supervisor.hpp).
 bool is_all_digits(const std::string& s) {
     if (s.empty()) {
         return false;
@@ -75,34 +78,36 @@ bool load_roster(const std::string& path, std::vector<RosterEntry>& out) {
     char line[4096];
     while (std::fgets(line, sizeof(line), f) != nullptr) {
         std::string s(line);
-        // 去尾换行
+        // Strip trailing newline
         while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
             s.pop_back();
         }
         const auto hash = s.find('#');
         if (hash != std::string::npos) {
-            s = s.substr(0, hash);  // 行内注释截断
+            s = s.substr(0, hash);  // Truncate at inline comment marker
         }
         const auto bar = s.find('|');
         if (bar == std::string::npos) {
-            continue;  // 无 name|command 分隔的行跳过
+            continue;  // Skip lines without a name|command separator
         }
         RosterEntry e;
         e.name = trim_copy(s.substr(0, bar));
         if (e.name.empty()) {
-            continue;  // 空名跳过
+            continue;  // Skip empty names
         }
         e.command = s.substr(bar + 1);
-        // 可选第二列：component_id（G-1 死亡上报身份；缺省/非法 = 0 未入编队）
+        // Optional second column: component_id (G-1 death-report identity;
+        // missing/invalid = 0, not enrolled in a company)
         const auto cmd_bar = e.command.find('|');
         if (cmd_bar != std::string::npos) {
             const auto comp = trim_copy(e.command.substr(0, cmd_bar));
             e.command = e.command.substr(cmd_bar + 1);
             const unsigned long long parsed = std::strtoull(comp.c_str(), nullptr, 10);
-            e.component_id = parsed;  // 非数字串 strtoull 得 0 = 未入编队
+            e.component_id = parsed;  // strtoull yields 0 for non-numeric strings = not enrolled
 
-            // 可选第三列：zone_id（§6 死亡行窗口处置身份；纯数字判据——
-            // 非纯数字 = 命令本身起始，原样保留两列旧格式兼容）
+            // Optional third column: zone_id (§6 death-row window disposition
+            // identity; all-digit test — not all digits = the command itself
+            // starts here, keeping the legacy two-column format compatible)
             const auto zone_bar = e.command.find('|');
             if (zone_bar != std::string::npos) {
                 const auto zone_field = trim_copy(e.command.substr(0, zone_bar));
@@ -115,7 +120,7 @@ bool load_roster(const std::string& path, std::vector<RosterEntry>& out) {
         }
         const auto cmd_begin = e.command.find_first_not_of(" \t");
         if (cmd_begin == std::string::npos) {
-            continue;  // 空命令跳过
+            continue;  // Skip empty commands
         }
         e.command = e.command.substr(cmd_begin);
         e.args = split_args(e.command);
@@ -130,8 +135,9 @@ bool load_roster(const std::string& path, std::vector<RosterEntry>& out) {
 
 namespace {
 
-// `.run/<name>.pid` 落盘（dashboard 编队块读取；目录缺失 = 创建；写失败 =
-// 日志告警不拦 spawn——文件面是尽力观测，不是正确性依赖）。
+// Persist `.run/<name>.pid` (read by the dashboard company block; missing
+// dir = create; write failure = log a warning, do not block spawn — the file
+// face is best-effort observability, not a correctness dependency).
 void write_pid_file(const std::string& run_dir, const std::string& name, pid_t pid) {
     if (run_dir.empty()) {
         return;
@@ -180,15 +186,17 @@ void Supervisor::spawn_one(Child& c, std::uint64_t now_ms,
     if (pid < 0) {
         mlog().error(std::string("fork failed for ") + c.entry.name + ": "
                      + std::strerror(errno));
-        // 拉起失败不进事件流，按一个退避单位延迟重试（alive 仍
-        // false 且 respawn_at 已过——poll 重生路兜住）
+        // Spawn failures do not enter the event stream; retry after one
+        // backoff unit (alive stays false and respawn_at has passed — the
+        // poll respawn path picks it up as a backstop)
         if (c.respawn_at_ms == 0) {
             c.respawn_at_ms = now_ms + backoff_base_ms_;
         }
         return;
     }
     if (pid == 0) {
-        // 子进程：execvp 失败只能退出（127 惯例），由监督面按死亡处置
+        // Child process: on execvp failure the only option is to exit
+        // (127 convention); the supervisor treats it as a death
         std::vector<char*> argv;
         argv.reserve(c.entry.args.size() + 1);
         for (auto& a : c.entry.args) {
@@ -196,8 +204,10 @@ void Supervisor::spawn_one(Child& c, std::uint64_t now_ms,
         }
         argv.push_back(nullptr);
         execvp(argv[0], argv.data());
-        // fork 后 pre-exec 路径保持直写 stderr——logger 面带锁，fork 快照
-        // 可能停在他人持锁窗口，子进程触碰即死锁
+        // Post-fork pre-exec path keeps writing directly to stderr — the
+        // logger face carries locks, and the fork snapshot may land in a
+        // window where another thread holds one; touching it deadlocks the
+        // child instantly
         std::cerr << "[machined-child] exec failed: " << c.entry.command
                   << ": " << std::strerror(errno) << std::endl;
         std::_Exit(127);
@@ -223,17 +233,17 @@ void Supervisor::spawn_all(std::uint64_t now_ms,
 }
 
 void Supervisor::poll(std::uint64_t now_ms, std::vector<SupervisorEvent>& out) {
-    // 收割：非阻塞轮询任一子进程
+    // Reap: non-blocking poll over any child process
     for (;;) {
         int status = 0;
         const pid_t pid = waitpid(-1, &status, WNOHANG);
         if (pid <= 0) {
-            break;  // 无死亡（0）或被信号打断（-1，EINTR 下一轮再来）
+            break;  // No deaths (0) or interrupted by a signal (-1, EINTR — retry next round)
         }
         auto it = std::find_if(children_.begin(), children_.end(),
                                [pid](const Child& c) { return c.pid == pid; });
         if (it == children_.end()) {
-            continue;  // 非花名册子进程（理论不达）——已收割即可
+            continue;  // Not a roster child (theoretically unreachable) — reaped is enough
         }
         it->alive = false;
         it->pid = -1;
@@ -243,13 +253,15 @@ void Supervisor::poll(std::uint64_t now_ms, std::vector<SupervisorEvent>& out) {
         e.name = it->entry.name;
         e.component_id = it->entry.component_id;
         e.zone_id = it->entry.zone_id;
-        // 退出码：正常退出取 WEXITSTATUS；信号终止取 128+signo（shell 惯例
-        // ——死亡上报 wire 面为 uint32，负值无出口）
+        // Exit code: normal exit takes WEXITSTATUS; termination by signal
+        // takes 128+signo (shell convention — the death-report wire face is
+        // uint32, negative values have no outlet)
         e.exit_code = WIFEXITED(status) ? WEXITSTATUS(status)
                                         : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
         out.push_back(e);
 
-        // 重启裁决：未超限 → 线性退避到点重生；超限 → 放弃
+        // Restart ruling: under the limit → linear backoff then respawn
+        // when due; over the limit → give up
         if (it->restart_count < restart_limit_) {
             ++it->restart_count;
             it->respawn_at_ms =
@@ -265,8 +277,9 @@ void Supervisor::poll(std::uint64_t now_ms, std::vector<SupervisorEvent>& out) {
         }
     }
 
-    // 退避到期重生（rc>0 = 死亡重启路，发 Restarted 事件；rc=0 =
-    // fork 失败重试路，仅 spawn_one 的 Born 事件）
+    // Respawn when the backoff expires (rc>0 = the death-restart path,
+    // emits a Restarted event; rc=0 = the fork-failure retry path, only
+    // spawn_one's Born event)
     for (auto& c : children_) {
         if (!c.alive && c.respawn_at_ms != 0 && now_ms >= c.respawn_at_ms) {
             c.respawn_at_ms = 0;
@@ -315,7 +328,7 @@ bool load_roster(const std::string& path, std::vector<RosterEntry>& out) {
     apollo::core::log::global_log_manager()
         .getDefaultLogger()
         ->error("supervisor not supported on this platform; roster ignored");
-    return true;  // 空表语义：发现面照常
+    return true;  // Empty-roster semantics: the discovery face proceeds as usual
 }
 
 Supervisor::Supervisor(const std::vector<RosterEntry>&, int, std::uint32_t,

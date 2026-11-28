@@ -12,7 +12,8 @@ LinkManager::Managed::Managed(const EndpointConfig& cfg, const LinkManagerConfig
     link_config.route_version = mc.route_version;
     link_config.compat_route_versions = mc.compat_route_versions;
     link_config.authority_epoch = mc.authority_epoch;
-    // active 角色链路在此；passive 的链路族群由 pump 按对端各建（fan-out）。
+    // Active-role links are built here; the passive link family is built per
+    // peer by pump (fan-out).
     if (cfg.role == EndpointRole::kActive) {
         link = std::make_unique<InterServerLink>(link_config);
     }
@@ -27,7 +28,7 @@ bool LinkManager::add_endpoint(const EndpointConfig& endpoint) {
     auto m = std::make_unique<Managed>(endpoint, config_);
     if (m->config.role == EndpointRole::kPassive) {
         if (!m->listener.start(m->config.host, m->config.port)) {
-            return false;  // 配置错误装配期显形
+            return false;  // Configuration errors surface at assembly time
         }
     }
     wire_sink(*m);
@@ -38,7 +39,7 @@ bool LinkManager::add_endpoint(const EndpointConfig& endpoint) {
 
 void LinkManager::wire_sink(Managed& m) {
     if (!m.link) {
-        return;  // passive 端点无本端链路（fan-out 面），事件走 wire_peer_sink
+        return;  // Passive endpoints have no local link (fan-out face); events go through wire_peer_sink
     }
     LinkEventSink sink;
     const std::string name = m.config.name;
@@ -49,7 +50,7 @@ void LinkManager::wire_sink(Managed& m) {
     };
     sink.on_down = [this, name](LinkDownReason reason) {
         if (Managed* m = by_name_[name]) {
-            m->down_pending = true;  // 重拨排程在泵拍（回调无时钟）
+            m->down_pending = true;  // Redial scheduling happens on the pump tick (callbacks have no clock)
         }
         if (down_fn_) {
             down_fn_(name, reason);
@@ -63,10 +64,13 @@ void LinkManager::wire_sink(Managed& m) {
     m.link->set_sink(std::move(sink));
 }
 
-// peer 链事件（fan-out 面）：上线装配位挂在链路 on_up——handle_hello 置
-// kUp 后，同一次 pump 的读批可能紧跟对端补投的业务帧，装配必须在分发前
-// 就位（迁移拍再装就晚了）；断连即以对端自报名出账（握手期坏链无名字，
-// 不出账，走 handshake_failures 计数）。
+// Peer link events (fan-out face): the on-line assembly hook is attached at
+// link on_up — after handle_hello sets kUp, the same pump's read batch may
+// immediately carry business frames delivered by the peer, so assembly must
+// already be in place before dispatch (installing at migration time is too
+// late); on disconnect, accounting uses the peer's self-reported name (a link
+// broken during handshake has no name, is not accounted, and goes through the
+// handshake_failures counter).
 void LinkManager::wire_peer_sink(InterServerLink& peer) {
     LinkEventSink sink;
     sink.on_up = [this, &peer]() {
@@ -93,7 +97,7 @@ void LinkManager::notify_fleet_down(const std::string& name, std::uint64_t /*now
         return;
     }
     Managed& m = *it->second;
-    m.fleet_up = false;  // 死了的进程不拨；在途连接器一并取消
+    m.fleet_up = false;  // Never dial a dead process; cancel any in-flight connector as well
     if (m.dialing) {
         m.connector.cancel();
         m.dialing = false;
@@ -107,7 +111,7 @@ void LinkManager::notify_fleet_up(const std::string& name, std::uint64_t now_ms)
     }
     Managed& m = *it->second;
     m.fleet_up = true;
-    m.consecutive_failures = 0;  // 复活即抢跑：退避复位，立即重拨
+    m.consecutive_failures = 0;  // Revival jumps the gun: reset backoff and redial immediately
     m.next_dial_ms = now_ms;
 }
 
@@ -116,13 +120,16 @@ void LinkManager::pump(std::uint64_t now_ms) {
         Managed& m = *ep;
         switch (m.config.role) {
             case EndpointRole::kActive:
-                // 链路恒泵（对端死亡要靠 EOF/心跳显形）；fleet 闸只管拨号。
+                // Links are always pumped (peer death must surface via EOF or
+                // heartbeat); the fleet gate only governs dialing.
                 pump_active(m, now_ms);
                 break;
             case EndpointRole::kPassive: {
-                // accept 出的每条传输独立成链（fan-out；对端重拨 = 同名新链
-                // 替换旧链，语义见 pump_passive）。accept_factory 在位时把
-                // 裸 fd 换记录层包装（TLS）；包装拒收的连接丢弃不占槽位。
+                // Every accepted transport becomes its own link (fan-out; a
+                // peer redial replaces the old link with a same-named new one,
+                // see pump_passive). When accept_factory is set, swap the raw
+                // fd for a record-layer wrapper (TLS); connections rejected by
+                // the wrapper are dropped and occupy no slot.
                 while (auto transport = m.listener.accept()) {
                     auto wrapped =
                         wrap_with(config_.accept_factory, std::move(transport), m.config);
@@ -142,8 +149,10 @@ void LinkManager::pump(std::uint64_t now_ms) {
 }
 
 void LinkManager::pump_passive(Managed& m, std::uint64_t now_ms) {
-    // staging 推进：握手完迁入 peers（消费者装配分发在迁移前——链路对象
-    // 地址自此稳定）；握手期断连 = 装配级故障计数（魔数/版本失配/握手超时）。
+    // Advance staging: links that finish the handshake migrate into peers
+    // (consumer dispatch is assembled before migration — the link object's
+    // address becomes stable from then on); a disconnect during handshake =
+    // an assembly-level failure (magic/version mismatch or handshake timeout).
     for (auto it = m.staging.begin(); it != m.staging.end();) {
         auto& peer = *it;
         if (!peer->pump(now_ms)) {
@@ -154,12 +163,14 @@ void LinkManager::pump_passive(Managed& m, std::uint64_t now_ms) {
         if (peer->state() == LinkState::kUp) {
             const std::string name = peer->peer_name();
             if (m.peers.erase(name) != 0 && down_fn_) {
-                // 同名替换：旧链退役出账（对端重拨竞速或配置重名——旧链上
-                // 未确认 reliable 不再续传，上层按断连对待）。
+                // Same-name replacement: account for the old link retiring
+                // (peer redial race or duplicate configured name — unacked
+                // reliable traffic on the old link is not carried forward; the
+                // upper layer treats it as a disconnect).
                 down_fn_(name, LinkDownReason::kLocalClose);
             }
             if (up_fn_) {
-                up_fn_(name);  // 装配（peer_fn_）已在链路 on_up 当拍完成
+                up_fn_(name);  // Assembly (peer_fn_) already completed on the same tick at link on_up
             }
             m.peers.emplace(name, std::move(peer));
             it = m.staging.erase(it);
@@ -167,7 +178,8 @@ void LinkManager::pump_passive(Managed& m, std::uint64_t now_ms) {
             ++it;
         }
     }
-    // 已上线 peers：断连即移除（down 事件已由链路 sink 出账）。
+    // Already-up peers: remove on disconnect (the down event is already
+    // accounted for by the link sink).
     for (auto it = m.peers.begin(); it != m.peers.end();) {
         if (it->second->pump(now_ms)) {
             ++it;
@@ -180,10 +192,10 @@ void LinkManager::pump_passive(Managed& m, std::uint64_t now_ms) {
 void LinkManager::pump_active(Managed& m, std::uint64_t now_ms) {
     if (m.down_pending) {
         m.down_pending = false;
-        m.next_dial_ms = now_ms + config_.backoff_initial_ms;  // 断连重拨从 initial 起
+        m.next_dial_ms = now_ms + config_.backoff_initial_ms;  // Redials after a disconnect start from the initial backoff
     }
 
-    // 在途拨号收尾。
+    // Wrap up any dial in flight.
     if (m.dialing) {
         const auto r = m.connector.pump(now_ms);
         if (r == TcpConnector::PumpResult::kConnected) {
@@ -191,8 +203,9 @@ void LinkManager::pump_active(Managed& m, std::uint64_t now_ms) {
                                        m.config);
             m.dialing = false;
             if (transport == nullptr) {
-                // 记录层拒收（如 TLS 装配失败）：按一次拨号失败计，走同
-                // 一退避；不产出半连状态。
+                // The record layer rejected it (e.g. TLS assembly failure):
+                // count one dial failure and use the same backoff; do not
+                // leave a half-connected state.
                 if (m.consecutive_failures < ~std::uint32_t{0}) {
                     ++m.consecutive_failures;
                 }
@@ -200,14 +213,14 @@ void LinkManager::pump_active(Managed& m, std::uint64_t now_ms) {
                 return;
             }
             m.link->attach(std::move(transport), now_ms);
-            m.consecutive_failures = 0;  // 连上即复位退避
+            m.consecutive_failures = 0;  // Connected: reset backoff
         } else if (r == TcpConnector::PumpResult::kFailed) {
             m.connector.cancel();
             m.dialing = false;
             if (m.consecutive_failures < ~std::uint32_t{0}) {
                 ++m.consecutive_failures;
             }
-            schedule_backoff(m, now_ms);  // 指数退避（封顶），到点由下述放行
+            schedule_backoff(m, now_ms);  // Exponential backoff (capped); the gate below lets it through when due
         }
     }
 
@@ -218,15 +231,17 @@ void LinkManager::pump_active(Managed& m, std::uint64_t now_ms) {
         return;
     }
 
-    // 未连：退避到点即拨；编队死亡闸住拨号起点（在途收尾不受影响——
-    // notify_fleet_down 已取消在途连接器）。
+    // Not connected: dial as soon as backoff expires; fleet death gates the
+    // start of a dial (wrapping up one already in flight is unaffected —
+    // notify_fleet_down has already cancelled the in-flight connector).
     if (m.fleet_up && now_ms >= m.next_dial_ms) {
         if (m.connector.start(m.config.host, m.config.port, m.config.connect_timeout_ms,
                               now_ms)) {
             m.dialing = true;
             ++m.attempts;
         } else {
-            // 装配级失败（名字解析）：按一次失败计，走同一退避。
+            // Assembly-level failure (name resolution): count one failure and
+            // use the same backoff.
             if (m.consecutive_failures < ~std::uint32_t{0}) {
                 ++m.consecutive_failures;
             }
@@ -242,10 +257,11 @@ std::unique_ptr<ILinkTransport> LinkManager::wrap_with(
         return nullptr;
     }
     if (!factory) {
-        return raw;  // 未注入 = 明文 TCP（现状语义）
+        return raw;  // No factory injected = plaintext TCP (current semantics)
     }
-    // take_transport()/accept() 产出恒为 TcpTransport（本模块底座）——
-    // fd 移交后包装工厂接管所有权（含失败路径的关闭责任）。
+    // take_transport()/accept() always yield TcpTransport (this module's
+    // base) — once the fd is handed over, the wrapper factory takes ownership
+    // (including the duty to close it on failure paths).
     auto* tcp = static_cast<TcpTransport*>(raw.get());
     const int fd = tcp->releaseFd();
     if (fd < 0) {
@@ -263,10 +279,13 @@ void LinkManager::schedule_backoff(Managed& m, std::uint64_t now_ms) {
 }
 
 InterServerLink* LinkManager::find_staging_peer(Managed& m, const std::string& name) {
-    // 握手完毕（kUp）但尚未迁入 peers 的链（读批竞速窗：HELLO 后同一读批
-    // 紧跟业务帧——分发发生在 staging 泵内，此时按名回执查 peers 落空，
-    // wire_peer_sink 注记）。链路对象地址随 unique_ptr 迁移不挪，返回语义
-    // 与已注册 peer 同；仍在握手（无名）的不算。
+    // Links that finished the handshake (kUp) but have not migrated into peers
+    // yet (read-batch race window: a business frame can follow HELLO in the
+    // same read batch — dispatch happens inside the staging pump, when a
+    // name-based lookup in peers misses; see the wire_peer_sink note). The
+    // link object's address does not move with unique_ptr migration, so the
+    // return semantics match a registered peer; links still handshaking
+    // (unnamed) do not count.
     for (auto& s : m.staging) {
         if (s->state() == LinkState::kUp && s->peer_name() == name) {
             return s.get();
@@ -276,10 +295,12 @@ InterServerLink* LinkManager::find_staging_peer(Managed& m, const std::string& n
 }
 
 InterServerLink* LinkManager::link(const std::string& name) {
-    // 端点名命中的：active → 本端链路；passive → 先按对端自报名直查（fan-out
-    // 面：端点名与对端名同名时，多 peer 场景须按名消歧而非拒答——否则第二
-    // 条对端链上线即吞掉全部按端点名回执），再单 peer 兜底（1:1 场景端点名
-    // = 对端名）。
+    // If the endpoint name matches: active → the local link; passive → first
+    // look up directly by the peer's self-reported name (fan-out face: when
+    // the endpoint name and peer name coincide, disambiguate by name in
+    // multi-peer setups instead of refusing — otherwise the second peer link
+    // to come up would swallow all endpoint-name-based receipts), then fall
+    // back to the single peer (in 1:1 setups endpoint name = peer name).
     auto it = by_name_.find(name);
     if (it != by_name_.end()) {
         Managed& m = *it->second;
@@ -287,17 +308,18 @@ InterServerLink* LinkManager::link(const std::string& name) {
             return m.link.get();
         }
         if (auto p = m.peers.find(name); p != m.peers.end()) {
-            return p->second.get();  // 对端自报名与端点名同链路名：按名精确消歧
+            return p->second.get();  // Peer self-reported name equals the endpoint name: exact name disambiguation
         }
         if (m.peers.size() == 1) {
             return m.peers.begin()->second.get();
         }
         if (auto* s = find_staging_peer(m, name)) {
-            return s;  // 竞速窗兜底（1:1 场景读批同拍分发）
+            return s;  // Race-window backstop (1:1 setup with dispatch in the same read batch)
         }
         return nullptr;
     }
-    // 对端自报名直查（fan-out 面：peer 名不是端点名，逐 passive 端点找）。
+    // Direct lookup by the peer's self-reported name (fan-out face: the peer
+    // name is not an endpoint name, so search each passive endpoint).
     for (auto& ep : endpoints_) {
         if (ep->config.role != EndpointRole::kPassive) {
             continue;
@@ -306,7 +328,7 @@ InterServerLink* LinkManager::link(const std::string& name) {
             return p->second.get();
         }
         if (auto* s = find_staging_peer(*ep, name)) {
-            return s;  // fan-out 同拍竞速窗兜底
+            return s;  // Fan-out same-tick race-window backstop
         }
     }
     return nullptr;

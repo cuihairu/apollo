@@ -2,14 +2,18 @@
 
 #if !defined(_WIN32)
 
-// cell 侧注册真实实现（L101 注册次切片）：LinkManager active 端点拨 World
-// M1 受理面 + 契约 wire 960/961。机制零内部线程——泵由宿主（cell 角色
-// pre-tick 钩子）驱动，960 发送与 961 记账都发生在宿主泵上下文内。
+// The real cell-side registration implementation (L101 registration sub-slice):
+// a LinkManager active endpoint dials World's M1 acceptance surface and speaks
+// contract wire 960/961. The mechanism has zero internal threads — the pump is
+// driven by the host (the cell role's pre-tick hook), and both the 960 send and
+// the 961 bookkeeping happen inside the host pump context.
 //
-// 锁面：state_ 与自报面（排空/负载/就绪）跨线程读写（state() 观测面），
-// mutex 只守这几个字段——不跨 manager_->pump() 持锁（961 handler 在 pump
-// 内同步回调，重入取锁即死锁）；manager_ 生命周期归宿主泵线程（start/
-// stop/pump 同线程），免锁访问。
+// Locking surface: state_ and the self-reported fields (drain / load / ready) are
+// read and written across threads (the state() observation surface); the mutex
+// guards only those few fields — never hold it across manager_->pump() (the 961
+// handler calls back synchronously inside the pump, so re-entering the lock would
+// deadlock). manager_ lives on the host pump thread (start/stop/pump on the same
+// thread) and is accessed without the lock.
 
 #include "apollo/net/link/link_manager.hpp"
 #include "apollo/net/link/route_json.hpp"
@@ -53,15 +57,16 @@ public:
     explicit CellRegisterClientImpl(CellRegisterConfig config)
         : config_(std::move(config)) {
         if (config_.start_epoch == 0) {
-            config_.start_epoch = steady_now_ms();  // 自铸（单调，重启必增）
+            config_.start_epoch = steady_now_ms();  // self-minted (monotonic, strictly increases on restart)
         }
     }
 
     bool start() override {
         if (manager_) {
-            return true;  // 已在运行（幂等）
+            return true;  // already running (idempotent)
         }
-        // 入口校验显形（配置缺位/路由表不可读 = 拒起，不带隐式回退）
+        // Make entry validation visible (missing config / unreadable route table = refuse to
+        // start, no implicit fallback)
         if (config_.world_host.empty() || config_.world_port == 0
             || config_.cell_id == 0 || config_.route_json.empty()) {
             return false;
@@ -80,14 +85,14 @@ public:
         }
 
         link::LinkManagerConfig mc;
-        mc.self_name = "cell-" + std::to_string(config_.cell_id);  // peer 自报名
+        mc.self_name = "cell-" + std::to_string(config_.cell_id);  // self-reported peer name
         mc.route_version = link::route_version_from_hash(route_table_->schema_hash());
         mc.compat_route_versions = link::compat_route_versions_from_env();
-        mc.authority_epoch = config_.authority_epoch;  // 0 = 进程自铸
+        mc.authority_epoch = config_.authority_epoch;  // 0 = self-minted by the process
         manager_ = std::make_unique<link::LinkManager>(mc);
 
         link::EndpointConfig ep;
-        ep.name = "world";  // 对端组件名（World M1 端点 self_name）
+        ep.name = "world";  // peer component name (World M1 endpoint self_name)
         ep.host = config_.world_host;
         ep.port = config_.world_port;
         ep.role = link::EndpointRole::kActive;
@@ -96,9 +101,10 @@ public:
             route_table_.reset();
             return false;
         }
-        // active 端点链路对象随 add_endpoint 即在且重连复用同链——分发面一次
-        // 装配即可（passive fan-out 的 peer_listener 场景不适用，见
-        // link_manager.hpp 头注）。
+        // The active endpoint's link object exists as soon as add_endpoint runs and
+        // reconnects reuse the same link, so wiring the dispatch surface once is enough
+        // (the peer_listener scenario of passive fan-out does not apply; see the
+        // link_manager.hpp header note).
         auto& dispatcher = manager_->link("world")->dispatcher();
         dispatcher.set_route_table(route_table_.get());
         dispatcher.allow_domain("internal");
@@ -145,18 +151,21 @@ public:
         down_since_ms_ = 0;
         freeze_signaled_ = false;
         std::lock_guard<std::mutex> lock(state_mutex_);
-        state_.frozen = false;  // 宿主意图停机：冻结态随新生命周期重置
+        state_.frozen = false;  // host-intended shutdown: frozen state resets with the new lifecycle
     }
 
     void pump(std::uint64_t now_ms) override {
         if (!manager_) {
             return;
         }
-        manager_->pump(now_ms);  // 961 记账在 handle_reply 内自取锁
+        manager_->pump(now_ms);  // 961 bookkeeping takes the lock itself inside handle_reply
         const bool up = link_up();
-        // 失联宽限（L101 失联策略切片）：down 起算（曾 up 过的失联期），
-        // 超窗冻结一次；kUp 清零重起算（解冻仍需 961 复核——见 handle_reply，
-        // 链路恢复本身不解冻）。从未连上不算失联（无既有授权可失）。
+        // Lost-link grace (L101 lost-link policy slice): counted from the moment of
+        // down (a loss period after having been up at least once); freeze once when
+        // the window is exceeded. kUp clears the counter and restarts the count
+        // (unfreezing still requires a 961 re-adjudication — see handle_reply; link
+        // recovery alone does not unfreeze). Never having connected does not count
+        // as lost link (there is no existing authorization to lose).
         if (up) {
             down_since_ms_ = 0;
         } else {
@@ -168,9 +177,11 @@ public:
                 fire_freeze(LinkFreezeReason::kGraceExpired);
             }
         }
-        // kUp 跃迁（首连/断链重连）即发 960；up 期间周期心跳（heartbeat_ms
-        // 间隔）重发 960——幂等刷新 World 侧 last-heard，兼作 961 回执丢失的
-        // 重试（重发裁决在受理面幂等，不重试风暴）。
+        // A kUp transition (first connection / reconnect after loss) sends 960
+        // immediately; while up, a periodic heartbeat (heartbeat_ms interval) re-sends
+        // 960 — an idempotent refresh of World's last-heard that also retries a lost
+        // 961 receipt (re-send adjudication is idempotent on the acceptance side, so
+        // no retry storm).
         if (up && !up_seen_) {
             up_seen_ = true;
             send_register(now_ms);
@@ -264,19 +275,20 @@ private:
             return;
         }
         std::vector<wire::FieldValue> f(11);
-        f[0].integer = static_cast<std::int64_t>(++next_request_id_);  // 0 保留
+        f[0].integer = static_cast<std::int64_t>(++next_request_id_);  // 0 reserved
         f[1].integer = static_cast<std::int64_t>(config_.cell_id);
         f[2].integer = static_cast<std::int64_t>(config_.start_epoch);
         f[3].text = config_.advertise_host;
         f[4].integer = config_.advertise_port;
-        f[5].integer = config_.capabilities;  // 声明能力位（L134；0 = 未声明）
+        f[5].integer = config_.capabilities;  // declared capability bits (L134; 0 = none declared)
         f[6].integer = config_.declared_compat != 0 ? config_.declared_compat
                                                     : contract_compat_projection();
-        // 契约兼容投影（同批声明；0 配置 = 本进程投影，显式值 = e2e 注错缝）
-        f[7].integer = reported_load();       // 负载（宿主注入；0 = 空载缺省）
+        // Contract compat projection (declared in the same batch; config 0 = this
+        // process's projection, an explicit value = e2e fault-injection seam)
+        f[7].integer = reported_load();       // load (injected by the host; 0 = idle default)
         f[8].integer = reported_drain_state();
-        f[9].integer = reported_ready() ? 1 : 0;  // 就绪 = 内核可分配（冻结即让位）
-        f[10].text = config_.credential;       // 启动凭据自证（L109 认证凭据面）
+        f[9].integer = reported_ready() ? 1 : 0;  // ready = kernel may be assigned (frozen means yield)
+        f[10].text = config_.credential;       // self-asserted startup credential (L109 credential surface)
         std::vector<std::uint8_t> payload;
         if (!wire::encode_payload(kRegisterRequestId, f, payload)) {
             return;
@@ -284,9 +296,9 @@ private:
         if (l->send(kRegisterRequestId, payload.data(), payload.size(),
                     link::SendClass::kReliable)
             != link::SendCode::kAccepted) {
-            return;  // 队列满等瞬态——下个跃迁/心跳拍再发
+            return;  // transient such as a full queue — resend on the next transition/heartbeat beat
         }
-        last_send_ms_ = steady_now_ms();  // 心跳节拍基准（发送成功才推进）
+        last_send_ms_ = steady_now_ms();  // heartbeat beat reference (advanced only on successful send)
         std::lock_guard<std::mutex> lock(state_mutex_);
         state_.sent = true;
         ++state_.attempts;
@@ -296,13 +308,16 @@ private:
         std::vector<wire::FieldValue> fields;
         if (!wire::decode_payload(kRegisterReplyId, data, size, fields)
             || fields.size() != 6) {
-            return;  // 残帧 = 尽力面丢弃（账不动；受理面已计拒收）
+            return;  // truncated frame = dropped on the best-effort surface (ledger untouched;
+                     // the acceptance side has already counted the rejection)
         }
-        // 裁决记账 + 失联复核（L101 失联切片）：受理（code 1/2）= World 重新
-        // 认可本端 → 若曾冻结则触发解冻（链路恢复本身不解冻——复核以裁决
-        // 为准）；code 3（旧代次被替换）/ code 5（契约兼容投影不符）/
-        // code 6（凭据失配）= World 已隔离本执行端 → 自冻结，不得继续产生
-        // 权威副作用。监听器锁外回调。
+        // Adjudication bookkeeping + lost-link re-check (L101 lost-link slice): accepted
+        // (code 1/2) = World re-approves this endpoint → trigger unfreeze if it was
+        // frozen (link recovery alone does not unfreeze — the re-check defers to the
+        // adjudication); code 3 (stale epoch replaced) / code 5 (contract compat
+        // projection mismatch) / code 6 (credential mismatch) = World has quarantined
+        // this executor → self-freeze, and it must keep producing no authoritative side
+        // effects. Listeners are called back outside the lock.
         const bool accepted = fields[1].integer != 0;
         const auto code = static_cast<std::int32_t>(fields[2].integer);
         LinkFreezeListener freeze_fn;
@@ -339,17 +354,21 @@ private:
         if (freeze_fn) {
             freeze_fn(freeze_reason);
         }
-        // 967 自报（批B 对账上行面）：每次 961 受理后逐自有归属条目重发
-        //（幂等——World 受理面裁决表 match 分支静默；重启窗 World 凭此对账）。
+        // 967 self-report (batch B reconciliation uplink): after every 961 acceptance,
+        // re-send one report per owned assignment (idempotent — the match branch of
+        // World's acceptance adjudication table is silent; across a restart window
+        // World reconciles from these).
         if (accepted) {
             send_space_reports();
         }
     }
 
     void handle_assign(const std::uint8_t* data, std::size_t size) {
-        // 962 分配应用面（L101 分配面首切片）：每 Space 版本前进才触发监听
-        //（World 每次受理重推当前分配，重推同版本 = 幂等不触发）；残帧尽力
-        // 面丢弃。锁外回调（监听器不得重入泵面）。
+        // 962 assignment application surface (L101 first assignment slice): the listener
+        // fires only when a Space's version advances (World re-pushes the current
+        // assignment on every acceptance, so a same-version re-push = idempotent and
+        // does not fire); truncated frames are dropped on the best-effort surface.
+        // Callback outside the lock (listeners must not re-enter the pump surface).
         std::vector<wire::FieldValue> fields;
         if (!wire::decode_payload(kSpaceAssignId, data, size, fields)
             || fields.size() != 5) {
@@ -367,15 +386,20 @@ private:
             const auto it = applied_assigns_.find(rec.space_id);
             if (it != applied_assigns_.end()) {
                 const bool version_advances = rec.version > it->second.version;
-                // 释放墓碑放行（L134 两 cell 回收确认批）：release 版本不变
-                //（owner=0，D03 设计「释放 版本不变」），同版本 ready=0 撤销
-                // 标记会被版本闸吞——原主永远收不到释放通知（beginCellRetire
-                // 注记的「随下次重认领收敛」在 retire/无合格候选时永不收敛）。
-                // 放行 ready 1→0 迁移一次（释放事件）；落库后本端 ready=0，
-                // 后续同版本重推再被闸（不重放不重发 969）。
+                // Release tombstone pass-through (L134 two-cell reclaim confirmation
+                // batch): a release keeps the version unchanged (owner=0, D03 design
+                // "release keeps the version"), so a same-version ready=0 revocation
+                // marker would be swallowed by the version gate — the previous owner
+                // would never receive the release notification (the "converges on the
+                // next re-claim" note in beginCellRetire never converges when retired
+                // or when no eligible candidate exists). Pass through a ready 1→0
+                // transition once (the release event); after it lands, this endpoint's
+                // ready=0 and later same-version re-pushes are gated again (no replay,
+                // no duplicate 969).
                 const bool release_tombstone = !rec.ready && it->second.ready;
                 if (!version_advances && !release_tombstone) {
-                    return;  // 重推/旧推——版本不前进且非释放迁移不触发
+                    return;  // re-push / stale push — version does not advance and this is not a
+                             // release transition, so do not fire
                 }
             }
             applied_assigns_[rec.space_id] = rec;
@@ -388,8 +412,10 @@ private:
     }
 
     void handle_debug_eval(const std::uint8_t* data, std::size_t size) {
-        // 944 请求转发受理（切片2）：World 端经注册连接反向发送；cell 宿主
-        // 处理后回 945。残帧/无监听器 = 尽力面丢弃（管理面超时重发裁决）。
+        // 944 request-forwarding acceptance (slice 2): World sends it back over the
+        // registration connection; the cell host handles it and replies 945. Truncated
+        // frame / no listener = dropped on the best-effort surface (the management
+        // surface re-sends on timeout as its adjudication).
         std::vector<wire::FieldValue> fields;
         if (!wire::decode_payload(kDebugEvalRequestId, data, size, fields)
             || fields.size() != 3) {
@@ -455,8 +481,9 @@ private:
     }
 
     void handle_intent_payload(const std::uint8_t* data, std::size_t size) {
-        // 932 internal_envelope 原始 payload（切片2 World→cell 意图转发）：
-        // 原样交给 cell 宿主解包投递内核。空/无监听器 = 尽力面丢弃。
+        // Raw 932 internal_envelope payload (slice 2 World→cell intent forwarding):
+        // handed as-is to the cell host to unpack and deliver into the kernel.
+        // Empty / no listener = dropped on the best-effort surface.
         if (data == nullptr || size == 0) {
             return;
         }
@@ -471,10 +498,12 @@ private:
     }
 
     void send_space_reports() {
-        // 967 逐条目上发（批B 对账上行面）：自有归属（owner=本 cell 且 ready）
-        // 各一帧——生成链无重复组，条目数即帧数。泵上下文（handle_reply 内）
-        // 锁外读副本后逐帧 Reliable 发送；链路非 kUp = 尽力面跳过（下次 961
-        // 受理重报，幂等）。
+        // 967 per-entry uplink (batch B reconciliation uplink): one frame per owned
+        // assignment (owner = this cell and ready) — the generation chain has no
+        // duplicate groups, so the entry count equals the frame count. In pump context
+        // (inside handle_reply), read a copy outside the lock then send each frame
+        // Reliable; link not kUp = skipped on the best-effort surface (re-reported on
+        // the next 961 acceptance, idempotent).
         auto* l = manager_ ? manager_->link("world") : nullptr;
         if (l == nullptr || l->state() != link::LinkState::kUp) {
             return;
@@ -510,7 +539,7 @@ private:
         auto* l = manager_ ? manager_->link("world") : nullptr;
         if (l == nullptr || result.eval_id == 0
             || l->state() != link::LinkState::kUp) {
-            return;  // 尽力面（World 侧超时重发裁决）
+            return;  // best-effort (World re-sends on timeout as its adjudication)
         }
         std::vector<wire::FieldValue> f(4);
         f[0].integer = static_cast<std::int64_t>(result.eval_id);
@@ -570,9 +599,10 @@ private:
 
     void sendIntentAck(std::uint64_t request_id, std::int32_t code,
                        const std::string& message) override {
-        // 意图延时应答（切片2 意图转发回程）：Reliable 发回 World，World
-        // 的 M1LinkServer 经 gateway_link() 转发 gateway。链路未连 = 尽力
-        // 面（gateway pending-reply 超时面裁决）。
+        // Deferred intent reply (slice 2 intent-forwarding return path): sent back
+        // Reliable to World, whose M1LinkServer forwards it to the gateway via
+        // gateway_link(). Link not connected = best-effort (adjudicated by the
+        // gateway's pending-reply timeout surface).
         auto* l = manager_ ? manager_->link("world") : nullptr;
         if (l == nullptr || request_id == 0
             || l->state() != link::LinkState::kUp) {
@@ -592,9 +622,9 @@ private:
 
     void sendClientDeliver(std::uint64_t session_id, std::uint32_t gateway_id,
                            const std::vector<std::uint8_t>& payload) override {
-        // 939 client_deliver 下行（切片3 独立 cell 回程）：Reliable 发回
-        // World，World 的 M1LinkServer 经 gateway_link() 转发 gateway。
-        // 链路未连/空帧 = 尽力面静默。
+        // 939 client_deliver downlink (slice 3 standalone-cell return path): sent back
+        // Reliable to World, whose M1LinkServer forwards it to the gateway via
+        // gateway_link(). Link not connected / empty frame = silent best-effort.
         auto* l = manager_ ? manager_->link("world") : nullptr;
         if (l == nullptr || payload.empty()
             || l->state() != link::LinkState::kUp) {
@@ -613,11 +643,13 @@ private:
     }
 
     void sendSpaceReclaim(std::uint64_t space_id) override {
-        // 969 远端销毁回执（L134 两 cell 回收确认批）：本地 remove_space
-        // 成功（scene 已销毁）后 Reliable 发回 World——World 凭此确认远端
-        // 回收已生效（D14 断言 #4）。链路未连 = 尽力面跳过（无专用下行，
-        // 漏收的确认随后续回收重发）。cell_id/start_epoch 与 960 同源
-        //（config_ 自报面，World 侧登记裁决同 967）。
+        // 969 remote-destruction receipt (L134 two-cell reclaim confirmation batch):
+        // after the local remove_space succeeds (scene destroyed), sent back Reliable
+        // to World — World uses it to confirm the remote reclaim has taken effect
+        // (D14 assertion #4). Link not connected = skipped on the best-effort surface
+        // (no dedicated downlink; a missed confirmation is re-sent with a later
+        // reclaim). cell_id/start_epoch come from the same source as 960 (the config_
+        // self-report surface; World's registration adjudication is the same as 967).
         auto* l = manager_ ? manager_->link("world") : nullptr;
         if (l == nullptr || space_id == 0 || l->state() != link::LinkState::kUp) {
             return;
@@ -651,7 +683,8 @@ private:
     }
 
     void fire_freeze(LinkFreezeReason reason) {
-        // 每失联期一次（宿主侧不重复处理）；泵上下文锁外回调。
+        // Once per loss period (the host side does not re-handle it); callback outside
+        // the lock in pump context.
         freeze_signaled_ = true;
         LinkFreezeListener fn;
         {
@@ -666,25 +699,25 @@ private:
 
     CellRegisterConfig config_;
     std::unique_ptr<link::RouteTable> route_table_;
-    std::unique_ptr<link::LinkManager> manager_;  // 宿主泵线程生命周期
+    std::unique_ptr<link::LinkManager> manager_;  // lifetime on the host pump thread
     bool up_seen_ = false;
-    std::uint64_t last_send_ms_ = 0;  // 最近一次 960 发送成功时刻（心跳节拍基准）
-    std::uint64_t next_request_id_ = 0;  // 0 保留，从 1 起单调
-    std::uint64_t down_since_ms_ = 0;  // 失联起算（曾 up；kUp 清零——L101 失联切片）
-    bool freeze_signaled_ = false;     // 失联/隔离冻结已触发（解冻随 961 复核受理）
+    std::uint64_t last_send_ms_ = 0;  // last successful 960 send instant (heartbeat beat reference)
+    std::uint64_t next_request_id_ = 0;  // 0 reserved, monotonic from 1
+    std::uint64_t down_since_ms_ = 0;  // lost-link start instant (after having been up; kUp clears it — L101 lost-link slice)
+    bool freeze_signaled_ = false;     // lost-link/quarantine freeze already fired (unfreeze follows a 961 re-adjudicated acceptance)
     mutable std::mutex state_mutex_;
-    CellRegisterState state_;        // 泵上下文写 / 任意线程读
-    std::int32_t reported_drain_state_ = 0;  // 宿主写 / 泵上下文读
-    std::int32_t reported_load_ = 0;          // 宿主写 / 泵上下文读（0 = 空载缺省）
-    bool reported_ready_ = true;              // 宿主写 / 泵上下文读（true = 可分配缺省）
-    SpaceAssignListener assign_listener_;            // 宿主装配 / 泵上下文读
-    DebugEvalListener debug_eval_listener_;          // 宿主装配 / 泵上下文读
-    ModuleRolloutListener module_rollout_listener_;  // 宿主装配 / 泵上下文读
-    WorldDrainListener world_drain_listener_;        // 宿主装配 / 泵上下文读
-    IntentPayloadListener intent_listener_;          // 宿主装配 / 泵上下文读
-    LinkFreezeListener freeze_listener_;             // 宿主装配 / 泵上下文读
-    ReadmitListener readmit_listener_;               // 宿主装配 / 泵上下文读
-    std::map<std::uint64_t, SpaceAssignRecord> applied_assigns_;  // space → 已应用视图
+    CellRegisterState state_;        // written in pump context / read from any thread
+    std::int32_t reported_drain_state_ = 0;  // host writes / pump context reads
+    std::int32_t reported_load_ = 0;          // host writes / pump context reads (0 = idle default)
+    bool reported_ready_ = true;              // host writes / pump context reads (true = assignable default)
+    SpaceAssignListener assign_listener_;            // host wires / pump context reads
+    DebugEvalListener debug_eval_listener_;          // host wires / pump context reads
+    ModuleRolloutListener module_rollout_listener_;  // host wires / pump context reads
+    WorldDrainListener world_drain_listener_;        // host wires / pump context reads
+    IntentPayloadListener intent_listener_;          // host wires / pump context reads
+    LinkFreezeListener freeze_listener_;             // host wires / pump context reads
+    ReadmitListener readmit_listener_;               // host wires / pump context reads
+    std::map<std::uint64_t, SpaceAssignRecord> applied_assigns_;  // space → applied view
 };
 
 } // namespace
@@ -703,8 +736,9 @@ std::unique_ptr<CellRegisterClient> makeCellRegisterClient(CellRegisterConfig co
 #else // _WIN32
 
 std::unique_ptr<CellRegisterClient> makeCellRegisterClient(CellRegisterConfig /*config*/) {
-    // link TCP 底座不进 M1 批（POSIX only）——Windows 退 null 桩（缝缺省
-    // 实现：start true / 泵空转 / 账面恒零），消费面无 #if。
+    // The link TCP base is not in the M1 batch (POSIX only) — Windows falls back to a
+    // null stub (seam default implementation: start true / pump no-op / counters
+    // always zero); consumers need no #if.
     return std::make_unique<CellRegisterClient>();
 }
 

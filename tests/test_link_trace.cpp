@@ -1,17 +1,22 @@
-// trace 子集原语测试（LinkTraceTests，P3-3 批 · 语义层）。
+// trace subset primitive tests (LinkTraceTests, P3-3 batch, semantics layer).
 //
-// 覆盖（logging.md §5.1 trace 子集 + remote-entity-call 信封缝）：
-//   1. traceparent_roundtrip：W3C 向量往返 + 采样位；形非法拒（长度/
-//      版本/大写/零 id）；
-//   2. hex_roundtrip：小写往返 + 严格拒；
-//   3. sampler：确定性 every-Nth 精确命中数 + env 覆写（POSIX 面）；
-//   4. envelope_roundtrip：12 字段全量往返 + 空 trace 变体 + wire 层
-//      叠信封互证（send/receive 全链形）；
-//   5. envelope_rejects：trace 长度/半带/payload 短 u16/残帧拒；
-//   6. span_emission：sink 缝仅 sampled+trace 发射、异常吞掉、行格式；
-//   7. span_id：多线程生成唯一。
+// Covers (logging.md §5.1 trace subset + the remote-entity-call envelope seam):
+//   1. traceparent_roundtrip: W3C vector round-trip + the sampling bit;
+//      malformed shapes rejected (length/version/uppercase/zero id);
+//   2. hex_roundtrip: lowercase round-trip + strict rejection;
+//   3. sampler: deterministic every-Nth exact hit count + env override
+//      (POSIX face);
+//   4. envelope_roundtrip: all 12 fields round-trip + an empty-trace variant
+//      + cross-verification of the wire layer stacking the envelope (the
+//      full send/receive shape);
+//   5. envelope_rejects: bad trace length / half-band / payload shorter than
+//      the u16 id / truncated frames rejected;
+//   6. span_emission: the sink seam emits only when sampled+trace, exceptions
+//      swallowed, line format;
+//   7. span_id: unique across multithreaded generation.
 //
-// 单线程面（除 span_id 并发生成）；无网络无泵——纯值面。
+// Single-threaded face (except concurrent span_id generation); no network and
+// no pump -- a pure value face.
 
 #include "apollo/net/linktrace/envelope.hpp"
 #include "apollo/net/linktrace/span_emitter.hpp"
@@ -57,7 +62,7 @@ trace::TraceContext make_context(const char* trace_hex, const char* span_hex, bo
 }
 
 bool test_traceparent_roundtrip() {
-    // W3C 规范示例向量
+    // W3C spec example vectors
     auto ctx = make_context("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true);
     TEST_ASSERT(ctx.has_trace(), "known vector should have trace");
     TEST_ASSERT(trace::to_traceparent(ctx) ==
@@ -78,7 +83,7 @@ bool test_traceparent_roundtrip() {
                 "canonical sampled parse");
     TEST_ASSERT(back.sampled, "sampled flag parse");
 
-    // 形非法面：长度 / 版本 / 大写 / 缺划 / 零 id
+    // Malformed-shape face: length / version / uppercase / missing dashes / zero id
     TEST_ASSERT(!trace::from_traceparent("", back), "empty rejected");
     TEST_ASSERT(!trace::from_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
                                          back),
@@ -99,8 +104,9 @@ bool test_traceparent_roundtrip() {
                     "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", back),
                 "zero parent-id rejected");
 
-    // 零 trace 上下文：has_trace false；串面序列化为零 trace-id（消费面
-    // 先查 has_trace，W3C 禁零由解析面把守）
+    // Zero trace context: has_trace false; the string face serializes to a zero
+    // trace-id (the consuming face checks has_trace first; the W3C zero ban is
+    // enforced by the parsing face)
     trace::TraceContext empty{};
     TEST_ASSERT(!empty.has_trace(), "default ctx has no trace");
     return true;
@@ -143,7 +149,7 @@ bool test_sampler() {
                 "unset env yields default");
 
 #if !defined(_WIN32)
-    // dev 覆写面（POSIX setenv；Windows CI 跳过——env 口径 POSIX 实证）
+    // dev override face (POSIX setenv; skipped on Windows CI -- the env contract is proven on POSIX)
     setenv("APOLLO_TRACE_SAMPLE_RATE", "1", 1);
     TEST_ASSERT(trace::sample_rate_from_env() == 1, "env override to 1");
     setenv("APOLLO_TRACE_SAMPLE_RATE", "8", 1);
@@ -165,7 +171,7 @@ bool test_sampler() {
 trace::EnvelopeFields make_full_envelope() {
     trace::EnvelopeFields env{};
     env.message_type = trace::EnvelopeKind::EntityMethodCall;
-    env.flags = trace::kFlagSampled;  // 规范形：pack 按 sampled 落位，往返同值
+    env.flags = trace::kFlagSampled;  // Canonical shape: pack sets the slot from sampled, round-trips to the same value
     env.request_id = 42;
     env.source_app = "gateway#1";
     env.target_app = "cell#1";
@@ -174,9 +180,9 @@ trace::EnvelopeFields make_full_envelope() {
     env.route_version = 7;
     env.authority_epoch = 3;
     env.trace = make_context("000102030405060708090a0b0c0d0e0f", "0102030405060708", true);
-    env.payload = {0x2c, 0x01, 0xde, 0xad, 0xbe, 0xef};  // 内层 id 0x012c + 体
-    env.cell_id = 21;        // 多 cell 批：路由提示（目标 cell）
-    env.space_id = 7;        // 多 cell 批：路由提示（目标空间）
+    env.payload = {0x2c, 0x01, 0xde, 0xad, 0xbe, 0xef};  // Inner id 0x012c + body
+    env.cell_id = 21;        // Multi-cell batch: routing hint (target cell)
+    env.space_id = 7;        // Multi-cell batch: routing hint (target space)
     return env;
 }
 
@@ -203,7 +209,7 @@ bool test_envelope_roundtrip() {
     TEST_ASSERT(envelope_equal(env, out), "full envelope roundtrip");
     TEST_ASSERT(out.trace.sampled, "sampled flag echoed");
 
-    // 内层载荷拆装（收端剥 u16 id → decode_payload 同形）
+    // Inner payload packing/unpacking (the receive side strips the u16 id -> the same shape passed to decode_payload)
     std::uint16_t inner_id = 0;
     const std::uint8_t* body = nullptr;
     std::size_t body_size = 0;
@@ -211,19 +217,20 @@ bool test_envelope_roundtrip() {
     TEST_ASSERT(inner_id == 0x012c, "inner id little-endian");
     TEST_ASSERT(body_size == 4 && body[0] == 0xde, "inner body view");
 
-    // 空 trace 变体：无 trace 载体 + 采样位强制清零
+    // Empty-trace variant: no trace carrier + sampling bit forced to zero
     auto bare = make_full_envelope();
     bare.trace = trace::TraceContext{};
-    bare.trace.sampled = true;  // 无载体采不动——pack 落位 0
+    bare.trace.sampled = true;  // No carrier means it cannot be sampled -- pack sets the slot to 0
     TEST_ASSERT(trace::pack_envelope(bare, packed), "pack bare envelope");
     TEST_ASSERT(trace::unpack_envelope(packed.data(), packed.size(), out), "unpack bare envelope");
     TEST_ASSERT(!out.trace.has_trace(), "bare has no trace");
     TEST_ASSERT(out.flags == 0, "sampled bit forced off without trace");
     TEST_ASSERT(!out.trace.sampled, "sampled off without trace");
 
-    // wire 层互证：pack 产物 → link 信封（u16 id + 载荷）→ 收端剥 u16
-    // 后字段载荷原样（send/receive 全链形）。packed 已被空 trace 变体
-    // 复用——全量形重打包。
+    // Cross-verification at the wire layer: pack output -> link envelope (u16 id
+    // + payload) -> the receive side strips the u16, then field payloads are
+    // byte-identical (the full send/receive shape). packed was reused by the
+    // empty-trace variant -- repack the full shape here.
     TEST_ASSERT(trace::pack_envelope(env, packed), "repack full envelope");
     std::vector<std::uint8_t> linked =
         wire::append_envelope(id_of(MsgId::internal_envelope), packed);
@@ -236,11 +243,12 @@ bool test_envelope_roundtrip() {
     return true;
 }
 
-// 旧端信封（12 字段，多 cell 批前）解码缺省路由提示 0——混编滚动升级
-//（旧 gateway → 新 World）照收不误，World 按首就绪回退。
+// A legacy-end envelope (12 fields, from before multi-cell batches) decodes
+// with a default routing hint of 0 -- mixed rolling upgrades (old gateway ->
+// new World) are still accepted, and World falls back to the first ready one.
 bool test_envelope_legacy_12_field() {
     std::cout << "Running: test_envelope_legacy_12_field..." << std::endl;
-    // 手构 12 字段旧端帧（旧 to_wire_fields 序：…payload 收尾）
+    // Hand-built 12-field legacy frame (old to_wire_fields order: ... payload last)
     std::vector<wire::FieldValue> f12(12);
     f12[0].integer = static_cast<std::int64_t>(trace::EnvelopeKind::EntityMethodCall);
     f12[1].integer = trace::kFlagSampled;
@@ -256,8 +264,9 @@ bool test_envelope_legacy_12_field() {
     f12[10].bytes = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
     f12[11].bytes = {0x2c, 0x01, 0xde, 0xad};
     std::vector<std::uint8_t> raw;
-    // encode_payload 按当前契约 14 字段定案；旧端 12 字段帧经 partial 口编码
-    //（混编期实际线形）。
+    // encode_payload follows the current 14-field contract; legacy 12-field
+    // frames are encoded through the partial entry point
+    // (the actual wire shape during the mixed period).
     TEST_ASSERT(wire::encode_payload_fields(id_of(MsgId::internal_envelope), f12,
                                             raw, 12),
                 "legacy 12-field frame encoded");
@@ -276,10 +285,14 @@ bool test_envelope_legacy_12_field() {
 }
 
 bool test_envelope_rejects() {
-    // 15B trace（契约口径 16B）——经 wire 编不出坏形，直接构字段级非法帧：
-    // 用 pack 产物改写不可行（LE 平铺无 tag），改从合法帧侧验证拆面：
-    // 短 payload / 残帧在 unpack 拒；trace 长度非法构不出（pack 落全载体），
-    // 拒收面由 wire decode 型校验兜底——此处实证可得面。
+    // 15B trace (the contract says 16B) -- the wire layer cannot produce a bad
+    // shape, so build a field-level invalid frame directly:
+    // rewriting pack output is not viable (LE is flat with no tags); verify the
+    // unpack side from a legal frame instead:
+    // short payload / truncated frames are rejected by unpack; an invalid trace
+    // length cannot be built (pack writes the full carrier), so the rejection
+    // face is backstopped by wire decode type checks -- this is the provable
+    // surface here.
     std::vector<std::uint8_t> packed;
     TEST_ASSERT(trace::pack_envelope(make_full_envelope(), packed), "pack for rejects");
 
@@ -287,15 +300,16 @@ bool test_envelope_rejects() {
     TEST_ASSERT(!trace::unpack_envelope(packed.data(), packed.size() - 1, out),
                 "truncated frame rejected");
 
-    // 短 payload（1B < u16 id）——手拆无门，pack 产物改内层不可达；经
-    // 全零帧实证残帧拒
+    // Short payload (1B < u16 id) -- no way to hand-split or reach the inner
+    // payload by rewriting pack output; prove truncated-frame rejection with
+    // an all-zero frame
     std::vector<std::uint8_t> junk(8, 0);
     TEST_ASSERT(!trace::unpack_envelope(junk.data(), junk.size(), out), "zero junk rejected");
 
-    // 空帧
+    // Empty frame
     TEST_ASSERT(!trace::unpack_envelope(nullptr, 0, out), "empty frame rejected");
 
-    // 短 payload 拒在 split 面
+    // Short payload rejected at the split face
     std::uint16_t inner_id = 0;
     const std::uint8_t* body = nullptr;
     std::size_t body_size = 0;
@@ -306,7 +320,7 @@ bool test_envelope_rejects() {
 }
 
 bool test_span_emission() {
-    // 收集器注入缝
+    // Collector injection seam
     std::vector<trace::SpanRecord> collected;
     trace::set_span_sink([&collected](const trace::SpanRecord& record) {
         collected.push_back(record);
@@ -326,7 +340,7 @@ bool test_span_emission() {
         TEST_ASSERT(collected.back().ctx.trace_id == ctx.trace_id, "record trace id");
     }
 
-    // 未采样 / 无 trace：零发射
+    // Not sampled / no trace: zero emission
     const std::size_t before = collected.size();
     trace::SpanRecord quiet = span;
     quiet.ctx.sampled = false;
@@ -336,15 +350,15 @@ bool test_span_emission() {
     trace::emit_span(quiet);
     TEST_ASSERT(collected.size() == before, "unsampled/traceless not emitted");
 
-    // sink 抛异常吞掉（观测面不构成运行依赖）
+    // Exceptions thrown by the sink are swallowed (the observation face is not a runtime dependency)
     trace::set_span_sink([](const trace::SpanRecord&) { throw std::runtime_error("sink"); });
-    trace::emit_span(span);  // 不得外溢
+    trace::emit_span(span);  // Must not escape
 
-    // 默认行出口：恢复 nullptr 后走 cat=trace 日志器（smoke——不核行）
+    // Default line outlet: after restoring nullptr, go through the cat=trace logger (smoke -- line contents are not checked)
     trace::set_span_sink(nullptr);
     trace::emit_span(span);
 
-    // 行格式（公开面直接断言）
+    // Line format (asserted directly on the public face)
     const std::string line = trace::span_log_line(span);
     TEST_ASSERT(line.find("span name=gateway_intent_forward") == 0, "line head");
     TEST_ASSERT(line.find("trace_id=0a0b0c0d0e0f00010203040506070809") != std::string::npos,

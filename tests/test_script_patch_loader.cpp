@@ -1,7 +1,9 @@
-// §3.2 Phase A 工程面：patch 目录读 + hash 校验（控制面装载前置）。
-// patch 目录形态（§3.5 构建管线产物）：<name>.lua + 可选 <name>.luac + manifest
-// 三元组清单。校验纪律：源 hash 不符 = 拒载该模块；字节码 hash / format_sig
-// 不符 = 丢字节码留源码（产物仍可用）。
+// §3.2 Phase A engineering face: patch directory reading + hash validation
+// (the load prerequisite for the control face). Patch directory shape
+// (§3.5 build pipeline artifact): <name>.lua + optional <name>.luac +
+// a manifest triple. Validation discipline: source hash mismatch = reject
+// that module; bytecode hash / format_sig mismatch = drop the bytecode and
+// keep the source (the artifact remains usable).
 
 #include "apollo/script/lua_bytecode_cache.hpp"  // load_manifest / fnv1a64 / to_hex / bytecode_format_signature
 #include "apollo/script/patch_loader.hpp"
@@ -43,7 +45,8 @@ protected:
         out << s;
     }
 
-    // 以源内容写完整 patch 目录（lua + 三元组 manifest）；luac 可选。
+    // Write a complete patch directory from source content (lua + triple
+    // manifest); luac is optional.
     void install_patch(const std::vector<std::pair<std::string, std::string>>& modules,
                        const std::string& format_sig = "sig-current") {
         for (const auto& [name, source] : modules) {
@@ -72,7 +75,7 @@ protected:
     }
 };
 
-// ── 装载面 ────────────────────────────────────────
+// ── Load face ─────────────────────────────────────
 
 TEST_F(PatchLoader, LoadsModulesFromManifest) {
     install_patch({{"math", "return { add = function(a,b) return a+b end }"},
@@ -84,7 +87,7 @@ TEST_F(PatchLoader, LoadsModulesFromManifest) {
     EXPECT_EQ(result.modules[0].source, "return { add = function(a,b) return a+b end }");
     EXPECT_EQ(result.modules[0].source_hash,
               hash_bytes("return { add = function(a,b) return a+b end }"));
-    EXPECT_TRUE(result.modules[0].bytecode.empty());  // 无 luac = 纯源码
+    EXPECT_TRUE(result.modules[0].bytecode.empty());  // no luac = source only
 }
 
 TEST_F(PatchLoader, MissingManifestYieldsError) {
@@ -96,7 +99,7 @@ TEST_F(PatchLoader, MissingManifestYieldsError) {
 }
 
 TEST_F(PatchLoader, SourceHashMismatchRejectsModule) {
-    // manifest 记录 hash ≠ 实际源内容（篡改/损坏）。
+    // Manifest-recorded hash ≠ actual source content (tampering/corruption).
     install_patch({{"math", "return { v = 1 }"}});
     std::string manifest = "math\t" + apollo::script::to_hex(hash_bytes("return { v = 2 }")) +
                            "\t0000000000000000\tsig-current\n";
@@ -131,7 +134,7 @@ TEST_F(PatchLoader, MissingBytecodeKeepsSource) {
 
 TEST_F(PatchLoader, BytecodeHashMismatchDropsBytecodeKeepsSource) {
     install_patch({{"math", "return {}"}});
-    // luac 内容 ≠ manifest 字节码 hash（产物损坏）→ 丢字节码留源码。
+    // luac content ≠ manifest bytecode hash (artifact corrupt) → drop bytecode, keep source.
     write_file(dir_ / "math.luac", "corrupted-bytes");
     std::string manifest = "math\t" + apollo::script::to_hex(hash_bytes("return {}")) +
                            "\t0000000000000000\tsig-current\n";
@@ -144,7 +147,8 @@ TEST_F(PatchLoader, BytecodeHashMismatchDropsBytecodeKeepsSource) {
 }
 
 TEST_F(PatchLoader, FormatSigMismatchDropsBytecodeKeepsSource) {
-    // 字节码版本头不符（跨 Lua 小版本）→ 丢字节码留源码（§3.5 版本头纪律）。
+    // Bytecode version header mismatch (across Lua minor versions) → drop
+    // bytecode, keep source (§3.5 version-header discipline).
     install_patch({{"math", "return {}"}}, "sig-other-version");
     write_file(dir_ / "math.luac", "bytecode-bytes");
     std::string manifest = "math\t" + apollo::script::to_hex(hash_bytes("return {}")) +
@@ -189,7 +193,7 @@ TEST_F(PatchLoader, EmptyDirYieldsManifestError) {
     ASSERT_EQ(result.errors.size(), 1u);
 }
 
-// ── 控制面端到端：patch 目录 → prepare → commit ────────
+// ── Control-face end to end: patch directory → prepare → commit ───
 
 TEST_F(PatchLoader, EndToEndPrepareAndCommit) {
     install_patch({{"math", "return { add = function(a,b) return a+b end, smoke = function() return true end }"}});
@@ -209,7 +213,8 @@ TEST_F(PatchLoader, EndToEndPrepareAndCommit) {
 }
 
 TEST_F(PatchLoader, TamperedPatchBlockedByPrepareFlow) {
-    // 源 hash 不符的模块进不了 prepare（装载前置拦截）。
+    // A module whose source hash fails the check cannot reach prepare
+    // (blocked by the load prerequisite).
     install_patch({{"math", "return { smoke = function() return true end }"}});
     std::string manifest = "math\t" + apollo::script::to_hex(hash_bytes("tampered")) +
                            "\t0000000000000000\tsig-current\n";

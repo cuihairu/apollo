@@ -4,7 +4,7 @@
 
 namespace apollo::game::attrsync {
 
-// ---- 实体注册 ----
+// ---- Entity registration ----
 
 void AttrSyncManager::register_entity(std::uint64_t entity_id) {
     entities_.try_emplace(entity_id, entity_id);
@@ -14,15 +14,15 @@ bool AttrSyncManager::has_entity(std::uint64_t entity_id) const {
     return entities_.count(entity_id) > 0;
 }
 
-// ---- 属性写路径 ----
+// ---- Attribute write path ----
 
 void AttrSyncManager::set_attribute(std::uint64_t entity_id, std::uint32_t attr_id,
                                      std::int64_t value) {
     auto it = entities_.find(entity_id);
     if (it == entities_.end()) {
-        return;  // 未注册实体静默忽略
+        return;  // silently ignore unregistered entities
     }
-    if (attr_hook_) {  // §5.2 空载零开销：无钩子不记录
+    if (attr_hook_) {  // §5.2 zero cost when idle: nothing is recorded without a hook
         record_pending(entity_id, attr_id, it->second.get(attr_id), value);
     }
     it->second.set(attr_id, value);
@@ -35,7 +35,7 @@ void AttrSyncManager::set_change_sink(ChangeSink sink) {
     change_sink_ = std::move(sink);
 }
 
-// ---- §5.1 属性钩子窗口 ----
+// ---- §5.1 attribute hook window ----
 
 void AttrSyncManager::set_attr_hook(AttrHook hook) {
     attr_hook_ = std::move(hook);
@@ -46,7 +46,7 @@ void AttrSyncManager::record_pending(std::uint64_t entity, std::uint32_t attr,
     const std::uint64_t key = pending_key(entity, attr);
     auto pit = pending_index_.find(key);
     if (pit != pending_index_.end()) {
-        pending_order_[pit->second].new_value = new_value;  // 保留 first-old
+        pending_order_[pit->second].new_value = new_value;  // preserve first-old
         return;
     }
     pending_index_.emplace(key, pending_order_.size());
@@ -67,9 +67,9 @@ void AttrSyncManager::apply_attr_hook() {
             continue;
         }
         if (it->second.get(ch.attr_id) == ch.new_value) {
-            continue;  // 未修订：白名单外/预算跳过/错误保持原值/nil
+            continue;  // not revised: off-whitelist / skipped by budget / error kept old value / nil
         }
-        // 修订走正规写路径（values + dirty + history + sink）；不重入窗集。
+        // Revisions go through the regular write path (values + dirty + history + sink); no re-entry into the pending set.
         it->second.set(ch.attr_id, ch.new_value);
         if (change_sink_) {
             change_sink_(ch.entity, ch.attr_id, ch.new_value);
@@ -77,13 +77,13 @@ void AttrSyncManager::apply_attr_hook() {
     }
 }
 
-// ---- 域投影（§2.2）----
+// ---- Domain projection (§2.2) ----
 
 void AttrSyncManager::set_attr_domain(std::uint64_t entity_id, std::uint32_t attr_id,
                                       AttrDomain domain) {
     auto it = entities_.find(entity_id);
     if (it == entities_.end()) {
-        return;  // 未注册实体静默忽略
+        return;  // silently ignore unregistered entities
     }
     it->second.set_domain(attr_id, domain);
 }
@@ -97,7 +97,7 @@ std::int64_t AttrSyncManager::get_attribute(std::uint64_t entity_id, std::uint32
     return (it != entities_.end()) ? it->second.get(attr_id) : 0;
 }
 
-// ---- AOI 事件接线 ----
+// ---- AOI event wiring ----
 
 void AttrSyncManager::on_viewer_enter(std::uint64_t viewer, std::uint64_t entity_id) {
     auto eit = entities_.find(entity_id);
@@ -117,20 +117,20 @@ std::vector<AttrSyncFrame> AttrSyncManager::on_viewer_enter_collect(std::uint64_
         return frames;
     }
 
-    // 建 ViewerState（重进视野 = 清空重置，per §6 延迟回收由上层决定；此处直接重建）
+    // Create ViewerState (re-entering view = clear and reset; per §6 deferred recycling is up to the caller, so rebuild directly here)
     viewers_[viewer].set_acked(entity_id, 0);
 
-    // 快照帧（DeltaBuilder 对 acked=0 返回 is_snapshot=true；域裁剪 §2.2）
+    // Snapshot frame (DeltaBuilder returns is_snapshot=true for acked=0; domain pruning §2.2)
     DeltaBuilder builder;
     if (group_gate_) {
         builder.set_group_gate(group_gate_);
     }
     frames.push_back(builder.build(entity_id, viewer, eit->second, viewers_[viewer]));
 
-    // 快照即推进：对方进度直接推到当前 seq（§3.3 快照语义）
+    // Snapshot means advance: push the peer's progress straight to the current seq (§3.3 snapshot semantics)
     viewers_[viewer].set_acked(entity_id, eit->second.history().world_seq());
 
-    // 清 dirty（快照已含全部当前值）
+    // Clear dirty (the snapshot already contains all current values)
     eit->second.clear_dirty();
 
     return frames;
@@ -148,11 +148,11 @@ bool AttrSyncManager::has_viewer(std::uint64_t viewer, std::uint64_t entity_id) 
     if (vit == viewers_.end()) {
         return false;
     }
-    // acked_ 里存在该实体即视为在视野（set_acked(0) 也算登记）
+    // An entry in acked_ counts as in-view (set_acked(0) also registers)
     return vit->second.tracked(entity_id);
 }
 
-// ---- Broadcast tick 收集 ----
+// ---- Broadcast tick collection ----
 
 std::vector<AttrSyncFrame> AttrSyncManager::collect(std::uint64_t viewer, std::uint64_t entity_id) {
     std::vector<AttrSyncFrame> frames;
@@ -171,14 +171,14 @@ std::vector<AttrSyncFrame> AttrSyncManager::collect(std::uint64_t viewer, std::u
     }
     auto key = pair_key(viewer, entity_id);
 
-    // ACK 超时降级（§3.3）：静默 >= 阈值 → 每拍快照重置，直到 ACK 到达解除
+    // ACK timeout downgrade (§3.3): silence >= threshold → snapshot reset each tick until an ACK arrives
     auto sit = silent_ticks_.find(key);
     if (sit != silent_ticks_.end() && sit->second >= ack_timeout_ticks_) {
-        // 水位归零 → build 走真快照路径（全量当前值 + 域裁剪 + base_seq=world_seq）
+        // Reset the watermark to zero → build takes the true snapshot path (full current values + domain pruning + base_seq=world_seq)
         vit->second.set_acked(entity_id, 0);
         frames.push_back(builder.build(entity_id, viewer, eit->second, vit->second));
-        // 快照即推进（对方进度推到当前 seq）；静默计数保留——
-        // 降级态持续，ACK 到达才解除（自愈路径 §3.3）
+        // Snapshot means advance (peer progress pushed to current seq); keep the silence count —
+        // the downgraded state persists until an ACK arrives (self-healing path §3.3)
         vit->second.set_acked(entity_id, eit->second.history().world_seq());
         eit->second.clear_dirty();
         return frames;
@@ -186,20 +186,20 @@ std::vector<AttrSyncFrame> AttrSyncManager::collect(std::uint64_t viewer, std::u
 
     frames.push_back(builder.build(entity_id, viewer, eit->second, vit->second));
 
-    // delta 已组包：推进水位（发送成功≠确认，但本层以"已组包"推进；
-    // 丢包重发由上层可靠通道处理，快照切换是兜底）
+    // Delta packed: advance the watermark (send success != ack, but this layer advances on "packed";
+    // loss and retransmission are handled by the upper reliable channel, with snapshot switchover as a backstop)
     if (!frames.back().is_snapshot && !frames.back().deltas.empty()) {
         vit->second.set_acked(entity_id, frames.back().base_seq + frames.back().deltas.size());
         eit->second.clear_dirty();
     }
 
-    // 静默计数 +1（无论是否有变更，collect 即一拍）
+    // Increment the silence count (regardless of changes, collect means one tick)
     silent_ticks_[key]++;
 
     return frames;
 }
 
-// ---- 只读收集（调度器预检用）----
+// ---- Read-only collection (for scheduler pre-check) ----
 
 std::vector<AttrSyncFrame> AttrSyncManager::peek(std::uint64_t viewer, std::uint64_t entity_id) {
     std::vector<AttrSyncFrame> frames;
@@ -219,7 +219,7 @@ std::vector<AttrSyncFrame> AttrSyncManager::peek(std::uint64_t viewer, std::uint
     return frames;
 }
 
-// ---- ACK 超时降级 ----
+// ---- ACK timeout downgrade ----
 
 bool AttrSyncManager::is_degraded(std::uint64_t viewer, std::uint64_t entity_id) const {
     auto it = silent_ticks_.find(pair_key(viewer, entity_id));
@@ -233,11 +233,11 @@ void AttrSyncManager::ack(std::uint64_t viewer, std::uint64_t entity_id, std::ui
     if (vit != viewers_.end()) {
         vit->second.set_acked(entity_id, seq);
     }
-    // ACK 到达 → 静默计数清零
+    // ACK arrived → clear the silence count
     silent_ticks_[pair_key(viewer, entity_id)] = 0;
 }
 
-// ---- 内部访问 ----
+// ---- Internal access ----
 
 const EntityAttrs& AttrSyncManager::entity_attrs(std::uint64_t entity_id) const {
     return entities_.at(entity_id);

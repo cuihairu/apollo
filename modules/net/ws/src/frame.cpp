@@ -6,7 +6,7 @@ namespace apollo::net::ws {
 
 namespace {
 
-// 帧总字节数：header 已含 2B 头与 [2|8]B 扩展长 + 4B 掩码 + 载荷。
+// Total frame size: header already includes the 2B header and [2|8]B extended length + 4B mask + payload.
 std::size_t frame_total_size(std::size_t header, std::uint64_t declared_len) {
     return header + 4 + static_cast<std::size_t>(declared_len);
 }
@@ -60,7 +60,7 @@ FrameParser::Outcome FrameParser::feed(const std::uint8_t* data, std::size_t siz
         const std::uint8_t b0 = buf_[offset];
         const std::uint8_t b1 = buf_[offset + 1];
         if ((b0 & 0x70) != 0) {
-            out.fatal = true;  // RSV 位非零：未协商扩展
+            out.fatal = true;  // nonzero RSV bits: no extension negotiated
             break;
         }
         const bool fin = (b0 & 0x80) != 0;
@@ -70,11 +70,11 @@ FrameParser::Outcome FrameParser::feed(const std::uint8_t* data, std::size_t siz
         const bool is_control = (b0 & 0x08) != 0;
 
         if (!masked) {
-            out.fatal = true;  // 客户端→服务端帧必须掩码（RFC §5.1）
+            out.fatal = true;  // client→server frames must be masked (RFC §5.1)
             break;
         }
         if (is_control && (!fin || len7 > 125)) {
-            out.fatal = true;  // 控制帧不碎片化且载荷 ≤ 125（RFC §5.5）
+            out.fatal = true;  // control frames are never fragmented and their payload is ≤ 125 (RFC §5.5)
             break;
         }
 
@@ -82,7 +82,7 @@ FrameParser::Outcome FrameParser::feed(const std::uint8_t* data, std::size_t siz
         std::size_t header = 2;
         if (len7 == 126) {
             if (buf_.size() - offset < 4) {
-                break;  // 扩展长未齐
+                break;  // extended length incomplete
             }
             declared_len = (static_cast<std::uint64_t>(buf_[offset + 2]) << 8) |
                            buf_[offset + 3];
@@ -97,41 +97,41 @@ FrameParser::Outcome FrameParser::feed(const std::uint8_t* data, std::size_t siz
             }
             header = 10;
             if ((declared_len >> 63) != 0) {
-                out.fatal = true;  // 最高位必须为 0（RFC §5.2）
+                out.fatal = true;  // the most significant bit must be 0 (RFC §5.2)
                 break;
             }
         }
         if (declared_len > max_message_) {
-            out.fatal = true;  // 声明超限：拒绝在读入前（不无界攒缓冲）
+            out.fatal = true;  // declared length over the cap: reject before reading it in (no unbounded buffering)
             break;
         }
 
         const std::size_t total = frame_total_size(header, declared_len);
         if (buf_.size() - offset < total) {
-            break;  // 载荷未齐
+            break;  // payload incomplete
         }
 
         std::uint8_t* payload = buf_.data() + offset + header + 4;
         const std::uint8_t* mask = payload - 4;
         for (std::uint64_t i = 0; i < declared_len; ++i) {
-            payload[i] ^= mask[i & 3];  // 原地解掩码
+            payload[i] ^= mask[i & 3];  // unmask in place
         }
         const std::size_t payload_size = static_cast<std::size_t>(declared_len);
 
         if (is_control) {
             switch (opcode) {
                 case OpCode::kPing:
-                    // 回执 pong：无掩码原载荷回（RFC §5.5.3）。
+                    // Reply with pong: echo the payload back unmasked (RFC §5.5.3).
                     append_frame(out.pending_control, OpCode::kPong, payload, payload_size);
                     break;
                 case OpCode::kPong:
-                    break;  // 静默受理
+                    break;  // accept silently
                 case OpCode::kClose:
                     if (payload_size == 1) {
-                        out.fatal = true;  // close 载荷恰 1 字节非法
+                        out.fatal = true;  // a close payload of exactly 1 byte is invalid
                         break;
                     }
-                    // echo close（code 与原因原样回）。
+                    // Echo close (return the code and reason verbatim).
                     out.pending_control.push_back(0x88);
                     out.pending_control.push_back(static_cast<std::uint8_t>(payload_size));
                     out.pending_control.insert(out.pending_control.end(), payload,
@@ -139,7 +139,7 @@ FrameParser::Outcome FrameParser::feed(const std::uint8_t* data, std::size_t siz
                     out.peer_closed = true;
                     break;
                 default:
-                    out.fatal = true;  // 保留控制 opcode
+                    out.fatal = true;  // reserved control opcode
                     break;
             }
         } else {
@@ -147,22 +147,22 @@ FrameParser::Outcome FrameParser::feed(const std::uint8_t* data, std::size_t siz
                 opcode == OpCode::kText || opcode == OpCode::kBinary ||
                 opcode == OpCode::kContinuation;
             if (!valid_data) {
-                out.fatal = true;  // 保留 data opcode
+                out.fatal = true;  // reserved data opcode
                 break;
             }
             if (in_fragment_) {
                 if (opcode != OpCode::kContinuation) {
-                    out.fatal = true;  // 分片中途出现新 data 帧
+                    out.fatal = true;  // a new data frame arrived mid-fragmentation
                     break;
                 }
                 if (fragment_.size() + payload_size > max_message_) {
-                    out.fatal = true;  // 分片聚合超限：逐帧上限不约束聚合，禁止无界重组
+                    out.fatal = true;  // aggregate over the cap: the per-frame cap doesn't bound the aggregate, so unbounded reassembly is forbidden
                     break;
                 }
                 fragment_.insert(fragment_.end(), payload, payload + payload_size);
             } else {
                 if (opcode == OpCode::kContinuation) {
-                    out.fatal = true;  // 孤立 continuation
+                    out.fatal = true;  // orphan continuation
                     break;
                 }
                 fragment_.assign(payload, payload + payload_size);
@@ -186,7 +186,7 @@ FrameParser::Outcome FrameParser::feed(const std::uint8_t* data, std::size_t siz
         buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(offset));
     }
     if (out.fatal) {
-        // 语义 = 断连：帧流不可信，残留缓冲作废。
+        // Means disconnect: the frame stream is untrusted, so discard the residual buffer.
         buf_.clear();
     }
     return out;

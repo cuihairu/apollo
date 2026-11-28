@@ -7,14 +7,14 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// LockFreeQueue - 无锁队列（单生产者单消费者）
+// LockFreeQueue - lock-free queue (MPMC)
 //==============================================================================
 
 /**
- * @brief 无锁队列
+ * @brief Lock-free queue
  *
- * 基于 Michael & Scott 算法的无锁队列
- * 支持多生产者多消费者
+ * Lock-free queue based on the Michael & Scott algorithm,
+ * supporting multiple producers and multiple consumers.
  */
 template<typename T>
 class LockFreeQueue {
@@ -40,16 +40,16 @@ public:
         }
     }
 
-    // 禁止拷贝和移动
+    // No copy / no move
     LockFreeQueue(const LockFreeQueue&) = delete;
     LockFreeQueue& operator=(const LockFreeQueue&) = delete;
     LockFreeQueue(LockFreeQueue&&) = delete;
     LockFreeQueue& operator=(LockFreeQueue&&) = delete;
 
     /**
-     * @brief 入队
+     * @brief Enqueue
      *
-     * @param value 值指针
+     * @param value Pointer to the value
      */
     void enqueue(T* value) {
         Node* node = new Node(value);
@@ -72,23 +72,23 @@ public:
     }
 
     /**
-     * @brief 入队（值版本）
+     * @brief Enqueue (by value)
      */
     void enqueue(const T& value) {
         enqueue(new T(value));
     }
 
     /**
-     * @brief 入队（移动版本）
+     * @brief Enqueue (by move)
      */
     void enqueue(T&& value) {
         enqueue(new T(std::move(value)));
     }
 
     /**
-     * @brief 出队
+     * @brief Dequeue
      *
-     * @return 值指针，如果队列为空返回 nullptr
+     * @return Pointer to the value, or nullptr when the queue is empty
      */
     T* dequeue() {
         while (true) {
@@ -99,7 +99,7 @@ public:
             if (head == head_.load()) {
                 if (head == tail) {
                     if (next == nullptr) {
-                        return nullptr;  // 队列为空
+                        return nullptr;  // queue is empty
                     }
                     tail_.compare_exchange_strong(tail, next);
                 } else {
@@ -114,9 +114,9 @@ public:
     }
 
     /**
-     * @brief 检查是否为空
+     * @brief Check whether the queue is empty
      *
-     * 注意：在并发环境下此值仅供参考
+     * Note: under concurrency this value is advisory only.
      */
     bool isEmpty() const {
         Node* head = head_.load();
@@ -130,37 +130,37 @@ private:
 };
 
 //==============================================================================
-// SPSCQueue - 单生产者单消费者队列
+// SPSCQueue - single-producer single-consumer queue
 //==============================================================================
 
 /**
- * @brief 单生产者单消费者无界队列
+ * @brief Single-producer single-consumer bounded queue
  *
- * 更高效的 SPSC 实现，无需原子操作
+ * A more efficient SPSC implementation without atomic operations.
  */
 template<typename T, size_t Size = 1024>
 class SPSCQueue {
 public:
     SPSCQueue() : readIndex_(0), writeIndex_(0) {
-        // 确保大小是2的幂
+        // Size must be a power of two
         static_assert((Size & (Size - 1)) == 0, "Size must be power of 2");
     }
 
     ~SPSCQueue() = default;
 
-    // 禁止拷贝和移动
+    // No copy / no move
     SPSCQueue(const SPSCQueue&) = delete;
     SPSCQueue& operator=(const SPSCQueue&) = delete;
 
     /**
-     * @brief 写入（生产者调用）
+     * @brief Write (producer side)
      */
     bool push(const T& item) {
         size_t currentWrite = writeIndex_;
         size_t nextWrite = (currentWrite + 1) & (Size - 1);
 
         if (nextWrite == readIndex_) {
-            return false;  // 队列已满
+            return false;  // queue is full
         }
 
         data_[currentWrite] = item;
@@ -169,7 +169,7 @@ public:
     }
 
     /**
-     * @brief 写入（移动版本）
+     * @brief Write (by move)
      */
     bool push(T&& item) {
         size_t currentWrite = writeIndex_;
@@ -185,13 +185,13 @@ public:
     }
 
     /**
-     * @brief 读取（消费者调用）
+     * @brief Read (consumer side)
      */
     bool pop(T& item) {
         size_t currentRead = readIndex_;
 
         if (currentRead == writeIndex_) {
-            return false;  // 队列为空
+            return false;  // queue is empty
         }
 
         item = std::move(data_[currentRead]);
@@ -200,14 +200,14 @@ public:
     }
 
     /**
-     * @brief 检查是否为空
+     * @brief Check whether the queue is empty
      */
     bool isEmpty() const {
         return readIndex_ == writeIndex_;
     }
 
     /**
-     * @brief 检查是否已满
+     * @brief Check whether the queue is full
      */
     bool isFull() const {
         size_t nextWrite = (writeIndex_ + 1) & (Size - 1);
@@ -215,14 +215,14 @@ public:
     }
 
     /**
-     * @brief 获取大小
+     * @brief Current element count
      */
     size_t size() const {
         return (writeIndex_ - readIndex_) & (Size - 1);
     }
 
     /**
-     * @brief 获取容量
+     * @brief Usable capacity
      */
     static constexpr size_t capacity() {
         return Size - 1;
@@ -230,18 +230,18 @@ public:
 
 private:
     alignas(64) T data_[Size];
-    alignas(64) size_t readIndex_;   // 缓存行对齐
-    alignas(64) size_t writeIndex_;  // 缓存行对齐
+    alignas(64) size_t readIndex_;   // cache-line aligned
+    alignas(64) size_t writeIndex_;  // cache-line aligned
 };
 
 //==============================================================================
-// MPSCQueue - 多生产者单消费者队列
+// MPSCQueue - multi-producer single-consumer queue
 //==============================================================================
 
 /**
- * @brief 多生产者单消费者队列
+ * @brief Multi-producer single-consumer queue
  *
- * 使用链表实现，消费者端无锁
+ * Linked-list implementation; the consumer side is lock-free.
  */
 template<typename T>
 class MPSCQueue {
@@ -268,12 +268,12 @@ public:
         }
     }
 
-    // 禁止拷贝和移动
+    // No copy / no move
     MPSCQueue(const MPSCQueue&) = delete;
     MPSCQueue& operator=(const MPSCQueue&) = delete;
 
     /**
-     * @brief 入队（多生产者线程安全）
+     * @brief Enqueue (thread-safe across multiple producers)
      */
     template<typename U>
     void enqueue(U&& value) {
@@ -283,14 +283,14 @@ public:
     }
 
     /**
-     * @brief 出队（仅单消费者线程调用）
+     * @brief Dequeue (single consumer thread only)
      */
     bool dequeue(T& out) {
         Node* head = head_;
         Node* next = head->next;
 
         if (next == nullptr) {
-            return false;  // 队列为空
+            return false;  // queue is empty
         }
 
         out = std::move(next->data);
@@ -300,15 +300,15 @@ public:
     }
 
     /**
-     * @brief 检查是否为空
+     * @brief Check whether the queue is empty
      */
     bool isEmpty() const {
         return head_->next == nullptr;
     }
 
 private:
-    Node* head_;                          // 仅消费者访问
-    std::atomic<Node*> tail_;             // 多生产者访问
+    Node* head_;                          // consumer-only access
+    std::atomic<Node*> tail_;             // accessed by multiple producers
 };
 
 } // namespace utils

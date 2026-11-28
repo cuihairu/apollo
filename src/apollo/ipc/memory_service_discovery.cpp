@@ -1,6 +1,6 @@
 /**
  * @file memory_service_discovery.cpp
- * @brief SQLite 服务发现实现（内存版服务发现，用于测试）
+ * @brief SQLite-based service discovery implementation (in-memory variant used for testing)
  */
 
 #include "apollo/ipc/sqlite_service_discovery.h"
@@ -14,7 +14,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// MemoryServiceDiscovery 实现（用于测试）
+// MemoryServiceDiscovery implementation (used for testing)
 //==============================================================================
 
 MemoryServiceDiscovery::MemoryServiceDiscovery() {
@@ -28,7 +28,7 @@ MemoryServiceDiscovery::~MemoryServiceDiscovery() {
 bool MemoryServiceDiscovery::start() {
     running_.store(true);
 
-    // 启动清理线程
+    // Start the cleanup thread
     cleanupThread_ = std::thread(&MemoryServiceDiscovery::cleanupThreadFunc, this);
 
     return true;

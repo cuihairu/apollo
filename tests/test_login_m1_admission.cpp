@@ -1,13 +1,17 @@
-// Login M1 准入面 e2e 测试（P4-4 批①：LoginM1AdmissionTests）。
+// Login M1 admission-face e2e tests (P4-4 batch 1: LoginM1AdmissionTests).
 //
-// 缝工厂两侧真实现直编（同 gateway_m1_egress_tests 惯例）：
-//   1. admission_e2e：login 受理面（真 codec handler——GatewayAssignRequest
-//      解码、假会话规则、GatewayAssignResponse 回帧）↔ gateway 链路准入
-//      服务全链 round-trip——真票收 / 假票拒（拒 = 走到了真 RPC，降级
-//      容忍面不拒不拦）；
-//   2. admission_unreachable：对端无监听 = 同步立即失败 → 降级容忍
-//      （准入面缺席 ≠ 会话非法，桩时代同缝）。
-// Windows 下 link TCP 底座不进本批，用例本体空转。
+// Both sides of the seam wire in real implementations (same convention as
+// gateway_m1_egress_tests):
+//   1. admission_e2e: the login admission face (real codec handler --
+//      GatewayAssignRequest decode, fake-session rule, GatewayAssignResponse
+//      reply frame) <-> the gateway link admission service, full-chain
+//      round-trip -- a valid ticket is accepted / a fake ticket is rejected
+//      (a rejection means the real RPC was reached; the degradation-tolerant
+//      face neither rejects nor blocks);
+//   2. admission_unreachable: no peer listener = synchronous immediate
+//      failure -> degradation tolerated (an absent admission face is not an
+//      illegal session; the same seam held in the stub era).
+// The link TCP base is out of scope on Windows; the test bodies idle.
 
 #include "gateway/ingress/session_admission_service.hpp"
 #include "login/m1_admission_server.hpp"
@@ -44,7 +48,7 @@ namespace {
 
 namespace protocol = apollo::protocol;
 
-// 假会话规则：ticket == "t-ok" 准，其余拒（响应走真 codec 全帧）。
+// Fake-session rule: ticket == "t-ok" passes, everything else is rejected (the reply uses the real codec full frame).
 std::vector<std::uint8_t> fake_login_handler(const std::uint8_t* frame, std::size_t size) {
     const std::vector<std::uint8_t> bytes(frame, frame + size);
     const auto header = protocol::MessageCodec::parseHeader(bytes);
@@ -70,7 +74,7 @@ std::vector<std::uint8_t> fake_login_handler(const std::uint8_t* frame, std::siz
     return protocol::MessageCodec::encode(resp, header.sessionId);
 }
 
-// 占一个临时端口再放手（unreachable 用例的死端口探针）。
+// Occupy a temporary port and release it (dead-port probe for the unreachable case).
 std::uint16_t pick_dead_port() {
     apollo::net::link::TcpListener probe;
     if (!probe.start("127.0.0.1", 0)) {
@@ -87,8 +91,10 @@ bool wait_peer_up(login::M1AdmissionServer& server) {
 }
 
 bool wait_real_rpc(gateway::SessionAdmissionService& service) {
-    // 拒绝 = 真 RPC round-trip 已通（降级容忍面对假票也收）——以首个
-    // 「假票被拒」为链路就绪哨（拨号+握手+重拨退避的收敛预算）。
+    // A rejection means the real RPC round-trip went through (the
+    // degradation-tolerant face accepts even a fake ticket) -- the first
+    // "fake ticket rejected" serves as the link-ready sentinel (convergence
+    // budget for dial + handshake + redial backoff).
     for (int i = 0; i < 1000; ++i) {
         const auto r = service.admit({7, 9, "t-ok"});
         if (r.accepted) {
@@ -105,7 +111,7 @@ bool test_admission_e2e() {
 #if !defined(_WIN32)
     login::M1AdmissionConfig config;
     config.host = "127.0.0.1";
-    config.port = 0;  // 内核分配，listenPort() 读回
+    config.port = 0;  // Kernel-assigned, read back via listenPort()
     config.route_json = APOLLO_LOGIN_CONTRACT_ROUTE_JSON;
     auto server = login::makeM1AdmissionServer(config, fake_login_handler);
     TEST_ASSERT(server->start(), "admission face starts");
@@ -142,7 +148,7 @@ bool test_admission_unreachable() {
         "127.0.0.1", dead_port, APOLLO_GATEWAY_CONTRACT_ROUTE_JSON);
     TEST_ASSERT(service != nullptr, "service starts (dial fails in background)");
 
-    // 对端缺席：call_async 非 kUp 即败 → 降级容忍（不在面内等 500ms）。
+    // Absent peer: call_async fails immediately unless the link is kUp -> degradation tolerated (no 500ms wait inside the face).
     const auto r = service->admit({7, 9, "t-any"});
     TEST_ASSERT(!r.accepted, "unreachable transport rejects admission");
     TEST_ASSERT(r.rejectReason == "login service unavailable", "unavailability reported");

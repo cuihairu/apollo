@@ -27,8 +27,8 @@ int set_nonblocking(int fd) {
     return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-// 对端地址：与服务端底座同源的端点捕获（fd 级一次性读数；失败留空，
-// 传输语义不受影响）。
+// Peer address: endpoint capture shared with the server base (one-shot read
+// at fd level; left empty on failure, transport semantics unaffected).
 void read_peer_endpoint(int fd, std::string& address, std::uint16_t& port) {
     ::sockaddr_storage ss{};
     ::socklen_t slen = sizeof ss;
@@ -57,8 +57,9 @@ void read_peer_endpoint(int fd, std::string& address, std::uint16_t& port) {
 
 TlsClientContext::TlsClientContext() {
     ctx_ = SSL_CTX_new(TLS_client_method());
-    // 验签纪律：默认强校验（链 + 主机名，主机名在传输侧经 SSL_set1_host
-    // 绑定）。本地联调显式 setVerifyEnabled(false) 才降级。
+    // Verification discipline: strict verification by default (chain + hostname,
+    // the hostname bound transport-side via SSL_set1_host). Local debugging must
+    // explicitly call setVerifyEnabled(false) to downgrade.
     SSL_CTX_set_verify(static_cast<SSL_CTX*>(ctx_), SSL_VERIFY_PEER, nullptr);
 }
 
@@ -71,7 +72,8 @@ TlsClientContext::~TlsClientContext() {
 
 TlsClientContext::LoadResult TlsClientContext::loadCaFile(const std::string& ca_path) {
     LoadResult out;
-    // 先装进临时上下文，全部通过再替换既有装载——失败不动已装载凭据。
+    // Load into a temporary context first and swap it in only after all checks
+    // pass — on failure, leave the already-loaded credentials untouched.
     SSL_CTX* fresh = SSL_CTX_new(TLS_client_method());
     if (fresh == nullptr) {
         out.error = "tls context unavailable";
@@ -117,16 +119,18 @@ TlsClientTransport::TlsClientTransport(int fd, TlsClientContext& ctx,
         return;
     }
     SSL_set_fd(static_cast<SSL*>(ssl_), fd_);
-    // 链路层余量重试语义要求「已发余量重试时换缓冲指针 + 允许部分写」
-    // （与服务端底座同款双模式）。
+    // The link layer's leftover-retry semantics require both "allow a
+    // different buffer pointer when retrying the unsent remainder" and "allow
+    // partial writes" (the same two modes as the server base).
     SSL_set_mode(static_cast<SSL*>(ssl_), SSL_MODE_ENABLE_PARTIAL_WRITE |
                                               SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     if (!ctx.verify_enabled_) {
-        // 本地联调显式降级：链与主机名都不校验。
+        // Explicit local-debugging downgrade: neither chain nor hostname is verified.
         SSL_set_verify(static_cast<SSL*>(ssl_), SSL_VERIFY_NONE, nullptr);
     } else if (!host.empty()) {
-        // 主机名绑定：同时是 SNI 与证书 subject（CN/SAN）校验目标——
-        // 不匹配即验签失败（X509_V_ERR_HOSTNAME_MISMATCH）。
+        // Hostname binding: the target for both SNI and certificate subject
+        // (CN/SAN) verification — a mismatch fails verification
+        // (X509_V_ERR_HOSTNAME_MISMATCH).
         if (SSL_set1_host(static_cast<SSL*>(ssl_), host.c_str()) != 1) {
             failure_reason_ = "hostname bind failed: " + host;
             SSL_free(static_cast<SSL*>(ssl_));
@@ -150,10 +154,10 @@ int TlsClientTransport::read(std::uint8_t* buf, std::size_t cap) {
             return -1;
         }
         if (!handshake_done_) {
-            return 0;  // 握手未完：暂无明文
+            return 0;  // handshake unfinished: no plaintext yet
         }
     }
-    ERR_clear_error();  // 只按返回码分流，不消费 OpenSSL 错误队列
+    ERR_clear_error();  // branch on the return code; do not consume the OpenSSL error queue
     const int n = SSL_read(static_cast<SSL*>(ssl_), buf, static_cast<int>(cap));
     if (n > 0) {
         return n;
@@ -163,13 +167,13 @@ int TlsClientTransport::read(std::uint8_t* buf, std::size_t cap) {
         case SSL_ERROR_WANT_WRITE:
             return 0;
         case SSL_ERROR_SYSCALL:
-            // EAGAIN 归暂无（个别版本未归入 WANT_READ）；其余归 fatal。
+            // Treat EAGAIN as "nothing yet" (some versions don't fold it into WANT_READ); anything else is fatal.
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 return 0;
             }
             return -1;
         default:
-            return -1;  // close_notify / 协议错 / 对端断
+            return -1;  // close_notify / protocol error / peer dropped
     }
 }
 
@@ -182,7 +186,7 @@ int TlsClientTransport::write(const std::uint8_t* data, std::size_t size) {
             return -1;
         }
         if (!handshake_done_) {
-            return 0;  // 握手未完：本批留到下个泵周期
+            return 0;  // handshake unfinished: defer this batch to the next pump cycle
         }
     }
     if (size == 0) {
@@ -191,7 +195,7 @@ int TlsClientTransport::write(const std::uint8_t* data, std::size_t size) {
     ERR_clear_error();
     const int n = SSL_write(static_cast<SSL*>(ssl_), data, static_cast<int>(size));
     if (n > 0) {
-        return n;  // 可短写——余量由链路层重试
+        return n;  // short write allowed — the link layer retries the remainder
     }
     return (SSL_get_error(static_cast<SSL*>(ssl_), n) == SSL_ERROR_WANT_READ ||
             SSL_get_error(static_cast<SSL*>(ssl_), n) == SSL_ERROR_WANT_WRITE)
@@ -210,7 +214,7 @@ void TlsClientTransport::close() {
     }
 }
 
-// false = fatal（已作废连接）。
+// false = fatal (connection is voided).
 bool TlsClientTransport::step_handshake() {
     if (handshake_done_) {
         return true;
@@ -230,7 +234,7 @@ bool TlsClientTransport::step_handshake() {
     switch (err) {
         case SSL_ERROR_WANT_READ:
         case SSL_ERROR_WANT_WRITE:
-            return true;  // 未 fatal，宿主下个泵周期再步进
+            return true;  // not fatal; the host steps again next pump cycle
         case SSL_ERROR_SYSCALL:
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 return true;
@@ -238,7 +242,8 @@ bool TlsClientTransport::step_handshake() {
             failure_reason_ = "tls handshake connection lost";
             return fail();
         case SSL_ERROR_SSL:
-            // 验签失败走这条：先记 X509 验签码再判死（机制不吞错）。
+            // Verification failures land here: record the X509 verification
+            // code first, then fail (the mechanism never swallows errors).
             verify_result_ =
                 static_cast<std::uint32_t>(SSL_get_verify_result(static_cast<SSL*>(ssl_)));
             failure_reason_ = "tls verification failed: " + std::string(
@@ -256,13 +261,14 @@ bool TlsClientTransport::fail() {
     return false;
 }
 
-// ---- link 管理器 dial 装配工厂 ----
+// ---- link manager dial assembly factory ----
 
 std::function<std::unique_ptr<link::ILinkTransport>(int, const link::EndpointConfig&)>
 make_tls_dial_factory(TlsClientContext& ctx, std::uint32_t handshake_timeout_ms) {
     return [&ctx, handshake_timeout_ms](
                int fd, const link::EndpointConfig& ep) -> std::unique_ptr<link::ILinkTransport> {
-        // 验签目标 = 端点 host（拨号地址即期望身份；见头注 IP 字面量纪律）。
+        // Verification target = the endpoint host (the dial address is the
+        // expected identity; see the header note on IP literal discipline).
         return std::make_unique<TlsClientTransport>(fd, ctx, ep.host, handshake_timeout_ms);
     };
 }

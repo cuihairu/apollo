@@ -16,12 +16,12 @@ using apollo::utils::PasswordHash;
 
 namespace login {
 //==============================================================================
-// GatewayAllocator 实现
+// GatewayAllocator implementation
 //==============================================================================
 
 GatewayAllocator::GatewayAllocator(const LoginConfig& config)
     : config_(config) {
-    // 初始化网关列表
+    // Initialize the gateway list
     int index = 0;
     for (const auto& url : config_.gatewayUrls) {
         GatewayInfo info;
@@ -40,7 +40,7 @@ std::string GatewayAllocator::selectGateway() {
         return "";
     }
 
-    // 选择连接数最少的网关
+    // Select the gateway with the fewest connections
     auto it = std::min_element(gateways_.begin(), gateways_.end(),
         [](const GatewayInfo& a, const GatewayInfo& b) {
             return a.connections < b.connections;

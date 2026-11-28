@@ -1,18 +1,27 @@
-// Battle Offload 测试（P3-1 批 2：offload 骨架 · 内存桩过渡）。
+// Battle Offload tests (P3-1 batch 2: offload skeleton, in-memory stub
+// transition).
 //
-// 覆盖：
-//   1. wire 编解码：五类消息 round-trip（契约字段序逐字段小端）+ 严格解码
-//      （截断/尾部余字节/族外 id 整包拒）；
-//   2. spawn 生命周期全链（内存桩两端直连）：request → ack-on-accept →
-//      notify_ready（目录 Advertise 消费钩子）→ Running → 输入/投影/落回；
-//   3. 落回单向（Result Dispatcher，§3）：result.player_ids/scores 逐玩家
-//      进宿主 IRewardSink；replay_hash = 实例侧 hash 链尾；
-//   4. 投影水位：snapshot_seq 严格递增，重复/倒退拒（attribute-sync 同源）；
-//   5. 非法跃迁：重复 spawn/提前 ready/提前落回/平行数组不等长 全拒；
-//   6. 崩溃即作废（§7(a)）：abandon → notify_crash → Voided，落回不再受理；
-//   7. 受理拒绝路径：accepted=0 → Rejected 终态；
-//   8. 跨边界确定性（§6）：同 seed 同输入，offload 链路 hash == 进程内直跑；
-//   9. 自灭与单实例：settle 后自灭（宿主收割语义），二拉拒。
+// Coverage:
+//   1. Wire codec: round-trip of five message types (field-by-field little
+//      endian in contract field order) plus strict decoding (truncation,
+//      trailing bytes, and out-of-family ids all reject the whole packet);
+//   2. Full spawn lifecycle chain (in-memory stub, both ends directly
+//      connected): request → ack-on-accept → notify_ready (directory Advertise
+//      consumption hook) → Running → input/projection/fallback;
+//   3. One-way fallback (Result Dispatcher, §3): result.player_ids/scores go
+//      per-player into the host IRewardSink; replay_hash = the instance-side
+//      hash chain tail;
+//   4. Projection watermark: snapshot_seq strictly increasing; duplicate and
+//      regressing values rejected (same discipline as attribute-sync);
+//   5. Illegal transitions: repeated spawn, early ready, early fallback,
+//      unequal parallel arrays — all rejected;
+//   6. Crash voids the instance (§7(a)): abandon → notify_crash → Voided, no
+//      further fallback accepted;
+//   7. Acceptance rejection path: accepted=0 → Rejected terminal state;
+//   8. Cross-boundary determinism (§6): same seed and same inputs give an
+//      offload-chain hash equal to an in-process direct run;
+//   9. Self-extinguish and single instance: self-extinguish after settle (host
+//      harvest semantics), second spawn rejected.
 
 #include "apollo/game/battle/battle_runtime.hpp"
 #include "apollo/game/battle/offload_host.hpp"
@@ -49,7 +58,8 @@ using apollo::game::battle::offload::OffloadEnvelope;
 using MsgId = apollo::contract::gen::MsgId;
 namespace acg = apollo::contract::gen;
 
-// 宿主侧落回收集 sink（生产 = AvatarRewardSink；此处记序验证）
+// Host-side fallback-collecting sink (production = AvatarRewardSink; records
+// order here for verification)
 struct CollectingSink : public IRewardSink {
     std::vector<std::pair<std::uint64_t, std::int64_t>> rewards;
     void on_reward(std::uint64_t player_id, std::int64_t score) override {
@@ -57,7 +67,8 @@ struct CollectingSink : public IRewardSink {
     }
 };
 
-// 内存桩两端直连：host 下行 → node 上行（同步直呼，无队列）
+// In-memory stub, both ends directly connected: host downlink → node uplink
+// (synchronous direct calls, no queues)
 struct Harness {
     MemoryOffloadTransport downlink; // host → node
     MemoryOffloadTransport uplink;   // node → host
@@ -78,7 +89,7 @@ InstanceSpawnRequest spawn_req(std::uint64_t instance_id) {
     req.instance_id = instance_id;
     req.scene_id = 7;
     req.map_id = 1001;
-    req.tick_interval_ms = 33; // 20-50ms 可配档位
+    req.tick_interval_ms = 33; // configurable 20-50ms slot
     req.participant_count = 2;
     req.spawn_args = "battle-template";
     return req;
@@ -94,7 +105,7 @@ BattleInputMsg input_msg(std::uint64_t instance_id, std::uint64_t player_id,
     return in;
 }
 
-// 就绪前送输入（Host 侧 Running 前拒）
+// Send input before ready (host rejects before Running)
 bool spawn_to_running(Harness& h, std::uint64_t instance_id) {
     if (!h.host->request_spawn(spawn_req(instance_id))) {
         return false;
@@ -105,11 +116,11 @@ bool spawn_to_running(Harness& h, std::uint64_t instance_id) {
     return h.host->notify_ready(instance_id);
 }
 
-// ---- 1. wire 编解码 ----
+// ---- 1. Wire codec ----
 
 bool test_wire_roundtrip() {
     InstanceSpawnRequest req = spawn_req(77);
-    req.spawn_args = "tpl --port 0 \0x"; // 含 NUL 的参数串
+    req.spawn_args = "tpl --port 0 \0x"; // argument string containing a NUL
     InstanceSpawnRequest back;
     TEST_ASSERT(apollo::game::battle::offload::decode(
                     apollo::game::battle::offload::encode(req), back),
@@ -157,7 +168,7 @@ bool test_wire_roundtrip() {
     BattleResult result;
     result.instance_id = 1;
     result.tick = 9;
-    result.replay_hash = -1; // hash 链尾可为任意 uint64 位型
+    result.replay_hash = -1; // hash chain tail may be any uint64 bit pattern
     result.player_ids = {9001, 9002};
     result.scores = {120, 0};
     BattleResult result_back;
@@ -171,20 +182,21 @@ bool test_wire_roundtrip() {
 }
 
 bool test_wire_strict() {
-    // 截断拒：spawn_request 少 1 字节
+    // Truncation rejected: spawn_request missing one byte
     const auto full = apollo::game::battle::offload::encode(spawn_req(1));
     InstanceSpawnRequest req;
     TEST_ASSERT(!apollo::game::battle::offload::decode(
                     std::vector<std::uint8_t>(full.begin(), full.end() - 1), req),
                 "截断整包拒");
-    // 尾部余字节拒
+    // Trailing bytes rejected
     auto padded = full;
     padded.push_back(0);
     TEST_ASSERT(!apollo::game::battle::offload::decode(padded, req), "尾部余字节拒");
-    // 空载荷拒
+    // Empty payload rejected
     TEST_ASSERT(!apollo::game::battle::offload::decode({}, req), "空载荷拒");
 
-    // 信封：族外 id 拒（client 域 move=10 / 邻族 918/924）
+    // Envelope: out-of-family ids rejected (client-domain move=10 / adjacent
+    // families 918/924)
     OffloadEnvelope env;
     OffloadEnvelope bad = env;
     bad.msg = static_cast<MsgId>(10);
@@ -199,7 +211,7 @@ bool test_wire_strict() {
     TEST_ASSERT(!apollo::game::battle::offload::decode_envelope(
                     apollo::game::battle::offload::encode_envelope(bad), env),
                 "924 越界拒");
-    // 族内通行 + 拆包保载荷
+    // In-family passes and unwrapping preserves the payload
     env.msg = MsgId::battle_result;
     env.payload = {1, 2, 3};
     OffloadEnvelope env_back;
@@ -208,33 +220,34 @@ bool test_wire_strict() {
                 "族内信封通行");
     TEST_ASSERT(env_back.msg == MsgId::battle_result && env_back.payload.size() == 3,
                 "信封载荷保真");
-    // 空截断
+    // Empty truncation
     TEST_ASSERT(!apollo::game::battle::offload::decode_envelope({}, env_back),
                 "信封空截断拒");
     return true;
 }
 
-// ---- 2. spawn 生命周期全链 ----
+// ---- 2. Full spawn lifecycle chain ----
 
 bool test_lifecycle_full_chain() {
     Harness h;
     const std::uint64_t id = 100;
     TEST_ASSERT(h.host->request_spawn(spawn_req(id)), "request_spawn 受理");
-    // ack-on-accept：同步回流 → Accepted（ADR-017：受理 ≠ 就绪）
+    // ack-on-accept: synchronous return flow → Accepted (ADR-017: acceptance
+    // is not readiness)
     TEST_ASSERT(h.host->phase(id) == InstanceOffloadHost::InstancePhase::Accepted,
                 "受理回执即 Accepted");
     TEST_ASSERT(h.node->spawned() && h.node->instance_id() == id &&
                     h.node->tick_interval_ms() == 33,
                 "节点承载 spawn 参数");
-    // 就绪前：输入/投影/落回均不受理
+    // Before ready: input, projection, and fallback are all rejected
     TEST_ASSERT(!h.host->send_battle_input(input_msg(id, 9001, 0, {1})),
                 "Accepted 态拒输入");
-    // notify_ready（目录 Advertise 消费钩子）→ Running
+    // notify_ready (directory Advertise consumption hook) → Running
     TEST_ASSERT(h.host->notify_ready(id), "notify_ready");
     TEST_ASSERT(h.host->phase(id) == InstanceOffloadHost::InstancePhase::Running,
                 "就绪后 Running");
 
-    // 输入注入 → 实例 tick 推进 → 投影回流
+    // Input injection → instance tick advance → projection return
     TEST_ASSERT(h.host->send_battle_input(input_msg(id, 9001, 0, {1})),
                 "Running 态收输入");
     TEST_ASSERT(h.host->send_battle_input(input_msg(id, 9002, 0, {1})),
@@ -243,7 +256,8 @@ bool test_lifecycle_full_chain() {
     TEST_ASSERT(h.host->last_snapshot_seq(id) == 1, "投影水位=1");
     TEST_ASSERT(h.node->last_tick() == 0 && h.node->snapshot_seq() == 1,
                 "实例 tick 轴起步");
-    // 输入对齐实例 tick 轴：未来拍滞留、过去拍丢弃
+    // Input aligned to the instance tick axis: future ticks queue, past ticks
+    // drop
     TEST_ASSERT(h.host->send_battle_input(input_msg(id, 9001, 2, {1})), "未来拍入队");
     TEST_ASSERT(h.node->tick(1), "第二拍");
     TEST_ASSERT(h.node->pending_inputs() == 1, "未来拍滞留");
@@ -252,14 +266,15 @@ bool test_lifecycle_full_chain() {
     return true;
 }
 
-// ---- 3. 落回单向 ----
+// ---- 3. One-way fallback ----
 
 bool test_result_fallback() {
     Harness h;
     const std::uint64_t id = 200;
     TEST_ASSERT(spawn_to_running(h, id), "就绪全链");
-    // 双玩家各打一拍（懒入场：输入首现即 enter；分数=命中伤害合计，掷点
-    // 决定——精确值对照归 test_cross_boundary_determinism）
+    // Both players attack for one tick (lazy entry: enter on first input;
+    // score = sum of hit damage, decided by rolls — exact-value comparison
+    // belongs to test_cross_boundary_determinism)
     TEST_ASSERT(h.host->send_battle_input(input_msg(id, 9001, 0, {1})),
                 "9001 输入");
     TEST_ASSERT(h.host->send_battle_input(input_msg(id, 9002, 0, {1})),
@@ -269,9 +284,10 @@ bool test_result_fallback() {
     TEST_ASSERT(h.node->finished(), "实例自灭");
     TEST_ASSERT(h.host->phase(id) == InstanceOffloadHost::InstancePhase::Settled,
                 "宿主终态 Settled");
-    // 落回平行数组进宿主 sink（IRewardSink 语义；全参战者含 0 分）
+    // Fallback parallel arrays go into the host sink (IRewardSink semantics;
+    // all participants including 0 scores)
     TEST_ASSERT(h.sink.rewards.size() == 2, "两名玩家逐个落账");
-    // settle_rewards 按 player_id 全序落账（约束③）
+    // settle_rewards accounts in full player_id order (constraint 3)
     TEST_ASSERT(h.sink.rewards[0].first == 9001 && h.sink.rewards[1].first == 9002,
                 "player_id 全序落账");
     TEST_ASSERT(h.sink.rewards[0].second >= 0 && h.sink.rewards[1].second >= 0,
@@ -280,7 +296,7 @@ bool test_result_fallback() {
     return true;
 }
 
-// ---- 4. 投影水位 ----
+// ---- 4. Projection watermark ----
 
 bool test_snapshot_watermark() {
     Harness h;
@@ -289,19 +305,20 @@ bool test_snapshot_watermark() {
     TEST_ASSERT(h.host->send_battle_input(input_msg(id, 9001, 0, {1})), "输入");
     TEST_ASSERT(h.node->tick(0), "首拍");
     TEST_ASSERT(h.host->last_snapshot_seq(id) == 1, "水位 1");
-    // 重复/倒退水位整包拒（attribute-sync seq 纪律同源）
+    // Duplicate/regressed watermarks reject the whole packet (same discipline
+    // as attribute-sync seq)
     BattleStateSync stale;
     stale.instance_id = id;
     stale.tick = 0;
-    stale.snapshot_seq = 1; // 重复
+    stale.snapshot_seq = 1; // duplicate
     TEST_ASSERT(!h.host->on_envelope({MsgId::battle_state_sync,
                                       apollo::game::battle::offload::encode(stale)}),
                 "重复水位拒");
-    stale.snapshot_seq = 0; // 倒退
+    stale.snapshot_seq = 0; // regressed
     TEST_ASSERT(!h.host->on_envelope({MsgId::battle_state_sync,
                                       apollo::game::battle::offload::encode(stale)}),
                 "倒退水位拒");
-    stale.snapshot_seq = 2; // 前进
+    stale.snapshot_seq = 2; // advancing
     TEST_ASSERT(h.host->on_envelope({MsgId::battle_state_sync,
                                      apollo::game::battle::offload::encode(stale)}),
                 "前进水位收");
@@ -309,18 +326,18 @@ bool test_snapshot_watermark() {
     return true;
 }
 
-// ---- 5. 非法跃迁 ----
+// ---- 5. Illegal transitions ----
 
 bool test_illegal_transitions() {
     Harness h;
     const std::uint64_t id = 400;
-    // 重复 spawn 拒（id 冲突）
+    // Repeated spawn rejected (id collision)
     TEST_ASSERT(h.host->request_spawn(spawn_req(id)), "首次 spawn");
     TEST_ASSERT(!h.host->request_spawn(spawn_req(id)), "重复 spawn 拒");
     TEST_ASSERT(!h.host->request_spawn(spawn_req(0)), "零 id 拒");
-    // 未受理先 ready 拒
+    // Ready before acceptance rejected
     TEST_ASSERT(!h.host->notify_ready(999), "未知实例 ready 拒");
-    // Accepted → Running 前落回拒
+    // Fallback before Accepted → Running rejected
     BattleResult early;
     early.instance_id = id;
     early.player_ids = {9001};
@@ -328,7 +345,7 @@ bool test_illegal_transitions() {
     TEST_ASSERT(!h.host->on_envelope(
                     {MsgId::battle_result, apollo::game::battle::offload::encode(early)}),
                 "Running 前落回拒");
-    // 平行数组不等长拒（923 字段纪律）
+    // Unequal parallel arrays rejected (923 field discipline)
     TEST_ASSERT(h.host->notify_ready(id), "就绪");
     BattleResult ragged;
     ragged.instance_id = id;
@@ -337,14 +354,14 @@ bool test_illegal_transitions() {
     TEST_ASSERT(!h.host->on_envelope(
                     {MsgId::battle_result, apollo::game::battle::offload::encode(ragged)}),
                 "平行数组不等长拒");
-    // 未知实例的投影/落回拒
+    // Projection/fallback for an unknown instance rejected
     BattleStateSync stray;
     stray.instance_id = 555;
     stray.snapshot_seq = 1;
     TEST_ASSERT(!h.host->on_envelope(
                     {MsgId::battle_state_sync, apollo::game::battle::offload::encode(stray)}),
                 "未知实例投影拒");
-    // 节点侧：未 spawn 先 tick 拒、族外信封拒
+    // Node side: tick before spawn rejected, out-of-family envelope rejected
     MemoryOffloadTransport dead_uplink;
     InstanceOffloadNode orphan(dead_uplink);
     TEST_ASSERT(!orphan.tick(0), "未 spawn tick 拒");
@@ -352,7 +369,7 @@ bool test_illegal_transitions() {
     return true;
 }
 
-// ---- 6. 崩溃即作废 ----
+// ---- 6. Crash voids the instance ----
 
 bool test_crash_voids() {
     Harness h;
@@ -360,14 +377,15 @@ bool test_crash_voids() {
     TEST_ASSERT(spawn_to_running(h, id), "就绪全链");
     TEST_ASSERT(h.host->send_battle_input(input_msg(id, 9001, 0, {1})), "输入");
     TEST_ASSERT(h.node->tick(0), "首拍");
-    // 实例崩溃（abandon：不出落回）
+    // Instance crashes (abandon: no fallback emitted)
     h.node->abandon();
     TEST_ASSERT(h.node->abandoned(), "节点作废");
-    // 宿主经死亡面感知（生产 = machined 死亡事件钩子）
+    // Host senses via the death face (production = machined death-event hook)
     TEST_ASSERT(h.host->notify_crash(id), "死亡面感知");
     TEST_ASSERT(h.host->phase(id) == InstanceOffloadHost::InstancePhase::Voided,
                 "崩溃即作废");
-    // 作废后：落回不再受理、输入拒、终态不可再改
+    // After voiding: no fallback accepted, input rejected, terminal state
+    // immutable
     BattleResult late;
     late.instance_id = id;
     late.player_ids = {9001};
@@ -379,7 +397,7 @@ bool test_crash_voids() {
                 "作废后输入拒");
     TEST_ASSERT(!h.host->notify_crash(id), "终态不可再作废");
     TEST_ASSERT(!h.host->notify_ready(id), "终态不可再就绪");
-    // 节点侧：作废后 settle 拒、信封拒
+    // Node side: settle and envelopes rejected after voiding
     TEST_ASSERT(!h.node->settle(), "作废后结算拒");
     TEST_ASSERT(!h.node->on_envelope(
                     {MsgId::battle_input, apollo::game::battle::offload::encode(
@@ -389,11 +407,13 @@ bool test_crash_voids() {
     return true;
 }
 
-// ---- 7. 受理拒绝路径 ----
+// ---- 7. Acceptance rejection path ----
 
 bool test_spawn_rejected() {
-    // 拒绝面（骨架期恒受理之外的路径：满载/模板未注册——machined 控制面批
-    // 落地面）：受理点回 accepted=0（ack-on-accept 语义的反例半边）
+    // Rejection face (paths other than always-accept during the skeleton
+    // phase: full load / template not registered — machined control-plane
+    // batch landing face): the acceptance point returns accepted=0 (the
+    // counterexample half of ack-on-accept semantics)
     MemoryOffloadTransport downlink;
     MemoryOffloadTransport uplink;
     CollectingSink sink;
@@ -416,7 +436,7 @@ bool test_spawn_rejected() {
     TEST_ASSERT(host.request_spawn(spawn_req(id)), "request 发出");
     TEST_ASSERT(host.phase(id) == InstanceOffloadHost::InstancePhase::Rejected,
                 "拒绝回执 → Rejected 终态");
-    // 终态冻结：ready/crash/输入全拒
+    // Terminal state frozen: ready/crash/input all rejected
     TEST_ASSERT(!host.notify_ready(id), "Rejected 后 ready 拒");
     TEST_ASSERT(!host.notify_crash(id), "Rejected 后 crash 拒");
     TEST_ASSERT(!host.send_battle_input(input_msg(id, 9001, 0, {1})),
@@ -425,12 +445,13 @@ bool test_spawn_rejected() {
     return true;
 }
 
-// ---- 8. 跨边界确定性 ----
+// ---- 8. Cross-boundary determinism ----
 
 bool test_cross_boundary_determinism() {
     const std::uint64_t seed = 2026;
     const std::uint64_t battle_id = 700;
-    // 进程内直跑：同 seed 同输入同拓扑（只入 9001）
+    // In-process direct run: same seed, same inputs, same topology (only 9001
+    // enters)
     CollectingSink direct_sink;
     BattleRuntime direct(battle_id, seed, &direct_sink);
     direct.enter_player(9001);
@@ -446,14 +467,15 @@ bool test_cross_boundary_determinism() {
     }
     direct.finish();
 
-    // offload 链路：同 seed 同输入（wire 过界）；旁路截获落回信封验 hash 链尾
+    // Offload chain: same seed and inputs (crossing the wire); intercept the
+    // fallback envelope on the side to verify the hash chain tail
     MemoryOffloadTransport downlink;
     MemoryOffloadTransport uplink;
     CollectingSink sink;
     InstanceOffloadHost host(downlink, &sink);
     InstanceOffloadNode node(uplink, seed);
     std::optional<BattleResult> wire_result;
-    bool uplink_ok = true; // 上行全受理标记（lambda 内不跳出宿主断言）
+    bool uplink_ok = true; // all-uplink-accepted flag (no host assert jumps out of the lambda)
     downlink.attach([&node](const OffloadEnvelope& e) { node.on_envelope(e); });
     uplink.attach([&](const OffloadEnvelope& e) {
         if (e.msg == MsgId::battle_result) {
@@ -481,8 +503,10 @@ bool test_cross_boundary_determinism() {
     TEST_ASSERT(uplink_ok, "上行信封全受理");
     TEST_ASSERT(host.phase(id) == InstanceOffloadHost::InstancePhase::Settled,
                 "宿主终态");
-    // 同四元组（同 seed 同输入同拓扑）→ 同事件流同 hash 链（battle-determinism
-    // #16「跨机实例同 binary 即同确定域」的内存桩预演）
+    // Same four-tuple (same seed, inputs, topology) → same event stream and
+    // hash chain (the in-memory-stub rehearsal of battle-determinism #16
+    // "instances of the same binary on different machines share the same
+    // determinism domain")
     TEST_ASSERT(wire_result.has_value(), "落回信封已截获");
     TEST_ASSERT(wire_result->replay_hash == static_cast<std::int64_t>(direct.hash_chain()),
                 "hash 链尾与直跑一致");
@@ -490,7 +514,7 @@ bool test_cross_boundary_determinism() {
     return true;
 }
 
-// ---- 9. 自灭与单实例 ----
+// ---- 9. Self-extinguish and single instance ----
 
 bool test_teardown_self_extinguish() {
     Harness h;
@@ -499,7 +523,8 @@ bool test_teardown_self_extinguish() {
     TEST_ASSERT(h.host->send_battle_input(input_msg(id, 9001, 0, {1})), "输入");
     TEST_ASSERT(h.node->tick(0), "首拍");
     TEST_ASSERT(h.node->settle(), "结算");
-    // 自灭后：拍/结算/信封全拒（单 scene 单开进程：二拉拒）
+    // After self-extinguish: ticks, settle, and envelopes all rejected (one
+    // process per scene: second spawn rejected)
     TEST_ASSERT(!h.node->tick(1), "自灭后 tick 拒");
     TEST_ASSERT(!h.node->settle(), "自灭后 settle 拒");
     TEST_ASSERT(!h.node->on_envelope({MsgId::instance_spawn_request,
@@ -510,7 +535,7 @@ bool test_teardown_self_extinguish() {
                     {MsgId::battle_input,
                      apollo::game::battle::offload::encode(input_msg(id, 9001, 1, {1}))}),
                 "自灭后输入拒");
-    // 宿主侧终态冻结：Settled 后 ready/crash/落回全拒
+    // Host-side terminal freeze: after Settled, ready/crash/fallback all rejected
     TEST_ASSERT(!h.host->notify_ready(id), "Settled 后 ready 拒");
     TEST_ASSERT(!h.host->notify_crash(id), "Settled 后 crash 拒");
     BattleResult again;

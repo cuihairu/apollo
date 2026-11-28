@@ -2,13 +2,17 @@
 
 #if !defined(_WIN32)
 
-// Gateway 排空控制受理面真实现（P4 排空批）：InterServerLink passive 端点 +
-// 契约 wire 解包 + 955 现场回带。机制零内部线程——泵由宿主（GatewayServer
-// 泵线程）驱动，on_request 投递与应答都发生在宿主泵线程内（排空状态机
-// 单线程独占，无锁）。
+// Gateway drain-control acceptance surface, real implementation (P4 drain
+// batch): an InterServerLink passive endpoint + contract wire unpacking + a
+// 955 in-place reply. The mechanism has zero internal threads — the pump is
+// driven by the host (the GatewayServer pump thread), and both the on_request
+// delivery and the reply happen on the host pump thread (the drain state
+// machine is single-thread exclusive, lock-free).
 //
-// 受理面纪律：954 裸帧受理（952 同型——控制编排族不走 932 信封）；
-// request_id = 0 保留（回执关联键缺位即静默丢弃，不计 handler 拒收面）。
+// Acceptance-surface discipline: 954 raw-frame acceptance (same shape as 952
+// — the control-orchestration family does not use the 932 envelope);
+// request_id = 0 is reserved (a missing reply correlation key is silently
+// dropped and not counted on the handler-reject face).
 
 #include "apollo/net/link/link_manager.hpp"
 #include "apollo/net/link/route_json.hpp"
@@ -51,7 +55,7 @@ public:
         }
         route_table_ = std::make_unique<link::RouteTable>();
         if (config_.route_json.empty()) {
-            return false;  // 装配错误显形（空路径 = 拒起，不带隐式回退）
+            return false;  // surface assembly errors (empty path = refuse to start, no implicit fallback)
         }
         std::ifstream in(config_.route_json, std::ios::binary);
         if (!in) {
@@ -68,13 +72,13 @@ public:
 #endif
 
         link::LinkManagerConfig mc;
-        mc.self_name = config_.self_name;  // 本进程握手身份（多网关 peer 键区分）
+        mc.self_name = config_.self_name;  // this process's handshake identity (distinguishes peer keys across gateways)
         mc.route_version = link::route_version_from_hash(route_table_->schema_hash());
         mc.compat_route_versions = link::compat_route_versions_from_env();
         manager_ = std::make_unique<link::LinkManager>(mc);
 
         link::EndpointConfig ep;
-        ep.name = "ops";  // 端点槽名（被动面链路按拨入方 self_name 建键）
+        ep.name = "ops";  // endpoint slot name (passive-face links are keyed by the dialer's self_name)
         ep.host = config_.host;
         ep.port = config_.port;
         ep.role = link::EndpointRole::kPassive;
@@ -84,8 +88,10 @@ public:
             return false;
         }
 
-        // handler/表/白名单随新 peer 上线装配（链路对象在 peer_listener
-        // 回调后地址稳定，重连 = 同名新链重新过此装配）。
+        // handler / table / whitelist are assembled as a new peer comes up
+        // (the link object is address-stable after the peer_listener
+        // callback; a reconnect = a new link of the same name re-passing
+        // through this assembly).
         manager_->set_peer_listener([this](link::InterServerLink& peer) {
             install_dispatching(peer);
         });
@@ -96,7 +102,7 @@ public:
 
     void stop() override {
         started_.store(false, std::memory_order_release);
-        manager_.reset();  // 监听器与链路随管理器析构关闭
+        manager_.reset();  // listener and links close with the manager's destruction
     }
 
     void pump(std::uint64_t now_ms) override {
@@ -113,9 +119,11 @@ private:
     void install_dispatching(link::InterServerLink& peer) {
         auto& dispatcher = peer.dispatcher();
         dispatcher.set_route_table(route_table_.get());
-        dispatcher.allow_domain("internal");  // §11.3 上行白名单：控制编排族入闸
-        // 954 裸帧受理 + 955 现场回带（受理点同步执行——排空状态机归宿主
-        // 泵线程，快照即查即答，无延时面）。
+        dispatcher.allow_domain("internal");  // §11.3 uplink whitelist: the control-orchestration family passes the gate
+        // 954 raw-frame acceptance + 955 in-place reply (executed
+        // synchronously at the acceptance point — the drain state machine
+        // belongs to the host pump thread; the snapshot is queried and
+        // answered immediately, with no deferred surface).
         dispatcher.set_handler(
             id_of(MsgId::gateway_drain_request),
             [&peer, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
@@ -135,7 +143,7 @@ private:
         req.op = static_cast<std::int32_t>(fields[1].integer);
         req.deadline_s = static_cast<std::uint64_t>(fields[2].integer);
         if (req.request_id == 0) {
-            return;  // 0 保留（回执关联键缺位即静默）
+            return;  // 0 is reserved (silently drop when the reply correlation key is absent)
         }
         const DrainStatus st = on_request_(req);
 
@@ -150,7 +158,8 @@ private:
         if (!wire::encode_payload(id_of(MsgId::gateway_drain_reply), out, payload)) {
             return;
         }
-        // Reliable：控制回执不可丢；链路断连期间入队，重连恰一次补投。
+        // Reliable: control replies must not be lost; queue them while the
+        // link is disconnected and deliver exactly once on reconnect.
         (void)peer.send(id_of(MsgId::gateway_drain_reply), payload.data(), payload.size(),
                         link::SendClass::kReliable);
     }
@@ -176,8 +185,10 @@ std::unique_ptr<GatewayControlServer> makeGatewayControlServer(
 std::unique_ptr<GatewayControlServer> makeGatewayControlServer(
     GatewayControlConfig /*config*/,
     std::function<DrainStatus(const DrainControlRequest&)> /*on_request*/) {
-    // link TCP 底座不进 M1 批（POSIX only）——Windows 退 null 桩（start
-    // true / 泵空转 / 端口 0，头注同口径），GatewayServer 装配面无 #if。
+    // The link TCP base is not part of the M1 batch (POSIX only) — Windows
+    // falls back to the null stub (start=true / pump idle / port 0, same
+    // terms as the header note); the GatewayServer assembly surface has no
+    // #if.
     return std::make_unique<GatewayControlServer>();
 }
 

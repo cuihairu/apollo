@@ -1,16 +1,21 @@
-// Link RPC 关联原语测试（LinkRpcTests，P4-4 批⓪）。
+// Link RPC correlation primitive tests (LinkRpcTests, P4-4 batch 0).
 //
-// 覆盖（rpc_channel.hpp 纪律投影）：
-//   1. rpc_roundtrip：TCP 对端全链路 call_async → poll（body 保真 +
-//      corr 单调 + 双侧 stats）；
-//   2. rpc_concurrent：两笔在途请求交叉应答不串号（corr 关联隔离）；
-//   3. rpc_wait_then_late：无受理面 wait 超时摘表 → 事后补帧 = 迟到弃
-//      （late_replies 显形）；
-//   4. rpc_not_up：链路非 kUp 发起 = 立即失败（0 哨，不占表）；
-//   5. rpc_bad_envelope：请求信封字段级非法 = decode_failures，不产响应。
+// Covers (the discipline projection of rpc_channel.hpp):
+//   1. rpc_roundtrip: full-chain call_async -> poll over a TCP peer (body
+//      byte-identical + monotonically increasing corr + stats on both sides);
+//   2. rpc_concurrent: two in-flight requests answered out of order without
+//      crossing (corr correlation isolation);
+//   3. rpc_wait_then_late: with no admission face, wait times out and removes
+//      the table entry -> a late reply frame is dropped as late
+//      (late_replies exposes the count);
+//   4. rpc_not_up: issuing on a link that is not kUp = immediate failure
+//      (0 sentinel, nothing occupies the table);
+//   5. rpc_bad_envelope: a field-level invalid request envelope =
+//      decode_failures, no response produced.
 //
-// 全部单线程（测试线程泵两端）+ call_async/poll 非阻塞走——wait 仅
-// 超时路径用（无响应可等，无死锁面）。
+// All single-threaded (the test thread pumps both ends) and call_async/poll
+// run non-blocking -- wait is used only on the timeout path (no response to
+// await, so no deadlock surface).
 
 #include "apollo/net/link/interserver_link.hpp"
 #include "apollo/net/link/route_json.hpp"
@@ -66,8 +71,9 @@ bool load_table(link::RouteTable& table) {
 
 #if !defined(_WIN32)
 
-// 全链路对端：listener + connector → InterServerLink 握手至 kUp（同
-// test_net_link 的 tcp pair 模式；轮询每拍 2ms 让步——macOS CI 口径）。
+// Full-chain peer: listener + connector -> InterServerLink handshake to kUp
+// (the tcp pair mode of test_net_link; polls yield 2ms per beat -- the macOS
+// CI contract).
 struct LinkPair {
     link::RouteTable table;
     link::InterServerLink a{link::LinkConfig{"auth", 0}};
@@ -77,8 +83,9 @@ struct LinkPair {
         if (!load_table(table)) {
             return false;
         }
-        // 握手 route_version 两端同缺省（比对只论相等）；分发路由表 +
-        // internal 域白名单照实装配（940/941 过闸靠它）。
+        // Handshake route_version defaults equally on both ends (comparison only
+        // checks equality); the dispatch route table + the internal-domain whitelist
+        // are wired as they really are (940/941 pass the gate through them).
         for (link::InterServerLink* l : {&a, &b}) {
             l->dispatcher().set_route_table(&table);
             l->dispatcher().allow_domain("internal");
@@ -118,7 +125,7 @@ struct LinkPair {
         return a.state() == link::LinkState::kUp && b.state() == link::LinkState::kUp;
     }
 
-    // 交替泵一拍（业务帧面：flush 出队 + 读入分发）。
+    // Alternate pumping one beat (business-frame face: flush dequeues + reads are dispatched).
     void pump_once(std::uint64_t t) {
         a.pump(t);
         b.pump(t);
@@ -137,7 +144,7 @@ bool test_rpc_roundtrip() {
     LinkPair pair;
     TEST_ASSERT(pair.bring_up(), "pair up");
 
-    // 受理面：body 前缀回显（响应体 ≠ 请求体原样，保真可判）。
+    // Admission face: echoes the body with a prefix (the response body differs from the request body, so byte-identity is decidable).
     RpcServer server;
     server.install(pair.b, [](const std::uint8_t* data, std::size_t size) {
         std::vector<std::uint8_t> out{'r', ':'};
@@ -160,7 +167,7 @@ bool test_rpc_roundtrip() {
     TEST_ASSERT(resp1.has_value(), "response arrived");
     TEST_ASSERT(client.poll(corr1) == std::nullopt, "poll consumes entry");
 
-    // 保真 + corr 单调 + stats。
+    // Byte-identity + monotonic corr + stats.
     const std::uint64_t corr2 = client.call_async(to_bytes("ping-2"));
     TEST_ASSERT(corr2 == corr1 + 1, "corr monotonic");
     std::optional<std::vector<std::uint8_t>> resp;
@@ -212,7 +219,7 @@ bool test_rpc_wait_then_late() {
     LinkPair pair;
     TEST_ASSERT(pair.bring_up(), "pair up");
 
-    // 不挂受理面：请求被 kNoHandler 拒，响应永不到 → wait 超时摘表。
+    // No admission face attached: the request is rejected with kNoHandler and the response never arrives -> wait times out and removes the table entry.
     RpcClient client(pair.a);
     const std::uint64_t corr = client.call_async(to_bytes("nobody-home"));
     TEST_ASSERT(corr != 0, "call accepted while up");
@@ -220,7 +227,7 @@ bool test_rpc_wait_then_late() {
                 "wait times out");
     TEST_ASSERT(client.poll(corr) == std::nullopt, "entry removed after timeout");
 
-    // 事后补帧（无等待者）：迟到弃 + 计数显形。
+    // A reply frame arriving afterwards (no waiter): dropped as late + the count exposed.
     std::vector<wire::FieldValue> fields(2);
     fields[0].integer = static_cast<std::int64_t>(corr);
     fields[1].bytes = to_bytes("too-late");
@@ -246,7 +253,7 @@ bool test_rpc_not_up() {
     LinkPair pair;
     TEST_ASSERT(pair.bring_up(), "pair up");
 
-    // 新链路未挂传输（kIdle）：发起 = 立即失败（0 哨），不占表。
+    // A new link with no transport attached (kIdle): issuing = immediate failure (0 sentinel), nothing occupies the table.
     link::InterServerLink idle(link::LinkConfig{"ghost", 0});
     RpcClient client(idle);
     TEST_ASSERT(client.call_async(to_bytes("nope")) == 0, "idle link fails fast");
@@ -265,7 +272,7 @@ bool test_rpc_bad_envelope() {
     });
     RpcClient client(pair.a);
 
-    // 请求信封字段级非法（2 字节喂 int64+bytes 布局）。
+    // Field-level invalid request envelope (2 bytes fed to an int64+bytes layout).
     TEST_ASSERT(pair.a.send(id_of(apollo::contract::gen::MsgId::rpc_request), to_bytes("\x01\x02"),
                             link::SendClass::kReliable) == link::SendCode::kAccepted,
                 "garbage frame accepted by link");
@@ -283,8 +290,9 @@ bool test_rpc_bad_envelope() {
 
 #else // _WIN32
 
-// link TCP 底座不进 Windows（POSIX only）：全用例踩 TcpListener/Connector，
-// 用例本体空转（test_net_link 同门法）。
+// The link TCP base is out of scope on Windows (POSIX only): every case steps
+// on TcpListener/Connector, so the test bodies idle (same door as
+// test_net_link).
 bool test_rpc_roundtrip() {
     std::cout << "SKIP (windows: link tcp base posix only)" << std::endl;
     return true;

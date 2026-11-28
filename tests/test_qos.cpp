@@ -1,11 +1,15 @@
-// QosManager/TokenBucket 回归（audit P1#9 修复 2026-11-12）。
-// ①consume(timeoutMs=0) 令牌不足时 refill+yield 无限自旋活锁（RateLimiter::
-//   acquire 默认路径即中招）→ 0 语义改为立即失败；②cleanupExpired 把
-//   steady_clock 纳秒 count 当毫秒构造 time_point → TTL 永不过期 → 统一存毫秒。
-// 附带（休眠树从未编译过，直编即暴露）：qos.h 缺 channel.h 包含、引用不存在的
-// 枚举值、const 方法锁非 mutable mutex、TokenBucket::setRate 锁不存在成员；
-// P2：retry 重新入队不补 pendingMessages → getNext 二次出队计数下溢；
-// acquire 返回 available()>=permits 对"恰好消费最后一批"误报失败。
+// QosManager/TokenBucket regression tests (audit P1#9 fix, 2026-11-12).
+// (1) consume(timeoutMs=0) spun forever on refill+yield when tokens were short
+//   (the RateLimiter::acquire default path hit this) -> 0 now means fail immediately;
+//   (2) cleanupExpired treated a steady_clock nanosecond count as milliseconds when
+//   building a time_point -> TTLs never expired -> store milliseconds throughout.
+// Incidental fixes (the dormant tree had never been compiled, so these surfaced at
+// once): qos.h was missing the channel.h include, referenced a nonexistent enum
+// value, locked a non-mutable mutex in a const method, and TokenBucket::setRate
+// locked a nonexistent member.
+// P2: retry re-queuing did not restore pendingMessages -> getNext underflowed the
+// count on a second pop; acquire returned available() >= permits and falsely
+// reported failure right after the last batch was consumed.
 #include "apollo/ipc/qos.h"
 #include <chrono>
 #include <iostream>
@@ -22,8 +26,9 @@ using apollo::ipc::Reliability;
 #define TEST_ASSERT(cond, msg) \
     do { if (!(cond)) { std::cerr << "FAIL: " << msg << " (" << __FILE__ << ":" << __LINE__ << ")" << std::endl; return false; } } while (0)
 
-// audit P1#9 活锁：rate=0 桶永不补充，timeoutMs=0 消费空桶必须立即失败返回
-// false——原实现无限自旋（此用例在修复前表现为挂死，由超时判负）。
+// audit P1#9 livelock: with rate=0 the bucket never refills, so consuming an
+// empty bucket with timeoutMs=0 must fail immediately and return false. The old
+// implementation spun forever (this test hung before the fix and was killed by timeout).
 bool test_consume_zero_timeout_fails_immediately() {
     TokenBucket bucket(0, 1);
     const auto t0 = std::chrono::steady_clock::now();
@@ -35,15 +40,18 @@ bool test_consume_zero_timeout_fails_immediately() {
     return true;
 }
 
-// RateLimiter::acquire 默认 timeoutMs=0 路径（audit 触发面）+ 返回值真伪：
-// 成功消费最后一批令牌后 available()==0 < permits，旧实现误报失败。
+// RateLimiter::acquire default timeoutMs=0 path (the audit trigger) plus return
+// value truthfulness: after successfully consuming the last tokens,
+// available()==0 < permits, and the old implementation falsely reported failure.
 bool test_acquire_default_path_and_truthfulness() {
     auto limiter = RateLimiter::create(RateLimiter::Algorithm::TokenBucket, 1000, 1);
 
-    // 成功消费仅剩令牌：必须报 true（旧 available()>=permits 判定报 false）
+    // Consuming the last remaining token must report true (the old
+    // available() >= permits check reported false).
     TEST_ASSERT(limiter->acquire(1), "acquire last permit reports success");
 
-    // 默认 timeoutMs=0：桶空必须立即失败（rate>0 也不该自旋等待）
+    // Default timeoutMs=0: an empty bucket must fail immediately (even with
+    // rate > 0 it should not spin while waiting).
     const auto t0 = std::chrono::steady_clock::now();
     TEST_ASSERT(!limiter->acquire(), "default acquire on empty bucket fails immediately");
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -52,8 +60,9 @@ bool test_acquire_default_path_and_truthfulness() {
     return true;
 }
 
-// timeoutMs>0 阻塞路径回归：rate=1000/s 下不足一令牌约 1ms 后补齐，宽上界
-// 只防死等、不断言调度速度。
+// Regression for the blocking path with timeoutMs > 0: at rate=1000/s a missing
+// token is replenished in about 1ms. The generous upper bound only guards against
+// a hang; it does not assert scheduler speed.
 bool test_consume_with_timeout_waits_for_refill() {
     TokenBucket bucket(1000, 1);
     TEST_ASSERT(bucket.consume(1, 0), "initial token");
@@ -64,24 +73,28 @@ bool test_consume_with_timeout_waits_for_refill() {
         std::chrono::steady_clock::now() - t0).count();
     TEST_ASSERT(elapsed < 5000, "bounded wait");
 
-    // 超时耗尽路径：rate=0 的桶永不补充，任何超时等待最终失败而非挂死
+    // Timeout expiry path: a rate=0 bucket never refills, so any bounded wait
+    // must eventually fail rather than hang.
     TokenBucket dead(0, 1);
     dead.consume(1, 0);
     TEST_ASSERT(!dead.consume(1, 100), "timeout expiry fails");
 
-    // 超量请求在超时内无法满足（burst=1 只能补到 1）：失败而非挂死
+    // An over-burst request cannot be satisfied within the timeout (burst=1 can
+    // only ever refill to 1): it must fail rather than hang.
     TokenBucket small(1000, 1);
     small.reset();
     TEST_ASSERT(!small.consume(3, 100), "over-burst request times out");
     return true;
 }
 
-// audit P1#9 时间单位：ttlMs=50 的消息在 50ms 后必须被 cleanupExpired 清掉。
-// 旧实现纳秒 count 按毫秒构造 time_point → sendTime 在约三万年后 → 永不清。
+// audit P1#9 time units: a message with ttlMs=50 must be removed by
+// cleanupExpired after 50ms. The old implementation built a time_point from a
+// nanosecond count as if it were milliseconds -> sendTime ~30,000 years in the
+// future -> never cleaned.
 bool test_ttl_expiry_actually_expires() {
     QosManager mgr;
     QosPolicy qos;
-    qos.reliability = Reliability::AtLeastOnce;  // 入 pendingAck_
+    qos.reliability = Reliability::AtLeastOnce;  // Enters pendingAck_
     qos.ttlMs = 50;
 
     TEST_ASSERT(mgr.send({1, 2, 3}, qos), "send");
@@ -92,7 +105,7 @@ bool test_ttl_expiry_actually_expires() {
     TEST_ASSERT(mgr.getStats().timeoutMessages == 1, "timeout stat counted");
     TEST_ASSERT(mgr.cleanupExpired() == 0, "idempotent second sweep");
 
-    // ttlMs=0（无限）永不过期
+    // ttlMs=0 means unlimited: never expires.
     QosPolicy forever;
     forever.reliability = Reliability::AtLeastOnce;
     forever.ttlMs = 0;
@@ -101,7 +114,8 @@ bool test_ttl_expiry_actually_expires() {
     return true;
 }
 
-// audit P2：retry 重新入队不补 pendingMessages，getNext 二次出队时计数下溢。
+// audit P2: retry re-queued a message without restoring pendingMessages, so the
+// count underflowed when getNext popped it a second time.
 bool test_retry_requeue_keeps_pending_stats() {
     QosManager mgr;
     QosPolicy qos;

@@ -1,35 +1,46 @@
 #pragma once
 //
-// 结构化行格式（logging.md §5.1 P3 批定案——「键集稳定、引号规则进
-// P3 批」由本批落地）。
+// Structured line format (settled by the logging.md §5.1 P3 batch —
+// "stable key set, quoting rules into the P3 batch" landed by that batch).
 //
-// 行格式（logfmt 族，filebeat/fluent-bit 类采集器原生解析）：
+// Line format (logfmt family, natively parsed by collectors like
+// filebeat/fluent-bit):
 //   ts=<wall_ms> level=<LEVEL> proc=<proc> tick=<n> cat=<logger> msg=<msg>
-//   [<空格 kv 对>...]
+//   [<space-separated kv pairs>...]
 //
-// 稳定键集（六键、序固定——外采解析契约，键集变更须先改 logging §5.1）：
-//   ts    墙钟毫秒（epoch ms，恒数字无引号）
-//   level DEBUG/INFO/WARN/ERROR/CRITICAL（log_level.h toString 口径）
-//   proc  进程标识（LogManagerConfig::processIdentity 启动期设一次，
-//         未设为 "-"）
-//   tick  帧号（主循环每帧 LogContext::set_tick，未接为 0）
-//   cat   日志器名（空为 "-"）
-//   msg   消息（见引号规则）
-// 其后为 kv 扩展段（含溯源 src=<file>:<line>，LogRecord 带 file 时首随）。
+// Stable key set (six keys, fixed order — the external-ingestion parsing
+// contract; changing the key set requires changing logging §5.1 first):
+//   ts    wall clock in milliseconds (epoch ms, always numeric, unquoted)
+//   level DEBUG/INFO/WARN/ERROR/CRITICAL (log_level.h toString terms)
+//   proc  process identity (LogManagerConfig::processIdentity set once at
+//         startup; "-" when unset)
+//   tick  frame number (LogContext::set_tick each frame of the main loop; 0
+//         when not wired)
+//   cat   logger name ("-" when empty)
+//   msg   message (see quoting rules)
+// Followed by the kv extension segment (including provenance
+// src=<file>:<line>, emitted first when the LogRecord carries a file).
 //
-// 引号规则（kv 对通用——本批定案）：
-//   - 键经清洗恒合法：出现 [A-Za-z0-9_.] 之外的字符一律替为 '_'
-//     （键集稳定是外采索引契约，非法键即污染）；
-//   - 值为空串 → `key=` 紧跟；
-//   - 值含空白、'='、'"'、'\'、控制字符，或含 [A-Za-z0-9_.:/@+-] 之外
-//     字符 → 包双引号；内部 '"'→\"、'\'→\\、换行/回车/制表→\n/\r/\t，
-//     其余 C0 控制符替换 '?'（行式 tail 不得被值截断）；
-//   - 其余原样不加引号（安全字符集零开销）。
+// Quoting rules (general for kv pairs — settled this batch):
+//   - Keys are sanitized to always be legal: any character outside
+//     [A-Za-z0-9_.] is replaced with '_' (a stable key set is the
+//     external-ingestion indexing contract; an illegal key is pollution);
+//   - Empty-string value → `key=` immediately after;
+//   - A value containing whitespace, '=', '"', '\', control characters, or
+//     any character outside [A-Za-z0-9_.:/@+-] → wrap in double quotes;
+//     inside, '"'→\", '\'→\\, newline/CR/tab→\n/\r/\t, and remaining C0
+//     control characters are replaced with '?' (a line-based tail must never
+//     be truncated by a value);
+//   - Otherwise emitted verbatim unquoted (zero overhead for the safe
+//     character set).
 //
-// 落地面（本批边界）：FileAppenderConfig::structuredOutput 开关（默认关，
-// 现有人读消费零破坏；apps/LoggerApp 接线批打开）；console 保持人读
-// （外采 tail 只读文件）；spdlog 分支未接（环境无 spdlog，builtin 是唯一
-// 活路径——vcpkg.json 零 spdlog 条目为证）。
+// Landing surface (this batch's boundary): the
+// FileAppenderConfig::structuredOutput switch (off by default, zero breakage
+// for existing human-readable consumers; turned on by the apps/LoggerApp
+// wiring batch); console stays human-readable (external ingestion tails only
+// read files); the spdlog branch is not wired (no spdlog in this
+// environment, builtin is the only live path — vcpkg.json has zero spdlog
+// entries as proof).
 
 #include <cstdint>
 #include <string>
@@ -41,10 +52,12 @@ namespace core {
 namespace log {
 
 /**
- * @brief 进程级日志上下文
+ * @brief Process-wide log context
  *
- * proc 启动期设一次（或经 LogManagerConfig::processIdentity 间接设）；
- * tick 主循环每帧更。原子/加锁读写，任意线程可写可读。
+ * proc is set once at startup (or indirectly via
+ * LogManagerConfig::processIdentity); tick is updated every frame of the
+ * main loop. Atomic/locked reads and writes, writable and readable from any
+ * thread.
  */
 class LogContext {
 public:
@@ -55,7 +68,7 @@ public:
 };
 
 /**
- * @brief 结构化行格式化（§5.1 键集 + 引号规则）
+ * @brief Structured line formatting (§5.1 key set + quoting rules)
  */
 std::string to_structured_line(const LogRecord& record);
 

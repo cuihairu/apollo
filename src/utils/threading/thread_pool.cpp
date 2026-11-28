@@ -4,7 +4,7 @@
 namespace apollo {
 
 ThreadPool::ThreadPool(size_t numThreads) {
-    // 默认使用硬件线程数
+    // Default to the hardware thread count
     if (numThreads == 0) {
         numThreads = std::thread::hardware_concurrency();
     }
@@ -72,7 +72,7 @@ void ThreadPool::WorkerThread() {
             try {
                 task();
             } catch (const std::exception& e) {
-                // 这里可以记录错误日志
+                // An error log can be recorded here
                 // std::cerr << "ThreadPool task exception: " << e.what() << std::endl;
             } catch (...) {
                 // std::cerr << "ThreadPool unknown exception" << std::endl;

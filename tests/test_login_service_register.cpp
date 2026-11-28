@@ -1,17 +1,26 @@
-// login 服务注册受理面 e2e（L123 服务目录首切片；契约 964/965）：
-//   lifecycle：首注册受理（code 1，自报面入表 + peer 自报名记录）→ 种类/
-//   逻辑 ID 复合键并存（Base 7 与 World 7 两域互不覆盖）→ 同代次幂等刷新
-//   （code 2，自报面整体更新）→ 新代次替换（code 1）→ 旧代次拒绝（code 3，
-//   登记保持新代次）→ 第二拨号端并存（peer 名分账）；
-//   invalid：logical_id=0 / incarnation=0 / 未知种类显式驳回（code 4 不入表），
-//   request_id=0 保留（无回执无登记）；
-//   malformed：残帧拒收计数（注册表不触碰，拒收不堵链路）；
-//   expiry：停跳超窗的登记移出目录（心跳失效窗），再注册走首注册路径
-//   重入，窗 0 不扫。
-// 断言事实源：965 回执内容 + ServiceRegistry 观测面（日志不算）。
-// 缝工厂真实现直编（login_m1_admission_tests 惯例）；服务端自泵
-// （M1ServiceRegisterServer 内置 10ms 泵线程），本线程泵拨号端。
-// Windows 下 link TCP 底座不进本批，用例本体空转。
+// login service registration admission-face e2e (L123 service directory first
+//   slice; contracts 964/965):
+//   lifecycle: first registration accepted (code 1, self-report fields land in
+//   the registry + peer self-name recorded) -> kind/logical-ID composite-key
+//   coexistence (Base 7 and World 7 in two non-overwriting namespaces) ->
+//   idempotent refresh for the same incarnation (code 2, self-report face
+//   updated wholesale) -> newer incarnation replaces (code 1) -> stale
+//   incarnation rejected (code 3, registry keeps the newer incarnation) ->
+//   a second dial peer coexists (peer names accounted separately);
+//   invalid: logical_id=0 / incarnation=0 / unknown kind explicitly rejected
+//   (code 4, nothing lands in the registry), request_id=0 reserved (no reply,
+//   no registration);
+//   malformed: truncated-frame rejection counted (registry untouched;
+//   rejection does not block the link);
+//   expiry: registrations past the heartbeat-expiry window are removed from
+//   the directory (heartbeat failure window), re-registration re-enters via
+//   the first-registration path, window 0 disables sweeping.
+// Assertion sources of truth: 965 reply contents + the ServiceRegistry
+// observation face (logs do not count).
+// Real implementations wire directly into the seam (login_m1_admission_tests
+// convention); the server self-pumps (M1ServiceRegisterServer ships a 10ms
+// pump thread) and this thread pumps the dial side.
+// The link TCP base is out of scope on Windows; the test bodies idle.
 #include "login/m1_service_register_server.hpp"
 #include "login/service_registry.hpp"
 #include "apollo/net/link/link_manager.hpp"
@@ -70,7 +79,7 @@ std::uint64_t now_ms() {
             .count());
 }
 
-// 965 回执账（拨号端 dispatcher 写，本线程 pump 单写者——串行无锁）。
+// 965 reply ledger (written by the dial-side dispatcher; this thread's pump is the sole writer -- serialized, lock-free)
 struct ServiceReply {
     bool accepted = false;
     std::int32_t code = 0;
@@ -79,9 +88,11 @@ struct ServiceReply {
     std::string detail;
 };
 
-// 拨号端投影：服务进程 → login 服务注册受理面（裸 964 上行，965 按
-// request_id 收账）。自报名可配（多拨号端并存用例必配不同名——回执按名
-// 寻路 + 登记表 peer 分账）。
+// Dial-side projection: the service process -> the login service registration
+// admission face (bare 964 upstream, 965 accounted by request_id). The
+// self-name is configurable (cases with multiple coexisting dial peers must
+// use distinct names -- replies are routed by name and registry peer entries
+// are accounted separately).
 struct LinkEnd {
     std::unique_ptr<link::RouteTable> table;
     std::unique_ptr<link::LinkManager> manager;
@@ -158,7 +169,7 @@ struct LinkEnd {
                           link::SendClass::kReliable) == link::SendCode::kAccepted;
     }
 
-    // 残帧：合法 964 载荷截断（decode 必败 → 服务端拒收计数）。
+    // Truncated frame: a valid 964 payload is cut short (decode must fail -> the server counts a rejection).
     bool send_truncated_register(std::uint64_t request_id) {
         std::vector<wire::FieldValue> f(8);
         f[0].integer = static_cast<std::int64_t>(request_id);
@@ -173,15 +184,15 @@ struct LinkEnd {
         if (!wire::encode_payload(kRequestId, f, payload)) {
             return false;
         }
-        payload.resize(payload.size() / 2);  // 截断 → decode 失败
+        payload.resize(payload.size() / 2);  // Truncation -> decode fails
         return manager->link("login")
                    ->send(kRequestId, payload.data(), payload.size(),
                           link::SendClass::kReliable) == link::SendCode::kAccepted;
     }
 };
 
-// 受理端壳：registry（宿主持有）+ M1 受理面（port 0 内核分配，listenPort
-// 读回）。
+// Admission-side shell: registry (owned by the host) + M1 admission face
+// (kernel-assigned on port 0, read back via listenPort).
 struct ServerEnd {
     login::ServiceRegistry registry;
     std::unique_ptr<login::M1ServiceRegisterServer> server;
@@ -204,7 +215,7 @@ struct ServerEnd {
     }
 };
 
-// 拨装：拨号端 964 控制面拨受面端点并等待链路 up。
+// Dial setup: the dial-side 964 control plane dials the admission endpoint and waits for the link to go up.
 bool dial(ServerEnd& server, LinkEnd& end, const char* self_name) {
     if (!end.start(server.server->listenPort(), self_name)) {
         return false;
@@ -221,8 +232,8 @@ bool dial(ServerEnd& server, LinkEnd& end, const char* self_name) {
     return true;
 }
 
-// 964 单发 + 965 等（request_id 关联）。期望无回执的用例（request_id=0
-// 保留）靠 timeout 判负（返回 false）。
+// Single 964 send + 965 wait (correlated by request_id). Cases expecting no
+// reply (request_id=0 reserved) rely on timeout to fail (return false).
 bool register_roundtrip(LinkEnd& end, std::uint64_t request_id, std::int32_t kind,
                         std::uint64_t logical_id, std::uint64_t incarnation,
                         const std::string& host, std::int32_t port,
@@ -246,7 +257,7 @@ bool register_roundtrip(LinkEnd& end, std::uint64_t request_id, std::int32_t kin
     return false;
 }
 
-// 拒收计数收敛（kReliable 帧由拨号端 pump 冲线；服务端 10ms 泵拍）。
+// Rejection counts converge (kReliable frames are flushed by the dial-side pump; the server runs a 10ms pump beat).
 bool wait_rejected(ServerEnd& server, LinkEnd& end, std::uint64_t expect) {
     for (int i = 0; i < 500; ++i) {
         if (server.server->rejectedFrames() >= expect) {
@@ -283,7 +294,7 @@ bool test_register_lifecycle() {
     TEST_ASSERT(e->peer == "base-x", "peer self-name recorded");
     TEST_ASSERT(login.registry.registered_service_count() == 1, "one entry");
 
-    // 种类/逻辑 ID 复合键：World 7 与 Base 7 两域并存互不覆盖
+    // Kind / logical-ID composite key: World 7 and Base 7 coexist in two namespaces that never overwrite each other
     LinkEnd world;
     TEST_ASSERT(dial(login, world, "world-y"), "world dials in");
     TEST_ASSERT(register_roundtrip(world, 2, kServiceKindWorld, 7, 1, "10.0.0.8",
@@ -299,7 +310,7 @@ bool test_register_lifecycle() {
     TEST_ASSERT(login.registry.find_service(kServiceKindBase, 7)->peer == "base-x",
                 "base entry untouched by world register");
 
-    // 同代次幂等刷新：自报面整体更新（host/ready 换新）
+    // Idempotent refresh for the same incarnation: the self-report face is updated wholesale (host/ready replaced)
     TEST_ASSERT(register_roundtrip(base, 3, kServiceKindBase, 7, 1, "10.0.0.70",
                                    9310, 12345, false, r),
                 "re-register answered");
@@ -311,7 +322,7 @@ bool test_register_lifecycle() {
     TEST_ASSERT(login.registry.registered_service_count() == 2,
                 "idempotent refresh adds no entry");
 
-    // 新代次替换（重启换代）
+    // Newer incarnation replaces (generation after a restart)
     TEST_ASSERT(register_roundtrip(base, 4, kServiceKindBase, 7, 2, "10.0.0.7",
                                    9301, 12345, true, r),
                 "new incarnation answered");
@@ -320,7 +331,7 @@ bool test_register_lifecycle() {
     TEST_ASSERT(login.registry.find_service(kServiceKindBase, 7)->incarnation == 2,
                 "entry holds new incarnation");
 
-    // 旧代次拒绝（不可覆盖）
+    // Stale incarnation rejected (cannot overwrite)
     TEST_ASSERT(register_roundtrip(base, 5, kServiceKindBase, 7, 1, "10.0.0.7",
                                    9301, 12345, true, r),
                 "stale incarnation answered");
@@ -364,7 +375,7 @@ bool test_register_invalid() {
     TEST_ASSERT(login.registry.registered_service_count() == 0,
                 "invalid registers add no entry");
 
-    // request_id=0 保留：无回执无登记（timeout 判负即通过）
+    // request_id=0 reserved: no reply and no registration (timeout failing is the pass condition)
     TEST_ASSERT(!register_roundtrip(base, 0, kServiceKindBase, 7, 1, "127.0.0.1",
                                     9301, 0, true, r, 500),
                 "request_id=0 reserved: no reply");
@@ -390,7 +401,7 @@ bool test_register_malformed() {
     TEST_ASSERT(login.registry.registered_service_count() == 0,
                 "rejected frame touches no entry");
 
-    // 拒收不堵链路：后续合法注册照常受理
+    // A rejection does not block the link: later valid registrations are admitted as usual
     ServiceReply r;
     TEST_ASSERT(register_roundtrip(base, 2, kServiceKindBase, 7, 1, "127.0.0.1",
                                    9301, 0, true, r),
@@ -405,9 +416,11 @@ bool test_register_malformed() {
 #endif
 }
 
-// 心跳失效窗（L123 心跳失效切片）：停跳超窗的登记移出目录——目录只登记
-// 可寻址的活服务；再注册走首注册路径重入（受理面幂等裁决照常）；窗 0 不扫
-// （纯登记面用法，条目不因静默消失）。
+// Heartbeat-expiry window (L123 heartbeat-failure slice): registrations past
+// the window are removed from the directory -- the directory only registers
+// addressable live services; re-registration re-enters via the first-
+// registration path (the admission idempotence ruling still applies); window
+// 0 disables sweeping (registry-only usage; entries do not vanish on silence).
 bool test_register_expiry() {
 #if !defined(_WIN32)
     ServerEnd login;
@@ -424,7 +437,7 @@ bool test_register_expiry() {
     TEST_ASSERT(login.registry.find_service(kServiceKindBase, 7) != nullptr,
                 "entry present before expiry");
 
-    // 停跳等超窗（本端不再发 964；服务端 10ms 自泵扫；余量防 CI 负载）
+    // Stop heartbeating until past the window (this side sends no more 964; the server sweeps on its 10ms self-pump; margin guards against CI load)
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
     TEST_ASSERT(login.registry.find_service(kServiceKindBase, 7) == nullptr,
                 "silent entry swept out of directory");
@@ -432,7 +445,7 @@ bool test_register_expiry() {
                 "directory empty after sweep");
     TEST_ASSERT(login.registry.expired_total() == 1, "expiry observable once");
 
-    // 再注册（同代次）：目录已失条——首注册路径（code 1），条目重入
+    // Re-register (same incarnation): the directory entry is gone -- first-registration path (code 1), the entry re-enters
     TEST_ASSERT(register_roundtrip(base, 2, kServiceKindBase, 7, 1, "10.0.0.7",
                                    9301, 0, true, r),
                 "re-register after expiry answered");
@@ -441,7 +454,7 @@ bool test_register_expiry() {
     TEST_ASSERT(login.registry.find_service(kServiceKindBase, 7) != nullptr,
                 "entry back in directory");
 
-    // 窗 0 = 不扫：停跳同窗长，条目保留
+    // Window 0 = no sweeping: heartbeats stop for the same window length and the entry is retained
     ServerEnd frozen;
     TEST_ASSERT(frozen.start(0), "register face starts (window off)");
     LinkEnd world;

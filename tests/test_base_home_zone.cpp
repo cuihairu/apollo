@@ -1,10 +1,10 @@
-// L118 原区服（home_zone_id）业务语义接线——真源闭环验收：
-//   1. 档案即真源：flush 自锚点回写 homeZoneId（PlayerData 新字段），
-//      重启激活自档案播种原区服；旧档缺键缺省 0 = 未分配不幻值；
-//   2. RPC 保存载荷的旧域 homeZoneId 被锚点现值覆盖（同 exp 防回卷口径）。
-// 迁移接权路径（adoptPlayer 显式落 home_zone + 快照回带）已由
-// migration 族既有用例覆盖，此处不重复。
-// 宿主：独立 PlayerStore（无 M1/报告面），临时目录自净。
+// L118 home zone (home_zone_id) business semantics wiring -- closed-loop acceptance against the source of truth:
+//   1. The archive is the source of truth: flush writes homeZoneId back from the anchor (a new PlayerData field),
+//      and restart re-activation seeds the home zone from the archive; a legacy archive missing the key defaults to 0 = unassigned, never a phantom value;
+//   2. A stale-domain homeZoneId in an RPC save payload is overwritten by the anchor's current value (same contract as the exp anti-rollback rule).
+// The migration takeover path (adoptPlayer explicitly landing home_zone + snapshot echo) is already covered
+// by existing cases in the migration family; not duplicated here.
+// Host: standalone PlayerStore (no M1/report face), temp directory self-cleans.
 
 #include "player_store/player_store.hpp"
 
@@ -49,7 +49,7 @@ bool test_home_zone_persists_across_restart() {
     const auto dir = make_tmp_dir("restart");
     const auto config = make_config(dir);
 
-    // 旧档（无 homeZoneId 键）：激活不幻值——锚点未分配保持 0
+    // Legacy archive (no homeZoneId key): activation stays truthful -- anchor unassigned keeps 0
     player_store::PlayerData seed;
     seed.playerId = 1100;
     seed.username = "homezone-test";
@@ -60,7 +60,7 @@ bool test_home_zone_persists_across_restart() {
         TEST_ASSERT(seeder.savePlayer(seed), "seed archive written");
     }
 
-    // 代次一：分配原区服 7 → 停机 flush 落档
+    // Generation one: assign home zone 7 -> flush lands on archive at shutdown
     {
         player_store::PlayerStore server(config);
         server.start();
@@ -79,7 +79,7 @@ bool test_home_zone_persists_across_restart() {
                     "flush stamps home zone into archive");
     }
 
-    // 代次二：重启播种恢复 + RPC 旧载荷回卷被锚点真源挡下
+    // Generation two: restart re-seeds, and a stale RPC payload rollback is blocked by the anchor truth
     {
         player_store::PlayerStore server(config);
         server.start();
@@ -91,7 +91,7 @@ bool test_home_zone_persists_across_restart() {
         player_store::PlayerData payload;
         payload.playerId = 1100;
         payload.username = "homezone-test";
-        payload.homeZoneId = 99;  // 旧域回放值
+        payload.homeZoneId = 99;  // stale-domain replay value
         apollo::protocol::DbSaveRequest req;
         req.playerId = 1100;
         req.jsonData = payload.toJson();

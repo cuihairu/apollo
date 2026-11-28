@@ -16,15 +16,15 @@ namespace net {
 class ISession;
 class MessageCodec;
 
-/// RPC 消息类型
+/// RPC message types
 enum class RpcMsgType : uint8_t {
     Request = 1,
     Response = 2,
     Error = 3,
-    OneWay = 4       // 单向调用，不需要响应
+    OneWay = 4       // One-way call, no response needed
 };
 
-/// RPC 错误码
+/// RPC error codes
 enum class RpcErrorCode : int32_t {
     Success = 0,
     Timeout = -1,
@@ -36,13 +36,13 @@ enum class RpcErrorCode : int32_t {
     SerializeFailed = -7
 };
 
-/// RPC 请求头（网络传输格式）
+/// RPC request header (network wire format)
 struct RpcHeader {
-    uint32_t requestId;      // 请求 ID
-    uint16_t serviceId;      // 服务 ID
-    uint16_t methodId;       // 方法 ID
-    RpcMsgType type;         // 消息类型
-    int32_t errorCode;       // 错误码（仅响应）
+    uint32_t requestId;      // Request ID
+    uint16_t serviceId;      // Service ID
+    uint16_t methodId;       // Method ID
+    RpcMsgType type;         // Message type
+    int32_t errorCode;       // Error code (responses only)
 
     static constexpr size_t SIZE = 4 + 2 + 2 + 1 + 4;
 
@@ -107,25 +107,25 @@ struct RpcHeader {
     }
 };
 
-/// RPC 方法回调（原始数据版本）
+/// RPC method callback (raw-data version)
 using RpcRawCallback = std::function<void(const uint8_t* data, size_t length)>;
 
-/// RPC 方法处理函数
+/// RPC method handler
 using RpcMethodHandler = std::function<void(const uint8_t* requestData, size_t requestLength,
                                            std::vector<uint8_t>& responseData)>;
 
-/// RPC 响应等待器
+/// RPC response waiter
 class RpcResponseWaiter {
 public:
     RpcResponseWaiter();
 
-    /// 设置响应
+    /// Set the response
     void setResponse(const std::vector<uint8_t>& data, int32_t errorCode);
 
-    /// 等待响应
+    /// Wait for a response
     bool wait(std::vector<uint8_t>& data, int32_t& errorCode, int timeoutMs);
 
-    /// 取消等待
+    /// Cancel the wait
     void cancel();
 
 private:
@@ -136,27 +136,27 @@ private:
     int32_t errorCode_;
 };
 
-/// RPC 服务端
+/// RPC server
 class RpcServer {
 public:
     RpcServer();
     ~RpcServer() = default;
 
-    /// 注册服务方法
+    /// Register a service method
     void registerMethod(uint16_t serviceId, uint16_t methodId, RpcMethodHandler handler);
 
-    /// 取消注册
+    /// Unregister a method
     void unregisterMethod(uint16_t serviceId, uint16_t methodId);
 
-    /// 处理 RPC 请求
+    /// Handle an RPC request
     bool handleRequest(const RpcHeader& header, const uint8_t* data, size_t length,
                        std::vector<uint8_t>& responseData, int32_t& errorCode);
 
-    /// 检查方法是否存在
+    /// Check whether a method exists
     bool hasMethod(uint16_t serviceId, uint16_t methodId) const;
 
 private:
-    // 服务方法键
+    // Service-method key
     struct MethodKey {
         uint16_t serviceId;
         uint16_t methodId;
@@ -176,36 +176,36 @@ private:
     mutable std::mutex mutex_;
 };
 
-/// RPC 客户端
+/// RPC client
 class RpcClient {
 public:
     RpcClient();
     ~RpcClient();
 
-    /// 调用 RPC 方法（同步）
+    /// Call an RPC method (synchronous)
     bool call(ISession* session, uint16_t serviceId, uint16_t methodId,
               const uint8_t* requestData, size_t requestLength,
               std::vector<uint8_t>& responseData, int32_t& errorCode,
               int timeoutMs = 5000);
 
-    /// 调用 RPC 方法（异步）
+    /// Call an RPC method (asynchronous)
     using AsyncCallback = std::function<void(const std::vector<uint8_t>& data, int32_t errorCode)>;
 
     void asyncCall(ISession* session, uint16_t serviceId, uint16_t methodId,
                    const uint8_t* requestData, size_t requestLength,
                    AsyncCallback callback);
 
-    /// 单向调用（不等待响应）
+    /// One-way call (does not wait for a response)
     bool oneWayCall(ISession* session, uint16_t serviceId, uint16_t methodId,
                     const uint8_t* requestData, size_t requestLength);
 
-    /// 处理 RPC 响应
+    /// Handle an RPC response
     void handleResponse(const RpcHeader& header, const uint8_t* data, size_t length);
 
-    /// 清理超时的请求
+    /// Clean up timed-out requests
     void cleanupTimeouts();
 
-    /// 设置默认超时时间
+    /// Set the default timeout
     void setDefaultTimeout(int timeoutMs) { defaultTimeoutMs_ = timeoutMs; }
 
 private:
@@ -216,26 +216,26 @@ private:
     std::mutex mutex_;
 };
 
-/// RPC 管理器（服务端+客户端集成）
+/// RPC manager (server + client integrated)
 class RpcManager {
 public:
     static RpcManager& instance();
 
-    /// 初始化
+    /// Initialize
     void initialize();
 
-    /// 获取服务端
+    /// Get the server
     RpcServer& getServer() { return server_; }
 
-    /// 获取客户端
+    /// Get the client
     RpcClient& getClient() { return client_; }
 
-    /// 注册服务方法（便捷方法）
+    /// Register a service method (convenience method)
     void registerMethod(uint16_t serviceId, uint16_t methodId, RpcMethodHandler handler) {
         server_.registerMethod(serviceId, methodId, handler);
     }
 
-    /// 同步调用（便捷方法）
+    /// Synchronous call (convenience method)
     bool call(ISession* session, uint16_t serviceId, uint16_t methodId,
               const uint8_t* requestData, size_t requestLength,
               std::vector<uint8_t>& responseData, int32_t& errorCode,
@@ -244,7 +244,7 @@ public:
                            responseData, errorCode, timeoutMs);
     }
 
-    /// 处理接收到的 RPC 消息
+    /// Handle a received RPC message
     void handleMessage(const uint8_t* data, size_t length, ISession* session);
 
 private:
@@ -255,16 +255,16 @@ private:
     RpcClient client_;
 };
 
-/// RPC 辅助函数
+/// RPC helper functions
 namespace RpcHelper {
 
-/// 编码 RPC 请求
+/// Encode an RPC request
 std::vector<uint8_t> encodeRequest(const RpcHeader& header, const uint8_t* data, size_t length);
 
-/// 编码 RPC 响应
+/// Encode an RPC response
 std::vector<uint8_t> encodeResponse(const RpcHeader& header, const uint8_t* data, size_t length);
 
-/// 解析 RPC 消息头
+/// Parse an RPC message header
 bool parseHeader(const uint8_t* data, size_t length, RpcHeader& header);
 
 } // namespace RpcHelper

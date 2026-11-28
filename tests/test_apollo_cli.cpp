@@ -1,16 +1,26 @@
-// apolloc CLI 脚手架单测（P0.2 L36：项目初始化的唯一 CLI 入口）。
-//   1. help/--help/-h 三种形态打印用法并退出 0；无参打印用法并退出 1；
-//   2. 未知子命令显式拒绝（不静默回退），init 缺 path 与多余参数退出 1；
-//   3. init 在空新目录生成模板（五目录占位 + 配置 + Lua 入口 +
-//      契约入口 + README + .gitignore + 项目标记），内容逐项断言；
-//   4. 模板禁物：不生成认证材料、无 CRLF、启动/停止脚本无 sleep；
-//   5. 非空目录、已存在文件、目录穿越路径显式拒绝（退出 2），原有内容不动；
-//   6. 空已存在目录受理；已生成目录二次 init 拒收（不覆盖）；
-//   7. 相对 path 按调用者 cwd 解析，不依赖启动时 cwd。
-//   8. 非法项目名（空格/分号/数字或点开头）拒收退出 2 且不落盘；合法形态
-//      （字母或下划线开头，含数字/下划线/连字符/点）照常受理（L41 验收）。
+// apolloc CLI scaffolding unit tests (P0.2 L36: the sole CLI entry point for
+// project initialization).
+//   1. help/--help/-h all print usage and exit 0; no args prints usage and
+//      exits 1;
+//   2. unknown subcommands are explicitly rejected (no silent fallback);
+//      init without a path and with extra args exits 1;
+//   3. init generates the template in an empty new directory (five directory
+//      placeholders + config + Lua entry + contract entry + README +
+//      .gitignore + project marker), with each item asserted;
+//   4. template forbidden items: no credential material, no CRLF, no sleep
+//      in start/stop scripts;
+//   5. non-empty dirs, existing files and path-traversal paths are explicitly
+//      rejected (exit 2), leaving existing content untouched;
+//   6. an existing empty dir is accepted; re-running init on a generated dir
+//      is rejected (no overwrite);
+//   7. relative paths resolve against the caller's cwd, not the startup cwd.
+//   8. invalid project names (spaces/semicolons/starting with a digit or dot)
+//      are rejected with exit 2 and nothing is written; valid forms (starting
+//      with a letter or underscore, containing digits/underscores/hyphens/
+//      dots) are accepted as normal (L41 acceptance).
 //
-// 全部用例在临时目录下落盘自清理，无网络无定时器。
+// All cases write under a temporary directory and self-clean; no network, no
+// timers.
 
 #include "apollo_cli/cli.hpp"
 
@@ -49,7 +59,8 @@ bool cleanup_all() {
     return !ec;
 }
 
-// 每个用例一份互不干扰的独立子目录（跨用例可并行性不保证，故编号递增）。
+// Each case gets its own isolated subdirectory (cross-case parallelism is not
+// guaranteed, hence the incrementing numbering).
 int case_index = 0;
 
 std::filesystem::path fresh_dir() {
@@ -76,7 +87,7 @@ struct CliResult {
     std::string err;
 };
 
-// 直调 CLI（不落进程），argv[0] 固定 "apolloc"。
+// Call the CLI directly (no spawned process), with argv[0] fixed to "apolloc".
 CliResult run(const std::vector<std::string>& args) {
     CliResult r;
     std::vector<char*> argv;
@@ -172,7 +183,8 @@ bool test_generated_template_integrity() {
     auto r = run({"init", target.string()});
     TEST_ASSERT(r.code == 0, "模板生成成功");
 
-    // 配置：五个角色的主机/端口/身份齐全，端口按服务缺省对齐。
+    // Config: host/port/identity present for all five roles, ports aligned
+    // with service defaults.
     auto conf = read_text(target / "config/runtime.conf");
     for (const char* key : {"HOST=127.0.0.1", "DATABASE_PORT=9200",
                             "BASE_PORT=9201", "LOGIN_PORT=9001",
@@ -186,7 +198,8 @@ bool test_generated_template_integrity() {
     TEST_ASSERT(conf.find("RUN_DIR=") != std::string::npos,
                 "配置可覆盖运行根目录");
 
-    // 布局集中：ROOT/RUN_DIR/逐角色日志·资料·管理记录目录只在 lib.sh 定义。
+    // Layout is centralized: ROOT/RUN_DIR and the per-role log/data/admin
+    // record dirs are defined only in lib.sh.
     auto lib = read_text(target / "scripts/lib.sh");
     TEST_ASSERT(lib.find("ROOT=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"") !=
                     std::string::npos,
@@ -221,8 +234,9 @@ bool test_generated_template_integrity() {
     TEST_ASSERT(lib.find("kill ") != std::string::npos,
                 "TERM 面集中在 lib.sh，start/stop 共用");
 
-    // 启动脚本：依赖顺序 database→login→base→world→gateway，flag 均为服务
-    // 现有解析项，且不落任何就绪伪装（无 sleep）。
+    // Start script: dependency order database→login→base→world→gateway; all
+    // flags are options the services already parse, and no readiness is faked
+    // (no sleep).
     auto start = read_text(target / "scripts/start.sh");
     TEST_ASSERT(start.find(". \"$(dirname \"$0\")/lib.sh\"") !=
                     std::string::npos,
@@ -267,7 +281,8 @@ bool test_generated_template_integrity() {
                         order[i]);
     }
 
-    // 停止脚本：只按 start.sh 记录的 PID 反向停止，不猜进程。
+    // Stop script: stops only in reverse order the PIDs recorded by start.sh,
+    // never guessing processes.
     auto stop = read_text(target / "scripts/stop.sh");
     TEST_ASSERT(stop.find(". \"$(dirname \"$0\")/lib.sh\"") !=
                     std::string::npos,
@@ -280,7 +295,8 @@ bool test_generated_template_integrity() {
                 "停止顺序与启动反向");
     TEST_ASSERT(stop.find("sleep") == std::string::npos, "无等待循环");
 
-    // 状态脚本：只读，逐成员报 PID 文件状态与真实 readiness，不启停。
+    // Status script: read-only, reports each member's PID-file state and real
+    // readiness, no start/stop actions.
     auto status = read_text(target / "scripts/status.sh");
     TEST_ASSERT(status.find(". \"$(dirname \"$0\")/lib.sh\"") !=
                     std::string::npos,
@@ -295,7 +311,8 @@ bool test_generated_template_integrity() {
     TEST_ASSERT(status.find("sleep") == std::string::npos,
                 "状态脚本无等待循环");
 
-    // 目录说明：README 列出模板布局、调用方式与未实现状态。
+    // Directory notes: README lists the template layout, invocation, and
+    // not-yet-delivered items.
     auto readme = read_text(target / "README.md");
     TEST_ASSERT(readme.find("## Layout") != std::string::npos, "README 有目录说明");
     TEST_ASSERT(readme.find("sh scripts/start.sh") != std::string::npos,
@@ -322,7 +339,8 @@ bool test_generated_template_integrity() {
     TEST_ASSERT(readme.find("BUILD_VERSION") != std::string::npos,
                 "README 说明构建版本");
 
-    // 契约入口：说明 apollo_gen 生成流程、漂移门禁与 handler 同步纪律。
+    // Contract entry: explains the apollo_gen generation flow, drift gate,
+    // and handler-sync discipline.
     auto contract = read_text(target / "contract/README.md");
     TEST_ASSERT(contract.find("apollo_gen") != std::string::npos,
                 "契约入口指向生成器");
@@ -332,7 +350,8 @@ bool test_generated_template_integrity() {
                     contract.find("--check") != std::string::npos,
                 "契约入口指向验证入口与漂移门禁");
 
-    // L40 构建面：可审查的 CMake 配置，只暴露门禁目标，不复制门禁逻辑。
+    // L40 build surface: reviewable CMake config exposing only the gate
+    // targets, never duplicating gate logic.
     auto cmk = read_text(target / "CMakeLists.txt");
     TEST_ASSERT(cmk.find("cmake_minimum_required(VERSION 3.20)") !=
                     std::string::npos,
@@ -358,8 +377,9 @@ bool test_generated_template_integrity() {
                     cmk.find("gh release") == std::string::npos,
                 "CMake 不含发布动作");
 
-    // L40 CI 面：仓库 workflow 走与本地同一入口，不装进业务处理循环，
-    // 不做任何发布动作。
+    // L40 CI surface: repo workflow uses the same entry point as local runs,
+    // is not wired into the business processing loop, and performs no release
+    // actions.
     auto ci = read_text(target / ".github/workflows/ci.yml");
     TEST_ASSERT(ci.find("scripts/verify.sh") != std::string::npos,
                 "CI 走与本地同一开发验证入口");
@@ -377,7 +397,8 @@ bool test_generated_template_integrity() {
                     ci.find("gh release") == std::string::npos,
                 "CI 不做任何发布动作，版本号不来自 CI");
 
-    // L40 开发验证入口：build/contract/test/docs 四道门禁，失败即停。
+    // L40 dev verification entry point: build/contract/test/docs four gates,
+    // stop on first failure.
     auto verify = read_text(target / "scripts/verify.sh");
     TEST_ASSERT(verify.find("set -eu") != std::string::npos,
                 "验证入口失败即停");
@@ -407,7 +428,8 @@ bool test_generated_template_integrity() {
     TEST_ASSERT(verify.find("sleep") == std::string::npos,
                 "验证入口无等待循环");
 
-    // L40 starter 契约：从可校验的最小 errors 表起步，门禁有真实输入。
+    // L40 starter contract: starts from a checkable minimal errors table, so
+    // the gates have real input.
     TEST_ASSERT(read_text(target / "contract/version") == "1\n",
                 "契约版本从 1 起步");
     auto errors = read_text(target / "contract/errors.xml");
@@ -430,7 +452,8 @@ bool test_generated_template_integrity() {
     TEST_ASSERT(!baseline_leaked,
                 "契约生成基线不在清单内，由验证入口产出后提交");
 
-    // 全模板禁物扫描：不生成认证材料、不残留 CRLF。
+    // Whole-template forbidden-item scan: no credential material, no CRLF
+    // residue.
     const char* forbidden[] = {"secret", "password", "credential", "BEGIN RSA"};
     for (const auto& file : apollo_cli::scaffold_files("proj")) {
         const auto body = read_text(target / file.first);
@@ -446,7 +469,7 @@ bool test_generated_template_integrity() {
                     std::string("模板无 CRLF ") + file.first);
     }
 
-    // 清单本身：20 个文件、全为相对路径、无重复。
+    // The manifest itself: 20 files, all relative paths, no duplicates.
     auto files = apollo_cli::scaffold_files("proj");
     TEST_ASSERT(files.size() == 20, "模板清单 20 个文件");
     TEST_ASSERT(read_text(target / ".gitignore").find("contract/generated/") ==
@@ -539,8 +562,10 @@ bool test_init_relative_from_other_cwd() {
 bool test_init_rejects_unsafe_project_name() {
     auto root = fresh_dir();
 
-    // 项目名进 README 首行与 CMake project()：空格会让生成的 CMake 无法
-    // configure，分号/引号还能注入。名字不安全即拒收，不生成坏文件。
+    // The project name lands in the README's first line and in CMake
+    // project(): a space makes the generated CMake unconfigurable, and
+    // semicolons/quotes can inject. Unsafe names are rejected outright so no
+    // broken files get generated.
     auto spaced = root / "my proj";
     auto r1 = run({"init", spaced.string()});
     TEST_ASSERT(r1.code == 2, "含空格项目名拒收（退出 2）");
@@ -560,7 +585,8 @@ bool test_init_rejects_unsafe_project_name() {
     auto r4 = run({"init", dot.string()});
     TEST_ASSERT(r4.code == 2, "点开头项目名拒收（退出 2）");
 
-    // 合法形态不受影响：字母开头，允许数字/下划线/连字符/点。
+    // Valid forms are unaffected: must start with a letter; digits,
+    // underscores, hyphens and dots are allowed.
     for (const char* ok : {"proj", "my-proj", "my_proj", "proj.v2", "Proj1"}) {
         auto r = run({"init", (root / ok).string()});
         TEST_ASSERT(r.code == 0, std::string("合法项目名受理 ") + ok);

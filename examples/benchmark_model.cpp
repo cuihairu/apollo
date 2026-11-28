@@ -1,6 +1,6 @@
 /**
  * @file benchmark_model.cpp
- * @brief 三模型场景段（P3-2：Scene/AOI/Avatar 帧循环 + persist 全帧段实测）
+ * @brief Three-model scene segment (P3-2: Scene/AOI/Avatar frame loop + persist full-frame-segment measurement)
  */
 
 #include "benchmark_sections.h"
@@ -32,23 +32,25 @@
 using namespace std;
 using namespace std::chrono;
 //==============================================================================
-// 三模型场景基准（P3-2 批 A；rearchitecture/architecture.md §6 口径）
+// Three-model scene benchmark (P3-2 batch A; rearchitecture/architecture.md §6 contract)
 //==============================================================================
 //
-// 模型 A：1 Scene / 1000 Players（大场景千人）
-// 模型 B：10 Scenes / 100 Players（单进程多景）
-// 模型 C：100 Scenes / 10 Players（副本制典型负载）
+// Model A: 1 Scene / 1000 Players (thousand players in one large scene)
+// Model B: 10 Scenes / 100 Players (multiple scenes in one process)
+// Model C: 100 Scenes / 10 Players (typical instance-based load)
 //
-// 负载链（全部真实路径，单线程驱动——Scene 单写者纪律）：
-//   Avatar 匀速漂移 → SceneAoi::move（ViewerState 差集 → Enter/Sync/Leave
-//   事件计数 = 广播消息量）→ Scene::tick 六阶段（实体 on_update 真调用）
-//   → flush 段（P3-2 ①全帧段实测化：逐事件编真实协议帧——Enter→
-//   CellCreateEntity / Sync→CellEntityMove / Leave→CellDestroyEntity，
-//   MessageCodec 全量编码 = 下发面装包成本，网络 socket 发送不计——
-//   网关下发面仍是桩（world_app broadcastToViewers 只日志），本段
-//   量的是「collect+flush」两段的可测部分）。
-// 桩口径：移动 = 匀速直线 + 世界边界回绕，无寻路/技能/跨景——帧成本是
-// 下界，作 capacity-and-benchmark 帧预算表实测化的Avatar数据。
+// Load chain (all real paths, single-threaded driver -- Scene single-writer discipline):
+//   Avatar uniform drift -> SceneAoi::move (ViewerState delta -> Enter/Sync/Leave
+//   event count = broadcast message volume) -> Scene::tick six stages (real entity
+//   on_update calls) -> flush segment (P3-2 (1) full-frame-segment measurement:
+//   encode a real protocol frame per event -- Enter->CellCreateEntity /
+//   Sync->CellEntityMove / Leave->CellDestroyEntity, full MessageCodec encoding =
+//   downstream packing cost, network socket send excluded -- the gateway downstream
+//   path is still a stub (world_app broadcastToViewers only logs), so this segment
+//   measures the testable part of the two stages "collect+flush").
+// Stub contract: movement = uniform straight-line motion + world-boundary wraparound,
+// no pathfinding/skills/cross-scene -- frame cost is a lower bound, serving as
+// measured Avatar data for the capacity-and-benchmark frame budget table.
 
 namespace {
 
@@ -64,27 +66,27 @@ struct ModelConfig {
     int scenes;
     int players_per_scene;
     int frames;
-    float world_size;  // 单 scene 世界边长
+    float world_size;  // world edge length of a single scene
 };
 
 struct ModelStats {
-    double enter_ms = 0.0;        // 进场总耗时（构造 + enter × N）
-    double frame_avg_ms = 0.0;    // 帧均值（scene 局部：移动 + AOI 差集 + tick）
-    double frame_max_ms = 0.0;    // 帧峰值
-    double sync_per_frame = 0.0;  // Sync 事件/帧（广播消息量口径）
+    double enter_ms = 0.0;        // total entry time (construction + enter x N)
+    double frame_avg_ms = 0.0;    // frame average (scene-local: movement + AOI delta + tick)
+    double frame_max_ms = 0.0;    // frame peak
+    double sync_per_frame = 0.0;  // Sync events/frame (broadcast message volume contract)
     std::uint64_t enter_events = 0;
     std::uint64_t leave_events = 0;
-    // flush 段（全帧段实测化）：AOI 事件 → 协议帧编码（collect+flush 可测面）
-    double flush_avg_ms = 0.0;    // 编码段均值/帧
-    double msgs_per_frame = 0.0;  // 编码消息数/帧（= 事件面全量，不止 Sync）
-    double bytes_per_frame = 0.0; // 编码字节/帧（下行带宽口径）
-    // persist 段（全帧段实测化）：journal 交 DB 线程面（write-ahead append
-    // + 定额 drain；DB 线程序列化不计）
-    double persist_avg_ms = 0.0;  // journal 段均值/帧
-    double rows_per_frame = 0.0;  // journal 行数/帧（脏实体口径）
+    // flush segment (full-frame-segment measurement): AOI events -> protocol frame encoding (testable collect+flush part)
+    double flush_avg_ms = 0.0;    // encoding segment average/frame
+    double msgs_per_frame = 0.0;  // encoded messages/frame (= all event kinds, not just Sync)
+    double bytes_per_frame = 0.0; // encoded bytes/frame (downstream bandwidth contract)
+    // persist segment (full-frame-segment measurement): journal handoff to the DB thread
+    // (write-ahead append + fixed-quota drain; DB-thread serialization excluded)
+    double persist_avg_ms = 0.0;  // journal segment average/frame
+    double rows_per_frame = 0.0;  // journal rows/frame (dirty-entity contract)
 };
 
-// 逐玩家状态：benchmark 侧驱动（直接持有 Avatar，免 Scene 查找回路）
+// Per-player state: driven by the benchmark side (holds Avatar directly, avoids the Scene lookup path)
 struct Drifter {
     AvatarPtr avatar;
     EntityId entity{0};
@@ -92,24 +94,24 @@ struct Drifter {
     float z = 0.0f;
     float vx = 0.0f;
     float vz = 0.0f;
-    std::string persist_key;  // journal 行键（玩家持久键——进程内恒定，预生成）
+    std::string persist_key;  // journal row key (player persistence key -- constant within the process, pre-generated)
 };
 
-constexpr float kFrameDelta = 0.1f;  // 10Hz 主循环（clock-and-time §4 定案；
-                                     // 20Hz 是 movement 上报节拍，非主循环）
+constexpr float kFrameDelta = 0.1f;  // 10Hz main loop (clock-and-time §4 ruled;
+                                     // 20Hz is the movement reporting cadence, not the main loop)
 constexpr double kFrameBudgetMs = 100.0;
-constexpr float kSpeed = 5.0f;  // 单位/秒
+constexpr float kSpeed = 5.0f;  // units/second
 constexpr int kWarmupFrames = 10;
 
-// 黄金比例散点：均匀不打格（同格堆叠会掩盖九宫格开销差异）
+// Golden-ratio scatter: uniform without grid alignment (stacking in the same cell would mask 3x3-grid cost differences)
 float scatter(std::uint32_t i, float bound) {
     const float g = (i % 2u == 0u) ? 0.6180339887f : 0.7548776662f;
     return std::fmod(static_cast<float>(i) * g, 1.0f) * bound;
 }
 
-// AOI 事件 → 真实协议帧（flush 段：collect+flush 的可测面——编码装包；
-// 事件→帧型映射 = 广播下发面语义：观察者视野里主体出现/移动/消失）。
-// session_id 0 = 系统广播（非会话回执路径）。
+// AOI events -> real protocol frames (flush segment: testable collect+flush part -- encoding/packing;
+// event->frame-type mapping = downstream broadcast semantics: subject appears/moves/disappears
+// in the observer's view). session_id 0 = system broadcast (not the session-reply path).
 std::vector<std::uint8_t> encode_aoi_event(const SceneAoi::Event& e) {
     switch (e.kind) {
     case SceneAoi::Event::Kind::Enter: {
@@ -144,18 +146,20 @@ ModelStats run_model(const ModelConfig& cfg) {
 
     const auto t0 = high_resolution_clock::now();
 
-    // 构造：逐 scene 建容器 + AOI + sink，再逐玩家进场（散布落点）
+    // Construction: build container + AOI + sink per scene, then enter each player (scattered spawn points)
     std::vector<std::unique_ptr<Scene>> scenes;
     std::vector<std::vector<Drifter>> per_scene(static_cast<std::size_t>(cfg.scenes));
     scenes.reserve(static_cast<std::size_t>(cfg.scenes));
 
-    // flush 段事件收集面：sink 计数 + 逐帧暂存（编码在 tick 后统一做，
-    // 计时段与 scene 局部段分离——全帧段实测化的分段口径）
+    // flush-segment event collection side: sink counting + per-frame staging (encoding is
+    // done in one pass after tick; timing segments are separated from the scene-local
+    // segment -- the segmented contract of full-frame-segment measurement)
     std::vector<SceneAoi::Event> frame_events;
     frame_events.reserve(16384);
 
-    // persist 段 journal（write-ahead 面在 game thread——§8.2 落库形态）：
-    // 临时文件逐跑唯一，跑毕清理；开不了 = 基准Avatar缺失，响亮失败
+    // persist-segment journal (write-ahead side on the game thread -- §8.2 persistence shape):
+    // temp file is unique per run and removed afterwards; failure to open = benchmark Avatar
+    // unavailable, fail loudly
     static std::atomic<int> journal_run{0};
     const std::string journal_path =
         (std::filesystem::temp_directory_path()
@@ -214,8 +218,9 @@ ModelStats run_model(const ModelConfig& cfg) {
     const auto t1 = high_resolution_clock::now();
     stats.enter_ms = duration_cast<microseconds>(t1 - t0).count() / 1000.0;
 
-    // 帧循环：移动推进 + AOI 差集 + 六阶段 tick（预热帧不入统计）
-    // + flush 段（事件→协议帧编码，tick 后统一做——分段口径与 §2 预算表对齐）
+    // Frame loop: movement advance + AOI delta + six-stage tick (warmup frames excluded from stats)
+    // + flush segment (events -> protocol frame encoding, done in one pass after tick -- segmented
+    // contract aligned with the §2 budget table)
     const int measured = cfg.frames - kWarmupFrames;
     double frame_total_ms = 0.0;
     double frame_max_ms = 0.0;
@@ -250,8 +255,8 @@ ModelStats run_model(const ModelConfig& cfg) {
         const auto ft1 = high_resolution_clock::now();
         const double ms = duration_cast<microseconds>(ft1 - ft0).count() / 1000.0;
 
-        // flush 段：逐事件编真实协议帧（collect+flush 可测面；预热帧同跑
-        // 不入统计——编码路径同样需要预热）
+        // flush segment: encode a real protocol frame per event (testable collect+flush part;
+        // warmup frames run too but are excluded from stats -- the encoding path also needs warmup)
         std::size_t flush_bytes = 0;
         const auto fs0 = high_resolution_clock::now();
         for (const auto& ev : frame_events) {
@@ -262,11 +267,13 @@ ModelStats run_model(const ModelConfig& cfg) {
         const double flush_ms =
             duration_cast<microseconds>(fs1 - fs0).count() / 1000.0;
 
-        // persist 段：journal 交 DB 线程面（§2 预算表 persist-batch 行）。
-        // 脏实体口径 = 每实体一条 L2 增量行（~30B 小载荷代表 HP/exp 类变
-        // 更；移动本身是 L3 易失不落 journal——载荷是负载模型非语义声明）。
-        // write-ahead append 在 game thread（§8.2 落库形态）+ 定额 drain
-        // （稳态出队率=入队率；sink=移交计数，DB 线程序列化面不计）。
+        // persist segment: journal handoff to the DB thread (§2 budget table persist-batch row).
+        // Dirty-entity contract = one L2 incremental row per entity (~30B small payload standing
+        // in for HP/exp-style mutations; movement itself is volatile L3 and never reaches the
+        // journal -- the payload is a load model, not a semantic claim).
+        // Write-ahead append on the game thread (§8.2 persistence shape) + fixed-quota drain
+        // (steady state: dequeue rate = enqueue rate; sink = handoff counting, DB-thread
+        // serialization excluded).
         std::size_t appended = 0;
         const auto ps0 = high_resolution_clock::now();
         for (int s = 0; s < cfg.scenes; ++s) {
@@ -303,8 +310,8 @@ ModelStats run_model(const ModelConfig& cfg) {
         }
     }
 
-    // 临时 journal 清理（跑毕即弃；compact 面不在基准段内——定期压薄是
-    // 独立节拍，非逐帧路径）
+    // Temp journal cleanup (discard after the run; compaction is outside the benchmark
+    // segment -- periodic thinning is a separate cadence, not a per-frame path)
     {
         std::error_code ec;
         std::filesystem::remove(journal_path, ec);

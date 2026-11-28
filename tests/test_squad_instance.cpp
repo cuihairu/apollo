@@ -1,14 +1,14 @@
-// 小队副本单测（P2：创建受理、成员进入与玩法启动、刷怪与目标/失败判定）。
+// Squad instance unit tests (P2: launch admission, member entry and gameplay start, monster spawning, and goal/failure adjudication).
 //
-// 覆盖：
-//   1. 正常路径：队长发起 → 本地 World 创建独立 Instance + 临时 Scene；
-//   2. 校验拒绝：队伍不存在 / 非队长 / 超人数 / 成员离线 / 成员已有副本；
-//   3. 容量裁决：本地满载转远端；无容量拒绝；释放后容量回收；
-//   4. 回收约束：仅终态 Instance 可释放，Scene 随 Instance 一并回收；
-//   5. 进入与启动：受理快照校验、首进建场、全员到齐队长启动 Running；
-//   6. 实体隔离：各副本 Scene 私有实体集与 AOI；
-//   7. 刷怪与目标：配额刷怪入 Scene、击杀上报达标 → Finishing；
-//   8. 失败判定：超时 → cancel 进入结算（不发成功奖励）、可释放回收。
+// Coverage:
+//   1. Happy path: leader launches -> local World creates an independent Instance + temporary Scene;
+//   2. Validation rejections: party missing / non-leader / oversized / member offline / member already in an instance;
+//   3. Capacity adjudication: local full spills to remote; no capacity rejects; release reclaims capacity;
+//   4. Recycle constraint: only terminal Instances are releasable, the Scene is reclaimed together with the Instance;
+//   5. Entry and start: admission snapshot checks, scene creation on first entry, leader starts Running when the whole roster is in;
+//   6. Entity isolation: each instance Scene has a private entity set and AOI;
+//   7. Spawns and goals: quota-limited waves spawn into the Scene, kill reports meet the quota -> Finishing;
+//   8. Failure adjudication: timeout -> cancel enters settlement (no success rewards), then the instance is releasable and reclaimed.
 
 #include "apollo/game/core/entity.hpp"
 #include "apollo/game/social/party.hpp"
@@ -64,7 +64,7 @@ LaunchRequest basic_request(std::uint64_t party_id, std::uint64_t requester = kL
     return req;
 }
 
-// 建 3 人队（首位即队长），返回 party_id。
+// Create a three-member party (first member is the leader) and return party_id.
 std::uint64_t make_party(PartyManager& parties, std::uint64_t party_id,
                          std::uint64_t leader = kLeader,
                          std::uint64_t b = kMemberB, std::uint64_t c = kMemberC) {
@@ -109,20 +109,20 @@ bool test_squad_launch_rejections() {
     World world;
     SquadInstanceService service(parties, &world, 1);
     service.register_world(1, 4);
-    service.set_max_squad_size(4);  // 准入人数上限低于 Party 容量 5
+    service.set_max_squad_size(4);  // Admission size cap is lower than the Party capacity of 5
 
-    // 队伍不存在
+    // Party does not exist
     auto r = service.launch(basic_request(404));
     TEST_ASSERT(r.error == LaunchError::PartyNotFound, "unknown party rejected");
 
-    // 非队长发起
+    // Launch by a non-leader
     make_party(parties, 1);
     LaunchRequest req = basic_request(1);
     req.requester_id = kMemberB;
     r = service.launch(req);
     TEST_ASSERT(r.error == LaunchError::NotLeader, "non-leader rejected");
 
-    // 人数超准入上限（5 人队 vs 上限 4）
+    // Party size above the admission cap (5 members vs. cap 4)
     auto* party = parties.find(1);
     party->add_member(103);
     party->add_member(104);
@@ -131,7 +131,7 @@ bool test_squad_launch_rejections() {
     TEST_ASSERT(world.scene_count() == 0 && world.instance_count() == 0,
                 "rejections create nothing");
 
-    // 成员离线（先缩队到上限内，避免命中人数闸）
+    // Offline member (shrink the party below the cap first to avoid the size gate)
     party->leave(104);
     party->leave(103);
     service.set_member_online([](std::uint64_t id) { return id != kMemberC; });
@@ -152,7 +152,7 @@ bool test_squad_drain_gate() {
     TEST_ASSERT(r.error == LaunchError::Ok, "pre-drain launch accepted");
     TEST_ASSERT(service.used_capacity(7) == 1, "slot consumed pre-drain");
 
-    // 闸闭合：新分配拒（Draining），既有副本不受影响
+    // Gate closed: new allocations rejected (Draining), existing instances unaffected
     service.set_drain(true);
     TEST_ASSERT(service.draining(), "gate closed");
     TEST_ASSERT(service.launch(basic_request(2, 200)).error == LaunchError::Draining,
@@ -171,7 +171,7 @@ bool test_squad_drain_gate() {
                     == SquadInstanceService::EnterError::Ok,
                 "existing instance start ok");
 
-    // 等待面：副本收尾（abort 取消线）→ 绑定/容量归还
+    // Waiting side: instance teardown (abort cancellation path) -> binding/capacity returned
     TEST_ASSERT(service.abort(1), "abort closes existing instance");
     TEST_ASSERT(service.active_count() == 0, "binding reclaimed");
     TEST_ASSERT(service.used_capacity(7) == 0, "capacity returned");
@@ -182,7 +182,7 @@ bool test_squad_launch_busy_member() {
     PartyManager parties;
     World world;
     make_party(parties, 1);
-    make_party(parties, 2, 200, kMemberB, 202);  // 第二队共享成员 B
+    make_party(parties, 2, 200, kMemberB, 202);  // Second party shares member B
     SquadInstanceService service(parties, &world, 1);
     service.register_world(1, 4);
 
@@ -202,20 +202,20 @@ bool test_squad_launch_capacity_and_recycle() {
     make_party(parties, 2, 200, 201, 202);
     make_party(parties, 3, 300, 301, 302);
     SquadInstanceService service(parties, &world, 1);
-    service.register_world(1, 1);  // 本地世界只挂 1 个副本
+    service.register_world(1, 1);  // Local world hosts only one instance
 
     TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok, "first admitted");
     auto r = service.launch(basic_request(2, 200));
     TEST_ASSERT(r.error == LaunchError::NoWorldCapacity, "capacity exhausted rejected");
     TEST_ASSERT(world.scene_count() == 1, "rejected request left no scene");
 
-    // 未到终态不可释放
+    // Non-terminal instances cannot be released
     const auto* binding = service.find_by_party(1);
     TEST_ASSERT(binding != nullptr, "binding present");
     TEST_ASSERT(!service.release(binding->instance_id), "active instance not releasable");
 
-    // 推进到终态后释放：Instance 与临时 Scene 一并回收，容量空位归还
-    const auto instance_id = binding->instance_id;  // release 即回收绑定，先拷贝
+    // Release after reaching terminal state: Instance and temporary Scene reclaimed together, capacity slot returned
+    const auto instance_id = binding->instance_id;  // release reclaims the binding, so copy the id first
     auto* instance = world.find_instance(instance_id);
     TEST_ASSERT(instance != nullptr, "instance resolvable");
     TEST_ASSERT(instance->cancel() && instance->settle() && instance->drain() &&
@@ -238,8 +238,8 @@ bool test_squad_launch_selects_world_with_capacity() {
     make_party(parties, 2, 200, 201, 202);
     make_party(parties, 3, 300, 301, 302);
     SquadInstanceService service(parties, &world, /*local_world_id=*/1);
-    service.register_world(1, 1);  // 本地满载
-    service.register_world(2, 2);  // 远端有容量
+    service.register_world(1, 1);  // Local world is full
+    service.register_world(2, 2);  // Remote world has capacity
 
     std::map<std::uint32_t, LaunchRequest> remote_calls;
     service.set_remote_spawner([&remote_calls](std::uint32_t world_id,
@@ -263,7 +263,7 @@ bool test_squad_launch_selects_world_with_capacity() {
     TEST_ASSERT(world.instance_count() == 1, "remote spawn left local world untouched");
     TEST_ASSERT(service.active_count() == 2, "both bindings tracked");
 
-    // 远端拒绝：不产生绑定、不占容量
+    // Remote refusal: no binding created, no capacity consumed
     service.set_remote_spawner([](std::uint32_t, const LaunchRequest&)
                                    -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
         return std::nullopt;
@@ -302,7 +302,7 @@ struct Case {
     bool (*fn)();
 };
 
-// 最小实体（实体隔离用例；模式同 test_scene 的 CountingEntity）
+// Minimal entity (for the isolation test; same pattern as CountingEntity in test_scene)
 class TaggedEntity : public apollo::game::core::Entity {
 public:
     explicit TaggedEntity(apollo::game::core::EntityId id) : Entity(id, "tagged") {}
@@ -338,7 +338,7 @@ bool test_squad_enter_and_start_gameplay() {
                     instance->state() == apollo::game::world::Instance::State::Create,
                 "fresh instance in Create");
 
-    // 首进驱动 Create→Initialize→Waiting
+    // First entry drives Create->Initialize->Waiting
     TEST_ASSERT(service.enter(1, kLeader) == SquadInstanceService::EnterError::Ok,
                 "leader enters");
     TEST_ASSERT(instance->state() == apollo::game::world::Instance::State::Waiting,
@@ -348,7 +348,7 @@ bool test_squad_enter_and_start_gameplay() {
     TEST_ASSERT(service.enter(1, kLeader) == SquadInstanceService::EnterError::Duplicate,
                 "duplicate enter rejected");
 
-    // 未全员到齐：非队长拒、缺员拒
+    // Not all members in: non-leader rejected, missing members rejected
     TEST_ASSERT(service.start_gameplay(1, kMemberB) ==
                     SquadInstanceService::EnterError::NotLeader,
                 "non-leader cannot start");
@@ -389,7 +389,7 @@ bool test_squad_instance_isolation_between_instances() {
     TEST_ASSERT(scene_a != nullptr && scene_b != nullptr && scene_a != scene_b,
                 "independent Scene runtimes");
 
-    // 实体隔离：A 场实体在 B 场不可见（AOI 与实体集均为 Scene 私有）
+    // Entity isolation: scene A entities are invisible in scene B (both AOI and entity set are Scene-private)
     scene_a->spawn_entity(std::make_shared<TaggedEntity>(apollo::game::core::EntityId(10)));
     TEST_ASSERT(scene_a->get_entity_count() == 1, "scene A holds its entity");
     TEST_ASSERT(scene_b->get_entity_count() == 0, "scene B sees nothing of A");
@@ -401,8 +401,8 @@ bool test_squad_instance_isolation_between_instances() {
     return true;
 }
 
-// 队 1 走完整启动流（launch → 三人进入 → 队长启动），返回 Running 实例。
-// launch_first=false 用于绑定已存在（受理校验另测）的用例。
+// Run party 1 through the full startup flow (launch -> three members enter -> leader starts) and return the Running instance.
+// launch_first=false is for cases where the binding already exists (admission checks are tested elsewhere).
 apollo::game::world::Instance* run_party_to_running(SquadInstanceService& service,
                                                     World& world, bool launch_first = true) {
     if (launch_first && service.launch(basic_request(1)).error != LaunchError::Ok)
@@ -424,7 +424,7 @@ bool test_squad_gameplay_goal_completion_drives_settlement() {
     SquadInstanceService service(parties, &world, 1);
     service.register_world(1, 4);
 
-    // 未启动不可设目标；启动后设目标，一副本一目标
+    // No goal before start; set the goal after start, one goal per instance
     squad_instance::GameplayGoal goal;
     TEST_ASSERT(service.set_goal(404, goal) ==
                     SquadInstanceService::GameplayError::NoBinding,
@@ -447,7 +447,7 @@ bool test_squad_gameplay_goal_completion_drives_settlement() {
                     SquadInstanceService::GameplayError::AlreadySet,
                 "goal set once per instance");
 
-    // 刷怪入副本私有 Scene；累计不得超出目标配额
+    // Waves go into the instance-private Scene; the running total must not exceed the goal quota
     const auto* binding = service.find_by_party(1);
     auto* scene = world.find_scene(binding->scene_id);
     TEST_ASSERT(scene != nullptr && scene->get_entity_count() == 0, "scene empty pre-waves");
@@ -464,8 +464,8 @@ bool test_squad_gameplay_goal_completion_drives_settlement() {
     TEST_ASSERT(service.spawn_wave(1, 1) == SquadInstanceService::GameplayError::Ok,
                 "final wave fills quota");
 
-    // 击杀上报：只认本副本怪物；达标即目标完成判定成立，结算随下一拍进入
-    //（成功线 → Finishing——分值先入 battle 输入序）
+    // Kill reports: only this instance's monsters count; meeting the quota satisfies goal completion, settlement begins on the next tick
+    //(success path -> Finishing: scores go into the battle input sequence first)
     TEST_ASSERT(service.report_monster_defeated(1, 424242) ==
                     SquadInstanceService::GameplayError::UnknownMonster,
                 "unknown monster rejected");
@@ -491,7 +491,7 @@ bool test_squad_gameplay_goal_completion_drives_settlement() {
                 "goal completion drives settlement entry");
     TEST_ASSERT(scene->get_entity_count() == 0, "defeated monsters despawned");
 
-    // 进入结算后拒绝迟到玩法输入
+    // Late gameplay inputs are rejected once settlement has begun
     TEST_ASSERT(service.report_monster_defeated(1, 4) ==
                     SquadInstanceService::GameplayError::NotRunning,
                 "post-settlement kill rejected");
@@ -527,7 +527,7 @@ bool test_squad_gameplay_timeout_drives_failure_settlement() {
     TEST_ASSERT(service.spawn_wave(1, 3) == SquadInstanceService::GameplayError::Ok,
                 "wave spawned");
 
-    // 玩法时钟由 Instance tick 驱动；未到期限不判负
+    // Gameplay clock is driven by Instance ticks; no failure before the deadline
     TEST_ASSERT(service.advance_tick(1, 5) == SquadInstanceService::GameplayError::Ok,
                 "ticks advance");
     TEST_ASSERT(instance->tick_count() == 5, "instance gameplay clock advances");
@@ -535,7 +535,7 @@ bool test_squad_gameplay_timeout_drives_failure_settlement() {
                 "within timeout");
     TEST_ASSERT(!service.gameplay(1)->timed_out, "no timeout yet");
 
-    // 超时 → 失败判定：cancel 进入结算（不发成功奖励）
+    // Timeout -> failure adjudication: cancel enters settlement (no success rewards)
     TEST_ASSERT(service.advance_tick(1, 5) == SquadInstanceService::GameplayError::Ok,
                 "timeout-crossing ticks accepted");
     TEST_ASSERT(service.gameplay(1)->timed_out, "timeout flagged");
@@ -548,7 +548,7 @@ bool test_squad_gameplay_timeout_drives_failure_settlement() {
     TEST_ASSERT(progress->monsters_defeated == 0 && progress->timed_out,
                 "no kills credited on failure");
 
-    // 失败收尾走完终态链并释放：Scene/Instance 回收、容量归还
+    // Failure teardown runs the full terminal-state chain and release: Scene/Instance reclaimed, capacity returned
     for (const auto member : std::vector<std::uint64_t>{kLeader, kMemberB, kMemberC}) {
         TEST_ASSERT(instance->leave(apollo::game::core::PlayerId{member}), "member leaves");
     }
@@ -569,7 +569,7 @@ bool test_squad_gameplay_guards_and_quotas() {
     SquadInstanceService service(parties, &world, 1);
     service.register_world(1, 4);
 
-    // 无绑定 / 非玩法期一律拒绝
+    // Always reject without a binding or outside gameplay
     TEST_ASSERT(service.set_goal(404, {}) == SquadInstanceService::GameplayError::NoBinding,
                 "goal without binding rejected");
     TEST_ASSERT(service.spawn_wave(404, 1) ==
@@ -582,7 +582,7 @@ bool test_squad_gameplay_guards_and_quotas() {
                     SquadInstanceService::GameplayError::NoBinding,
                 "tick without binding rejected");
 
-    // Waiting（全员已进未启动）仍非玩法期
+    // Waiting (all members in, not started) is still outside gameplay
     TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok, "launched");
     for (const auto member : std::vector<std::uint64_t>{kLeader, kMemberB, kMemberC}) {
         TEST_ASSERT(service.enter(1, member) == SquadInstanceService::EnterError::Ok,
@@ -595,7 +595,7 @@ bool test_squad_gameplay_guards_and_quotas() {
     TEST_ASSERT(service.set_goal(1, {}) == SquadInstanceService::GameplayError::NotRunning,
                 "goal rejected while Waiting");
 
-    // 目标未设先刷怪/上报：拒；tick 可走（玩法时钟与目标解耦）
+    // Spawn/report before a goal is set: rejected; ticks still run (gameplay clock is decoupled from the goal)
     TEST_ASSERT(service.start_gameplay(1, kLeader) ==
                     SquadInstanceService::EnterError::Ok,
                 "started");
@@ -619,34 +619,34 @@ bool test_squad_gameplay_guards_and_quotas() {
 }
 
 
-// 结算业务受理面替身（Base 锚点长期态的进程内替身）：账本已不持锚点指针
-// （todo L84 跨界纪律），生产落账走 958/959 返回业务请求；替身按玩家记已
-// 受理分值充当 Base 侧真值，missing 名单注入受理失败（挂账/补账路径）。
-// L132：替身与生产同语义——同 (玩家, 结算 ID) 重放不双记（记 duplicate
-// 次数）；settlement_id = 0 = 旧口径不记重放。
+// Stand-in for the settlement business admission surface (in-process stand-in for the Base anchor long-term state): the ledger no longer holds an anchor pointer
+// (todo L84 cross-boundary discipline); production credits go through the 958/959 business request; the stand-in records admitted scores per player as
+// the Base-side truth, with a missing list injecting admission failures (pending/backfill paths).
+// L132: the stand-in matches production semantics - replays of the same (player, settlement ID) are not double-credited (duplicate
+// count is tracked); settlement_id = 0 uses the legacy contract with no replay tracking.
 struct BusinessTable {
-    std::map<std::uint64_t, std::int64_t> credited;  // Base 侧累计已受理分值
-    std::map<std::uint64_t, std::size_t> submits;     // 业务请求次数
-    std::map<std::uint64_t, std::size_t> duplicates;  // 同结算 ID 重放次数
+    std::map<std::uint64_t, std::int64_t> credited;  // Cumulative admitted score on the Base side
+    std::map<std::uint64_t, std::size_t> submits;     // Business request count
+    std::map<std::uint64_t, std::size_t> duplicates;  // Replay count for the same settlement ID
     std::set<std::uint64_t> missing;
-    bool drop_reply = false;  // 回执丢失注入（D12 #1）：Base 已写但调用方未收到回执
+    bool drop_reply = false;  // Lost-reply injection (D12 #1): Base has written, but the caller never received the reply
     bool submit(std::uint64_t id, std::int64_t score, std::uint64_t settlement_id) {
         if (missing.contains(id)) return false;
         ++submits[id];
         if (settlement_id != 0) {
             const bool seen = settled_ids[id].insert(settlement_id).second;
             if (!seen) {
-                ++duplicates[id];  // 回执丢失重放：受理不双记
+                ++duplicates[id];  // Replay after a lost reply: admission is not double-credited
                 return true;
             }
         }
         credited[id] += score;
-        return !drop_reply;  // 回执丢失：表已记（database 已写），调用方视为未受理
+        return !drop_reply;  // Lost reply: the table is credited (database written), but the caller treats it as not admitted
     }
     bool has(std::uint64_t id) const {
         return credited.contains(id) && !missing.contains(id);
     }
-    std::map<std::uint64_t, std::set<std::uint64_t>> settled_ids;  // 玩家 → 结算 ID 集合
+    std::map<std::uint64_t, std::set<std::uint64_t>> settled_ids;  // Player -> set of settlement IDs
 };
 
 BusinessTable make_business_table(std::initializer_list<std::uint64_t> ids) {
@@ -660,7 +660,7 @@ std::int64_t exp_of(const BusinessTable& table, std::uint64_t id) {
     return it == table.credited.end() ? 0 : it->second;
 }
 
-// 业务受理缝装配（须在 launch 前设置；受理即取本缝）
+// Wire the business admission seam (must be set before launch; admission reads this seam)
 void wire_business_sink(squad_instance::SquadInstanceService& service,
                         BusinessTable& table) {
     service.set_business_sink(
@@ -672,7 +672,7 @@ void wire_business_sink(squad_instance::SquadInstanceService& service,
     });
 }
 
-// 隔离落盘目录（结算凭据面测试用）
+// Isolated on-disk directory (for settlement credential tests)
 std::string make_tmp_dir(const char* tag) {
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     auto dir = std::filesystem::temp_directory_path() /
@@ -694,13 +694,13 @@ bool test_squad_settlement_idempotent_credit_and_retry() {
     TEST_ASSERT(launch.error == LaunchError::Ok, "launched");
     TEST_ASSERT(!service.settlement(404).has_value(), "no settlement for unknown party");
 
-    // 受理即开账：名册快照入账本，未落账不 complete
+    // Admission opens the ledger: the roster snapshot is recorded; not complete until credited
     auto snap = service.settlement(1);
     TEST_ASSERT(snap.has_value() && snap->roster_size == 3 && snap->applied == 0 &&
                     !snap->complete,
                 "settlement opened with roster snapshot");
 
-    // 显式奖励口（宿主奖励表/直测面）：幂等——重复落账只记一次
+    // Explicit reward entry (host reward table/direct-test surface): idempotent - repeated credits are recorded once
     TEST_ASSERT(service.credit_settlement(1, kLeader, 50) ==
                     squad_instance::SettlementLedger::ApplyError::Ok,
                 "leader credited");
@@ -715,7 +715,7 @@ bool test_squad_settlement_idempotent_credit_and_retry() {
                     squad_instance::SettlementLedger::ApplyError::UnknownPlayer,
                 "non-roster credit refused");
 
-    // 业务面暂不可受理：挂账不落；恢复后补账一次
+    // Business surface temporarily unavailable: credit stays pending; backfilled once after recovery
     table.missing.insert(kMemberC);
     TEST_ASSERT(service.credit_settlement(1, kMemberC, 30) ==
                     squad_instance::SettlementLedger::ApplyError::AvatarUnavailable,
@@ -728,7 +728,7 @@ bool test_squad_settlement_idempotent_credit_and_retry() {
     TEST_ASSERT(exp_of(table, kMemberC) == 30, "drained reward lands once");
     TEST_ASSERT(service.retry_settlement(1) == 0, "settled entries not re-credited");
 
-    // 剩余成员经补账收口
+    // Remaining members close out via backfill
     TEST_ASSERT(service.credit_settlement(1, kMemberB, 20) ==
                     squad_instance::SettlementLedger::ApplyError::Ok,
                 "member B credited");
@@ -737,10 +737,10 @@ bool test_squad_settlement_idempotent_credit_and_retry() {
     return true;
 }
 
-// D12 #1（L132 结算幂等）：database 已写而回执丢失 → 同结算 ID 重试不重复。
-// 生产口径 = 账本（World 侧挂账，重试同结算 ID）+ Base 侧同结算 ID 去重
-// （环与 exp 同一持久单元）；本例 BusinessTable 替身按同语义建模
-// （drop_reply 注入「Base 已写但回执未达」）。
+// D12 #1 (L132 settlement idempotence): database written but reply lost -> retry with the same settlement ID does not duplicate.
+// Production contract = ledger (World-side pending credits, retry with the same settlement ID) plus Base-side dedup on settlement ID
+// (the ring and exp are one persistence unit); the BusinessTable stand-in here models the same semantics
+// (drop_reply injects "Base written but reply not delivered").
 bool test_squad_settlement_lost_reply_retry_same_settlement_id() {
     PartyManager parties;
     World world;
@@ -751,7 +751,7 @@ bool test_squad_settlement_lost_reply_retry_same_settlement_id() {
     wire_business_sink(service, table);
     TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok, "launched");
 
-    // 回执丢失：Base 已记账（credited），账本视为未受理（挂账待补）
+    // Lost reply: Base has credited the player, the ledger treats it as not admitted (pending backfill)
     table.drop_reply = true;
     TEST_ASSERT(service.credit_settlement(1, kLeader, 50) ==
                     squad_instance::SettlementLedger::ApplyError::AvatarUnavailable,
@@ -761,7 +761,7 @@ bool test_squad_settlement_lost_reply_retry_same_settlement_id() {
     TEST_ASSERT(snap.has_value() && snap->pending == 1 && snap->applied == 0,
                 "ledger shows pending after lost reply");
 
-    // 回执恢复 → 补账重放同结算 ID：Base 去重命中，不双记
+    // Reply restored -> backfill replays the same settlement ID: Base dedup hits, no double credit
     table.drop_reply = false;
     TEST_ASSERT(service.retry_settlement(1) == 1, "retry re-submits same settlement");
     TEST_ASSERT(exp_of(table, kLeader) == 50, "replay did not double credit");
@@ -774,9 +774,9 @@ bool test_squad_settlement_lost_reply_retry_same_settlement_id() {
     return true;
 }
 
-// L132 结算 ID 模拟代次域：组装面纯函数（settlement_id.hpp 口径）。
-// 盐逐域区分（world/cell/epoch 任一变即异、同入参恒定）、0 保留（未装配
-// = 旧口径 instance_id 直用）、超宽实例号确定性折叠。
+// L132 settlement ID simulated-generation domain: assembler pure function (settlement_id.hpp contract).
+// Salt differentiates by domain (any change in world/cell/epoch yields a different value, same inputs are stable); 0 is reserved (unassembled
+// = legacy contract using instance_id directly); over-wide instance numbers fold deterministically.
 bool test_settlement_id_salt_and_compose_faces() {
     using squad_instance::compose_settlement_id;
     using squad_instance::settlement_id_salt;
@@ -801,12 +801,12 @@ bool test_settlement_id_salt_and_compose_faces() {
     return true;
 }
 
-// L132 缺口关死：实例号是进程内裸计数（重启归 1、多 cell 各自从 1 铸），
-// 直用作结算 ID 会跨代次撞号——Base 去重环把新代次合法结算误判
-// duplicate = 静默漏奖。装配盐后：跨进程代次（epoch 变）/跨 cell 必异，
-// 同代次内恒定。
+// L132 gap closed: instance ids are bare in-process counters (reset to 1 on restart, each cell starts minting at 1),
+// using them directly as settlement IDs collides across generations - Base dedup ring misjudges legitimate new-generation settlements as
+// duplicates = silently dropped rewards. With the salt assembled: cross-process generations (epoch change) and cross-cell ids are distinct,
+// and stable within a generation.
 bool test_squad_settlement_id_generation_distinct() {
-    // 旧口径（未装配盐）：两代次同实例号 → 同结算 ID（撞号缺口现状）。
+    // Legacy contract (no salt): same instance number in two generations -> same settlement ID (the current collision gap).
     {
         PartyManager parties;
         World world;
@@ -839,7 +839,7 @@ bool test_squad_settlement_id_generation_distinct() {
                 "gen1 credited");
     const auto id1 = *table1.settled_ids.at(kLeader).begin();
 
-    // 同 cell 新进程代次（重启归 1 的同实例号）：盐异 → 结算 ID 异。
+    // New process generation in the same cell (same instance number after restart resetting to 1): salt differs -> settlement ID differs.
     World world2;
     SquadInstanceService gen2(parties, &world2, 1);
     gen2.register_world(1, 4);
@@ -859,7 +859,7 @@ bool test_squad_settlement_id_generation_distinct() {
     TEST_ASSERT(table2.duplicates.find(kLeader) == table2.duplicates.end(),
                 "gen2 credit not misjudged duplicate");
 
-    // 并行 cell（同 world 同代次毫秒、异 cell 身份）：盐异 → 结算 ID 异。
+    // Parallel cells (same world/generation/millisecond, different cell identity): salt differs -> settlement ID differs.
     World world3;
     SquadInstanceService gen3(parties, &world3, 1);
     gen3.register_world(1, 4);
@@ -878,8 +878,8 @@ bool test_squad_settlement_id_generation_distinct() {
     return true;
 }
 
-// L132 盐装配后去重契约不变：同代次内回执丢失重放仍同结算 ID——
-// Base 去重命中不双记（复合键域内稳定性）。
+// L132: dedup contract unchanged with the salt assembled - a lost-reply replay within the same generation still uses the same settlement ID -
+// Base dedup hits and prevents double credit (stability within the composite key domain).
 bool test_squad_settlement_id_salted_lost_reply_retry_same_id() {
     PartyManager parties;
     World world;
@@ -923,7 +923,7 @@ bool test_squad_settlement_battle_settles_on_goal_completion() {
     auto* instance = run_party_to_running(service, world, /*launch_first=*/false);
     TEST_ASSERT(instance != nullptr, "running");
 
-    // 目标完成 → Instance finish → battle 结算段全名册落账（既有奖励接口）
+    // Goal completion -> Instance finish -> battle settlement credits the full roster (existing reward interface)
     squad_instance::GameplayGoal goal;
     goal.monsters_to_defeat = 1;
     TEST_ASSERT(service.set_goal(1, goal) == SquadInstanceService::GameplayError::Ok,
@@ -942,21 +942,21 @@ bool test_squad_settlement_battle_settles_on_goal_completion() {
     TEST_ASSERT(snap.has_value() && snap->complete && snap->applied == 3,
                 "battle settle applied whole roster");
 
-    // battle 结算已收口：显式补记一律幂等拒绝
+    // Battle settlement is closed out: explicit extra credits are always idempotently rejected
     TEST_ASSERT(service.credit_settlement(1, kLeader, 1) ==
                     squad_instance::SettlementLedger::ApplyError::AlreadyApplied,
                 "post-settle credit refused");
 
-    // 无上报人归属（reporter=0）→ 事件不落名册账：零分值仍提交业务请求但
-    // Base 侧无增量（脏位/写权语义归 Base，账本只受理不裁决）
+    // No reporter attribution (reporter=0) -> the event is not credited to any roster member: a zero score still submits a business request, but
+    // Base sees no increment (dirty-bit/write-authority semantics belong to Base; the ledger only admits, it does not adjudicate)
     TEST_ASSERT(exp_of(table, kLeader) == 0, "unattributed kill credits no exp");
     TEST_ASSERT(table.submits.at(kLeader) == 1 && exp_of(table, kLeader) == 0,
                 "zero-score settle submits but credits nothing");
     return true;
 }
 
-// 击杀上报 → battle 正路径分值：上报人命中分值经 battle 输入序落账
-//（分值来源唯一 = battle 命中事件，不在账本侧另开入口）。
+// Kill report -> normal battle path score: the reporter's hit score is credited through the battle input sequence
+//(the sole score source is battle hit events; no separate entry on the ledger side).
 bool test_squad_kill_scores_flow_through_battle() {
     PartyManager parties;
     World world;
@@ -977,7 +977,7 @@ bool test_squad_kill_scores_flow_through_battle() {
     TEST_ASSERT(service.spawn_wave(1, 1) == SquadInstanceService::GameplayError::Ok,
                 "wave spawned");
 
-    // 击杀带上报人 → 下一拍输入序携带命中 → finish → 结算分值 > 0
+    // Kill with a reporter -> next tick's input sequence carries the hit -> finish -> settlement score > 0
     TEST_ASSERT(service.report_monster_defeated(1, 1, kLeader) ==
                     SquadInstanceService::GameplayError::Ok,
                 "attributed kill");
@@ -1006,7 +1006,7 @@ bool test_squad_settlement_recovery_and_failure_line() {
     const auto launch = service.launch(basic_request(1));
     TEST_ASSERT(launch.error == LaunchError::Ok, "launched");
 
-    // 恢复面：回填已落账标记，重放不双记（重启后防重复结算）
+    // Recovery surface: backfill the credited flags, replays are not double-credited (prevents duplicate settlement after restart)
     service.restore_settlement(1, {kLeader});
     TEST_ASSERT(service.credit_settlement(1, kLeader, 50) ==
                     squad_instance::SettlementLedger::ApplyError::AlreadyApplied,
@@ -1015,7 +1015,7 @@ bool test_squad_settlement_recovery_and_failure_line() {
     auto snap = service.settlement(1);
     TEST_ASSERT(snap->applied == 1 && !snap->complete, "restored state visible");
 
-    // 失败线：超时 cancel 收场——battle 不结算、无奖励落账
+    // Failure path: timeout cancels the run - battle does not settle and no rewards are credited
     auto* instance = run_party_to_running(service, world, /*launch_first=*/false);
     TEST_ASSERT(instance != nullptr, "running");
     squad_instance::GameplayGoal goal;
@@ -1032,7 +1032,7 @@ bool test_squad_settlement_recovery_and_failure_line() {
     TEST_ASSERT(exp_of(table, kMemberB) == 0 && exp_of(table, kMemberC) == 0,
                 "no exp on failure");
 
-    // 终态释放后账本随绑定清除
+    // Terminal release clears the ledger along with the binding
     for (const auto member : std::vector<std::uint64_t>{kLeader, kMemberB, kMemberC}) {
         TEST_ASSERT(instance->leave(apollo::game::core::PlayerId{member}), "member leaves");
     }
@@ -1044,9 +1044,9 @@ bool test_squad_settlement_recovery_and_failure_line() {
 }
 
 
-// 离场/Instance 销毁不卸载长期资料（P1-3 验收）：成员中途离场（掉线同
-// 口径）、剩余成员成功线销毁后，Base 侧长期态原样保留——分值不复位、
-// 档案面仍可解析；重复离场拒绝同样不扰动资料。
+// Leaving/Instance destruction does not unload long-term data (P1-3 acceptance): mid-run member departure (disconnect uses the same
+// terms), and destruction after the remaining members succeed all leave Base long-term state intact - scores are not reset,
+// profile views remain resolvable; rejecting a repeated leave likewise leaves data untouched.
 bool test_squad_departure_keeps_long_term_state() {
     PartyManager parties;
     World world;
@@ -1059,13 +1059,13 @@ bool test_squad_departure_keeps_long_term_state() {
     auto* instance = run_party_to_running(service, world);
     TEST_ASSERT(instance != nullptr, "running baseline");
 
-    // 既有长期分值入 Base 档案（基线：离场/销毁不得扰动存量资料）
+    // Seed existing long-term score into the Base profile (baseline: leave/destroy must not disturb stored data)
     TEST_ASSERT(service.credit_settlement(1, kMemberB, 40) ==
                     squad_instance::SettlementLedger::ApplyError::Ok,
                 "pre-departure credit lands");
     TEST_ASSERT(exp_of(table, kMemberB) == 40, "baseline exp on base profile");
 
-    // 成员 B 中途离场（掉线同口径）：Base 档案不被卸载、分值原样
+    // Member B leaves mid-run (disconnect uses the same terms): the Base profile stays loaded and the score is unchanged
     TEST_ASSERT(service.leave(1, kMemberB) == SquadInstanceService::LeaveError::Ok,
                 "member departs mid-run");
     TEST_ASSERT(table.has(kMemberB), "leaver avatar still resolvable");
@@ -1076,7 +1076,7 @@ bool test_squad_departure_keeps_long_term_state() {
     TEST_ASSERT(table.has(kMemberB) && exp_of(table, kMemberB) == 40,
                 "rejected departure also leaves data intact");
 
-    // 剩余成员成功线打到目标完成 → 结算只记在场命中（离场者不再入账）
+    // Remaining members reach the goal on the success path -> settlement credits only present hits (departed members are no longer credited)
     squad_instance::GameplayGoal goal;
     goal.monsters_to_defeat = 1;
     TEST_ASSERT(service.set_goal(1, goal) == SquadInstanceService::GameplayError::Ok,
@@ -1091,15 +1091,15 @@ bool test_squad_departure_keeps_long_term_state() {
     TEST_ASSERT(instance->state() == apollo::game::world::Instance::State::Finishing,
                 "settlement entered");
 
-    // Instance 销毁（dismiss 收尾三段）：离场者与在场者 Base 档案全部保留
+    // Instance destruction (three-stage dismiss teardown): Base profiles of departed and present members are all preserved
     TEST_ASSERT(service.dismiss(1), "dismiss completes teardown");
     TEST_ASSERT(world.instance_count() == 0 && world.scene_count() == 0,
                 "instance and scene reclaimed");
     TEST_ASSERT(service.active_count() == 0 && service.used_capacity(1) == 0,
                 "binding cleared and capacity returned");
 
-    // 销毁不卸载长期资料：三份 Base 档案面仍可解析，离场者分值原样、
-    // 在场者结算分值已落
+    // Destruction does not unload long-term data: all three Base profiles remain resolvable, the departed member's score is unchanged,
+    // and present members' settlement scores are credited
     for (const auto id : {kLeader, kMemberB, kMemberC}) {
         TEST_ASSERT(table.has(id), "profile survives instance destroy");
     }
@@ -1126,10 +1126,10 @@ bool test_squad_dismiss_evicts_players_and_reclaims() {
     auto* instance = run_party_to_running(service, world, /*launch_first=*/false);
     TEST_ASSERT(instance != nullptr, "running");
 
-    // 玩法期未入结算：不允许收尾
+    // In gameplay but not in settlement: teardown is not allowed
     TEST_ASSERT(!service.dismiss(1), "dismiss refused while Running");
 
-    // 成功线入结算 → 收尾：移出玩家 → 结算推进 → 销毁 → 释放
+    // Success path enters settlement -> teardown: remove players -> advance settlement -> destroy -> release
     squad_instance::GameplayGoal goal;
     goal.monsters_to_defeat = 1;
     TEST_ASSERT(service.set_goal(1, goal) == SquadInstanceService::GameplayError::Ok,
@@ -1144,20 +1144,20 @@ bool test_squad_dismiss_evicts_players_and_reclaims() {
     TEST_ASSERT(service.dismiss(1), "dismiss completes teardown");
     TEST_ASSERT(closing_calls == 1, "closing hook fired once");
 
-    // World 注册表干净：Instance/临时 Scene 一并回收
+    // World registry is clean: Instance and temporary Scene reclaimed together
     TEST_ASSERT(world.instance_count() == 0 && world.scene_count() == 0,
                 "instance and temp scene reclaimed");
     TEST_ASSERT(world.find_instance(launch.instance_id) == nullptr &&
                     world.find_scene(launch.scene_id) == nullptr,
                 "registry lookups empty");
-    // 绑定与账面随之清除
+    // Binding and ledger entries are cleared with it
     TEST_ASSERT(service.find_by_party(1) == nullptr && service.active_count() == 0,
                 "binding erased");
     TEST_ASSERT(!service.gameplay(1).has_value() && !service.settlement(1).has_value(),
                 "gameplay and settlement ledgers cleared");
     TEST_ASSERT(service.used_capacity(1) == 0, "capacity returned");
 
-    // 失败线同样可收尾（超时 cancel → Finishing）
+    // The failure path can also be torn down (timeout cancel -> Finishing)
     const auto second = service.launch(basic_request(2, 200));
     TEST_ASSERT(second.error == LaunchError::Ok, "capacity reusable after dismiss");
     (void)second;
@@ -1173,18 +1173,18 @@ bool test_squad_dismiss_on_failure_line_and_guards() {
     auto table = make_business_table({kLeader, kMemberB, kMemberC});
     wire_business_sink(service, table);
 
-    // 无绑定收尾拒绝
+    // Teardown without a binding is rejected
     TEST_ASSERT(!service.dismiss(404), "dismiss without binding refused");
 
     const auto launch = service.launch(basic_request(1));
     TEST_ASSERT(launch.error == LaunchError::Ok, "launched");
 
-    // Create/Waiting 期不允许收尾
+    // Teardown is not allowed in Create/Waiting
     TEST_ASSERT(!service.dismiss(1), "dismiss refused before settlement");
     auto* instance = run_party_to_running(service, world, /*launch_first=*/false);
     TEST_ASSERT(instance != nullptr, "running");
 
-    // 失败线：超时入结算 → 收尾
+    // Failure path: timeout enters settlement -> teardown
     squad_instance::GameplayGoal goal;
     goal.monsters_to_defeat = 3;
     goal.timeout_ticks = 1;
@@ -1213,7 +1213,7 @@ bool test_squad_late_input_refused_after_settlement() {
     auto* instance = run_party_to_running(service, world, /*launch_first=*/false);
     TEST_ASSERT(instance != nullptr, "running");
 
-    // 入结算（超时失败线）
+    // Enter settlement (timeout failure path)
     squad_instance::GameplayGoal goal;
     goal.monsters_to_defeat = 1;
     goal.timeout_ticks = 1;
@@ -1224,14 +1224,14 @@ bool test_squad_late_input_refused_after_settlement() {
     TEST_ASSERT(instance->state() == apollo::game::world::Instance::State::Finishing,
                 "settlement entered");
 
-    // 迟到进入/启动：结算期一律 StateRejected（此前误报 Duplicate）
+    // Late enter/start during settlement: always StateRejected (previously misreported as Duplicate)
     TEST_ASSERT(service.enter(1, kMemberB) ==
                     SquadInstanceService::EnterError::StateRejected,
                 "late enter refused as StateRejected");
     TEST_ASSERT(service.start_gameplay(1, kLeader) ==
                     SquadInstanceService::EnterError::StateRejected,
                 "late start refused");
-    // 迟到玩法输入：NotRunning
+    // Late gameplay input: NotRunning
     TEST_ASSERT(service.spawn_wave(1, 1) == SquadInstanceService::GameplayError::NotRunning,
                 "late spawn refused");
     TEST_ASSERT(service.credit_settlement(1, kLeader, 5) ==
@@ -1239,7 +1239,7 @@ bool test_squad_late_input_refused_after_settlement() {
                 "settlement credit still accepted in settlement phase");
 
     TEST_ASSERT(service.dismiss(1), "dismissed");
-    // 收尾后绑定消失：所有入口 NoBinding
+    // Binding gone after teardown: every entry point returns NoBinding
     TEST_ASSERT(service.enter(1, kLeader) == SquadInstanceService::EnterError::NoBinding,
                 "enter after dismiss is NoBinding");
     TEST_ASSERT(service.credit_settlement(1, kLeader, 5) ==
@@ -1261,7 +1261,7 @@ bool test_squad_nobody_entered_abort_policy() {
     int closing_calls = 0;
     service.set_instance_closing([&](std::uint64_t) { ++closing_calls; });
 
-    // 无人进入（Create 态悬挂）：策略收尾 = abort，全量回收
+    // Nobody entered (stuck in Create): policy teardown = abort with full reclamation
     TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok, "launched");
     TEST_ASSERT(service.abort(1), "abort reclaims never-entered instance");
     TEST_ASSERT(closing_calls == 1, "closing hook fired");
@@ -1271,7 +1271,7 @@ bool test_squad_nobody_entered_abort_policy() {
     TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok,
                 "same party can relaunch");
 
-    // 部分进入（Waiting 悬挂）同样可 abort，玩家被移出
+    // Partial entry (stuck in Waiting) can also be aborted, and players are removed
     TEST_ASSERT(service.enter(1, kLeader) == SquadInstanceService::EnterError::Ok,
                 "leader enters");
     auto* instance = world.find_instance(service.find_by_party(1)->instance_id);
@@ -1283,7 +1283,7 @@ bool test_squad_nobody_entered_abort_policy() {
     TEST_ASSERT(service.enter(1, kLeader) == SquadInstanceService::EnterError::NoBinding,
                 "enter after abort is NoBinding");
 
-    // 玩法期 abort：取消线（不发成功奖励），结算面为空
+    // Abort during gameplay: cancellation path (no success rewards), settlement view is empty
     auto table = make_business_table({kLeader, kMemberB, kMemberC});
     wire_business_sink(service, table);
     TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok, "relaunched");
@@ -1302,7 +1302,7 @@ bool test_squad_nobody_entered_abort_policy() {
     TEST_ASSERT(service.launch(basic_request(2, 200)).error == LaunchError::Ok,
                 "capacity freed for other squad");
     TEST_ASSERT(service.abort(2), "fresh instance abortable");
-    // 无绑定 abort 与重复 abort 拒绝（收尾即释放绑定）
+    // Abort without a binding and repeated abort are rejected (teardown releases the binding)
     TEST_ASSERT(!service.abort(404), "abort without binding refused");
     TEST_ASSERT(!service.abort(2), "second abort refused");
     return true;
@@ -1321,11 +1321,11 @@ bool test_squad_all_exit_drives_failure_line() {
     auto* instance = run_party_to_running(service, world, /*launch_first=*/false);
     TEST_ASSERT(instance != nullptr, "running");
     squad_instance::GameplayGoal goal;
-    goal.monsters_to_defeat = 5;  // 不设超时，专测退出线
+    goal.monsters_to_defeat = 5;  // No timeout set, to test the departure path in isolation
     TEST_ASSERT(service.set_goal(1, goal) == SquadInstanceService::GameplayError::Ok,
                 "goal without timeout");
 
-    // 非名册退出拒绝
+    // Non-roster departure is rejected
     TEST_ASSERT(service.leave(1, kOutsider) ==
                     SquadInstanceService::LeaveError::NotRoster,
                 "outsider leave refused");
@@ -1333,7 +1333,7 @@ bool test_squad_all_exit_drives_failure_line() {
                     SquadInstanceService::LeaveError::NoBinding,
                 "unknown party leave refused");
 
-    // 中途退出可再进（Running 准入窗口）
+    // Mid-run departure can be followed by re-entry (Running admission window)
     TEST_ASSERT(service.leave(1, kMemberB) == SquadInstanceService::LeaveError::Ok,
                 "member B leaves");
     TEST_ASSERT(instance->state() == apollo::game::world::Instance::State::Running,
@@ -1341,7 +1341,7 @@ bool test_squad_all_exit_drives_failure_line() {
     TEST_ASSERT(service.enter(1, kMemberB) == SquadInstanceService::EnterError::Ok,
                 "member B re-enters");
 
-    // 全员退出 → 失败判定（无人可续）：进入结算、不发奖励
+    // All members depart -> failure adjudication (nobody left to continue): enters settlement, no rewards
     TEST_ASSERT(service.leave(1, kMemberB) == SquadInstanceService::LeaveError::Ok,
                 "member B leaves again");
     TEST_ASSERT(service.leave(1, kMemberC) == SquadInstanceService::LeaveError::Ok,
@@ -1370,7 +1370,7 @@ bool test_squad_party_disband_aborts_instance() {
     auto table = make_business_table({kLeader, kMemberB, kMemberC});
     wire_business_sink(service, table);
 
-    // 无绑定时解散：服务面无需动作
+    // Dismiss without a binding: no service-side action needed
     TEST_ASSERT(!service.abort(1), "abort without instance refused");
 
     TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok, "launched");
@@ -1381,13 +1381,13 @@ bool test_squad_party_disband_aborts_instance() {
     TEST_ASSERT(service.set_goal(1, goal) == SquadInstanceService::GameplayError::Ok,
                 "goal set");
 
-    // 队伍解散 → abort 收尾：副本销毁、成员解绑（MemberBusy 清除）
+    // Party disband -> abort teardown: instance destroyed, members unbound (MemberBusy cleared)
     TEST_ASSERT(parties.disband(1, kLeader), "party disbanded");
     TEST_ASSERT(service.abort(1), "instance aborted on disband");
     TEST_ASSERT(world.instance_count() == 0 && world.scene_count() == 0,
                 "disband teardown reclaims");
     TEST_ASSERT(service.active_count() == 0, "binding erased");
-    // 成员可再组队开新副本（忙位已清）
+    // Members can form a new party and launch a new instance (busy flag cleared)
     auto* party2 = parties.create(2, kLeader);
     party2->add_member(kMemberB);
     party2->add_member(kMemberC);
@@ -1405,7 +1405,7 @@ bool test_squad_process_recovery_policy() {
     auto table = make_business_table({kLeader, kMemberB, kMemberC});
     wire_business_sink(service, table);
 
-    // 进程一：副本开跑并落账一条
+    // Process one: instance runs and credits one entry
     TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok, "launched");
     TEST_ASSERT(service.credit_settlement(1, kLeader, 40) ==
                     squad_instance::SettlementLedger::ApplyError::Ok,
@@ -1414,7 +1414,7 @@ bool test_squad_process_recovery_policy() {
     TEST_ASSERT(service.abort(1), "process one torn down");
     TEST_ASSERT(service.active_count() == 0, "process one settled down");
 
-    // 进程二（重启 = 全新服务/World，副本临时态随进程消亡）：从零受理
+    // Process two (restart = fresh service/World, transient instance state dies with the process): starts admitting from scratch
     SquadInstanceService restarted(parties, &world, 1);
     restarted.register_world(1, 4);
     wire_business_sink(restarted, table);
@@ -1422,7 +1422,7 @@ bool test_squad_process_recovery_policy() {
     TEST_ASSERT(restarted.launch(basic_request(1)).error == LaunchError::Ok,
                 "fresh admission after restart");
 
-    // 恢复面：按持久化痕迹回填已落标记，重放不双记
+    // Recovery surface: backfill credited flags from persistent traces, replays are not double-credited
     restarted.restore_settlement(1, {kLeader});
     TEST_ASSERT(restarted.credit_settlement(1, kLeader, 40) ==
                     squad_instance::SettlementLedger::ApplyError::AlreadyApplied,
@@ -1431,8 +1431,8 @@ bool test_squad_process_recovery_policy() {
     return true;
 }
 
-// ---- 结算去重凭据持久提交（P2-4 真实奖励持久化）：落账先持久提交凭据，
-// 进程重启后凭据装载回填——重放不双记、挂账不漏补、终局凭据回收。----
+// ---- Settlement dedup credential persistence (P2-4 real reward persistence): credits first commit the credential to disk,
+// and after a process restart the credential is loaded and backfilled - replays not double-credited, pending credits not missed, terminal credentials reclaimed. ----
 
 bool test_settlement_credential_store_roundtrip() {
     const auto dir = make_tmp_dir("store");
@@ -1458,7 +1458,7 @@ bool test_settlement_credential_store_roundtrip() {
     marks = store.load_all();
     TEST_ASSERT(marks.size() == 1 && marks.count(7) == 1, "erased party gone");
 
-    // 垃圾行跳过、可解析行保留；crash 残留 .tmp 不入账
+    // Garbage lines are skipped, parseable lines kept; leftover .tmp files from a crash are not credited
     {
         std::ofstream garbage(std::filesystem::path(dir) / "settlement_9.cred",
                               std::ios::binary | std::ios::trunc);
@@ -1468,7 +1468,7 @@ bool test_settlement_credential_store_roundtrip() {
     TEST_ASSERT(marks.size() == 2 && marks[9].size() == 1 && marks[9].at(123) == 45,
                 "malformed lines skipped, parseable kept");
 
-    // 目录不可造（路径被常规文件占位）：提交失败如实上报 false
+    // Directory cannot be created (path occupied by a regular file): commit failure is reported truthfully as false
     const auto blocker = std::filesystem::path(dir) / "blocker";
     {
         std::ofstream file(blocker, std::ios::binary | std::ios::trunc);
@@ -1488,7 +1488,7 @@ bool test_squad_settlement_credential_replay_dedup_across_restart() {
     make_party(parties, 1);
     const auto dir = make_tmp_dir("restart");
 
-    // 代次一：落账两条（不 teardown——模拟进程消亡，凭据留盘）
+    // Generation one: two credits (no teardown - simulating process death, credentials remain on disk)
     {
         World world;
         SquadInstanceService service(parties, &world, 1);
@@ -1508,9 +1508,9 @@ bool test_squad_settlement_credential_replay_dedup_across_restart() {
         TEST_ASSERT(
             std::filesystem::exists(std::filesystem::path(dir) / "settlement_1.cred"),
             "credential committed at credit time");
-    }  // 代次一进程消亡（无 teardown——副本未收尾）
+    }  // Generation one process dies (no teardown - instance not torn down)
 
-    // 代次二：凭据装载回填新账本——重放拒、挂账补、回写凭据、终局回收
+    // Generation two: credentials load and backfill the new ledger - replay rejected, pending credits filled, credential rewritten, terminal cleanup
     {
         World world;
         SquadInstanceService service(parties, &world, 1);
@@ -1522,7 +1522,7 @@ bool test_squad_settlement_credential_replay_dedup_across_restart() {
         TEST_ASSERT(service.ingest_restored_credentials() == 1, "one credential ingested");
         TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok, "gen2 launched");
 
-        // 已落账玩家重放拒绝（新代次 Base 侧 exp 从 0 起——双记会加出 80）
+        // Already-credited player replay is rejected (Base exp starts from 0 in the new generation - double credit would add up to 80)
         TEST_ASSERT(service.credit_settlement(1, kLeader, 40) ==
                         squad_instance::SettlementLedger::ApplyError::AlreadyApplied,
                     "leader replay refused across restart");
@@ -1532,13 +1532,13 @@ bool test_squad_settlement_credential_replay_dedup_across_restart() {
         TEST_ASSERT(exp_of(table, kLeader) == 0, "replay credits nothing");
         TEST_ASSERT(exp_of(table, kMemberB) == 0, "replay credits nothing (B)");
 
-        // 未落账成员照常补齐——重试面不漏
+        // Uncredited members are filled in normally - the retry path misses nothing
         TEST_ASSERT(service.credit_settlement(1, kMemberC, 30) ==
                         squad_instance::SettlementLedger::ApplyError::Ok,
                     "member C credited");
         TEST_ASSERT(exp_of(table, kMemberC) == 30, "C reward lands once");
 
-        // 恢复标记在 launch 时已回写凭据（代次二再崩不丢已落凭据）
+        // Recovery flags were written back to the credential at launch (another crash in generation two does not lose credited state)
         {
             std::ifstream in(std::filesystem::path(dir) / "settlement_1.cred");
             TEST_ASSERT(in.good(), "credential re-persisted at restore");
@@ -1551,7 +1551,7 @@ bool test_squad_settlement_credential_replay_dedup_across_restart() {
                         "restored + new marks all present");
         }
 
-        // 终局收尾：凭据回收（结算代次闭环）
+        // Terminal teardown: credential reclaimed (settlement generation closed out)
         TEST_ASSERT(service.abort(1), "gen2 torn down");
         TEST_ASSERT(
             !std::filesystem::exists(std::filesystem::path(dir) / "settlement_1.cred"),
@@ -1563,18 +1563,18 @@ bool test_squad_settlement_credential_replay_dedup_across_restart() {
     return true;
 }
 
-// D13 结算恢复记录（未持久确认保留唯一结算与恢复记录）：唯一意图记录以稳定
-// 结算 ID 为键落盘——开账即 pending、逐玩家确认随落账写入、全部所需确认
-// 完成才删（done）；失败取消置 cancelled（不发成功奖励，已发部分随记录
-// 保留进后续处理状态）。覆盖故障注入：回执丢失/未持久确认（记录留盘待
-// 重试/对账）、进程重启（恢复扫描见 pending）、Base 暂不可达（重试补齐
-// 才 done）、超时/解散（cancelled 不发奖励）。
+// D13 settlement recovery record (retain the unique settlement and recovery record until durable confirmation): the unique intent record is keyed by a stable
+// settlement ID on disk - pending as soon as the ledger opens, per-player confirmations written with each credit, deleted only after all required confirmations
+// complete (done); failure cancellation sets cancelled (no success rewards, partial grants retained with the record
+// for follow-up processing). Covers fault injection: lost replies/unconfirmed durability (record stays on disk pending
+// retry/reconciliation), process restart (recovery scan sees pending), Base temporarily unreachable (retry backfills
+// before done), timeout/dismiss (cancelled, no rewards).
 
 bool test_settlement_record_store_lifecycle() {
     const auto dir = make_tmp_dir("rec");
     squad_instance::SettlementRecordStore store(dir);
 
-    // 建立唯一记录（pending）：意图（结算 ID/名册/终局态）持久
+    // Create the unique record (pending): intent (settlement ID/roster/terminal state) persisted
     TEST_ASSERT(store.open(5, 1, 7, 500, {kLeader, kMemberB, kMemberC}),
                 "record opened");
     {
@@ -1589,7 +1589,7 @@ bool test_settlement_record_store_lifecycle() {
                     "intent fields persisted");
     }
 
-    // 逐玩家确认（幂等）
+    // Per-player confirmation (idempotent)
     TEST_ASSERT(store.confirm(5, kLeader, 40), "leader confirmed");
     TEST_ASSERT(store.confirm(5, kLeader, 40), "confirm idempotent");
     {
@@ -1601,7 +1601,7 @@ bool test_settlement_record_store_lifecycle() {
                     "pending record with one confirmed");
     }
 
-    // open 幂等：重启装载后重入保留已确认位/名册
+    // open is idempotent: re-entry after a restart load preserves confirmation bits/roster
     TEST_ASSERT(store.open(5, 1, 7, 500, {kOutsider}), "re-open idempotent");
     {
         auto all = store.load_all();
@@ -1609,7 +1609,7 @@ bool test_settlement_record_store_lifecycle() {
                     "re-open preserves confirmed roster");
     }
 
-    // 取消（失败线）：cancelled，已发部分随记录保留（后续处理状态）
+    // Cancel (failure path): cancelled, partial grants retained with the record (follow-up processing state)
     TEST_ASSERT(store.cancel(5), "cancelled");
     {
         auto all = store.load_all();
@@ -1620,7 +1620,7 @@ bool test_settlement_record_store_lifecycle() {
                     "cancelled keeps granted partial");
     }
 
-    // done 不回退已取消（取消是终局态）
+    // done does not roll back a cancellation (cancellation is terminal)
     TEST_ASSERT(store.complete(5), "complete on cancelled is no-op");
     {
         auto all = store.load_all();
@@ -1630,7 +1630,7 @@ bool test_settlement_record_store_lifecycle() {
                     "done never overrides cancelled");
     }
 
-    // 全量确认 → done 并删唯一记录（D13 §2.1：只有全部所需确认才删）
+    // All confirmations -> done and delete the unique record (D13 §2.1: delete only when all required confirmations are in)
     TEST_ASSERT(store.open(6, 2, 7, 501, {kLeader, kMemberB}), "second opened");
     TEST_ASSERT(store.confirm(6, kLeader, 10), "second leader confirmed");
     TEST_ASSERT(store.confirm(6, kMemberB, 20), "second member confirmed");
@@ -1639,14 +1639,14 @@ bool test_settlement_record_store_lifecycle() {
                 "record reclaimed when done");
     TEST_ASSERT(!store.confirm(6, kLeader, 10), "confirm without record fails");
 
-    // 脏行/未知键/缺 lifecycle 头跳过；可解析行保留
+    // Dirty lines/unknown keys/missing lifecycle headers are skipped; parseable lines are kept
     {
         std::ofstream garbage(std::filesystem::path(dir) / "settlement_9.rec",
                               std::ios::binary | std::ios::trunc);
         garbage << "lifecycle pending\nparty 9\nworld 7\ninstance 9\nmember 7\nconfirm 7 5\n";
         std::ofstream bad(std::filesystem::path(dir) / "settlement_10.rec",
                           std::ios::binary | std::ios::trunc);
-        bad << "lifecycle pending\nblob xyz\n";  // 未知键 = 脏记录
+        bad << "lifecycle pending\nblob xyz\n";  // Unknown key = dirty record
         std::ofstream headerless(std::filesystem::path(dir) / "settlement_11.rec",
                                  std::ios::binary | std::ios::trunc);
         headerless << "party 11\nmember 12\n";
@@ -1658,7 +1658,7 @@ bool test_settlement_record_store_lifecycle() {
         TEST_ASSERT(all.size() == 2 && has9, "garbage skipped, parseable kept");
     }
 
-    // 目录不可造（常规文件占位）：如实上报 false
+    // Directory cannot be created (occupied by a regular file): false is reported truthfully
     const auto blocker = std::filesystem::path(dir) / "blocker2";
     {
         std::ofstream file(blocker, std::ios::binary | std::ios::trunc);
@@ -1681,7 +1681,7 @@ bool test_squad_settlement_record_pending_kept_on_incomplete_teardown() {
     const auto dir = make_tmp_dir("rec_pending");
 
     std::uint64_t instance_id = 0;
-    // 代次一：只落 1/3——进程在结算中途消亡（未 teardown，记录留盘）
+    // Generation one: only 1/3 credited - process dies mid-settlement (no teardown, record stays on disk)
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -1698,10 +1698,10 @@ bool test_squad_settlement_record_pending_kept_on_incomplete_teardown() {
         TEST_ASSERT(service.settlement_record_state(instance_id) ==
                         squad_instance::SettlementLifecycle::Pending,
             "pending record exists mid-settlement");
-        // 作用域退出 = 进程消亡（无 teardown）
+        // Scope exit = process death (no teardown)
     }
 
-    // 代次二：恢复扫描见 pending（未持久确认——保留唯一记录待重试/对账）
+    // Generation two: recovery scan sees pending (no durable confirmations - unique record retained for retry/reconciliation)
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -1728,7 +1728,7 @@ bool test_squad_settlement_record_complete_and_cancel_lifecycle() {
     make_party(parties, 3);
     const auto dir = make_tmp_dir("rec_life");
 
-    // 完成线：全量确认 → done → 唯一记录删除（先删记录=永久漏奖且无法追查）
+    // Success path: all confirmations -> done -> unique record deleted (deleting first = permanently lost rewards with no way to trace)
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -1759,7 +1759,7 @@ bool test_squad_settlement_record_complete_and_cancel_lifecycle() {
             "record file gone on done");
     }
 
-    // 失败线（策略收尾）：取消置 cancelled，不发成功奖励，已发部分保留
+    // Failure path (policy teardown): cancellation sets cancelled, no success rewards, partial grants retained
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -1807,7 +1807,7 @@ bool test_squad_settlement_record_base_unreachable_retries() {
     service.register_world(1, 4);
     auto table = make_business_table({kLeader, kMemberB, kMemberC});
     wire_business_sink(service, table);
-    table.missing = {kMemberB, kMemberC};  // Base 暂不可达：成员 B/C 受理挂账
+    table.missing = {kMemberB, kMemberC};  // Base temporarily unreachable: members B/C credits pending
     service.set_settlement_record_dir(dir);
 
     TEST_ASSERT(service.launch(basic_request(4)).error == LaunchError::Ok,
@@ -1824,7 +1824,7 @@ bool test_squad_settlement_record_base_unreachable_retries() {
                     squad_instance::SettlementLifecycle::Pending,
         "record stays pending while members held");
 
-    // Base 恢复：重试补齐 → 全量确认 → done（记录删除）
+    // Base recovers: retry backfills -> all confirmations -> done (record deleted)
     table.missing.clear();
     TEST_ASSERT(service.retry_settlement(4) == 1, "one member re-credited");
     TEST_ASSERT(service.credit_settlement(4, kMemberC, 30) ==
@@ -1844,12 +1844,12 @@ bool test_squad_settlement_record_redrive_after_restart() {
     make_party(parties, 5);
     const auto dir = make_tmp_dir("rec_redrive");
     std::uint64_t instance_id = 0;
-    // Base 长期态跨服务实例持久（进程重启只重启 cell 服务，Base 不重启）——
-    // 同表贯穿两代次，重驱动只补未确认成员、已确认不重发。
+    // Base long-term state persists across service instances (a process restart restarts only the cell service, not Base) -
+    // the same table spans both generations; redriving only fills unconfirmed members and does not resend to confirmed ones.
     auto table = make_business_table({kLeader, kMemberB, kMemberC});
 
-    // 代次一：三分值全部已裁决（intent 记），但 B/C 业务面未受理（挂账）——
-    // 进程在结算收口前消亡，记录留盘（intent 3、confirmed 1）。
+    // Generation one: all three scores adjudicated (intent recorded), but B/C were not admitted on the business side (pending) -
+    // the process dies before settlement closes out, leaving the record on disk (intent 3, confirmed 1).
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -1869,7 +1869,7 @@ bool test_squad_settlement_record_redrive_after_restart() {
         TEST_ASSERT(service.credit_settlement(5, kMemberC, 30) ==
                         squad_instance::SettlementLedger::ApplyError::AvatarUnavailable,
                     "member C held");
-        // 意图已记（分值已定）而确认只 1——未确认成员的意图已在记录。
+        // Intent recorded (scores fixed) but only one confirmation - unconfirmed members' intents are already in the record.
         {
             squad_instance::SettlementRecordStore probe(dir);
             for (const auto& r : probe.load_all()) {
@@ -1881,9 +1881,9 @@ bool test_squad_settlement_record_redrive_after_restart() {
         }
     }
 
-    // 代次二（Base 恢复）：恢复扫描自动重驱动——B/C 分值已定（intent），
-    // 重发 958 同结算 ID → 确认补齐 → 全部所需确认完成 → 唯一记录删除。
-    // leader 已确认不重发（不双记）；B/C 首次受理（重驱动即补发）。
+    // Generation two (Base recovered): recovery scan redrives automatically - B/C scores are fixed (intent),
+    // resend 958 with the same settlement ID -> confirmations filled -> all required confirmations complete -> unique record deleted.
+    // leader already confirmed and is not resent (no double credit); B/C are admitted for the first time (redrive sends them their credits).
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -1916,10 +1916,10 @@ bool test_squad_settlement_record_redrive_base_still_unreachable() {
     make_party(parties, 6);
     const auto dir = make_tmp_dir("rec_redrive_down");
     std::uint64_t instance_id = 0;
-    // Base 长期态跨服务实例持久（同表贯穿）。
+    // Base long-term state persists across service instances (same table throughout).
     auto table = make_business_table({kLeader, kMemberB, kMemberC});
 
-    // 代次一：leader 确认，B/C 分值已定但业务面未受理（挂账）。
+    // Generation one: leader confirmed, B/C scores fixed but not admitted on the business side (pending).
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -1941,8 +1941,8 @@ bool test_squad_settlement_record_redrive_base_still_unreachable() {
                     "member C held");
     }
 
-    // 代次二：Base 仍暂不可达——重驱动挂账保留（intent 已知、confirmed 缺位），
-    // 记录 pending 不删（不因暂不可达漏奖）；再次扫描（Base 恢复）补齐删除。
+    // Generation two: Base still temporarily unreachable - redrive leaves credits pending (intent known, confirmation missing),
+    // record stays pending and is not deleted (no lost rewards due to temporary unreachability); a later scan (Base recovered) fills and deletes it.
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -1968,7 +1968,7 @@ bool test_squad_settlement_record_redrive_base_still_unreachable() {
                         exp_of(table, kMemberB) == 0 && exp_of(table, kMemberC) == 0,
                     "leader credit persists, held credits not delivered while down");
 
-        // Base 恢复 → 再次恢复扫描自动补齐 → 全量确认 → 记录删除
+        // Base recovers -> another recovery scan backfills automatically -> all confirmations -> record deleted
         table.missing.clear();
         TEST_ASSERT(service.ingest_restored_settlement_records() == 1,
                     "second scan re-drives");
@@ -1983,23 +1983,23 @@ bool test_squad_settlement_record_redrive_base_still_unreachable() {
     return true;
 }
 
-// D13 #1 重试节奏（pending 自动重驱动的**节奏**面）：启动扫描时 Base 不可达
-// 的挂账按节奏补齐，不依赖重启——节奏门（interval 内不重复扫）+ Base 链路
-// 门（未起不扫且不推进节奏，恢复后首拍即补扫）+ 关闭（interval 0 = 仅启动
-// 扫描一次）。重驱动本身（intent 重发/不双记）在上两用例覆盖——本用例只
-// 测 maybe_redrive_pending 的门控语义。
+// D13 #1 retry pacing (the **pacing** aspect of automatic pending redrive): Base is unreachable at the startup scan,
+// so pending credits are filled according to pacing without relying on a restart - pacing gate (no rescan within the interval) plus Base link
+// gate (no scan and no pacing advance while down, an immediate rescan on the first tick after recovery) plus off switch (interval 0 = startup scan
+// only). The redrive itself (intent resend/no double credit) is covered by the previous two tests - this test only
+// checks the gating semantics of maybe_redrive_pending.
 bool test_squad_settlement_redrive_cadence() {
     PartyManager parties;
     World world;
     make_party(parties, 7);
     const auto dir = make_tmp_dir("rec_cadence");
     std::uint64_t instance_id = 0;
-    // Base 长期态跨服务实例持久（同表贯穿）。
+    // Base long-term state persists across service instances (same table throughout).
     auto table = make_business_table({kLeader, kMemberB, kMemberC});
-    // 节奏基准：取真实 now（离 epoch 远），偏移合成时刻推进节奏。
+    // Pacing baseline: take a real now (far from the epoch) and offset synthetic times to advance pacing.
     const auto t0 = std::chrono::steady_clock::now();
 
-    // 代次一：leader 确认，B/C 分值已定但业务面未受理（挂账）——pending 记录。
+    // Generation one: leader confirmed, B/C scores fixed but not admitted on the business side (pending) - pending record.
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -2021,7 +2021,7 @@ bool test_squad_settlement_redrive_cadence() {
                     "member C held");
     }
 
-    // 代次二（Base 已恢复，业务缝在位）：maybe_redrive_pending 门控语义。
+    // Generation two (Base recovered, business seam in place): maybe_redrive_pending gating semantics.
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -2029,7 +2029,7 @@ bool test_squad_settlement_redrive_cadence() {
         table.missing.clear();
         service.set_settlement_record_dir(dir);
 
-        // 链路未起：跳过且不推进节奏（不拖 tick）——挂账保留，B/C 未重发。
+        // Link down: skip without advancing pacing (no tick drag) - credits stay pending, B/C not resent.
         TEST_ASSERT(service.maybe_redrive_pending(
                         std::chrono::seconds(30), t0, false) == 0,
                     "link down skips redrive");
@@ -2040,8 +2040,8 @@ bool test_squad_settlement_redrive_cadence() {
                         table.submits[kMemberC] == 0,
                     "no resubmit while link down");
 
-        // 链路恢复：last_redrive_ 未推进（nullopt = 首拍可扫）→ 立即补扫
-        // 重驱动——B/C 分值已定重发同结算 ID → 全量确认 → 记录删除。
+        // Link recovers: last_redrive_ was not advanced (nullopt = first tick can scan) -> immediate rescan
+        // redrive - B/C scores fixed, resend with the same settlement ID -> all confirmations -> record deleted.
         TEST_ASSERT(service.maybe_redrive_pending(
                         std::chrono::seconds(30), t0, true) == 1,
                     "link recovery redrives immediately");
@@ -2054,12 +2054,12 @@ bool test_squad_settlement_redrive_cadence() {
                         table.submits[kMemberC] == 1,
                     "leader not re-submitted, B/C submitted once each");
 
-        // 节奏门：interval 内再次调用不扫（无事可做也返回 0）。
+        // Pacing gate: another call within the interval does not scan (returns 0 even when there is nothing to do).
         TEST_ASSERT(service.maybe_redrive_pending(
                         std::chrono::seconds(30), t0 + std::chrono::seconds(10),
                         true) == 0,
                     "within interval no rescan");
-        // 关闭（interval 0）：仅启动扫描一次，不再重驱动。
+        // Off (interval 0): only one startup scan, no further redrives.
         TEST_ASSERT(service.maybe_redrive_pending(
                         std::chrono::milliseconds(0),
                         t0 + std::chrono::seconds(20), true) == 0,
@@ -2076,7 +2076,7 @@ bool test_squad_settlement_credential_failure_holds_ledger() {
     World world;
     make_party(parties, 1);
     const auto dir = make_tmp_dir("blocked");
-    // 凭据面落在常规文件之下——目录不可造 = 每次提交失败
+    // Credential surface sits under a regular file - the directory cannot be created = every commit fails
     const auto blocker = std::filesystem::path(dir) / "blocker";
     {
         std::ofstream file(blocker, std::ios::binary | std::ios::trunc);
@@ -2090,7 +2090,7 @@ bool test_squad_settlement_credential_failure_holds_ledger() {
 
     TEST_ASSERT(service.launch(basic_request(1)).error == LaunchError::Ok, "launched");
 
-    // 凭据未持久提交 = 挂账不落（绝不无凭据落账）
+    // Credential not durably committed = no pending credit (never credit without a credential)
     TEST_ASSERT(service.credit_settlement(1, kLeader, 40) ==
                     squad_instance::SettlementLedger::ApplyError::AvatarUnavailable,
                 "uncommittable credential holds the credit");
@@ -2133,7 +2133,7 @@ bool test_squad_hooks_close_on_release() {
     TEST_ASSERT(closing_calls == 0, "no closing while running");
 
     auto* instance = world.find_instance(launch.instance_id);
-    // 玩家退出后才允许销毁（P2 回收约束）
+    // Destruction allowed only after players leave (P2 reclamation constraint)
     for (const auto member : std::vector<std::uint64_t>{kLeader, kMemberB, kMemberC}) {
         TEST_ASSERT(instance->leave(apollo::game::core::PlayerId{member}), "member leaves");
     }
@@ -2146,8 +2146,8 @@ bool test_squad_hooks_close_on_release() {
     return true;
 }
 
-// 单 World 多副本玩法期隔离（P2-8）：两副本并发 Running——怪号全流水不撞号、
-// 击杀进度/玩法时钟互不串场、结算收尾单边释放不惊动邻副本、账面随副本隔离。
+// Multiple instances in one World isolated during gameplay (P2-8): two instances Running concurrently - monster ids never collide across the global sequence,
+// kill progress/gameplay clocks do not bleed across scenes, one-sided settlement teardown release does not disturb the neighbor, and ledgers are isolated per instance.
 bool test_squad_concurrent_instances_gameplay_isolation() {
     PartyManager parties;
     World world;
@@ -2163,7 +2163,7 @@ bool test_squad_concurrent_instances_gameplay_isolation() {
                 "two instances on one world");
     TEST_ASSERT(a.scene_id != b.scene_id, "distinct temp scenes");
 
-    // 双副本并进到 Running（进入序列各按各队名册）
+    // Both instances advance to Running (entry sequences follow each party's own roster)
     const auto run_to_running = [&](std::uint64_t party_id, std::uint64_t leader,
                                     std::uint64_t m1, std::uint64_t m2) {
         for (const auto member : std::vector<std::uint64_t>{leader, m1, m2}) {
@@ -2187,7 +2187,7 @@ bool test_squad_concurrent_instances_gameplay_isolation() {
     TEST_ASSERT(service.spawn_wave(2, 2) == SquadInstanceService::GameplayError::Ok,
                 "wave B");
 
-    // 怪号全局发号：两副本存活怪集合不相交
+    // Monster ids come from a global sequence: live monster sets of the two instances are disjoint
     const auto progress_a = service.gameplay(1);
     const auto progress_b = service.gameplay(2);
     TEST_ASSERT(progress_a && progress_b && progress_a->monsters_alive.size() == 2 &&
@@ -2202,7 +2202,7 @@ bool test_squad_concurrent_instances_gameplay_isolation() {
         TEST_ASSERT(ids_b.count(id) == 0, "monster ids disjoint across instances");
     }
 
-    // 交错上报：A 一杀、B 两杀——进度只进各自账
+    // Interleaved reports: one kill in A, two in B - progress goes only to each own ledger
     const auto first_b = *ids_b.begin();
     const auto second_b = *std::next(ids_b.begin());
     TEST_ASSERT(service.report_monster_defeated(1, *ids_a.begin(), kLeader) ==
@@ -2221,7 +2221,7 @@ bool test_squad_concurrent_instances_gameplay_isolation() {
     TEST_ASSERT(now_b->monsters_defeated == 2 && now_b->monsters_alive.empty(),
                 "B progress isolated");
 
-    // B 达标过拍进结算并收尾；A 全程无感
+    // B meets its quota and settles on a tick and tears down; A is unaffected throughout
     TEST_ASSERT(service.advance_tick(2, 1) == SquadInstanceService::GameplayError::Ok,
                 "B tick settles");
     const auto* binding_b = service.find_by_party(2);
@@ -2241,7 +2241,7 @@ bool test_squad_concurrent_instances_gameplay_isolation() {
     TEST_ASSERT(scene_a != nullptr && scene_a->get_entity_count() == 1,
                 "A monster still live in its scene");
 
-    // A 收官：最后一杀过拍结算收尾，容量与绑定全数归还
+    // A closes out: final kill settles on a tick and tears down, capacity and bindings fully returned
     TEST_ASSERT(service.report_monster_defeated(1, *now_a->monsters_alive.begin(),
                                                 kLeader) ==
                     SquadInstanceService::GameplayError::Ok,
@@ -2254,8 +2254,8 @@ bool test_squad_concurrent_instances_gameplay_isolation() {
     return true;
 }
 
-// 多 World 分配选路（P2-8）：本地满载溢出远端时按 world_id 升序取首个空位
-//（注册顺序无关），各 World 容量独立记账，回收后空位可复用；全满拒绝。
+// Multi-World allocation routing (P2-8): when local is full and overflow goes remote, take the first free slot in ascending world_id order
+//(independent of registration order); each World accounts for capacity separately, reclaimed slots can be reused; reject when all are full.
 bool test_squad_multi_world_allocation_order() {
     PartyManager parties;
     World world;
@@ -2265,8 +2265,8 @@ bool test_squad_multi_world_allocation_order() {
     make_party(parties, 4, 400, 401, 402);
     SquadInstanceService service(parties, &world, 1);
     service.register_world(1, 1);
-    service.register_world(3, 1);  // 后注册高号位
-    service.register_world(2, 1);  // 后注册低号位——升序裁决与注册顺序无关
+    service.register_world(3, 1);  // Register the higher-id world later
+    service.register_world(2, 1);  // Register the lower-id world later - ascending adjudication is independent of registration order
 
     std::map<std::uint32_t, LaunchRequest> remote_calls;
     service.set_remote_spawner(
@@ -2295,8 +2295,8 @@ bool test_squad_multi_world_allocation_order() {
     const auto exhausted = service.launch(basic_request(4, 400));
     TEST_ASSERT(exhausted.error == LaunchError::NoWorldCapacity, "all full refused");
 
-    // 回收线归还本地空位后复用：本地优先裁决不漂移（远端绑定回收面随
-    // 跨进程条目接通，abort/dismiss 只服务本地 World）
+    // Reclaimed local slot is reused on the recycle path: local-first adjudication does not drift (the remote binding reclamation surface follows
+    // cross-process entries; abort/dismiss only serve the local World)
     TEST_ASSERT(service.abort(1), "party 1 aborted");
     TEST_ASSERT(service.used_capacity(1) == 0, "local slot returned");
     const auto re_picked = service.launch(basic_request(4, 400));
@@ -2305,18 +2305,18 @@ bool test_squad_multi_world_allocation_order() {
     return true;
 }
 
-// D03「一次 Instance 只有一个提交结算者」：远端 World 持有副本绑定但无本地
-// 实例时，显式奖励口/补账/恢复回填三写面均须拒（NotLocal 守卫），归属
-// World 侧同路径照常落账；结算快照在任何非归属写尝试后不变（第二提交者
-// 不可凭共享 party 账制造双记）。
+// D03 "one Instance has only one settlement committer": a remote World holds the instance binding but has no local
+// instance; all three write surfaces (explicit reward, backfill, recovery backfill) must reject (NotLocal guard), while the owning
+// World credits via the same paths normally; the settlement snapshot is unchanged after any non-owning write attempt (a second committer
+// cannot create double credits through the shared party ledger).
 bool test_squad_settlement_single_owner_world() {
     PartyManager parties;
     World world;
     make_party(parties, 1);
-    // 本进程 = World 2；副本由 World 1 承载（远端 spawner 供 instance/scene
-    // id）——绑定.world_id = 1，本进程有账但无本地实例。
+    // This process = World 2; the instance is hosted by World 1 (remote spawner supplies instance/scene
+    // ids) - binding.world_id = 1, so this process has a ledger but no local instance.
     SquadInstanceService service(parties, &world, /*local_world_id=*/2);
-    // 只登记远端 World 1：本地 2 无容量登记，pick_world 不走本地优先。
+    // Only remote World 1 is registered: local World 2 has no capacity registration, so pick_world does not take the local-first path.
     service.register_world(1, 4);
     service.set_remote_spawner([](std::uint32_t, const LaunchRequest&) {
         return std::make_pair(9100, 8100);
@@ -2331,7 +2331,7 @@ bool test_squad_settlement_single_owner_world() {
     TEST_ASSERT(binding != nullptr && binding->world_id == 1,
                 "binding records owning world 1");
 
-    // 远端 World 持有绑定但本进程未有本地结算账——所有写尝试均不得改变它。
+    // Remote World holds the binding but this process has no local settlement ledger - no write attempt may change it.
     TEST_ASSERT(!service.settlement(1).has_value(), "no settlement opened at launch");
 
     TEST_ASSERT(service.credit_settlement(1, kLeader, 40) ==
@@ -2345,7 +2345,7 @@ bool test_squad_settlement_single_owner_world() {
     TEST_ASSERT(!service.settlement(1).has_value(),
                 "non-owner world did not open/settle a ledger");
 
-    // 归属方侧同路径照常受理（独立宿主：binding.world_id=1 且本地实例在位）
+    // The owning side accepts the same paths normally (standalone host: binding.world_id=1 with the local instance present)
     PartyManager owner_parties;
     World owner_world;
     make_party(owner_parties, 1);
@@ -2365,10 +2365,10 @@ bool test_squad_settlement_single_owner_world() {
 }
 
 //------------------------------------------------------------------------------
-// D11 入场准入凭证（有期限、单次消费；四负例：过期/错实例/重复使用/资格变更）
+// D11 entry admission credentials (expiring, single-use; four negative cases: expired/wrong instance/reuse/eligibility change)
 //------------------------------------------------------------------------------
 
-// 名册摘要稳定且序无关：同集合等价、名册变更即摘要变化（资格变更判据）。
+// Roster digest is stable and order-independent: the same set is equivalent, any roster change changes the digest (eligibility-change criterion).
 bool test_admission_roster_hash_stability() {
     using squad_instance::roster_hash_of;
     TEST_ASSERT(roster_hash_of({100, 101, 102}) == roster_hash_of({102, 100, 101}),
@@ -2379,7 +2379,7 @@ bool test_admission_roster_hash_stability() {
     return true;
 }
 
-// 凭证面单次消费：verify 不核销、consume 后重放判重复使用；身份绑定拒错玩家。
+// Credential single-use semantics: verify does not consume, a replay after consume is a reuse; identity binding rejects the wrong player.
 bool test_admission_face_issue_verify_consume() {
     using squad_instance::AdmissionCredentialFace;
     using squad_instance::AdmissionReject;
@@ -2400,24 +2400,24 @@ bool test_admission_face_issue_verify_consume() {
     const auto [ok, matched] = face.verify(1, 9001, 100, roster);
     TEST_ASSERT(ok == AdmissionReject::Ok && matched == ids[0], "verify passes");
     face.consume(matched);
-    // 重复使用：核销后同凭证一律拒（auto 与显式呈出同判）
+    // Reuse: any reused credential is rejected after consumption (auto and explicit presentation behave the same)
     const auto [dup, dup_id] = face.verify(1, 9001, 100, roster);
     TEST_ASSERT(dup == AdmissionReject::AlreadyConsumed && dup_id == matched,
                 "consumed credential replay rejected");
     const auto [auto_dup, _] = face.verify(1, 9001, 100, roster);
     TEST_ASSERT(auto_dup == AdmissionReject::AlreadyConsumed,
                 "auto path sees consumed too");
-    // 身份绑定：他人未核销凭证显式呈出判目标不符（ids[0] 已核销会先判
-    // 重复使用，故取 ids[1]）
+    // Identity binding: explicit presentation of someone else's unconsumed credential is a target mismatch (ids[0] is already consumed and would first be judged
+    // as reuse, so ids[1] is used)
     const auto [wrong_player, _2] = face.verify(1, 9001, 999, roster, ids[1]);
     TEST_ASSERT(wrong_player == AdmissionReject::NotTarget, "foreign player rejected");
-    // 未知凭证号
+    // Unknown credential id
     const auto [unknown, _3] = face.verify(1, 9001, 100, roster, 4242);
     TEST_ASSERT(unknown == AdmissionReject::NoCredential, "unknown credential rejected");
     return true;
 }
 
-// 过期与错实例：过期拒入且不烧凭证；目标副本不符拒入（显式呈出直测）。
+// Expiry and wrong instance: expired credentials are rejected without burning them; a wrong target instance is rejected (tested via direct explicit presentation).
 bool test_admission_face_expiry_and_not_target() {
     using squad_instance::AdmissionCredentialFace;
     using squad_instance::AdmissionReject;
@@ -2430,12 +2430,12 @@ bool test_admission_face_expiry_and_not_target() {
     const auto roster = std::vector<std::uint64_t>{100, 101};
     const auto [fresh, _] = face.verify(1, 9001, 100, roster);
     TEST_ASSERT(fresh == AdmissionReject::Ok, "fresh credential accepted");
-    // 到期：过期拒入（不核销——过期不消耗单次消费权）
+    // Expired: entry is rejected (not consumed - expiry does not spend the single-use right)
     now = 2500;
     const auto [expired, expired_id] = face.verify(1, 9001, 100, roster);
     TEST_ASSERT(expired == AdmissionReject::Expired && expired_id == ids[0],
                 "expired credential rejected");
-    // 错实例：显式呈出他人副本的凭证（目标不匹配）
+    // Wrong instance: explicitly present a credential from another instance (target mismatch)
     const auto [not_target, _2] = face.verify(1, 9001, 100, roster, /*presented=*/99999);
     TEST_ASSERT(not_target == AdmissionReject::NoCredential,
                 "unknown presented id treated as missing");
@@ -2445,7 +2445,7 @@ bool test_admission_face_expiry_and_not_target() {
     return true;
 }
 
-// 凭证随副本终态回收：drop_instance 清该副本全部凭证、他副本不受影响。
+// Credentials reclaimed with the instance terminal state: drop_instance clears all credentials for that instance, other instances unaffected.
 bool test_admission_face_drop_instance() {
     using squad_instance::AdmissionCredentialFace;
     AdmissionCredentialFace face;
@@ -2460,14 +2460,14 @@ bool test_admission_face_drop_instance() {
     return true;
 }
 
-// 服务级正路径：受理签发 → 凭证核销准入 → 全员到齐启动；重进判重复使用。
+// Service-level happy path: admission issues a credential -> credential consumed for entry -> all members in and gameplay starts; re-entry counts as reuse.
 bool test_admission_service_positive_flow() {
     PartyManager parties;
     World world;
     make_party(parties, 1);
     SquadInstanceService service(parties, &world, 1);
     service.register_world(1, 4);
-    service.enable_admission_credentials("cell:1", 0);  // 无期限
+    service.enable_admission_credentials("cell:1", 0);  // No expiry
     TEST_ASSERT(service.admission_face() != nullptr, "face assembled");
     TEST_ASSERT(service.admission_face()->size() == 0, "no credentials before launch");
 
@@ -2478,7 +2478,7 @@ bool test_admission_service_positive_flow() {
 
     TEST_ASSERT(service.enter(1, kLeader) == SquadInstanceService::EnterError::Ok,
                 "leader enters under credential");
-    // 重复使用：核销后重进先于副本 Duplicate 判定（凭证面拒）
+    // Reuse: after consumption, re-entry is rejected by the credential surface ahead of the instance Duplicate check
     TEST_ASSERT(service.enter(1, kLeader) ==
                     SquadInstanceService::EnterError::CredentialConsumed,
                 "replay of consumed credential rejected");
@@ -2495,7 +2495,7 @@ bool test_admission_service_positive_flow() {
     return true;
 }
 
-// 服务级过期：受理签发后超期进入拒入（有期限语义）。
+// Service-level expiry: entry after the deadline is rejected (expiry semantics).
 bool test_admission_service_expired_reject() {
     PartyManager parties;
     World world;
@@ -2508,14 +2508,14 @@ bool test_admission_service_expired_reject() {
 
     const auto launch = service.launch(basic_request(1));
     TEST_ASSERT(launch.error == LaunchError::Ok, "launched");
-    now = 9999;  // 超过有效期
+    now = 9999;  // Past the validity period
     TEST_ASSERT(service.enter(1, kLeader) ==
                     SquadInstanceService::EnterError::CredentialExpired,
                 "expired credential rejected at admission");
     return true;
 }
 
-// 服务级资格变更：受理后名册变更，成员进入判名册不符；新入者仍判非快照成员。
+// Service-level eligibility change: roster changes after admission make member entry fail the roster check; a newcomer is still not a snapshot member.
 bool test_admission_service_roster_changed_reject() {
     PartyManager parties;
     World world;
@@ -2527,24 +2527,24 @@ bool test_admission_service_roster_changed_reject() {
     const auto launch = service.launch(basic_request(1));
     TEST_ASSERT(launch.error == LaunchError::Ok, "launched");
 
-    // 受理快照之后加入队列：资格变更（名册快照与准入时点不符）
+    // Join the party after the admission snapshot: eligibility change (roster snapshot no longer matches admission time)
     auto* party = parties.find(1);
     TEST_ASSERT(party != nullptr, "party exists");
     TEST_ASSERT(party->add_member(kOutsider), "outsider joins after launch");
     TEST_ASSERT(service.enter(1, kLeader) ==
                     SquadInstanceService::EnterError::CredentialRosterChanged,
                 "member entry rejected on roster change");
-    // 新入者：非受理快照成员，先名册拒（准入口）
+    // Newcomer: not an admission snapshot member, rejected by the roster check at the entry gate
     TEST_ASSERT(service.enter(1, kOutsider) ==
                     SquadInstanceService::EnterError::NotRoster,
                 "joiner never in snapshot");
     return true;
 }
 
-// 服务级退出重臂：leave 恢复该成员该副本凭证的单次消费权（凭证面）。
-// 副本实例层的重进窗口另有 battle 参战者闩锁（Waiting 期离开后重进判
-// Duplicate）——该缺口与本凭证面无关，随实例层重进语义批次处理；此处钉住
-// 两层现状分工，防将来有人把实例层行为误记到凭证面。
+// Service-level departure re-arming: leave restores the member's single-use right for that instance credential (credential surface).
+// At the instance layer, the re-entry window has a separate battle participant latch (leaving during Waiting and re-entering is judged
+// Duplicate) - that gap is unrelated to the credential surface and is handled in the instance-layer re-entry batch; this pins down
+// the current two-layer split so nobody later misattributes instance-layer behavior to the credential surface.
 bool test_admission_service_leave_rearms_reentry() {
     using squad_instance::AdmissionReject;
     PartyManager parties;
@@ -2571,13 +2571,13 @@ bool test_admission_service_leave_rearms_reentry() {
         face->verify(1, launch.instance_id, kLeader, roster);
     TEST_ASSERT(rearmed == AdmissionReject::Ok,
                 "leave rearms the single-use admission right");
-    // 副本实例层现状：Waiting 期离开后重进由 battle 参战者闩锁判 Duplicate。
+    // Current instance-layer behavior: leaving during Waiting and re-entering is judged Duplicate by the battle participant latch.
     TEST_ASSERT(service.enter(1, kLeader) == SquadInstanceService::EnterError::Duplicate,
                 "instance-layer re-entry latch unchanged");
     return true;
 }
 
-// 服务级默认关：未装配凭证面 = 旧口径（零回归；测试桩兼容面）。
+// Service-level default off: no credential surface wired = legacy contract (zero regression; test-stub compatibility surface).
 bool test_admission_service_default_off() {
     PartyManager parties;
     World world;
@@ -2592,7 +2592,7 @@ bool test_admission_service_default_off() {
     return true;
 }
 
-// 服务级终态回收：副本终态后凭证随绑定回收（结算代次口径）。
+// Service-level terminal reclamation: credentials are reclaimed with the binding once the instance reaches a terminal state (settlement-generation contract).
 bool test_admission_service_drop_on_release() {
     PartyManager parties;
     World world;
@@ -2610,10 +2610,10 @@ bool test_admission_service_drop_on_release() {
 }
 
 
-// D13 人工修复面（分值未裁决成员）：pending 记录中分值未定（无 intent）的受理
-// 成员不自动驱动（奖励未定不能猜），也无从观测——本用例覆盖「点名暴露待裁决
-// 成员 → 人工裁决补分值 → 既有自动重驱动接管重发」闭环，并钉住裁决边界（终局
-// 记录不裁决、名册外玩家拒、已确认玩家不覆写、无记录拒）。
+// D13 manual repair surface (members with unadjudicated scores): admitted members in a pending record whose scores are unset (no intent) are not
+// driven automatically (rewards cannot be guessed) and are not observable - this test covers the closed loop of "name and expose the members awaiting
+// adjudication -> manually adjudicate and fill scores -> existing automatic redrive takes over resending", and pins the adjudication boundaries (terminal
+// records cannot be adjudicated, non-roster players rejected, confirmed players not overwritten, no record rejected).
 bool test_squad_settlement_manual_repair_surface() {
     PartyManager parties;
     World world;
@@ -2622,8 +2622,8 @@ bool test_squad_settlement_manual_repair_surface() {
     std::uint64_t instance_id = 0;
     auto table = make_business_table({kLeader, kMemberB, kMemberC});
 
-    // 代次一：leader 分值已裁决且确认；B/C 分值**未裁决**（奖励规则未定/
-    // 裁决前进程消亡）——记录留盘但 B/C 无 intent。
+    // Generation one: leader score adjudicated and confirmed; B/C scores **unadjudicated** (reward rules undecided/
+    // process died before adjudication) - the record stays on disk but B/C have no intent.
     {
         SquadInstanceService service(parties, &world, 1);
         service.register_world(1, 4);
@@ -2636,12 +2636,12 @@ bool test_squad_settlement_manual_repair_surface() {
         TEST_ASSERT(service.credit_settlement(7, kLeader, 40) ==
                         squad_instance::SettlementLedger::ApplyError::Ok,
                     "leader credited");
-        // B/C 分值未裁决：自动面不驱动（无 intent）——修复面前它们无从暴露。
+        // B/C scores unadjudicated: automatic surface does not drive them (no intent) - they cannot be exposed before the repair surface.
         TEST_ASSERT(service.settlement_record_state(instance_id) ==
                         squad_instance::SettlementLifecycle::Pending,
                     "record pending");
 
-        // 人工修复面**观察**：点名待裁决成员（B/C）与已确认进度。
+        // Manual repair surface **observation**: names the members awaiting adjudication (B/C) and the confirmation progress.
         const auto entries = service.settlement_repair_entries();
         TEST_ASSERT(entries.size() == 1 &&
                         entries[0].settlement_id == instance_id,
@@ -2653,7 +2653,7 @@ bool test_squad_settlement_manual_repair_surface() {
                         entries[0].awaiting[1] == kMemberC,
                     "repair entry lists members awaiting adjudication");
 
-        // 人工裁决：为 B/C 补定分值（应发什么）——终局/名册外/已确认/无记录拒。
+        // Manual adjudication: set scores for B/C (what should be granted) - terminal/non-roster/already-confirmed/no-record cases are rejected.
         TEST_ASSERT(service.adjudicate_settlement_score(instance_id, kMemberB, 20),
                     "adjudicate member B");
         TEST_ASSERT(service.adjudicate_settlement_score(instance_id, kMemberC, 30),
@@ -2664,12 +2664,12 @@ bool test_squad_settlement_manual_repair_surface() {
                     "adjudicate refuses out-of-roster player");
         TEST_ASSERT(!service.adjudicate_settlement_score(0xDEAD, kMemberB, 1),
                     "adjudicate refuses missing record");
-        // 裁决后修复面无待办（intent 齐备，交回自动面）。
+        // After adjudication the repair surface has no pending items (intents complete, handed back to the automatic surface).
         TEST_ASSERT(service.settlement_repair_entries().empty(),
                     "repair queue empty after adjudication");
 
-        // 裁决后由**既有**自动重驱动接管重发（修复不旁路自动面）：
-        // 同结算 ID 重发，Base 去重环兜底不双记；全量确认 → 记录删除。
+        // After adjudication, the **existing** automatic redrive takes over resending (repair does not bypass the automatic surface):
+        // resend with the same settlement ID, Base dedup ring backstops double credits; all confirmed -> record deleted.
         TEST_ASSERT(service.ingest_restored_settlement_records() == 1,
                     "redrive picks up adjudicated scores");
         TEST_ASSERT(!service.settlement_record_state(instance_id).has_value(),
@@ -2681,8 +2681,8 @@ bool test_squad_settlement_manual_repair_surface() {
                     "adjudicated members credited once");
     }
 
-    // 终局记录不做裁决：cancelled 的已发部分走后续处理状态，裁决会复活
-    // 失败取消的奖励发放（store 面直接钉边界）。
+    // No adjudication on terminal records: cancelled partial grants go to follow-up processing, adjudication would resurrect
+    // rewards from a failure cancellation (the store surface pins this boundary directly).
     {
         const auto dir2 = make_tmp_dir("rec_repair_cancel");
         squad_instance::SettlementRecordStore store(dir2);
@@ -2707,20 +2707,20 @@ bool test_squad_settlement_manual_repair_surface() {
 }
 
 
-// D13 核对面（cancelled 已发部分）：失败取消不发成功奖励，但取消前已持久
-// 确认的部分是已发生事实——记录保留供后续处理状态。本用例钉「核对观察面」：
-// 点名每份 cancelled 记录的取消前已发成员与分值（谁在失败取消前已拿到多少，
-// 供运营核对/补偿决策输入）；pending/done 不入列、终局态不回收（complete 对
-// cancelled 不覆盖）。补偿策略另拍板——本面只核对不改账。
+// D13 reconciliation surface (cancelled partial grants): failure cancellation grants no success rewards, but grants durably confirmed before cancellation are facts
+// that already happened - the record is retained for follow-up processing. This test pins the "reconciliation observation surface":
+// name, for each cancelled record, the members and scores granted before cancellation (who received how much before the failure cancellation,
+// as input for operations reconciliation/compensation decisions); pending/done are not listed, terminal states are not reclaimed (complete does not override
+// cancelled). The compensation policy is ruled separately - this surface only reconciles, it does not change the ledger.
 bool test_squad_settlement_cancelled_partial_surface() {
     const auto dir = make_tmp_dir("rec_partial");
     squad_instance::SettlementRecordStore store(dir);
 
-    // pending：leader 已发 40（确认位），B 未发——失败线取消。
+    // pending: leader granted 40 (confirmation bit), B not granted - failure path cancellation.
     TEST_ASSERT(store.open(60, 7, 1, 600, {kLeader, kMemberB}), "record opened");
     TEST_ASSERT(store.confirm(60, kLeader, 40), "leader granted before cancel");
-    // 取消前该记录仍是 pending 且全员无 intent（只确认未裁决）——修复面
-    // 点名它（跨面一致性：确认位不算裁决）。
+    // Before cancellation the record is still pending with no intents for anyone (only confirmations, no adjudication) - the repair surface
+    // names it (cross-surface consistency: a confirmation bit is not an adjudication).
     {
         const auto repair = store.pending_repair_entries();
         TEST_ASSERT(repair.size() == 1 && repair[0].settlement_id == 60 &&
@@ -2740,7 +2740,7 @@ bool test_squad_settlement_cancelled_partial_surface() {
     TEST_ASSERT(store.pending_repair_entries().empty(),
                 "cancelled record no longer offered for repair");
 
-    // 核对面：cancelled 记录点名已发部分（leader 40；未发的 B 不在列）。
+    // Reconciliation surface: the cancelled record names the granted part (leader 40; B, who was not granted, is not listed).
     {
         const auto partials = store.cancelled_partials();
         TEST_ASSERT(partials.size() == 1, "one cancelled record listed");
@@ -2751,8 +2751,8 @@ bool test_squad_settlement_cancelled_partial_surface() {
                         partials[0].granted.at(kLeader) == 40,
                     "granted partial names leader only");
     }
-    // 终局态：complete 对 cancelled 不覆盖（done 不回退取消），已发部分照常
-    // 可核对；无取消前确认的 cancelled 记录列为空 granted。
+    // Terminal state: complete does not override cancelled (done does not roll back a cancellation), the granted part remains
+    // reconcilable; a cancelled record with no pre-cancellation confirmations has an empty granted list.
     TEST_ASSERT(store.complete(60), "done never overrides cancelled");
     TEST_ASSERT(store.cancelled_partials().size() == 1,
                 "cancelled partial still observable after complete no-op");
@@ -2768,7 +2768,7 @@ bool test_squad_settlement_cancelled_partial_surface() {
         TEST_ASSERT(it != partials.end() && it->granted.empty(),
                     "cancelled without grants lists empty partial");
     }
-    // pending/done 不入列。
+    // pending/done are not listed.
     TEST_ASSERT(store.open(62, 9, 1, 602, {kLeader}), "pending opened");
     TEST_ASSERT(store.open(63, 10, 1, 603, {kLeader}), "third opened");
     TEST_ASSERT(store.confirm(63, kLeader, 5) && store.complete(63),
@@ -2776,7 +2776,7 @@ bool test_squad_settlement_cancelled_partial_surface() {
     TEST_ASSERT(store.cancelled_partials().size() == 2,
                 "pending and done not listed");
 
-    // 服务级转发：挂同目录读到同样核对列；未装配恢复记录面 = 空列。
+    // Service-level forwarding: wiring the same directory yields the same reconciliation list; no recovery record surface wired = empty list.
     {
         PartyManager parties;
         World world;

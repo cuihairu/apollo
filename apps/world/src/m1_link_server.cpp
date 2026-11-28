@@ -2,20 +2,24 @@
 
 #if !defined(_WIN32)
 
-// net M1 接收端真实实现（M1 上层接线批 · 2b-ii）：InterServerLink passive
-// 端点 + 契约 wire 解包 + legacy 帧镜像。机制零内部线程——泵由宿主
-//（WorldApp::gameLoop）驱动，on_intent 投递与 sendIntentAck 都发生在
-// 宿主泵线程内（单写者纪律，ADR-015(a)）。
+// Real net M1 receiver implementation (M1 upper-layer wiring batch 2b-ii):
+// InterServerLink passive endpoint + contract wire unpacking + legacy frame mirroring.
+// The mechanism has no internal threads - the pump is driven by the host
+// (WorldApp::gameLoop), and both on_intent delivery and sendIntentAck happen on the
+// host pump thread (single-writer discipline, ADR-015(a)).
 //
-// 镜像纪律：契约 924-928 字段与 legacy Cell*/Combat* 平铺一一对应（M1 契约
-// 批定），此处把契约载荷翻译回 legacy MessageHeader 帧——执行侧
-//（handleCellCreateEntity 等）的解析路径零改动（受理面骨架零废弃，
-// ADR-017）；翻译面消失的条件 = 执行侧改读契约信封（nng 底座替换收口批）。
+// Mirroring discipline: contract 924-928 fields map one-to-one to flat legacy
+// Cell*/Combat* fields (fixed by the M1 contract batch); here contract payloads are
+// translated back into legacy MessageHeader frames so the execution side
+// (handleCellCreateEntity and friends) needs no parsing changes (admission skeleton
+// not discarded, ADR-017). The translation face can disappear only when the execution
+// side reads contract envelopes directly (nng base replacement close out batch).
 //
-// 受理面纪律：上行恒 932 internal_envelope 信封（P3-3 移交余件②：bare
-// 924-928 双受理退役——消费面清零，gateway m1_egress 恒包信封，无其余发端）。
-// 裸五族帧不再登记 handler = dispatcher no_handler 静默丢弃（不受理/不
-// 回执/不断连/不计 handler 拒收）。
+// Admission discipline: upstream is always 932 internal_envelope envelopes (P3-3
+// handover leftover (2): dual admission of bare 924-928 retired - consumer surface
+// zeroed, gateway m1_egress always wraps in envelopes, no other senders). Bare
+// five-family frames have no handler registered = silently dropped by dispatcher
+// no_handler (not admitted, no ack, no disconnect, not counted as handler rejection).
 
 #include "apollo/net/link/link_manager.hpp"
 #include "apollo/net/link/route_json.hpp"
@@ -90,18 +94,18 @@ bool M1LinkServerImpl::start() {
     route_table_ = std::make_unique<link::RouteTable>();
     if (!load_route_table(*route_table_)) {
         route_table_.reset();
-        return false;  // 装配错误显形（空路径/坏 JSON = 拒起，不带隐式回退）
+        return false;  // make wiring errors visible (empty path/bad JSON = refuse start, no implicit fallback)
     }
 
     link::LinkManagerConfig mc;
     mc.self_name = "world";
     mc.route_version = link::route_version_from_hash(route_table_->schema_hash());
     mc.compat_route_versions = link::compat_route_versions_from_env();
-    mc.authority_epoch = config_.authority_epoch;  // 0 = 进程自铸
+    mc.authority_epoch = config_.authority_epoch;  // 0 = process self-minted
     auto mgr = std::make_shared<link::LinkManager>(mc);
 
     link::EndpointConfig ep;
-    ep.name = "gateway";  // 对端 G-1 组件名（握手身份 = 其 Link self_name）
+    ep.name = "gateway";  // peer G-1 component name (handshake identity = its Link self_name)
     ep.host = config_.host;
     ep.port = config_.port;
     ep.role = link::EndpointRole::kPassive;
@@ -110,16 +114,18 @@ bool M1LinkServerImpl::start() {
         return false;
     }
 
-    // handler/表/白名单随新 peer 上线装配（fan-out 面：链路对象在
-    // peer_listener 回调后地址稳定，重连 = 同名新链重新过此装配）。
+    // Handlers/table/whitelist are installed as each new peer comes up (fan-out face:
+    // link object address is stable after the peer_listener callback; reconnect = new
+    // link with the same name going through this installation again).
     mgr->set_peer_listener([this](link::InterServerLink& peer) {
         install_dispatching(peer);
     });
 
-    // 对端断连转报（L101 断连存疑切片）：LinkManager::on_down 在 pump
-    // 上下文（宿主内核线程）触发；握手期坏链无名字，框架不出账——这里
-    // 收到的 peer 名都可对上登记。断连原因 M1 层不透传（上层只裁决
-    // 存疑与否；诊断走链路计数/日志面）。
+    // Peer-down forwarding (L101 disconnect-suspect slice): LinkManager::on_down fires
+    // in pump context (host kernel thread). Bad links during handshake have no name and
+    // are not accounted for by the framework; every peer name received here matches a
+    // registration. The disconnect reason is not passed through the M1 layer (the upper
+    // layer only adjudicates suspect vs not; diagnostics use link counters/logs).
     mgr->on_down([this](const std::string& name, link::LinkDownReason reason) {
         (void)reason;
         if (on_peer_down_fn_) {
@@ -127,7 +133,7 @@ bool M1LinkServerImpl::start() {
         }
     });
 
-    // 先发布再置 started（读侧 load 后即见完整装配）。
+    // Publish first, then set started (readers see complete wiring after their load).
     manager_.store(mgr, std::memory_order_release);
     started_.store(true, std::memory_order_release);
     return true;
@@ -135,7 +141,7 @@ bool M1LinkServerImpl::start() {
 
 void M1LinkServerImpl::stop() {
     started_.store(false, std::memory_order_release);
-    manager_.store({}, std::memory_order_release);  // 读侧副本保活至析构
+    manager_.store({}, std::memory_order_release);  // reader-side copies stay alive until destruction
 }
 
 void M1LinkServerImpl::pump(std::uint64_t now_ms) {
@@ -198,92 +204,103 @@ bool M1LinkServerImpl::load_route_table(link::RouteTable& table) {
 void M1LinkServerImpl::install_dispatching(link::InterServerLink& link) {
     auto& dispatcher = link.dispatcher();
     dispatcher.set_route_table(route_table_.get());
-    dispatcher.allow_domain("internal");  // §11.3 上行白名单：意图族入闸
-    // 932 internal_envelope = 唯一上行受理面（P3-3 移交余件②：bare
-    // 924-928 双受理已退役——消费面清零，gateway m1_egress 恒包信封
-    // 5bdca27f，无其余发端）。裸五族帧不再登记 handler = dispatcher
-    // no_handler 静默丢弃：不受理、不回执、不断连、不计 handler 拒收。
+    dispatcher.allow_domain("internal");  // §11.3 upstream whitelist: intent family admitted
+    // 932 internal_envelope is the only upstream admission face (P3-3 handover leftover
+    // (2): bare 924-928 dual admission retired - consumer surface zeroed, gateway
+    // m1_egress 5bdca27f always wraps envelopes, no other senders). Bare five-family
+    // frames have no handler = dispatcher no_handler silently drops them: not admitted,
+    // no ack, no disconnect, not counted as handler rejection.
     dispatcher.set_handler(
         id_of(MsgId::internal_envelope),
-        // [&link] 捕获对端自报名（多网关 peer 路由记录面）：重连 = 同名新链重装
-        // 本 handler，&link 恒当前链。
+        // [&link] captures the peer self-name (multi-gateway peer routing record face):
+        // reconnect = a new link with the same name reinstalling this handler; &link is
+        // always the current link.
         [&link, this](std::uint16_t msg_id, const std::uint8_t* data,
                       std::size_t size) {
             handle_envelope_frame(link.peer_name(), msg_id, data, size);
         });
-    // 944 debug_eval_request 裸帧受理（§7.1 attach transport 契约面：
-    // admin 单入口上行——eval 非意图信封族，不走 932；回执 945 按
-    // eval_id 异步回传，发端 peer 自报名在此捕获——重连 = 同名新链
-    // 重新过本装配，回执按名查链路而非存链路指针）。
+    // 944 debug_eval_request bare-frame admission (§7.1 attach transport contract face:
+    // admin single-entry upstream - eval is not in the intent envelope family and does
+    // not use 932; ack 945 is returned asynchronously by eval_id. The sender peer
+    // self-name is captured here - reconnect = new link with the same name going through
+    // this installation again; acks look up the link by name rather than storing a pointer).
     dispatcher.set_handler(
         id_of(MsgId::debug_eval_request),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_debug_eval_frame(link.peer_name(), data, size);
         });
-    // 952 module_rollout_request 裸帧受理（P4 仅代码更新批）：受理点同步
-    // 执行于 gameThread_（M1 泵 = 宿主泵同线程）——ModuleRollout 契约线
-    // 程 = owning 线程，无需 tick 窗口排队；观察窗由 gameLoop 拍自驱。
+    // 952 module_rollout_request bare-frame admission (P4 code-only update batch):
+    // admission runs synchronously on gameThread_ (M1 pump = same thread as host pump) -
+    // ModuleRollout contract thread = owning thread, no tick-window queueing needed;
+    // the observation window is driven by gameLoop ticks.
     dispatcher.set_handler(
         id_of(MsgId::module_rollout_request),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_module_rollout_frame(link.peer_name(), data, size);
         });
-    // 956 world_drain_request 裸帧受理（P4 更新排空批）：受理点同步执行
-    // 于 gameThread_（与 launch/玩法推进同线程）——排空状态机单线程独占
-    // 无锁，同步回 957。
+    // 956 world_drain_request bare-frame admission (P4 update drain batch): admission
+    // runs synchronously on gameThread_ (same thread as launch/gameplay tick) - the drain
+    // state machine is single-threaded and lock-free, with a synchronous 957 reply.
     dispatcher.set_handler(
         id_of(MsgId::world_drain_request),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_world_drain_frame(link.peer_name(), data, size);
         });
-    // 960 cell_register_request 裸帧受理（L101 注册首切片）：cell 执行
-    // 进程拨入登记——受理点同步执行于 gameThread_（注册表单线程独占
-    // 无锁），同步回 961；peer 自报名 = 链路名（回执/后续命令按名查链路）。
+    // 960 cell_register_request bare-frame admission (L101 first registration slice):
+    // cell execution processes dial in to register - admission runs synchronously on
+    // gameThread_ (registry is single-threaded and lock-free), with a synchronous 961
+    // reply; peer self-name = link name (acks/subsequent commands look up the link by name).
     dispatcher.set_handler(
         id_of(MsgId::cell_register_request),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_cell_register_frame(link.peer_name(), data, size);
         });
-    // 963 cell_retire_request 裸帧受理（L104 缩容管理命令面）：受理点
-    // 同步执行于 gameThread_（登记表/分配池单线程独占无锁），同步回 966。
+    // 963 cell_retire_request bare-frame admission (L104 scale-down management command face):
+    // admission runs synchronously on gameThread_ (registry/allocation pool single-threaded
+    // and lock-free), with a synchronous 966 reply.
     dispatcher.set_handler(
         id_of(MsgId::cell_retire_request),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_cell_retire_frame(link.peer_name(), data, size);
         });
-    // 967 cell_space_report 裸帧受理（断连对账批B）：受理点同步裁决于
-    // gameThread_（登记表/分配池单写者上下文）；无回执——962 即裁决载体。
+    // 967 cell_space_report bare-frame admission (disconnect reconciliation batch B):
+    // admission adjudicates synchronously on gameThread_ (registry/allocation pool
+    // single-writer context); no ack - 962 is the adjudication carrier.
     dispatcher.set_handler(
         id_of(MsgId::cell_space_report),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_cell_space_report_frame(link.peer_name(), data, size);
         });
-    // 969 cell_space_reclaim_done 裸帧受理（L134 两 cell 回收确认批）：远端
-    // 销毁回执记账即确认（无专用下行——962 全池权威视图即裁决载体，同 967）。
+    // 969 cell_space_reclaim_done bare-frame admission (L134 two-cell reclaim confirmation
+    // batch): the remote destroy acknowledgement is accounted as confirmation (no dedicated
+    // downstream - 962 authoritative full-pool view is the adjudication carrier, same as 967).
     dispatcher.set_handler(
         id_of(MsgId::cell_space_reclaim_done),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_cell_space_reclaim_done_frame(link.peer_name(), data, size);
         });
-    // 970 space_create_request 裸帧受理（L134 动态创建分配路径批）：受理点
-    // 同步执行于 gameThread_（分配池单写者上下文），同步回 971——World 铸造
-    // space_id 并 journal A 行后归属目标 cell，回带 space_id。
+    // 970 space_create_request bare-frame admission (L134 dynamic-create allocation path
+    // batch): admission runs synchronously on gameThread_ (allocation pool single-writer
+    // context), with a synchronous 971 reply - World mints the space_id, journals row A,
+    // assigns ownership to the target cell, and returns the space_id.
     dispatcher.set_handler(
         id_of(MsgId::space_create_request),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_space_create_frame(link.peer_name(), data, size);
         });
-    // 974 squad_capacity_request 裸帧受理（D11 issuer=Base 批②）：Base 拨入
-    // 申请容量——受理点同步记账于 gameThread_（预留账本单写者上下文），
-    // 同步回 975（grant/拒绝码显式回传）。
+    // 974 squad_capacity_request bare-frame admission (D11 issuer=Base batch 2): Base
+    // dials in to request capacity - admission accounts synchronously on gameThread_
+    // (reservation ledger single-writer context), with a synchronous 975 reply (grant or
+    // rejection code returned explicitly).
     dispatcher.set_handler(
         id_of(MsgId::squad_capacity_request),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_squad_capacity_request_frame(link.peer_name(), data, size);
         });
-    // 945/953/957 cell 执行端回执（切片2 World→cell 命令转发）：cell 宿主
-    // 经注册连接反向发送，World 在此受理并按 eval_id/request_id 关联原
-    // fleetctl/admin peer 后回传。发端 peer = cell 自报名。
+    // 945/953/957 cell execution-side acks (slice 2 World->cell command forwarding):
+    // the cell host sends back over its registered connection; World admits them here,
+    // correlates the original fleetctl/admin peer by eval_id/request_id, and returns the
+    // ack. Sender peer = cell self-name.
     dispatcher.set_handler(
         id_of(MsgId::debug_eval_result),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
@@ -299,16 +316,18 @@ void M1LinkServerImpl::install_dispatching(link::InterServerLink& link) {
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_cell_drain_reply_frame(link.peer_name(), data, size);
         });
-    // 929 cell_intent_ack（切片2 意图转发回程）：cell 宿主经注册连接反向
-    // 发送，World 在此受理并经 gateway_link() 转发 gateway。
+    // 929 cell_intent_ack (slice 2 intent forwarding return path): the cell host sends
+    // back over its registered connection; World admits it here and forwards to gateway
+    // via gateway_link().
     dispatcher.set_handler(
         id_of(MsgId::cell_intent_ack),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_cell_intent_ack_frame(link.peer_name(), data, size);
         });
-    // 939 client_deliver（切片3 独立 cell 回程）：cell 宿主经注册连接
-    // 反向发送客户端帧，World 在此受理并经 gateway_link() 转发 gateway
-    //（与 sendClientDeliver 的 gateway 直连面同载荷格式）。
+    // 939 client_deliver (slice 3 independent cell return path): the cell host sends
+    // client frames back over its registered connection; World admits them here and
+    // forwards to gateway via gateway_link() (same payload format as sendClientDeliver's
+    // direct gateway face).
     dispatcher.set_handler(
         id_of(MsgId::client_deliver),
         [this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
@@ -388,8 +407,9 @@ std::unique_ptr<M1LinkServer> makeM1LinkServer(
         /*on_cell_intent_ack*/,
     std::function<void(const std::string&, const SquadCapacityRequest&)>
         /*on_squad_capacity_request*/) {
-    // link TCP 底座不进 M1 批（POSIX only）——Windows 退 null 桩（缝缺省
-    // 实现：start true / 泵空转 / 应答丢弃），WorldApp 装配面无 #if。
+    // The link TCP base is outside the M1 batch (POSIX only) - Windows falls back to a
+    // null stub (seam default implementation: start true / pump no-op / replies dropped);
+    // the WorldApp wiring face has no #if.
     return std::make_unique<M1LinkServer>();
 }
 

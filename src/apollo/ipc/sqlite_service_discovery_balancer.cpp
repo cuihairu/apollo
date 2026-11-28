@@ -1,6 +1,6 @@
 /**
  * @file sqlite_service_discovery_balancer.cpp
- * @brief LoadBalancer 工厂与四种负载均衡策略实现
+ * @brief LoadBalancer factory and four load-balancing strategy implementations
  */
 
 #include "apollo/ipc/sqlite_service_discovery.h"
@@ -14,7 +14,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// LoadBalancer 实现
+// LoadBalancer implementation
 //==============================================================================
 
 ServiceEndpoint LoadBalancer::select(const std::vector<ServiceEndpoint>& endpoints,
@@ -22,7 +22,7 @@ ServiceEndpoint LoadBalancer::select(const std::vector<ServiceEndpoint>& endpoin
                                     const std::string& key) {
     if (endpoints.empty()) return {};
 
-    // 过滤健康节点
+    // Filter healthy endpoints
     std::vector<ServiceEndpoint> healthy;
     for (const auto& ep : endpoints) {
         if (ep.healthy) {
@@ -49,14 +49,14 @@ ServiceEndpoint LoadBalancer::select(const std::vector<ServiceEndpoint>& endpoin
             return healthy[0];
 
         case LoadBalanceStrategy::Weighted: {
-            // 计算总权重
+            // Compute the total weight
             int totalWeight = 0;
             for (const auto& ep : healthy) {
                 totalWeight += ep.weight;
             }
             if (totalWeight <= 0) return healthy[0];
 
-            // 加权随机
+            // Weighted random
             std::uniform_int_distribution<int> dist(1, totalWeight);
             int random = dist(rng);
             int sum = 0;
@@ -68,13 +68,13 @@ ServiceEndpoint LoadBalancer::select(const std::vector<ServiceEndpoint>& endpoin
         }
 
         case LoadBalanceStrategy::LeastConnection: {
-            // 简化版本：随机选择
+            // Simplified version: random selection
             std::uniform_int_distribution<size_t> dist(0, healthy.size() - 1);
             return healthy[dist(rng)];
         }
 
         case LoadBalanceStrategy::ConsistentHash: {
-            // 简化版本：使用 key 的哈希
+            // Simplified version: use the hash of the key
             size_t hash = std::hash<std::string>{}(key);
             return healthy[hash % healthy.size()];
         }
@@ -143,7 +143,7 @@ RandomBalancer::RandomBalancer(const std::vector<ServiceEndpoint>& endpoints)
 ServiceEndpoint RandomBalancer::next() {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // 过滤健康节点
+    // Filter healthy endpoints
     std::vector<ServiceEndpoint> healthy;
     for (const auto& ep : endpoints_) {
         if (ep.healthy) healthy.push_back(ep);
@@ -248,7 +248,7 @@ ServiceEndpoint ConsistentHashBalancer::next(const std::string& key) {
     std::hash<std::string> hasher;
     uint32_t hash = static_cast<uint32_t>(hasher(key));
 
-    // 二分查找
+    // Binary search
     auto it = std::lower_bound(ring_.begin(), ring_.end(), hash,
         [](const HashNode& node, uint32_t h) { return node.hash < h; });
 

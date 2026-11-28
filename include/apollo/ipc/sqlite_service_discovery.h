@@ -12,7 +12,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// SQLite 服务发现实现
+// SQLite service discovery implementation
 //==============================================================================
 
 class SQLiteServiceDiscovery : public IServiceDiscovery {
@@ -21,7 +21,7 @@ public:
     ~SQLiteServiceDiscovery() override;
 
     //==========================================================================
-    // 客户端接口：服务发现
+    // Client interface: service discovery
     //==========================================================================
 
     std::vector<ServiceEndpoint> discover(const std::string& serviceName) override;
@@ -33,7 +33,7 @@ public:
                              LoadBalanceStrategy strategy = LoadBalanceStrategy::RoundRobin) override;
 
     //==========================================================================
-    // 服务端接口：服务注册
+    // Server interface: service registration
     //==========================================================================
 
     bool registerService(const std::string& serviceName,
@@ -47,7 +47,7 @@ public:
                       const std::map<std::string, std::string>& metadata) override;
 
     //==========================================================================
-    // 生命周期
+    // Lifecycle
     //==========================================================================
 
     bool start() override;
@@ -56,7 +56,7 @@ public:
     const ServiceDiscoveryConfig& getConfig() const override { return config_; }
 
     //==========================================================================
-    // 健康检查
+    // Health checks
     //==========================================================================
 
     bool markUnhealthy(const std::string& serviceName, const std::string& id) override;
@@ -64,45 +64,45 @@ public:
     std::vector<std::string> getServiceNames() const override;
 
     //==========================================================================
-    // SQLite 特定方法
+    // SQLite-specific methods
     //==========================================================================
 
-    // 获取数据库连接
+    // Get the database connection
     sqlite3* getDb() const { return db_; }
 
-    // 执行健康检查（清理过期服务）
+    // Run a health check (purge expired services)
     void cleanupExpiredServices();
 
 private:
-    // 数据库初始化
+    // Database initialization
     bool initDatabase();
     bool createTables();
 
-    // 数据库操作
+    // Database operations
     bool insertService(const std::string& serviceName, const ServiceEndpoint& endpoint);
     bool updateHeartbeat(const std::string& serviceName, const std::string& id);
     bool deleteService(const std::string& serviceName, const std::string& id);
     ServiceEndpoint queryService(const std::string& serviceName, const std::string& id);
 
-    // 后台线程
+    // Background threads
     void heartbeatThreadFunc();
     void cleanupThreadFunc();
     void notifyWatchers(const DiscoveryEventInfo& event);
 
-    // 成员变量
+    // Member state
     ServiceDiscoveryConfig config_;
     sqlite3* db_ = nullptr;
     std::atomic<bool> running_{false};
 
-    // 心跳线程
+    // Heartbeat thread
     std::thread heartbeatThread_;
     std::unordered_map<std::string, std::pair<std::string, ServiceEndpoint>> registeredServices_;
     std::mutex registeredMutex_;
 
-    // 清理线程
+    // Cleanup thread
     std::thread cleanupThread_;
 
-    // Watch 订阅
+    // Watch subscriptions
     struct Watcher {
         ServiceChangeCallback callback;
         std::thread notifyThread;
@@ -112,7 +112,7 @@ private:
     std::unordered_map<std::string, std::unique_ptr<Watcher>> watchers_;
     std::mutex watchersMutex_;
 
-    // 负载均衡器
+    // Load balancers
     struct LoadBalancerState {
         std::unique_ptr<ILoadBalancer> balancer;
         std::vector<ServiceEndpoint> endpoints;
@@ -123,7 +123,7 @@ private:
 };
 
 //==============================================================================
-// 内存服务发现实现（用于测试）
+// In-memory service discovery implementation (for tests)
 //==============================================================================
 
 class MemoryServiceDiscovery : public IServiceDiscovery {

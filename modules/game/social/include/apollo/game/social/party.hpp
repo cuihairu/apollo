@@ -7,15 +7,19 @@
 
 namespace apollo::game::social {
 
-// Party（队伍——契约：社交面归 Avatar 长期态的**易失**支：队伍存活与会话
-// 绑定，不跨会话持久；与 Guild 的持久域区分）。所有权域：Zone 域（组队是
-// 场景玩法前置，进程形态落点随 P3）。
+// Party (a party -- contract: the social face belongs to the volatile branch
+// of Avatar long-term state: a party's lifetime is bound to a session and does
+// not survive across sessions, unlike Guild's persistent domain). Ownership
+// domain: Zone (partying is a prerequisite for scene gameplay; the process
+// shape lands with P3).
 //
-// 队长语义：首位成员即队长；队长退队/kick 自身时移交最早成员（群龙无首
-// 不允许）；last member leave 即队伍自然消亡（manager 侧回收）。
+// Leader semantics: the first member is the leader; when the leader leaves or
+// kicks themselves, leadership passes to the earliest member (a leaderless
+// party is not allowed); when the last member leaves, the party dies naturally
+// (reclaimed by the manager).
 class Party {
 public:
-    static constexpr std::size_t kMaxMembers = 5;  // 骨架容量（扩容随玩法批）
+    static constexpr std::size_t kMaxMembers = 5;  // skeleton capacity (expansion follows the gameplay batch)
 
     explicit Party(std::uint64_t party_id);
 
@@ -26,23 +30,25 @@ public:
     [[nodiscard]] bool has_member(std::uint64_t player_id) const noexcept;
     [[nodiscard]] bool empty() const noexcept;
 
-    bool add_member(std::uint64_t player_id);  // 满员/重复拒绝；首位即队长
-    bool leave(std::uint64_t player_id);       // 队长退队自动移交最早成员
+    bool add_member(std::uint64_t player_id);  // full/duplicate: reject; the first member leads
+    bool leave(std::uint64_t player_id);       // leader leaving hands over to the earliest member
     bool kick(std::uint64_t target_player_id, std::uint64_t requester_player_id);
-    bool transfer_leader(std::uint64_t new_leader_player_id);  // 须为在册成员
+    bool transfer_leader(std::uint64_t new_leader_player_id);  // must be a member on the roster
 
 private:
     std::uint64_t party_id_ = 0;
     std::uint64_t leader_player_id_ = 0;
-    std::vector<std::uint64_t> members_;  // 保序（入队顺序 = 移交次序）
+    std::vector<std::uint64_t> members_;  // order-preserving (join order = handover order)
     std::unordered_map<std::uint64_t, std::size_t> member_index_;
 };
 
-// PartyManager：party_id 唯一；空队（全员退队）即时回收。
+// PartyManager: party_id is unique; an empty party (everyone left) is
+// reclaimed immediately.
 class PartyManager {
 public:
     Party* create(std::uint64_t party_id, std::uint64_t leader_player_id);
-    // 仅队长可解散；队伍不存在/非队长拒绝
+    // only the leader may disband; reject when the party does not exist or
+    // the requester is not the leader
     bool disband(std::uint64_t party_id, std::uint64_t requester_player_id);
     Party* find(std::uint64_t party_id) const noexcept;
     std::size_t party_count() const noexcept;

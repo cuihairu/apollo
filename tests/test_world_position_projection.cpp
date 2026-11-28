@@ -1,16 +1,16 @@
-// World 执行位置投影发布面 e2e（L115 位置投影首切片；契约 968）：
-//   registry 水位裁决（纯表，无网络）：首投影受理（版本前进）→ 重复投影幂
-//   等忽略（版本 == 水位）→ 乱序旧投影拒绝（版本 < 水位）→ 新投影替换（重
-//   认领）→ 释放墓碑命中水位抹除（幂等——重复墓碑无操作）→ 乱序墓碑拒
-//   （不抹新归属）→ 无认领墓碑拒 → 非法帧拒（world/space 缺位、claim 版本
-//   0、ready/cell_id 不配对）→ 多 World 同号 Space 复合键独立；
-//   e2e（真链路）：login 注册面（968 受理随面装配）+ World 发布客户端（本
-//   线程泵）——claim 投影落目录 → 新版本替换 → 墓碑抹除 → 客户端断链重启
-//   （kUp 跃迁全量镜像重放）目录同版本幂等恢复。
-// 断言事实源：PositionProjectionRegistry 状态 + 裁决计数（日志不算）。
-// 缝工厂真实现直编（login_service_register_tests 惯例）；服务端自泵
-//（M1ServiceRegisterServer 内置 10ms 泵线程），本线程泵发布端。
-// Windows 下 link TCP 底座不进本批，用例本体空转。
+// World execution position-projection publishing face e2e (L115 position-projection first slice; contract 968):
+//   registry watermark adjudication (pure table, no network): first projection accepted (version advances) -> duplicate projection
+//   idempotently ignored (version == watermark) -> out-of-order old projection rejected (version < watermark) -> new projection replaces (re-
+//   claim) -> release tombstone matching watermark erases (idempotent -- repeated tombstone does nothing) -> out-of-order tombstone rejected
+//   (does not erase new ownership) -> tombstone without claim rejected -> invalid frame rejected (world/space absent, claim version
+//   0, ready/cell_id mismatched) -> multiple Worlds with same Space independent by composite key;
+//   e2e (real link): login registration face (968 acceptance assembled with the face) + World publishing client (pumped on this
+//   thread) -- claim projection lands in directory -> new version replaces -> tombstone erases -> client disconnect/restart
+//   (kUp transition full mirror replay) directory recovers idempotently at same version.
+// Assertion source of truth: PositionProjectionRegistry state + adjudication counters (logs don't count).
+// Directly compiles the real seam factory implementation (login_service_register_tests convention); server self-pumps
+// (M1ServiceRegisterServer has a built-in 10ms pump thread), this thread pumps the publisher.
+// On Windows the link TCP foundation is not in this batch, so the test body is a no-op.
 #include "login/m1_service_register_server.hpp"
 #include "login/position_projection_registry.hpp"
 #include "login/service_registry.hpp"
@@ -36,7 +36,7 @@ using world_app::M1PositionProjectionClient;
 using world_app::M1PositionProjectionConfig;
 using world_app::makeM1PositionProjectionClient;
 
-// 跨平台：失败计数两态都定义（Windows 空转时恒 0——main 出口共用）。
+// Cross-platform: failure counters defined for both states (constant 0 on Windows no-op -- shared main exit).
 int g_failures = 0;
 
 #if !defined(_WIN32)
@@ -59,10 +59,10 @@ std::uint64_t now_ms() {
 }
 
 //==============================================================================
-// Part A：registry 水位裁决（纯表，无网络）
+// Part A: registry watermark adjudication (pure table, no network)
 //==============================================================================
 
-// 首投影受理（版本前进，条目入表 + 水位记录）
+// First projection accepted (version advances, entry inserted + watermark recorded)
 bool test_registry_first_claim_applied() {
     PositionProjectionRegistry r;
     SpacePositionProjection p;
@@ -87,7 +87,7 @@ bool test_registry_first_claim_applied() {
     return true;
 }
 
-// 重复投影（版本 == 水位）幂等忽略——条目不变
+// Duplicate projection (version == watermark) idempotently ignored -- entry unchanged
 bool test_registry_repeat_idempotent() {
     PositionProjectionRegistry r;
     SpacePositionProjection p;
@@ -108,7 +108,7 @@ bool test_registry_repeat_idempotent() {
     return true;
 }
 
-// 乱序旧投影（版本 < 水位）拒绝——不覆盖新归属
+// Out-of-order old projection (version < watermark) rejected -- does not overwrite new ownership
 bool test_registry_stale_claim_rejected() {
     PositionProjectionRegistry r;
     SpacePositionProjection v1;
@@ -133,7 +133,7 @@ bool test_registry_stale_claim_rejected() {
     return true;
 }
 
-// 释放墓碑命中水位抹除；重复墓碑幂等；乱序墓碑不抹新归属
+// Release tombstone matching watermark erases; repeated tombstone idempotent; out-of-order tombstone does not erase new ownership
 bool test_registry_tombstone_rules() {
     PositionProjectionRegistry r;
     SpacePositionProjection claim;
@@ -153,7 +153,7 @@ bool test_registry_tombstone_rules() {
     TEST_ASSERT(r.apply_projection(tomb, now_ms()) == ProjectionVerdict::kTombstoned,
                 "duplicate tombstone idempotent");
     TEST_ASSERT(r.tombstoned_total() == 2, "both tombstones counted");
-    // 乱序墓碑：重认领（v2）后旧墓碑（v1）不得抹新归属
+    // Out-of-order tombstone: after re-claim (v2), an old tombstone (v1) must not erase new ownership
     SpacePositionProjection reclaim = claim;
     reclaim.cell_id = 22;
     reclaim.assignment_version = 2;
@@ -163,7 +163,7 @@ bool test_registry_tombstone_rules() {
                 "stale tombstone rejected");
     const auto* e = r.find_projection(1, 501);
     TEST_ASSERT(e != nullptr && e->cell_id == 22, "new claim intact");
-    // 无认领墓碑（水位 0）拒绝——未见认领的释放 = 重放分歧，拒不猜
+    // Tombstone without claim (watermark 0) rejected -- release with no claim seen = replay divergence, refuse to guess
     SpacePositionProjection ghost = claim;
     ghost.space_id = 999;
     ghost.cell_id = 0;
@@ -174,7 +174,7 @@ bool test_registry_tombstone_rules() {
     return true;
 }
 
-// 非法帧：world/space 缺位、claim 版本 0、ready/cell_id 不配对
+// Invalid frame: world/space absent, claim version 0, ready/cell_id mismatched
 bool test_registry_invalid_rejected() {
     PositionProjectionRegistry r;
     SpacePositionProjection p;
@@ -207,7 +207,7 @@ bool test_registry_invalid_rejected() {
     return true;
 }
 
-// 多 World 同号 Space 复合键独立
+// Multiple Worlds with the same Space independent by composite key
 bool test_registry_multi_world_keys() {
     PositionProjectionRegistry r;
     SpacePositionProjection a;
@@ -231,9 +231,9 @@ bool test_registry_multi_world_keys() {
     return true;
 }
 
-// 拓扑版本为承载域（L120 拓扑生产者接线）：不参与水位裁决——更低拓扑版本
-// 的后续认领仍受理（若按拓扑裁决即「旧布局消息拒」，此处显形不拒），0 =
-// 未声明合法受理（首启/重启后首次变更前）。
+// Topology version is a carrier field (L120 topology producer wiring): doesn't participate in watermark adjudication -- a later
+// claim with a lower topology version is still accepted (if topology were adjudicated it would be "old layout message rejected"; here it visibly isn't), 0 =
+// undeclared is legitimately accepted (before the first change after first start/restart).
 bool test_registry_topology_carried_not_adjudicated() {
     PositionProjectionRegistry r;
     SpacePositionProjection p;
@@ -241,14 +241,14 @@ bool test_registry_topology_carried_not_adjudicated() {
     p.space_id = 501;
     p.cell_id = 21;
     p.assignment_version = 1;
-    p.topology_version = 0;  // 未声明
+    p.topology_version = 0;  // undeclared
     p.ready = true;
     TEST_ASSERT(r.apply_projection(p, now_ms()) == ProjectionVerdict::kApplied,
                 "undeclared topology (0) applied");
     const auto* e = r.find_projection(1, 501);
     TEST_ASSERT(e != nullptr && e->topology_version == 0,
                 "undeclared topology recorded");
-    // 重认领带高拓扑（5）→ 水位前进受理，拓扑刷新
+    // Re-claim with high topology (5) -> accepted with watermark advance, topology refreshed
     p.assignment_version = 2;
     p.topology_version = 5;
     TEST_ASSERT(r.apply_projection(p, now_ms()) == ProjectionVerdict::kApplied,
@@ -257,7 +257,7 @@ bool test_registry_topology_carried_not_adjudicated() {
     TEST_ASSERT(f != nullptr && f->assignment_version == 2
                     && f->topology_version == 5,
                 "topology refreshed with advancing version");
-    // 更低拓扑（1 < 5）+ 更高归属版本：承载域不裁决，不触发旧布局拒
+    // Lower topology (1 < 5) + higher ownership version: carrier field doesn't adjudicate, doesn't trigger old-layout rejection
     p.assignment_version = 3;
     p.topology_version = 1;
     TEST_ASSERT(r.apply_projection(p, now_ms()) == ProjectionVerdict::kApplied,
@@ -269,8 +269,8 @@ bool test_registry_topology_carried_not_adjudicated() {
     return true;
 }
 
-// cell 端点（L122 网关直连端点发现面）为承载域：不参与水位裁决——随归属
-// 事实携带，claim 刷新端点、重认领换端点、空端点（cell 未声明监听）均受理。
+// cell endpoint (L122 gateway direct endpoint discovery face) is a carrier field: doesn't participate in watermark adjudication -- carried along
+// with the ownership fact, claim refreshes the endpoint, re-claim swaps the endpoint, empty endpoint (cell did not declare listening) is accepted.
 bool test_registry_endpoint_carried_not_adjudicated() {
     PositionProjectionRegistry r;
     SpacePositionProjection p;
@@ -286,7 +286,7 @@ bool test_registry_endpoint_carried_not_adjudicated() {
     const auto* e = r.find_projection(1, 501);
     TEST_ASSERT(e != nullptr && e->cell_host == "10.0.0.5" && e->cell_port == 9200,
                 "endpoint recorded with claim");
-    // 重认领换 cell → 端点刷新
+    // Re-claim with different cell -> endpoint refreshed
     p.assignment_version = 2;
     p.cell_id = 22;
     p.cell_host = "10.0.0.6";
@@ -296,7 +296,7 @@ bool test_registry_endpoint_carried_not_adjudicated() {
     const auto* f = r.find_projection(1, 501);
     TEST_ASSERT(f != nullptr && f->cell_host == "10.0.0.6" && f->cell_port == 9201,
                 "endpoint refreshed on re-claim");
-    // 重认领空端点（cell 未声明监听）→ 受理，端点清空（承载域不拒）
+    // Re-claim with empty endpoint (cell did not declare listening) -> accepted, endpoint cleared (carrier field doesn't reject)
     p.assignment_version = 3;
     p.cell_id = 23;
     p.cell_host.clear();
@@ -310,7 +310,7 @@ bool test_registry_endpoint_carried_not_adjudicated() {
 }
 
 //==============================================================================
-// Part B：真链路 e2e（login 注册面 968 受理 + World 发布客户端）
+// Part B: real-link e2e (login registration face 968 acceptance + World publishing client)
 //==============================================================================
 
 struct LoginEnd {
@@ -341,8 +341,8 @@ std::unique_ptr<M1PositionProjectionClient> make_client(std::uint16_t port,
     return client->start() ? std::move(client) : nullptr;
 }
 
-// 发布端泵至谓词成立（服务端自泵；本线程 2ms 拍冲发布端——968 帧由客户端
-// pump 冲线，目录受理在服务端泵拍）。
+// Pump the publisher until the predicate holds (server self-pumps; this thread drives the publisher on a 2ms tick -- the 968 frame
+// crosses the wire from the client pump, directory acceptance happens on a server pump tick).
 template <typename Pred>
 bool wait_for(M1PositionProjectionClient& client, Pred pred,
               int timeout_ms = 5000) {
@@ -358,7 +358,7 @@ bool wait_for(M1PositionProjectionClient& client, Pred pred,
     return pred();
 }
 
-// claim 投影落目录 → 新版本替换 → 墓碑抹除
+// claim projection lands in directory -> new version replaces -> tombstone erases
 bool test_e2e_projection_lifecycle() {
     LoginEnd login_end;
     TEST_ASSERT(login_end.start(), "login face starts");
@@ -367,9 +367,9 @@ bool test_e2e_projection_lifecycle() {
     TEST_ASSERT(wait_for(*client, [&] { return client->linkUp(); }),
                 "publisher link up");
 
-    // claim：journal A 行提交态推目录（topology_version = 布局代次随帧携带，
-    // L120 拓扑生产者接线；cell_host/cell_port = 归属 cell M1 端点随帧携带，
-    // L122 网关直连端点发现面）
+    // claim: journal row A in committed state pushed to directory (topology_version = layout generation carried with the frame,
+    // L120 topology producer wiring; cell_host/cell_port = owning cell M1 endpoint carried with the frame,
+    // L122 gateway direct endpoint discovery face)
     client->publish(501, 21, 1, 1, 3, "10.0.0.5", 9200, true);
     TEST_ASSERT(wait_for(*client, [&] {
                     const auto* e = login_end.projections.find_projection(1, 501);
@@ -384,7 +384,7 @@ bool test_e2e_projection_lifecycle() {
                 "cell endpoint carried (claim)");
     TEST_ASSERT(login_end.projections.applied_total() == 1, "one applied");
 
-    // 重认领：版本前进替换（布局代次全局前进——携带 2；端点随新归属刷新）
+    // Re-claim: version advances and replaces (layout generation advances globally -- carries 2; endpoint refreshed with new ownership)
     client->publish(501, 22, 2, 2, 3, "10.0.0.6", 9201, true);
     TEST_ASSERT(wait_for(*client, [&] {
                     const auto* f = login_end.projections.find_projection(1, 501);
@@ -396,7 +396,7 @@ bool test_e2e_projection_lifecycle() {
     TEST_ASSERT(f->cell_host == "10.0.0.6" && f->cell_port == 9201,
                 "cell endpoint refreshed (re-claim)");
 
-    // 释放墓碑：目录抹除（布局代次 3 随墓碑帧携带；端点空/0）
+    // Release tombstone: directory erases (layout generation 3 carried with the tombstone frame; endpoint empty/0)
     client->publish(501, 0, 2, 3, 3, "", 0, false);
     TEST_ASSERT(wait_for(*client,
                          [&] { return login_end.projections.find_projection(1, 501) == nullptr; }),
@@ -407,7 +407,7 @@ bool test_e2e_projection_lifecycle() {
     return true;
 }
 
-// 断链重启：kUp 跃迁全量镜像重放——目录同版本幂等恢复条目
+// Disconnect/restart: full mirror replay on kUp transition -- directory idempotently recovers the entry at the same version
 bool test_e2e_reconnect_replays_mirror() {
     LoginEnd login_end;
     TEST_ASSERT(login_end.start(), "login face starts");
@@ -423,8 +423,8 @@ bool test_e2e_reconnect_replays_mirror() {
                 "claim lands");
     const auto applied_before = login_end.projections.applied_total();
 
-    // 客户端断链重启（新 LinkManager，镜像保留）：kUp 重放全量视图——目录
-    // 同版本幂等忽略（条目原样保持，不重复记账 applied）。
+    // Client disconnect/restart (new LinkManager, mirror retained): kUp replays the full view -- directory
+    // idempotently ignores at the same version (entry kept as-is, no double-accounting of applied).
     client->stop();
     TEST_ASSERT(client->start(), "publisher restarts");
     TEST_ASSERT(wait_for(*client, [&] { return client->linkUp(); }),

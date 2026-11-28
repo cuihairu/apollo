@@ -1,11 +1,12 @@
-// Cell 脚本宿主接线批测试（admin attach transport 批 A）：
-//   - boot 源加载：chunk 副作用对 scene 的 runtime 可见（经 §7.1 eval 通道读回）
-//   - boot 文件缺失：不停机（fault 走 runtime 事件面，cell 继续服务）
-//   - 未挂 scene 幂等补挂（gameLoop 每拍 attach，新 scene 下一拍生效）
-//   - debug eval 入队 → Scene tick 首拍固定调试点执行 → 结果按 id 回传
-// 观察面纪律：ScriptRuntime 归 gameThread_ 单写者（scripting-lua §2），故不断言
-// 其指针；一切跨线程观察走 Scene §7.1 队列（投递/回传两端自带互斥）。
-// 无 GTest，plain-assert + main 汇总（cell 族直编目标惯例）。
+// Cell script host wiring batch test (admin attach transport batch A):
+//   - boot source load: the chunk's side effects are visible to the scene's runtime (read back via the §7.1 eval channel)
+//   - missing boot file: no downtime (the fault flows through the runtime event surface, the cell keeps serving)
+//   - idempotent attach of unattached scenes (gameLoop attaches every tick, a new scene takes effect next tick)
+//   - debug eval enqueued → executed at the fixed debug point on the first Scene tick → result returned by id
+// Observation discipline: ScriptRuntime has the single writer gameThread_ (scripting-lua §2), so its
+// pointer is not asserted; all cross-thread observation goes through the Scene §7.1 queue (both the
+// enqueue and return paths carry their own mutex).
+// No GTest; plain asserts with a summary in main (the convention for directly compiled cell targets).
 #include "world_app/cell_app.hpp"
 
 #include <chrono>
@@ -35,7 +36,7 @@ int g_failures = 0;
 using world_app::WorldAppConfig;
 using world_app::CellApp;
 
-// 轮询谓词直到成立（每拍 sleep ≥2ms——macOS 裸自旋 flake 纪律）。
+// Poll the predicate until it holds (sleep ≥2ms per loop — the discipline against bare-spin flakes on macOS).
 template <typename Pred>
 bool poll_until(Pred&& pred, int timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now()
@@ -49,8 +50,9 @@ bool poll_until(Pred&& pred, int timeout_ms) {
     return pred();
 }
 
-// 服务端：boot 路径按需；CellApp 独立宿主（切片3 内嵌内核删除后执行内核
-// 不再经由 WorldApp，脚本宿主面直接在 CellApp 上驱动）。
+// Server: boot path as needed; CellApp is a standalone host (after slice 3 removed the embedded
+// kernel, the execution kernel no longer goes through WorldApp, and the script-host surface is
+// driven directly on CellApp).
 struct ServerEnd {
     WorldAppConfig config;
     std::unique_ptr<CellApp> cell;
@@ -74,7 +76,7 @@ struct ServerEnd {
     }
 };
 
-// 临时脚本源（binary 模式 + 先关句柄再删——Windows 落盘两坑纪律）。
+// Temporary script source (binary mode + close the handle before deleting — the discipline for the two Windows on-disk pitfalls).
 struct BootFile {
     std::string path;
     BootFile(const std::string& source,
@@ -90,13 +92,13 @@ struct BootFile {
     }
 };
 
-// 默认 scene（world 首建 = id 1）已挂上脚本宿主。
+// The default scene (the world's first creation = id 1) has the script host attached.
 bool default_scene_attached(CellApp& cell) {
     auto* scene = cell.find_scene(1);
     return scene != nullptr && scene->script_attached();
 }
 
-// 投一条 eval 并等回传结果（走 §7.1 队列：投递/回传自带互斥，跨线程安全）。
+// Submit an eval and wait for the returned result (via the §7.1 queue: enqueue/return carry their own mutex, thread-safe).
 bool eval_and_await(CellApp& cell, std::uint64_t id, const std::string& source,
                     apollo::game::world::Scene::DebugEvalResult& out) {
     auto* scene = cell.find_scene(1);
@@ -116,7 +118,7 @@ bool eval_and_await(CellApp& cell, std::uint64_t id, const std::string& source,
     return done;
 }
 
-// ---------- boot 执行 + 默认 scene 幂等 attach ----------
+// ---------- boot execution + idempotent attach of the default scene ----------
 
 bool test_boot_executes_and_scenes_attached() {
     std::cout << "Running: test_boot_executes_and_scenes_attached..." << std::endl;
@@ -126,12 +128,12 @@ bool test_boot_executes_and_scenes_attached() {
     s.config.scriptBootFile = boot.path;
     TEST_ASSERT(s.start(10), "server started");
 
-    // 默认 scene 下一拍自动挂上（attach_script_to_scenes 每拍幂等补挂）
+    // The default scene attaches automatically next tick (attach_script_to_scenes idempotently re-attaches every tick)
     TEST_ASSERT(poll_until([&] { return default_scene_attached(*s.cell); }, 5000),
                 "default scene attached");
 
-    // boot chunk 副作用对同一 runtime 可见（§2：runtime 建于 gameThread 开头，
-    // boot 先于首拍 attach，故 attach 后即可读）
+    // The boot chunk's side effects are visible to the same runtime (§2: the runtime is created at
+    // the start of gameThread, boot runs before the first-tick attach, so it is readable right after attach)
     apollo::game::world::Scene::DebugEvalResult r{};
     TEST_ASSERT(eval_and_await(*s.cell, 1, "tostring(cell_boot_ok)", r),
                 "boot chunk visible through eval channel");
@@ -143,7 +145,7 @@ bool test_boot_executes_and_scenes_attached() {
     return true;
 }
 
-// ---------- boot 缺失不停机 ----------
+// ---------- Missing boot does not stop the cell ----------
 
 bool test_missing_boot_file_keeps_cell_alive() {
     std::cout << "Running: test_missing_boot_file_keeps_cell_alive..." << std::endl;
@@ -152,12 +154,12 @@ bool test_missing_boot_file_keeps_cell_alive() {
     s.config.scriptBootFile = "world_script_host_no_such_boot.lua";
     TEST_ASSERT(s.start(10), "server started with missing boot file");
 
-    // runtime 仍照常建（boot 加载失败只发 warning），scene 照常挂上
+    // The runtime is still created as usual (a boot load failure only emits a warning), the scene attaches as usual
     TEST_ASSERT(poll_until([&] { return default_scene_attached(*s.cell); }, 5000),
                 "scene still attached after boot load failure");
     TEST_ASSERT(s.cell->isRunning(), "cell alive after boot load failure");
 
-    // 数拍后仍运行（gameLoop 未因加载失败退出）
+    // Still running after several ticks (gameLoop did not exit due to the load failure)
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     TEST_ASSERT(s.cell->isRunning(), "cell still running after several ticks");
 
@@ -166,7 +168,7 @@ bool test_missing_boot_file_keeps_cell_alive() {
     return true;
 }
 
-// ---------- debug eval 经宿主 tick 窗口回传 ----------
+// ---------- debug eval returned through the host tick window ----------
 
 bool test_eval_reaches_scene_tick_window() {
     std::cout << "Running: test_eval_reaches_scene_tick_window..." << std::endl;
@@ -186,7 +188,7 @@ bool test_eval_reaches_scene_tick_window() {
     return true;
 }
 
-// ---------- eval 错误面：语法/运行错回 ok=false，不打断宿主 ----------
+// ---------- eval error surface: syntax/runtime errors return ok=false without interrupting the host ----------
 
 bool test_eval_error_keeps_host_alive() {
     std::cout << "Running: test_eval_error_keeps_host_alive..." << std::endl;
@@ -201,7 +203,7 @@ bool test_eval_error_keeps_host_alive() {
                 "failing eval still returns a result");
     TEST_ASSERT(!bad.ok, "failing eval reports not-ok");
 
-    // 失败后宿主继续服务（后续 eval 仍通）
+    // After failure the host keeps serving (later evals still succeed)
     apollo::game::world::Scene::DebugEvalResult after{};
     TEST_ASSERT(eval_and_await(*s.cell, 10, "'alive'", after),
                 "eval accepted after failure");
@@ -213,12 +215,13 @@ bool test_eval_error_keeps_host_alive() {
     return true;
 }
 
-// ---------- 宿主启动装载（§3.4）：handler 面 → 契约 → boot 源 ----------
+// ---------- Host startup loading (§3.4): handler surface → contract → boot source ----------
 
 bool test_contract_loads_at_boot_with_handlers() {
     std::cout << "Running: test_contract_loads_at_boot_with_handlers..." << std::endl;
-    // 启动序断言一体三用：boot 源能读 contract 全局 = 契约先于 boot 落地；
-    // 契约能过装载闸 = handler 面先于契约落地（routes 引用的全局须已在位）。
+    // The startup-order assertion serves three purposes: the boot source can read the contract global
+    // = the contract landed before boot; the contract passes the load gate = the handler surface landed
+    // before the contract (globals referenced by routes must already be in place).
     BootFile handlers("alpha_probe = function() end\n"
                       "beta_probe = function() end\n",
                       "world_script_host_handlers.lua");
@@ -258,12 +261,12 @@ bool test_contract_loads_at_boot_with_handlers() {
     return true;
 }
 
-// ---------- 装载闸：缺 handler 拒载 + cell 不停机 ----------
+// ---------- Load gate: a missing handler rejects loading + the cell keeps running ----------
 
 bool test_contract_gate_rejects_missing_handler() {
     std::cout << "Running: test_contract_gate_rejects_missing_handler..." << std::endl;
-    // routes 引用未定义 handler → 闸拒载（原子提交不发生）→ contract 全局
-    // 不存在；cell 照常服务（同 boot 源纪律）。
+    // routes references an undefined handler → the gate rejects loading (no atomic commit happens) →
+    // the contract global does not exist; the cell keeps serving (same discipline as the boot source).
     BootFile contract(
         "return { routes = { [42003] = 'gamma_probe' }, version = 1 }\n",
         "world_script_host_contract_bad.lua");
@@ -285,7 +288,7 @@ bool test_contract_gate_rejects_missing_handler() {
     return true;
 }
 
-// ---------- 契约文件缺失：warn + 继续 ----------
+// ---------- Missing contract file: warn + continue ----------
 
 bool test_missing_contract_file_keeps_cell_alive() {
     std::cout << "Running: test_missing_contract_file_keeps_cell_alive..." << std::endl;

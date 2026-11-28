@@ -69,7 +69,7 @@ private:
     std::unordered_map<std::string, EntityFactory> factories_;
     std::unordered_map<EntityId, std::shared_ptr<Entity>> entities_;
 
-    // 定时器状态的具体实现放在 src 中，避免头文件膨胀。
+    // Timer state implementation lives in src to keep the header lean.
     std::unique_ptr<TimerEntry> timers_;
 };
 

@@ -1,9 +1,13 @@
-// ArchiveWriter 单元测试（collector 归档滚动批，P3-3 移交余件③）：
-// 按日滚动（关旧开新当日本名）、同日重启续写、保留份数清理（只清本名
-// <base>_*.log）、env 保留数解析。日期缝注假日期强制跨日，不待真钟。
-// 无 GTest，plain-assert + main 汇总。
-// Windows 句柄纪律：writer 内层作用域先析构（关句柄）再清目录——句柄
-// 存活期 remove_all 删锁定文件抛 filesystem_error，未捕获即 0xc0000409。
+// ArchiveWriter unit tests (collector archive rolling batch, P3-3 handoff ③):
+// day-boundary rollover (close old / open new under today's name),
+// same-day restart resume, retention cleanup (prune only this base's
+// <base>_*.log), env retention parsing. Fake dates injected at the date
+// seams force day crossings without waiting on the real clock.
+// No GTest: plain-assert + main aggregation.
+// Windows handle discipline: the writer's inner scope destructs first
+// (closing the handle) before clearing the directory — while the handle is
+// alive, remove_all on a locked file throws filesystem_error, and an
+// uncaught one is 0xc0000409.
 #include "logger/archive_writer.hpp"
 
 #include <algorithm>
@@ -49,7 +53,7 @@ std::vector<std::string> log_files(const std::string& dir) {
     return names;
 }
 
-// 临时目录：固定名 + 起手清残留（ctest 串行，无并行碰撞面）
+// Temporary directory: fixed name + initial residue cleanup (ctest runs serially, no parallel collision surface)
 std::string temp_dir(const char* tag) {
     const std::string dir =
         (fs::temp_directory_path()
@@ -59,7 +63,7 @@ std::string temp_dir(const char* tag) {
     return dir;
 }
 
-// ---------- 开档 + 逐行落盘（flush 即时可见） ----------
+// ---------- Open + write line-by-line (flush makes lines immediately visible) ----------
 
 bool test_open_and_write() {
     std::cout << "Running: test_open_and_write..." << std::endl;
@@ -74,13 +78,13 @@ bool test_open_and_write() {
         writer.write_line("ts=1 level=INFO proc=gw msg=hello");
         writer.write_line("ts=2 level=INFO proc=gw msg=world");
 
-        // 逐行冲刷：无关闭即读得到（scan/follow 即时可见口径）
+        // Per-line flush: readable without an explicit close (scan/follow immediacy contract)
         const std::string content = slurp(writer.current_path());
         TEST_ASSERT(content == "ts=1 level=INFO proc=gw msg=hello\n"
                                "ts=2 level=INFO proc=gw msg=world\n",
                     "lines flushed per write");
         TEST_ASSERT(log_files(dir).size() == 1, "single dated file");
-    }  // 句柄先释放再删目录
+    }  // Release the handle before deleting the directory
 
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -88,7 +92,7 @@ bool test_open_and_write() {
     return true;
 }
 
-// ---------- 跨日滚动：关旧开新当日本名，旧文件原样 ----------
+// ---------- Day-boundary rollover: close old / open new under today's name, old file left as-is ----------
 
 bool test_day_rollover() {
     std::cout << "Running: test_day_rollover..." << std::endl;
@@ -100,7 +104,7 @@ bool test_day_rollover() {
         TEST_ASSERT(writer.open(), "open succeeded");
         writer.write_line("day one");
 
-        today = "20261014";  // 跨日
+        today = "20261014";  // day boundary
         writer.write_line("day two");
 
         const auto files = log_files(dir);
@@ -113,7 +117,7 @@ bool test_day_rollover() {
                     "new file has new line");
         TEST_ASSERT(writer.current_path().find("20261014") != std::string::npos,
                     "current path advanced");
-    }  // 句柄先释放再删目录
+    }  // Release the handle before deleting the directory
 
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -121,7 +125,7 @@ bool test_day_rollover() {
     return true;
 }
 
-// ---------- 同日重启：app 模式续写不覆写 ----------
+// ---------- Same-day restart: app mode resumes without truncating ----------
 
 bool test_same_day_restart_appends() {
     std::cout << "Running: test_same_day_restart_appends..." << std::endl;
@@ -149,7 +153,7 @@ bool test_same_day_restart_appends() {
     return true;
 }
 
-// ---------- 保留份数清理：只清本名最旧，他名文件不动 ----------
+// ---------- Retention cleanup: prune only the oldest of this base's files, other-name files untouched ----------
 
 bool test_max_files_cleanup() {
     std::cout << "Running: test_max_files_cleanup..." << std::endl;
@@ -160,7 +164,7 @@ bool test_max_files_cleanup() {
         writer.set_date_provider([&today] { return today; });
         TEST_ASSERT(writer.open(), "open day one");
 
-        // 他名文件（旧版归档名 + BI tap 名）必须原样
+        // Files under other names (legacy archive name + BI tap name) must be left as-is
         { std::ofstream legacy(fs::path(dir) / "collector.log"); legacy << "legacy\n"; }
         { std::ofstream bi(fs::path(dir) / "bi.log"); bi << "bi\n"; }
 
@@ -175,7 +179,7 @@ bool test_max_files_cleanup() {
                     "foreign-name files untouched");
         TEST_ASSERT(files[2] == "collector_20261013.log" && files[3] == "collector_20261014.log",
                     "oldest two dated files removed");
-    }  // 句柄先释放再删目录
+    }  // Release the handle before deleting the directory
 
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -183,7 +187,7 @@ bool test_max_files_cleanup() {
     return true;
 }
 
-// ---------- 保留份数 <=0 = 不清理 ----------
+// ---------- Retention <=0 = no cleanup ----------
 
 bool test_no_cleanup_when_disabled() {
     std::cout << "Running: test_no_cleanup_when_disabled..." << std::endl;
@@ -198,7 +202,7 @@ bool test_no_cleanup_when_disabled() {
             writer.write_line("line " + today);
         }
         TEST_ASSERT(log_files(dir).size() == 5, "all five files kept");
-    }  // 句柄先释放再删目录
+    }  // Release the handle before deleting the directory
 
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -206,7 +210,7 @@ bool test_no_cleanup_when_disabled() {
     return true;
 }
 
-// ---------- env 解析：未设/非法 = 30，数字透传 ----------
+// ---------- env parsing: unset/invalid = 30, numeric values pass through ----------
 
 bool test_max_files_from_env() {
     std::cout << "Running: test_max_files_from_env..." << std::endl;

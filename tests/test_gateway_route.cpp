@@ -495,11 +495,11 @@ bool test_gateway_uplink_sequence_gate() {
 
     TEST_ASSERT(manager.duplicateUplinkFrames() == 0, "no duplicates yet");
 
-    // 零序 = 无序占位直通：受理且不推水位、不计数。
+    // Zero sequence = unordered placeholder passthrough: accepted without advancing the watermark or counting.
     TEST_ASSERT(manager.acceptUplinkSequence(sessionId, 0), "zero-sequence passes");
     TEST_ASSERT(manager.duplicateUplinkFrames() == 0, "zero-sequence not counted");
 
-    // 正常前进受理；同序/旧序重放拒收并计数；跳空视为流丢帧空洞容忍。
+    // Normal forward progress is accepted; same-sequence/stale replays are rejected and counted; a forward gap is tolerated as a stream-loss hole.
     TEST_ASSERT(manager.acceptUplinkSequence(sessionId, 10), "first forward accepted");
     TEST_ASSERT(!manager.acceptUplinkSequence(sessionId, 10), "same sequence gated");
     TEST_ASSERT(manager.acceptUplinkSequence(sessionId, 11), "next sequence accepted");
@@ -507,11 +507,11 @@ bool test_gateway_uplink_sequence_gate() {
     TEST_ASSERT(!manager.acceptUplinkSequence(sessionId, 15), "stale sequence gated");
     TEST_ASSERT(manager.duplicateUplinkFrames() == 2, "both duplicates counted");
 
-    // 零序在水位已推进后仍直通：占位帧不参与去重。
+    // Zero sequence still passes after the watermark has advanced: placeholder frames do not participate in dedup.
     TEST_ASSERT(manager.acceptUplinkSequence(sessionId, 0), "zero-sequence still passes");
     TEST_ASSERT(manager.duplicateUplinkFrames() == 2, "zero-sequence never counted");
 
-    // 未知会话：不越权吞帧（分发层自会拒）。
+    // Unknown session: do not swallow the frame out of turn here (the dispatch layer rejects it on its own).
     TEST_ASSERT(manager.acceptUplinkSequence(9999, 10), "unknown session not gated here");
 
     std::cout << "  PASSED" << std::endl;
@@ -610,7 +610,7 @@ bool test_client_packet_dispatcher_routes_message_kinds() {
         std::span<const std::uint8_t>(baseEncoded.data(), baseEncoded.size()));
     TEST_ASSERT(baseResult.kind == gateway::ClientPacketKind::Base, "activate classified as base");
 
-    // 客户端准入族（登录串联入口帧）归 Login 类：票据换绑定走 handleClientAuth。
+    // The client admission family (login chained ingress frames) belongs to the Login kind: ticket-for-binding goes through handleClientAuth.
     apollo::protocol::GatewayAssignRequest assign;
     assign.playerId = 1001;
     assign.sessionId = 11;
@@ -646,7 +646,7 @@ bool test_client_packet_dispatcher_routes_message_kinds() {
 bool test_router_degrades_when_backends_unreachable() {
     std::cout << "Running: test_router_degrades_when_backends_unreachable..." << std::endl;
 
-    // P3-4 处方①③回归：后端全缺位不 throw——gateway 起得来（exit=0），缺位面降级
+    // P3-4 prescriptions (1)(3) regression: no throw with all backends absent — the gateway still comes up (exit=0) and the missing-backend face degrades.
     gateway::GatewayConfig config;
     config.loginAppUrl = "tcp://127.0.0.1:1";
     config.worldUrl = "tcp://127.0.0.1:1";
@@ -660,7 +660,7 @@ bool test_router_degrades_when_backends_unreachable() {
     }
     TEST_ASSERT(!threw, "router start does not throw with unreachable backends");
 
-    // 降级面：world 节点不可用 → 默认路由仍指名但不可指派，转发静默落空不崩
+    // Degraded face: world node unreachable -> the default route still names it but cannot dispatch; forwarding silently drops without crashing.
     const auto route = router.buildDefaultRoute();
     TEST_ASSERT(route.worldServerUrl == config.worldUrl, "default route still names world url");
 

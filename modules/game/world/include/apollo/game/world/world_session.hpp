@@ -21,9 +21,11 @@ enum class WorldSessionState : std::uint8_t {
 class WorldSession {
 public:
     using SessionId = std::uint64_t;
-    // player 身份用 core::PlayerId 强分型（P0-2）：与 EntityId 互不隐式转换，
-    // 杜绝「实体 ID 当玩家 ID 传」（world_app.cpp 历史缺陷）。SessionId 保留
-    // alias（连接域身份证，跨面仍以 raw 传参，与 gateway 会话面一致）。
+    // Player identity uses the strongly typed core::PlayerId (P0-2): no
+    // implicit conversion to/from EntityId, ruling out "entity ID passed as a
+    // player ID" (a historical defect in world_app.cpp). SessionId stays an
+    // alias (the connection domain's identity; still passed as raw values
+    // across faces, matching the gateway session face).
     using PlayerId = apollo::game::core::PlayerId;
 
     WorldSession(SessionId session_id, PlayerId player_id);
@@ -49,37 +51,43 @@ public:
     void set_route_version(std::uint64_t route_version);
     std::uint64_t route_version() const;
 
-    // ---- 状态机守卫迁移（P0-4，lifecycle §2 审计收口）----
-    // 全部返回 false 表示「当前态不允许该迁移」且状态不变；Closed/Leaving
-    // 是受保护态：Closed 会话不可 resume/suspend/transfer。
-    [[nodiscard]] bool suspend();   // 仅 Active
-    [[nodiscard]] bool resume();    // 仅 Suspended
+    // ---- State-machine guarded transitions (P0-4, lifecycle section 2
+    //      audit close-out) ----
+    // A false return always means "the current state does not allow this
+    // transition" and the state is unchanged; Closed/Leaving are protected
+    // states: a Closed session cannot resume/suspend/transfer.
+    [[nodiscard]] bool suspend();   // Active only
+    [[nodiscard]] bool resume();    // Suspended only
     [[nodiscard]] bool begin_transfer(std::uint32_t target_world_id,
                                       Instance::InstanceId target_map_instance_id,
                                       std::uint64_t target_space_id,
-                                      bool inbound = false);  // 仅 Active
-    // 断线发生在转移中（P1-1，lifecycle §2.3 差距 ④）：TransferringOut/In
-    // → Suspended 挂机窗口；pending 目标保留，重连后二选一收口——
-    // complete_transfer（继续落到目标）或 abort_transfer（回滚）。
+                                      bool inbound = false);  // Active only
+    // Disconnect occurs mid-transfer (P1-1, lifecycle section 2.3 gap 4):
+    // TransferringOut/In -> Suspended suspension window; the pending target is
+    // kept and resolved after reconnect by exactly one of the two paths —
+    // complete_transfer (continue onto the target) or abort_transfer (roll back).
     [[nodiscard]] bool suspend_from_transfer();
-    // 转移收口守卫（P1-1 异步化）：TransferringOut/In 直呼，或断线挂机中
-    // 带 pending 转移（suspend_from_transfer 之后）也可收口；纯 Suspended
-    // （无 pending）仍拒绝。
+    // Transfer close-out guard (P1-1 asynchronization): callable directly
+    // while TransferringOut/In, or while suspended after a disconnect with a
+    // pending transfer (following suspend_from_transfer); plain Suspended
+    // (no pending) is still rejected.
     [[nodiscard]] bool can_resolve_pending_transfer() const noexcept;
     [[nodiscard]] bool complete_transfer();
-    [[nodiscard]] bool abort_transfer();                      // 清 pending、回滚进转移动前态
-    [[nodiscard]] bool begin_leave();                         // Leaving/Closed 拒绝
+    [[nodiscard]] bool abort_transfer();                      // clear pending, roll back to the pre-transfer state
+    [[nodiscard]] bool begin_leave();                         // Leaving/Closed rejected
 
-    // ---- 断线挂机窗口（P1-6，lifecycle §2.4）----
-    // suspend() 的带窗形态：deadline = now + window（tick 域由调用方定，
-    // 世界侧不依赖真实时钟）；resume_token 与窗口同源 TTL——token 死即
-    // 窗口死，双键 (session_id, token) 校验（与目录 resume (session_id,
-    // anchor_epoch) 同形）。窗口 sweep 在 WorldSessionManager。
+    // ---- Disconnect suspension window (P1-6, lifecycle section 2.4) ----
+    // Windowed form of suspend(): deadline = now + window (the tick domain is
+    // the caller's choice; the world side does not depend on a real clock);
+    // resume_token and the window share one TTL — a dead token means a dead
+    // window, validated by the double key (session_id, token) (same shape as
+    // the directory's resume (session_id, anchor_epoch)). The window sweep
+    // lives in WorldSessionManager.
     [[nodiscard]] bool suspend_window(std::uint64_t now_tick, std::uint64_t window_ticks,
                                       std::uint64_t resume_token);
-    // 窗口内 resume：仅 Suspended 且 token 匹配且未过期
+    // Resume within the window: Suspended only, token must match and not be expired
     [[nodiscard]] bool resume(std::uint64_t resume_token, std::uint64_t now_tick);
-    // 窗口是否已满（sweep 判据；无窗口=deadline 0 永不满）
+    // Whether the window has expired (sweep predicate; no window = deadline 0 never expires)
     [[nodiscard]] bool resume_window_expired(std::uint64_t now_tick) const noexcept;
     [[nodiscard]] std::uint64_t resume_token() const noexcept;
     [[nodiscard]] std::uint64_t resume_deadline_tick() const noexcept;
@@ -102,8 +110,8 @@ private:
     std::uint32_t pending_world_id_ = 0;
     Instance::InstanceId pending_map_instance_id_ = 0;
     std::uint64_t pending_space_id_ = 0;
-    WorldSessionState pre_transfer_state_ = WorldSessionState::Active;  // abort 回滚落点
-    std::uint64_t resume_deadline_tick_ = 0;  // 0 = 无窗口
+    WorldSessionState pre_transfer_state_ = WorldSessionState::Active;  // rollback landing spot for abort
+    std::uint64_t resume_deadline_tick_ = 0;  // 0 = no window
     std::uint64_t resume_token_ = 0;
 };
 

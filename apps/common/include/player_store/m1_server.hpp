@@ -1,15 +1,18 @@
 #pragma once
 
-// Zone M1 base 受理面（P4-4 批③：nng 迁移——login→base RPC 链换装 link M1）。
+// Zone M1 base acceptance face (P4-4 batch ③: nng migration — the login→base RPC chain is
+// re-dressed onto link M1).
 //
-// 被动端点 + linkrpc RpcServer：login 以 link active 端点拨入，请求体 =
-// MessageCodec 全帧（header+body），本面不解释业务——handler（PlayerStore
-// 的 dispatchRequest 直通）原样进出，传输换装对执行侧零分叉。
+// Passive endpoint + linkrpc RpcServer: login dials in with a link active endpoint, and the
+// request body is a full MessageCodec frame (header + body). This face does not interpret the
+// payload — the handler (a straight pass-through to PlayerStore's dispatchRequest) takes it in
+// and returns it unchanged, so the transport swap causes no divergence on the execution side.
 //
-// 机制面自带泵线程（10ms 拍；caller 线程不泵——受理/应答全在泵拍链内，
-// LogPushClient/批① 准入面同型）。m1_port = 0 = 面关（进程壳不接线，nng
-// REP 路径行为不变）；路由表缺位/端口占绑 = start false（装配错误显形，
-// 调用方降级）。
+// The mechanism owns its pump thread (10 ms ticks; the caller thread never pumps — acceptance
+// and replies all run inside the pump-tick chain, same shape as the LogPushClient/batch ①
+// admission face). m1_port = 0 means face off (the process shell wires nothing, and the nng
+// REP path behaves as before); a missing route table or a port already in use makes start()
+// return false (surfacing assembly errors so the caller can degrade).
 
 #include <cstdint>
 #include <functional>
@@ -21,16 +24,16 @@ namespace player_store {
 
 struct PlayerStoreLinkServerConfig {
     std::string host = "0.0.0.0";
-    std::uint16_t port = 0;              // 0 = 面关
-    std::string route_json;              // 契约路由表（缺位 = start false）
+    std::uint16_t port = 0;              // 0 = face off
+    std::string route_json;              // Contract route table (missing = start false)
     std::string self_name = "world";
     std::string endpoint_name = "login";
 };
 
 class PlayerStoreLinkServer {
 public:
-    // 请求 handler：入参 = MessageCodec 全帧，返回 = 响应全帧。
-    // 在泵线程回调——不得阻塞。
+    // Request handler: input = a full MessageCodec frame, return = a full response frame.
+    // Invoked on the pump thread — must not block.
     using Handler = std::function<std::vector<std::uint8_t>(const std::uint8_t* frame,
                                                             std::size_t size)>;
 
@@ -39,9 +42,9 @@ public:
     virtual bool start() = 0;
     virtual void stop() = 0;
 
-    // 实际监听端口（port 0 = 内核分配，测试经此读回）。
+    // Actual listening port (port 0 = kernel-assigned; tests read it back here).
     virtual std::uint16_t listenPort() const = 0;
-    // 有无已握手对端（login 链路 kUp）。
+    // Whether a handshaken peer exists (login link kUp).
     virtual bool peerConnected() const = 0;
 };
 

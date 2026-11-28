@@ -16,10 +16,12 @@ namespace player_store {
 
 #if !defined(_WIN32)
 
-// base 受理面真实现（POSIX）：InterServerLink passive 端点 + linkrpc
-// RpcServer（批① login 准入面同型）。泵线程单写者——受理/应答全在泵拍
-// （handler 链内），宿主（PlayerStore）只管 start/stop 生命周期。
-// 命名空间开在平台分支外——Windows 桩分支同属 base（m1_egress 同款）。
+// Real implementation of the base acceptance surface (POSIX): an InterServerLink passive
+// endpoint plus a linkrpc RpcServer (same shape as the batch-(1) login admission surface).
+// The pump thread is the sole writer - acceptance/replies all happen on pump ticks (inside
+// the handler chain); the host (PlayerStore) only manages the start/stop lifecycle.
+// The namespace opens outside the platform branch - the Windows stub branch is also base
+// (same as m1_egress).
 
 namespace {
 
@@ -42,7 +44,7 @@ public:
         route_table_ = std::make_unique<link::RouteTable>();
         if (!load_route_table(*route_table_)) {
             route_table_.reset();
-            return false;  // 装配错误显形（空路径/坏 JSON = 拒起，不带隐式回退）
+            return false;  // Surface assembly errors (empty path / bad JSON = refuse to start, with no implicit fallback)
         }
 
         link::LinkManagerConfig mc;
@@ -62,11 +64,11 @@ public:
             return false;
         }
 
-        // 受理装配随 peer 上线（fan-out 面；重连 = 同名新链重新过此装配）。
+        // Acceptance assembly follows peers coming online (fan-out surface; a reconnect = a new link of the same name going through this assembly again).
         rpc_server_ = std::make_unique<apollo::net::linkrpc::RpcServer>();
         manager_->set_peer_listener([this](link::InterServerLink& peer) {
             peer.dispatcher().set_route_table(route_table_.get());
-            peer.dispatcher().allow_domain("internal");  // RPC 信封族入闸
+            peer.dispatcher().allow_domain("internal");  // Admit the RPC envelope family through the gate
             rpc_server_->install(
                 peer, [this](const std::uint8_t* frame, std::size_t size) {
                     return handler_ ? handler_(frame, size)
@@ -91,9 +93,10 @@ public:
         if (pump_thread_.joinable()) {
             pump_thread_.join();
         }
-        // 先摘泵线程再拆链路（RpcServer 的 handler 悬垂面随管理器析构一并
-        // 消失；宿主 stop 序保证在途 handler 先归还——dispatchRequest 维护
-        // 闸兜底迟到拍）。
+        // Join the pump thread before tearing down links (the RpcServer's dangling-handler
+        // surface disappears together with the manager destructor; the host's stop order
+        // guarantees in-flight handlers return first - the dispatchRequest maintenance gate
+        // backstops late ticks).
         manager_.reset();
         rpc_server_.reset();
         route_table_.reset();
@@ -158,8 +161,9 @@ std::unique_ptr<PlayerStoreLinkServer> makePlayerStoreLinkServer(PlayerStoreLink
 
 std::unique_ptr<PlayerStoreLinkServer> makePlayerStoreLinkServer(PlayerStoreLinkServerConfig /*config*/,
                                                PlayerStoreLinkServer::Handler /*handler*/) {
-    // link TCP 底座不进本批（POSIX only）：Windows 退 null 桩（start false
-    // = 面关，PlayerStore 装配面无 #if）。
+    // The link TCP base layer is out of this batch (POSIX only): Windows falls back to a
+    // null stub (start false = surface disabled; the PlayerStore assembly surface has no
+    // #if).
     class NullPlayerStore final : public PlayerStoreLinkServer {
     public:
         bool start() override { return false; }

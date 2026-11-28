@@ -15,9 +15,9 @@ namespace core {
 namespace log {
 
 /**
- * @brief 日志记录
+ * @brief Log record
  *
- * 存储单条日志的完整信息
+ * Stores the complete information of a single log entry
  */
 class LogRecord {
 public:
@@ -38,7 +38,7 @@ public:
         , timestamp_(std::chrono::system_clock::now())
     {}
 
-    // Getter 方法
+    // Getters
     LogLevel getLevel() const { return level_; }
     const std::string& getMessage() const { return message_; }
     const std::string& getLoggerName() const { return loggerName_; }
@@ -47,7 +47,7 @@ public:
     const std::string& getFunction() const { return function_; }
     const std::chrono::system_clock::time_point& getTimestamp() const { return timestamp_; }
 
-    // Setter 方法
+    // Setters
     void setLevel(LogLevel level) { level_ = level; }
     void setMessage(const std::string& msg) { message_ = msg; }
     void setLoggerName(const std::string& name) { loggerName_ = name; }
@@ -58,8 +58,8 @@ public:
     }
 
     /**
-     * @brief 追加 kv 扩展段（结构化行尾段；键经清洗恒合法，规则见
-     * structured.h）
+     * @brief Append a kv extension segment (the tail segment of a structured
+     * line; keys are always legal after sanitizing, rules in structured.h)
      */
     void setKv(const std::string& key, const std::string& value) {
         kv_.emplace_back(key, value);
@@ -70,36 +70,36 @@ public:
     }
 
     /**
-     * @brief 格式化日志记录为字符串
+     * @brief Format the log record as a string
      */
     std::string format() const {
         return format("[%Y-%m-%d %H:%M:%S.%f] [%l] [%n] %v");
     }
 
     /**
-     * @brief 按指定格式格式化日志记录
+     * @brief Format the log record with a given pattern
      *
-     * 支持的占位符：
-     *   %Y - 年份（4位）
-     *   %m - 月份（2位）
-     *   %d - 日期（2位）
-     *   %H - 小时（2位）
-     *   %M - 分钟（2位）
-     *   %S - 秒（2位）
-     *   %f - 毫秒（3位）
-     *   %l - 日志级别
-     *   %n - 日志器名称
-     *   %v - 日志消息
-     *   %F - 源文件名
-     *   %L - 行号
-     *   %C - 函数名
-     *   %t - 线程ID
+     * Supported placeholders:
+     *   %Y - year (4 digits)
+     *   %m - month (2 digits)
+     *   %d - day (2 digits)
+     *   %H - hour (2 digits)
+     *   %M - minute (2 digits)
+     *   %S - second (2 digits)
+     *   %f - milliseconds (3 digits)
+     *   %l - log level
+     *   %n - logger name
+     *   %v - log message
+     *   %F - source file name
+     *   %L - line number
+     *   %C - function name
+     *   %t - thread ID
      */
     std::string format(const std::string& pattern) const {
         std::string result = pattern;
         std::tm tm = getLocalTime(timestamp_);
 
-        // 替换时间相关占位符
+        // Replace time-related placeholders
         replaceAll(result, "%Y", formatInt(tm.tm_year + 1900, 4));
         replaceAll(result, "%m", formatInt(tm.tm_mon + 1, 2));
         replaceAll(result, "%d", formatInt(tm.tm_mday, 2));
@@ -119,14 +119,14 @@ public:
     }
 
     /**
-     * @brief 获取简短格式（仅时间、级别、消息）
+     * @brief Get the short format (time, level, message only)
      */
     std::string toShortString() const {
         return format("[%H:%M:%S.%f] [%l] %v");
     }
 
     /**
-     * @brief 获取完整格式（包含文件位置）
+     * @brief Get the full format (includes file location)
      */
     std::string toFullString() const {
         return format("[%Y-%m-%d %H:%M:%S.%f] [%l] [%n:%F:%L] %v");

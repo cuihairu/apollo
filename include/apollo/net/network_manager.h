@@ -11,162 +11,163 @@ namespace apollo {
 namespace net {
 
 /**
- * @brief 网络统计信息
+ * @brief Network statistics
  */
 struct NetworkStats {
-    uint64_t totalConnections = 0;     ///< 总连接数
-    uint64_t currentConnections = 0;   ///< 当前连接数
-    uint64_t totalBytesSent = 0;       ///< 总发送字节数
-    uint64_t totalBytesReceived = 0;   ///< 总接收字节数
-    uint64_t totalPacketsSent = 0;     ///< 总发送包数
-    uint64_t totalPacketsReceived = 0; ///< 总接收包数
-    uint64_t acceptErrors = 0;         ///< 接受连接错误数
-    uint64_t readErrors = 0;           ///< 读取错误数
-    uint64_t writeErrors = 0;          ///< 写入错误数
+    uint64_t totalConnections = 0;     ///< Total connections ever opened
+    uint64_t currentConnections = 0;   ///< Current open connections
+    uint64_t totalBytesSent = 0;       ///< Total bytes sent
+    uint64_t totalBytesReceived = 0;   ///< Total bytes received
+    uint64_t totalPacketsSent = 0;     ///< Total packets sent
+    uint64_t totalPacketsReceived = 0; ///< Total packets received
+    uint64_t acceptErrors = 0;         ///< Accept errors
+    uint64_t readErrors = 0;           ///< Read errors
+    uint64_t writeErrors = 0;          ///< Write errors
 };
 
 /**
- * @brief 网络模块配置
+ * @brief Network module configuration
  */
 struct NetworkConfig {
-    uint32_t maxConnections = 10000;       ///< 最大连接数
-    uint32_t recvBufferSize = 8192;        ///< 接收缓冲区大小
-    uint32_t sendBufferSize = 8192;        ///< 发送缓冲区大小
-    bool noDelay = true;                   ///< 禁用 Nagle 算法
-    uint32_t workerThreads = 0;            ///< 工作线程数(0=自动)
-    uint32_t heartbeatIntervalMs = 30000;  ///< 心跳间隔
-    uint32_t connectionTimeoutMs = 120000; ///< 连接超时
+    uint32_t maxConnections = 10000;       ///< Maximum connections
+    uint32_t recvBufferSize = 8192;        ///< Receive buffer size
+    uint32_t sendBufferSize = 8192;        ///< Send buffer size
+    bool noDelay = true;                   ///< Disable Nagle's algorithm
+    uint32_t workerThreads = 0;            ///< Worker thread count (0 = auto)
+    uint32_t heartbeatIntervalMs = 30000;  ///< Heartbeat interval
+    uint32_t connectionTimeoutMs = 120000; ///< Connection timeout
 };
 
 /**
- * @brief 网络管理器接口
+ * @brief Network manager interface
  *
- * 网络层的统一入口，负责管理所有 Listener 和 Connector
+ * The unified entry point for the network layer; owns all Listeners
+ * and Connectors.
  */
 class NetworkManager {
 public:
     virtual ~NetworkManager() = default;
 
     /**
-     * @brief 初始化网络模块
-     * @param config 网络配置
-     * @return 是否成功
+     * @brief Initialize the network module
+     * @param config Network configuration
+     * @return Whether initialization succeeded
      */
     virtual bool initialize(const NetworkConfig& config = NetworkConfig()) = 0;
 
     /**
-     * @brief 启动网络模块
-     * @return 是否成功
+     * @brief Start the network module
+     * @return Whether start succeeded
      */
     virtual bool start() = 0;
 
     /**
-     * @brief 停止网络模块
+     * @brief Stop the network module
      */
     virtual void stop() = 0;
 
     /**
-     * @brief 检查是否正在运行
+     * @brief Check whether the module is running
      */
     virtual bool isRunning() const = 0;
 
     /**
-     * @brief 更新网络状态(每帧调用)
+     * @brief Update network state (called every tick)
      */
     virtual void update() = 0;
 
-    // ========== 监听器管理 ==========
+    // ========== Listener management ==========
 
     /**
-     * @brief 创建监听器
-     * @param name 监听器名称
-     * @return 监听器指针，失败返回 nullptr
+     * @brief Create a listener
+     * @param name Listener name
+     * @return Listener pointer; nullptr on failure
      */
     virtual ListenerPtr createListener(const std::string& name) = 0;
 
     /**
-     * @brief 获取监听器
+     * @brief Get a listener by name
      */
     virtual ListenerPtr getListener(const std::string& name) const = 0;
 
     /**
-     * @brief 移除监听器
-     * @return 是否成功
+     * @brief Remove a listener
+     * @return Whether removal succeeded
      */
     virtual bool removeListener(const std::string& name) = 0;
 
     /**
-     * @brief 移除所有监听器
+     * @brief Remove all listeners
      */
     virtual void removeAllListeners() = 0;
 
-    // ========== 连接器管理 ==========
+    // ========== Connector management ==========
 
     /**
-     * @brief 创建连接器
-     * @param name 连接器名称
-     * @return 连接器指针，失败返回 nullptr
+     * @brief Create a connector
+     * @param name Connector name
+     * @return Connector pointer; nullptr on failure
      */
     virtual ConnectorPtr createConnector(const std::string& name) = 0;
 
     /**
-     * @brief 获取连接器
+     * @brief Get a connector by name
      */
     virtual ConnectorPtr getConnector(const std::string& name) const = 0;
 
     /**
-     * @brief 移除连接器
-     * @return 是否成功
+     * @brief Remove a connector
+     * @return Whether removal succeeded
      */
     virtual bool removeConnector(const std::string& name) = 0;
 
     /**
-     * @brief 移除所有连接器
+     * @brief Remove all connectors
      */
     virtual void removeAllConnectors() = 0;
 
-    // ========== 全局连接管理 ==========
+    // ========== Global connection management ==========
 
     /**
-     * @brief 获取连接
+     * @brief Get a connection by ID
      */
     virtual ConnectionPtr getConnection(uint64_t connectionId) const = 0;
 
     /**
-     * @brief 断开连接
+     * @brief Disconnect a connection
      */
     virtual bool disconnectConnection(uint64_t connectionId, const char* reason = nullptr) = 0;
 
     /**
-     * @brief 广播数据到所有连接
-     * @param data 数据
-     * @param length 长度
-     * @param excludeIds 排除的连接ID列表
-     * @return 发送成功的连接数
+     * @brief Broadcast data to all connections
+     * @param data Data buffer
+     * @param length Data length
+     * @param excludeIds List of connection IDs to exclude
+     * @return Number of connections the data was sent to
      */
     virtual uint32_t broadcast(const char* data, uint32_t length,
                                const std::vector<uint64_t>& excludeIds = {}) = 0;
 
-    // ========== 统计信息 ==========
+    // ========== Statistics ==========
 
     /**
-     * @brief 获取网络统计信息
+     * @brief Get network statistics
      */
     virtual NetworkStats getStats() const = 0;
 
     /**
-     * @brief 重置统计信息
+     * @brief Reset statistics counters
      */
     virtual void resetStats() = 0;
 
     /**
-     * @brief 获取配置
+     * @brief Get the current configuration
      */
     virtual const NetworkConfig& getConfig() const = 0;
 };
 
 /**
- * @brief 网络管理器智能指针类型
+ * @brief Network manager smart-pointer type
  */
 using NetworkManagerPtr = std::shared_ptr<NetworkManager>;
 

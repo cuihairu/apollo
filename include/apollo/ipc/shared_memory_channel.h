@@ -16,7 +16,7 @@
     #include <unistd.h>
 #endif
 
-// FlatBuffers 头文件 (可选)
+// FlatBuffers headers (optional)
 #if __has_include("flatbuffers/flatbuffers.h")
     #include "flatbuffers/flatbuffers.h"
     #define APOLLO_HAS_FLATBUFFERS 1
@@ -26,46 +26,49 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 共享内存环形缓冲区 - 配合 FlatBuffers 零拷贝访问
+// Shared-memory ring buffer - zero-copy access with FlatBuffers
 //==============================================================================
 
 class SharedMemoryRingBuffer {
 public:
     struct Header {
-        std::atomic<size_t> writePos{0};    // 写位置
-        std::atomic<size_t> readPos{0};     // 读位置
-        std::atomic<size_t> count{0};       // 消息计数
-        size_t capacity{0};                 // 容量
-        uint32_t magic{0};                  // 魔数 (验证)
+        std::atomic<size_t> writePos{0};    // write position
+        std::atomic<size_t> readPos{0};     // read position
+        std::atomic<size_t> count{0};       // message count
+        size_t capacity{0};                 // capacity
+        uint32_t magic{0};                  // magic number (validation)
     };
 
     struct MessageBlock {
-        uint32_t size;        // 数据大小
-        uint32_t type;        // 消息类型
-        uint64_t timestamp;   // 时间戳
-        // 后面跟实际数据
+        uint32_t size;        // data size
+        uint32_t type;        // message type
+        uint64_t timestamp;   // timestamp
+        // actual data follows
     };
 
     SharedMemoryRingBuffer(const std::string& name, size_t capacity);
     ~SharedMemoryRingBuffer();
 
-    // 创建/连接
+    // Create / open
     bool create();
     bool open();
     void close();
     bool isValid() const { return data_ != nullptr; }
 
-    // 写入 (返回写入位置的指针，可直接写 FlatBuffers)
+    // Write (returns a pointer to the write position, can write FlatBuffers directly)
     void* allocate(size_t size, uint32_t type = 0);
-    void commit(size_t size);  // 提交写入
+    void commit(size_t size);  // commit the write
 
-    // 原子写：allocate+memcpy+commit 全程持 writeMutex_（audit P0#4）——
-    // 并发 send 重叠分配/撕裂发布被串行化；写指针在 memcpy 完成后才
-    // release 发布，读端 acquire 读到即完整。跨进程并发生产者不在本
-    // 保证范围（通道单生产者约定）。单写者场景可直接用 allocate/commit。
+    // Atomic write: allocate+memcpy+commit holds writeMutex_ throughout
+    // (audit P0#4) — concurrent sends with overlapping allocation / torn
+    // publication are serialized; the write pointer is released only after
+    // the memcpy completes, so a reader acquire-reading it sees complete
+    // data. Cross-process concurrent producers are outside this guarantee
+    // (the channel assumes a single producer). Single-writer callers may
+    // use allocate/commit directly.
     bool write(const void* data, size_t size, uint32_t type = 0);
 
-    // 读取 (返回数据指针，可直接作为 FlatBuffers 访问)
+    // Read (returns a data pointer, can access as FlatBuffers directly)
     struct ReadResult {
         const void* data;
         size_t size;
@@ -73,24 +76,24 @@ public:
         uint64_t timestamp;
     };
     bool read(ReadResult& result);
-    void consume();  // 消费完成后调用
+    void consume();  // call after consuming
 
-    // 状态
-    size_t available() const;      // 可读字节数
-    size_t writable() const;       // 可写字节数
+    // State
+    size_t available() const;      // readable bytes
+    size_t writable() const;       // writable bytes
     bool isEmpty() const;
     bool isFull() const;
     size_t capacity() const { return header_ ? header_->capacity : 0; }
     size_t count() const { return header_ ? header_->count.load() : 0; }
 
-    // 原始访问
+    // Raw access
     void* data() { return data_; }
     const void* data() const { return data_; }
 
 private:
     std::string name_;
     size_t capacity_;
-    size_t totalSize_;  // 包括 header
+    size_t totalSize_;  // includes header
 
 #ifdef _WIN32
     HANDLE handle_{nullptr};
@@ -100,12 +103,12 @@ private:
 
     Header* header_{nullptr};
     uint8_t* data_{nullptr};
-    bool owner_{false};  // 是否是创建者
-    std::mutex writeMutex_;  // 串行化 allocate+memcpy+commit（audit P0#4）
+    bool owner_{false};  // whether this instance is the creator
+    std::mutex writeMutex_;  // serializes allocate+memcpy+commit (audit P0#4)
 };
 
 //==============================================================================
-// FlatBuffers 专用适配器
+// FlatBuffers-specific adapter
 //==============================================================================
 
 #ifdef APOLLO_HAS_FLATBUFFERS
@@ -115,22 +118,24 @@ public:
     FlatBufferChannel(const std::string& name, size_t capacity = 1024 * 1024);
     ~FlatBufferChannel();
 
-    // 创建服务端 (创建共享内存)
+    // Create the server end (creates shared memory)
     bool createServer();
 
-    // 连接服务端 (打开共享内存)
+    // Connect to the server end (opens shared memory)
     bool connect();
 
-    // 断开
+    // Disconnect
     void disconnect();
 
     //======================================================================
-    // 发送 FlatBuffers 消息 (零拷贝)
+    // Send FlatBuffers messages (zero-copy)
     //======================================================================
 
-    // 方式1: 构建后原子写入共享内存（audit P0#4① 同类：原实现按
-    // sizeof(uoffset_t) 分配却 memcpy 整个 buffer，块头 size 与
-    // writePos 步进失配；改经 write() 持锁原子且记账一致）
+    // Approach 1: atomically write into shared memory after building
+    // (audit P0#4① same class: the original implementation allocated by
+    // sizeof(uoffset_t) but memcpy'd the whole buffer; the block header
+    // size and writePos step were mismatched; switched to write() which
+    // holds the lock atomically and keeps bookkeeping consistent)
     template<typename BuilderFunc>
     bool send(BuilderFunc builder) {
         flatbuffers::FlatBufferBuilder fbb;
@@ -138,29 +143,29 @@ public:
         return ringBuffer_->write(fbb.GetBufferPointer(), fbb.GetSize(), 0);
     }
 
-    // 方式2: 发送已构建的 FlatBuffer
+    // Approach 2: send a pre-built FlatBuffer
     bool send(const void* flatbufferData, size_t size, uint32_t type = 0);
 
-    // 方式3: 使用 Builder 直接构建
+    // Approach 3: build directly using a Builder
     template<typename T>
     bool send(const T& root, uint32_t type = 0);
 
     //======================================================================
-    // 接收 FlatBuffers 消息 (零拷贝访问)
+    // Receive FlatBuffers messages (zero-copy access)
     //======================================================================
 
-    // 读取并返回 FlatBuffers 数据指针 (无需拷贝！)
+    // Read and return a FlatBuffers data pointer (no copy needed!)
     struct Message {
-        const uint8_t* data;      // 直接指向共享内存中的 FlatBuffer
+        const uint8_t* data;      // directly points at the FlatBuffer in shared memory
         size_t size;
         uint32_t type;
         uint64_t timestamp;
     };
 
     bool receive(Message& msg);
-    void consume();  // 消费完成后调用
+    void consume();  // call after consuming
 
-    // 类型安全的接收
+    // Type-safe receive
     template<typename T>
     const T* receiveAs() {
         Message msg;
@@ -169,7 +174,7 @@ public:
     }
 
     //======================================================================
-    // 迭代器模式 (遍历所有消息)
+    // Iterator pattern (traverse all messages)
     //======================================================================
 
     template<typename Func>
@@ -186,7 +191,7 @@ public:
     }
 
     //======================================================================
-    // 状态
+    // State
     //======================================================================
 
     size_t availableCount() const { return ringBuffer_->count(); }
@@ -202,12 +207,12 @@ private:
 #endif // APOLLO_HAS_FLATBUFFERS
 
 //==============================================================================
-// 示例：游戏服务器场景
+// Example: game-server scenario
 //==============================================================================
 
-#if 0  // 示例代码 (不编译)
+#if 0  // example code (not compiled)
 
-// 定义 FlatBuffers schema
+// Define a FlatBuffers schema
 namespace game {
 
 // player.fbs
@@ -221,17 +226,17 @@ struct PlayerState {
     state: uint8_t;
 }
 
-// 使用示例
+// Usage example
 void example() {
-    // 服务端 (战斗进程)
+    // Server (battle process)
     FlatBufferChannel server("battle_shm", 2 * 1024 * 1024);
     server.createServer();
 
-    // 客户端 (世界进程)
+    // Client (world process)
     FlatBufferChannel client("battle_shm");
     client.connect();
 
-    // 发送玩家状态更新 (零拷贝！)
+    // Send a player state update (zero-copy!)
     flatbuffers::FlatBufferBuilder fbb;
     auto player = CreatePlayerState(fbb,
         12345,      // id
@@ -246,13 +251,13 @@ void example() {
 
     client.send(fbb.GetBufferPointer(), fbb.GetSize(), 1);
 
-    // 接收 (零拷贝！直接在共享内存中访问)
+    // Receive (zero-copy! accessed directly in shared memory)
     FlatBufferChannel::Message msg;
     if (client.receive(msg)) {
         auto playerState = flatbuffers::GetRoot<PlayerState>(msg.data);
         std::cout << "Player " << playerState->id()
                   << " at (" << playerState->x() << ", " << playerState->y() << ")\n";
-        client.consume();  // 完成读取
+        client.consume();  // finish reading
     }
 }
 

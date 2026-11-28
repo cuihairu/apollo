@@ -9,92 +9,92 @@ namespace apollo {
 namespace utils {
 
 /**
- * @brief ID 池
+ * @brief ID pool
  *
- * 高效的 ID 分配和回收管理
- * 用于游戏服务器中管理玩家ID、房间ID等有限资源
+ * Efficient ID allocation and recycling.
+ * Manages finite resources such as player IDs and room IDs in game servers
  */
 class IdPool {
 public:
     IdPool() = default;
 
     /**
-     * @brief 构造函数
+     * @brief Constructor
      *
-     * @param minId 最小ID（包含）
-     * @param maxId 最大ID（包含）
+     * @param minId minimum ID (inclusive)
+     * @param maxId maximum ID (inclusive)
      */
     IdPool(uint32_t minId, uint32_t maxId);
 
     /**
-     * @brief 构造函数
+     * @brief Constructor
      *
-     * @param size ID 范围大小（从0开始）
+     * @param size ID range size (starting from 0)
      */
     explicit IdPool(uint32_t size);
 
     ~IdPool() = default;
 
-    // 禁止拷贝
+    // Copying forbidden
     IdPool(const IdPool&) = delete;
     IdPool& operator=(const IdPool&) = delete;
 
-    // 允许移动
+    // Movable
     IdPool(IdPool&&) noexcept = default;
     IdPool& operator=(IdPool&&) noexcept = default;
 
     /**
-     * @brief 分配一个ID
+     * @brief Allocate an ID
      *
-     * @return 分配的ID，如果池已满返回 UINT32_MAX
+     * @return the allocated ID, or UINT32_MAX if the pool is full
      */
     uint32_t allocate();
 
     /**
-     * @brief 释放一个ID
+     * @brief Release an ID
      *
-     * @param id 要释放的ID
+     * @param id the ID to release
      */
     void release(uint32_t id);
 
     /**
-     * @brief 检查ID是否可用
+     * @brief Whether the ID is available
      *
-     * @param id ID值
-     * @return 如果ID在范围内且未分配返回true
+     * @param id ID value
+     * @return true if the ID is in range and unallocated
      */
     bool isValid(uint32_t id) const;
 
     /**
-     * @brief 检查ID是否已分配
+     * @brief Whether the ID is allocated
      *
-     * @param id ID值
-     * @return 如果ID已分配返回true
+     * @param id ID value
+     * @return true if the ID is allocated
      */
     bool isAllocated(uint32_t id) const;
 
     /**
-     * @brief 获取已分配的ID数量
+     * @brief Allocated ID count
      */
     uint32_t getAllocatedCount() const { return allocatedCount_; }
 
     /**
-     * @brief 获取总容量
+     * @brief Total capacity
      */
     uint32_t capacity() const { return size_; }
 
     /**
-     * @brief 检查是否已满
+     * @brief Whether the pool is full
      */
     bool isFull() const { return allocatedCount_ == size_; }
 
     /**
-     * @brief 检查是否为空
+     * @brief Whether the pool is empty
      */
     bool isEmpty() const { return allocatedCount_ == 0; }
 
     /**
-     * @brief 获取使用率（百分比）
+     * @brief Usage ratio (percentage)
      */
     uint32_t getUsage() const {
         if (size_ == 0) return 0;
@@ -102,15 +102,15 @@ public:
     }
 
     /**
-     * @brief 重置池
+     * @brief Reset the pool
      */
     void reset();
 
     /**
-     * @brief 预分配一个ID（标记为已占用）
+     * @brief Pre-allocate an ID (mark as taken)
      *
-     * @param id 要预分配的ID
-     * @return 成功返回true
+     * @param id the ID to reserve
+     * @return true on success
      */
     bool reserve(uint32_t id);
 
@@ -120,7 +120,7 @@ private:
     uint32_t size_ = 0;
     uint32_t allocatedCount_ = 0;
 
-    // 使用位图跟踪分配状态（更高效）
+    // Bitmap tracks allocation state (more efficient)
     std::vector<uint64_t> bitmap_;
 
     struct FreeNode {
@@ -138,9 +138,9 @@ private:
 };
 
 /**
- * @brief 泛型 ID 池
+ * @brief Generic ID pool
  *
- * 可以为每个 ID 关联一个对象
+ * Associates an object with each ID
  */
 template<typename T>
 class ObjectPool {
@@ -156,15 +156,15 @@ public:
 
     ~ObjectPool() = default;
 
-    // 禁止拷贝
+    // Copying forbidden
     ObjectPool(const ObjectPool&) = delete;
     ObjectPool& operator=(const ObjectPool&) = delete;
 
     /**
-     * @brief 分配一个对象
+     * @brief Allocate an object slot
      *
-     * @param obj 关联的对象
-     * @return 分配的ID，如果池已满返回 UINT32_MAX
+     * @param obj the associated object
+     * @return the allocated ID, or UINT32_MAX if the pool is full
      */
     uint32_t allocate(T obj) {
         if (freeCount_ == 0) {
@@ -174,7 +174,7 @@ public:
         uint32_t id = freeHead_;
         auto& node = pool_[id];
         freeHead_ = node.next;
-        node.next = UINT32_MAX;  // 标记为已使用
+        node.next = UINT32_MAX;  // mark as in use
         node.object = std::move(obj);
         --freeCount_;
 
@@ -182,10 +182,10 @@ public:
     }
 
     /**
-     * @brief 获取对象（不分配）
+     * @brief Get an object (without allocating)
      *
-     * @param id ID值
-     * @return 对象指针，如果ID无效或未分配返回nullptr
+     * @param id ID value
+     * @return object pointer, or nullptr if the ID is invalid or unallocated
      */
     T* get(uint32_t id) {
         if (id < minId_ || id > maxId_) {
@@ -194,17 +194,17 @@ public:
 
         uint32_t index = id - minId_;
         if (pool_[index].next != UINT32_MAX) {
-            return nullptr;  // 未分配
+            return nullptr;  // not allocated
         }
 
         return &pool_[index].object;
     }
 
     /**
-     * @brief 释放一个对象
+     * @brief Release an object
      *
-     * @param id 要释放的ID
-     * @return 释放的对象，如果ID无效返回nullptr
+     * @param id the ID to release
+     * @return the released object, or nullptr if the ID is invalid
      */
     std::unique_ptr<T> release(uint32_t id) {
         if (id < minId_ || id > maxId_) {
@@ -213,13 +213,13 @@ public:
 
         uint32_t index = id - minId_;
         if (pool_[index].next != UINT32_MAX) {
-            return nullptr;  // 未分配
+            return nullptr;  // not allocated
         }
 
         auto& node = pool_[index];
         auto obj = std::make_unique<T>(std::move(node.object));
 
-        // 加入空闲链表
+        // Push onto the free list
         node.next = freeHead_;
         freeHead_ = index;
         ++freeCount_;
@@ -228,7 +228,7 @@ public:
     }
 
     /**
-     * @brief 检查ID是否已分配
+     * @brief Whether the ID is allocated
      */
     bool isAllocated(uint32_t id) const {
         if (id < minId_ || id > maxId_) {
@@ -238,28 +238,28 @@ public:
     }
 
     /**
-     * @brief 获取已分配数量
+     * @brief Allocated count
      */
     uint32_t getAllocatedCount() const {
         return (maxId_ - minId_ + 1) - freeCount_;
     }
 
     /**
-     * @brief 获取容量
+     * @brief Capacity
      */
     uint32_t capacity() const {
         return maxId_ - minId_ + 1;
     }
 
     /**
-     * @brief 检查是否已满
+     * @brief Whether the pool is full
      */
     bool isFull() const {
         return freeCount_ == 0;
     }
 
     /**
-     * @brief 检查是否为空
+     * @brief Whether the pool is empty
      */
     bool isEmpty() const {
         return freeCount_ == (maxId_ - minId_ + 1);

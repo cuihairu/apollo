@@ -1,5 +1,7 @@
-// 结构化行解析实现（写侧 = modules/core/log/src/structured.cpp 的镜像；
-// 引号/转义规则两件同源 structured.h 头注，改须同步）。
+// Structured line parsing implementation (read side = mirror of
+// modules/core/log/src/structured.cpp; the quoting/escaping rules of both
+// files share one source of truth in the structured.h header comment, so
+// any change must land in both).
 
 #include "logger/structured_line.hpp"
 
@@ -8,7 +10,8 @@
 namespace logger {
 namespace {
 
-// 数字键（ts/tick）：全数字才算命中——ts=abc 判非结构化行
+// Numeric keys (ts/tick): only an all-digit value counts as a hit --
+// ts=abc marks the line as non-structured
 bool parse_u64(const std::string& text, std::uint64_t* out) {
     if (text.empty()) {
         return false;
@@ -51,7 +54,7 @@ bool parse_structured_line(const std::string& line, StructuredLine* out) {
         if (pos >= n) {
             break;
         }
-        // key 至 '='（key 内空白 = 非法形态）
+        // key runs up to '=' (whitespace inside the key = malformed shape)
         const std::size_t key_start = pos;
         while (pos < n && line[pos] != '=' && line[pos] != ' ') {
             ++pos;
@@ -60,7 +63,7 @@ bool parse_structured_line(const std::string& line, StructuredLine* out) {
             return false;
         }
         const std::string key = line.substr(key_start, pos - key_start);
-        ++pos;  // 过 '='
+        ++pos;  // step past '='
 
         std::string value;
         if (pos < n && line[pos] == '"') {
@@ -71,7 +74,7 @@ bool parse_structured_line(const std::string& line, StructuredLine* out) {
                 if (c == '\\') {
                     ++pos;
                     if (pos >= n) {
-                        return false;  // 悬空转义（半行）
+                        return false;  // dangling escape (partial line)
                     }
                     switch (line[pos]) {
                         case '"': value.push_back('"'); break;
@@ -79,7 +82,7 @@ bool parse_structured_line(const std::string& line, StructuredLine* out) {
                         case 'n': value.push_back('\n'); break;
                         case 'r': value.push_back('\r'); break;
                         case 't': value.push_back('\t'); break;
-                        default: value.push_back(line[pos]); break;  // 宽容读
+                        default: value.push_back(line[pos]); break;  // lenient read
                     }
                     ++pos;
                 } else if (c == '"') {
@@ -92,7 +95,7 @@ bool parse_structured_line(const std::string& line, StructuredLine* out) {
                 }
             }
             if (!closed) {
-                return false;  // 未闭合引号（半行）
+                return false;  // unterminated quote (partial line)
             }
         } else {
             while (pos < n && line[pos] != ' ') {
@@ -128,7 +131,8 @@ bool parse_structured_line(const std::string& line, StructuredLine* out) {
         }
     }
 
-    // 六键齐备才算结构化行（写侧恒产六键；缺任何一键 = foreign/半行）
+    // Only a full set of six keys counts as a structured line (the write side
+    // always emits all six; missing any one = foreign/partial line)
     for (bool ok : have) {
         if (!ok) {
             return false;

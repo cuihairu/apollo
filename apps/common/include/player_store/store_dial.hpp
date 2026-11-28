@@ -1,11 +1,13 @@
 #pragma once
 
-// Zone 间一次性拨号会话（P0-2 路 2：933 停写 / 935 快照 / 937 交权的拨出
-// 底座）。fleetctl ControlDial 同型：RouteTable + LinkManager active 端点
-// + RpcClient 自泵线程——call 同步等待在调用线程（禁泵线程纪律不变）。
-// 对端受理面 = PlayerStoreLinkServer（passive self_name "base"，握手只验
-// route_version——拨入者按自报名入对端 peer 表，RpcServer 随新链装配）。
-// header-only 直编习语（app 域件，不进 game_session 模块）。
+// One-shot dial session between Zones (P0-2 route 2: the outbound substrate for the 933 write stop / 935
+// snapshot / 937 handover). Same shape as fleetctl ControlDial: RouteTable + LinkManager active endpoint
+// + RpcClient self-pump thread -- call waits synchronously on the calling thread (the rule against pumping
+// on the pump thread is unchanged).
+// The peer's accepting side = PlayerStoreLinkServer (passive self_name "base"; the handshake only checks
+// route_version -- the dialer is entered into the peer's peer table under its reported name, and RpcServer
+// wires up along the new link).
+// Header-only direct-compile idiom (app-domain piece, not part of the game_session module).
 
 #include "player_store/migration_wire.hpp"
 
@@ -31,9 +33,10 @@ namespace link = apollo::net::link;
 
 class StoreDial {
 public:
-    // route_json = 契约路由表路径（与受理面同一份——域内 route_version
-    // 一致才握得上）。self_name = 拨入者自报（对端按它入 peer 表）。
-    // peer_name = 对端 G-1 组件名（zone 受理面 = "base"）。
+    // route_json = contract route table path (the same one as the accepting side -- only matching
+    // route_version within the domain can handshake). self_name = the dialer's reported identity (the peer
+    // enters it into the peer table).
+    // peer_name = the peer's G-1 component name (zone accepting side = "base").
     StoreDial(const std::string& route_json, const std::string& self_name,
              const std::string& peer_name, const std::string& host,
              std::uint16_t port)
@@ -44,7 +47,7 @@ public:
         if (!in || !link::load_route_table_json(
                        (buffer << in.rdbuf(), buffer.str()), *route_table_)) {
             route_table_.reset();
-            return;  // 装配错误显形：ready() false，不带隐式回退
+            return;  // wiring errors are made visible: ready() is false, with no implicit fallback
         }
 
         link::LinkManagerConfig mc;
@@ -65,7 +68,7 @@ public:
 
         auto* peer = manager_->link(ep.name);
         peer->dispatcher().set_route_table(route_table_.get());
-        peer->dispatcher().allow_domain("internal");  // RPC 信封族入闸
+        peer->dispatcher().allow_domain("internal");  // admit the RPC envelope family
         client_ = std::make_unique<apollo::net::linkrpc::RpcClient>(*peer);
 
         running_ = true;
@@ -96,8 +99,8 @@ public:
         return false;
     }
 
-    // 对端链路态观测面（诊断/编排用；调用面不得以此代等待——拨号后业务
-    // 调用仍以 call 返回为准）。
+    // Peer link-state observer (for diagnostics/orchestration; callers must not use it in place of
+    // waiting -- after dialing, business calls are still judged by the call result).
     bool peerUp() const {
         auto* peer = manager_ ? manager_->link(peer_name_) : nullptr;
         return peer != nullptr && peer->state() == link::LinkState::kUp;

@@ -1,6 +1,8 @@
-// §3.2 current 版本指针持久化实现——清单行解析 + 整表原子写。
-// 格式与 §3.5 字节码缓存 manifest 同族（行式 TAB 分隔、'#' 注释、坏行跳过），
-// 但访问面相反：本清单运行期写、控制面读。
+// §3.2 current version pointer persistence — manifest line parsing + atomic
+// whole-table write. Format is in the same family as the §3.5 bytecode cache
+// manifest (line-based TAB-separated, '#' comments, bad lines skipped), but the
+// access faces are reversed: the runtime writes this manifest, the control plane
+// reads it.
 
 #include "apollo/script/module_version_store.hpp"
 
@@ -10,12 +12,13 @@
 #include <string>
 #include <vector>
 
-#include "apollo/script/lua_bytecode_cache.hpp"  // to_hex（同命名空间复用）
+#include "apollo/script/lua_bytecode_cache.hpp"  // to_hex (reused from the same namespace)
 
 namespace apollo::script {
 namespace {
 
-// 版本字段 = 16 位 hex（与 §3.5 hash 同宽，to_hex 同口径）。
+// Version field = 16 hex digits (same width as the §3.5 hash, same contract as
+// to_hex).
 bool parse_version_hex(const std::string& s, std::uint64_t& out) {
     if (s.size() != 16) {
         return false;
@@ -37,11 +40,13 @@ bool parse_version_hex(const std::string& s, std::uint64_t& out) {
     return true;
 }
 
-// rename 覆盖已存在目标在部分 Windows CRT 上返回非零（不替换）；先删目标再 rename。
-// tmp 已写完才删——目标位置永不出现半截文件，旧清单在 rename 成功前保持完整。
+// Overwriting an existing target via rename returns non-zero on some Windows
+// CRTs (no replacement); delete the target first, then rename. The delete only
+// happens after tmp has been fully written — the target path never holds a
+// partial file, and the old manifest stays intact until rename succeeds.
 bool place_atomic_(const std::string& tmp, const std::string& path) {
     if (std::rename(tmp.c_str(), path.c_str()) == 0) {
-        return true;  // 目标不存在，或 CRT 支持替换
+        return true;  // target did not exist, or the CRT supports replacement
     }
     (void)std::remove(path.c_str());
     return std::rename(tmp.c_str(), path.c_str()) == 0;
@@ -75,7 +80,7 @@ std::vector<VersionEntry> load_version_manifest(const std::string& path) {
     std::vector<VersionEntry> entries;
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        return entries;  // 缺失 = 空清单（未命中面）
+        return entries;  // missing = empty manifest (cache-miss face)
     }
     std::string line;
     while (std::getline(in, line)) {
@@ -86,15 +91,18 @@ std::vector<VersionEntry> load_version_manifest(const std::string& path) {
         if (parse_version_line(line, e)) {
             entries.push_back(std::move(e));
         }
-        // 坏行跳过（运行期写、控制面读——单行坏损不整体拒载）
+        // Bad lines are skipped (runtime writes, control plane reads — a single
+        // damaged line does not reject the whole load)
     }
     return entries;
 }
 
 bool write_version_manifest(const std::string& path,
                             const std::vector<VersionEntry>& entries) {
-    // 整表原子写：先写临时文件，再 rename 覆盖——防写一半崩溃留半截清单
-    // （半截清单会让重启误读 current 指针，正是本机制要防的崩溃循环）。
+    // Atomic whole-table write: write a temp file first, then rename over the
+    // target — a crash mid-write must not leave a truncated manifest (a partial
+    // manifest would make a restart misread the current pointer, exactly the
+    // crash loop this mechanism prevents).
     const std::string tmp = path + ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);

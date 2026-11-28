@@ -3,15 +3,16 @@
 #include <chrono>
 
 //==============================================================================
-// MessageRouter 实现（gateway_server 拆分单元：M1 出口装配/世界与 Base 前递/
-// 939 客户端下行出口）
+// MessageRouter implementation (gateway_server split unit: M1 egress assembly
+// / World and Base forwarding / 939 client-downstream outlet)
 //==============================================================================
 
 namespace gateway {
 
 namespace {
 
-// 库面日志出口（server_detail 单定义，本单元转发——定义在 gateway_server.cpp）
+// Library-side log outlet (single definition in server_detail, forwarded by
+// this unit — definition lives in gateway_server.cpp)
 apollo::core::log::Logger& glog() {
     return server_detail::glog();
 }
@@ -29,14 +30,16 @@ MessageRouter::~MessageRouter() {
 void MessageRouter::start() {
     if (running_) return;
 
-    // cell 面换装 M1 出口（2b-iii）：路由表缺位 = 出口降级（警告 + 空件，
-    // world 前递落地），起进程不拦——处方①同口径。cell 不在线不在此刻判断，
-    // active 端点自带退避重连。
+    // The cell face swaps in the M1 egress (2b-iii): a missing route table =
+    // egress degraded (warning + empty stub, world forwarding lands anyway),
+    // no startup block — prescription 1 terms. Whether a cell is offline is
+    // not judged here; an active endpoint brings its own backoff reconnect.
     M1EgressConfig egressConfig;
     egressConfig.host = config_.worldM1Host;
     egressConfig.port = config_.worldM1Port;
     egressConfig.route_json = config_.worldM1RouteJson;
-    // 本网关身份（多网关批：self_name/请求号基址按其派生；单网关缺省 0 = 兼容）。
+    // This gateway's identity (multi-gateway batch: self_name / request-id
+    // base derive from it; single-gateway default 0 = compatibility).
     egressConfig.gateway_id = config_.gatewayId;
     m1Egress_ = makeM1Egress(std::move(egressConfig));
     if (!m1Egress_->start()) {
@@ -48,7 +51,8 @@ void MessageRouter::start() {
     if (m1Egress_ && deliverToClient_) {
         setDeliverToClient(deliverToClient_);
     }
-    // 路由失效出口（start 前装配 → egress 晚建后重装，同 setDeliverToClient 序）。
+    // Route-invalidation outlet (assembled before start → reinstalled once
+    // the egress is built late, same ordering as setDeliverToClient).
     if (m1Egress_ && routeInvalidate_) {
         setRouteInvalidate(routeInvalidate_);
     }
@@ -62,11 +66,14 @@ void MessageRouter::stop() {
         m1Egress_->stop();
         m1Egress_.reset();
     }
-    // 摘除宿主回调（audit M1 stop 排空面）：Base 前递/应答面经宿主网关的
-    // 会话表与入口线程落地面，停机后晚到的 forwardToBaseApp 调用必须惰性
-    // （face absent 丢弃），不得再进宿主引用面。deliverToClient_ 不在此摘——
-    // 它只由本路由器自有 M1 出口泵触发（stop 已随 m1Egress_ 拆除），且
-    // start 契约保留宿主 start 前装配的下行出口。
+    // Detach the host callbacks (audit M1 stop drain surface): the Base
+    // forwarding / response faces go through the host gateway's session
+    // table and ingress-thread landing surface, so a late forwardToBaseApp
+    // call after shutdown must be lazy (discard when the face is absent) and
+    // must not re-enter the host reference surface. deliverToClient_ is not
+    // detached here — it is triggered only by this router's own M1 egress
+    // pump (already torn down with m1Egress_ at stop), and the start contract
+    // preserves a downstream outlet assembled by the host before start.
     forwardToBase_ = nullptr;
     baseResponse_ = nullptr;
 }
@@ -90,12 +97,16 @@ void MessageRouter::forwardToWorld(
                        + std::to_string(sessionId) + " (M1 egress degraded)");
         return;
     }
-    // 路由提示（多 cell 批）：RouteSnapshot 的当前 cell/空间映入 932 信封——
-    // World 管理端据空间归属把模拟输入路由到当前 cell（0 = 未带，按首就绪回退）。
+    // Route hints (multi-cell batch): map the RouteSnapshot's current
+    // cell/space into the 932 envelope — the World manager routes simulation
+    // input to the current cell by space ownership (0 = not carried, fall
+    // back to the first ready one).
     if (!m1Egress_->forwardIntent(sessionId, message, routeSnapshot.spaceId,
                                   routeSnapshot.cellId, routeSnapshot.cellHost,
                                   routeSnapshot.cellPort)) {
-        // 不可前递（非五族意图——如断连通知，cell 感知面随契约后续批收口）
+        // Unforwardable (not one of the five intent families — e.g. a
+        // disconnect notification; the cell-aware surface closes out in a
+        // later contract batch)
         glog().info("Gateway dropped unforwardable world message for session "
                     + std::to_string(sessionId));
     }
@@ -122,10 +133,13 @@ void MessageRouter::setBaseForwarding(
 
 void MessageRouter::setDeliverToClient(
     std::function<void(SessionID, const std::vector<uint8_t>&)> fn) {
-    // 保留宿主在 start 前设置的出口，重启路由器后也需重新装配。
+    // Keep the outlet the host set before start; it must also be reassembled
+    // after a router restart.
     deliverToClient_ = std::move(fn);
-    // 939 下行出口：M1 出口解字段 → 本回调（宿主泵线程）→ 入口投递队列。
-    // egress 降级时闭包不装——World 回带只落 observability 计数。
+    // 939 downstream outlet: M1 egress decodes fields → this callback (host
+    // pump thread) → ingress handoff queue. The closure is not installed when
+    // the egress is degraded — a World return then only lands in observability
+    // counters.
     if (!m1Egress_) {
         return;
     }
@@ -137,8 +151,10 @@ void MessageRouter::setDeliverToClient(
 }
 
 void MessageRouter::setRouteInvalidate(RouteInvalidateFn fn) {
-    // 路由失效出口（2001 应答 → 宿主作废会话路由缓存）。egress 降级时闭包
-    // 不装——无 M1 链路即无 2001 来源，宿主侧缓存重解析面不受影响。
+    // Route-invalidation outlet (2001 response → the host voids the session
+    // route cache). The closure is not installed when the egress is degraded
+    // — with no M1 link there is no 2001 source, and the host-side cache
+    // re-resolution surface is unaffected.
     routeInvalidate_ = std::move(fn);
     if (!m1Egress_) {
         return;
@@ -156,9 +172,12 @@ RouteSnapshot MessageRouter::buildDefaultRoute() const {
     routeSnapshot.instanceId = 1;
     routeSnapshot.spaceId = 1;
     routeSnapshot.routeVersion = 1;
-    // 路由名目留存（路由解析面与快照消费方仍按 url 标认 world 落点）；
-    // M1 出口单端点直连（cellId=0 = 未带提示）——World 管理端按空间归属
-    // 路由（spaceId 提示入 932 信封），无可服务归属时首就绪回退。
+    // Keep the route name entry (the route-resolution surface and snapshot
+    // consumers still mark the world landing point by url); the M1 egress
+    // connects directly to a single endpoint (cellId=0 = no hint carried) —
+    // the World manager routes by space ownership (spaceId hint into the 932
+    // envelope), falling back to the first ready one with no servable
+    // ownership.
     routeSnapshot.worldServerUrl = config_.worldUrl;
     return routeSnapshot;
 }

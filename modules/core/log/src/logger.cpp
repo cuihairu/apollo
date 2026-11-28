@@ -1,6 +1,6 @@
 /**
  * @file logger.cpp
- * @brief 标准日志器实现
+ * @brief Standard logger implementation
  */
 
 #include "apollo/core/log/logger.hpp"
@@ -11,7 +11,7 @@ namespace core {
 namespace log {
 
 //==============================================================================
-// Logger 实现
+// Logger implementation
 //==============================================================================
 
 Logger::Logger(std::string name, LogLevel level)
@@ -21,20 +21,20 @@ Logger::Logger(std::string name, LogLevel level)
 }
 
 void Logger::log(const LogRecord& record) {
-    // 检查级别
+    // Check level
     if (!isEnabled(record.getLevel())) {
         return;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // 创建副本并设置日志器名称
+    // Make a copy and set the logger name
     LogRecord newRecord = record;
     if (newRecord.getLoggerName().empty()) {
         newRecord.setLoggerName(name_);
     }
 
-    // 发送到所有追加器
+    // Send to all appenders
     for (auto& appender : appenders_) {
         if (appender->isEnabled(record.getLevel())) {
             appender->append(newRecord);
@@ -56,7 +56,7 @@ void Logger::addAppender(IAppenderPtr appender) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // 检查是否已存在
+    // Check whether it already exists
     auto it = std::find(appenders_.begin(), appenders_.end(), appender);
     if (it == appenders_.end()) {
         appenders_.push_back(appender);

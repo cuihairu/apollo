@@ -1,18 +1,21 @@
-// §3.2 Phase A 工程面实现——patch 目录读 + hash 校验。
-// manifest 驱动逐条目：源 hash 必过（不过 = 拒载）；字节码 hash / format_sig
-// 不过 = 丢字节码留源码（产物回退仍可用，同 §3.5 版本头纪律）。
+// §3.2 Phase A engineering implementation — patch directory reads + hash
+// validation. Manifest-driven per entry: the source hash must pass (failure =
+// reject load); a bytecode hash / format_sig failure = discard the bytecode and
+// keep the source (artifact fallback still works, same version-header discipline
+// as §3.5).
 
 #include "apollo/script/patch_loader.hpp"
 
 #include <fstream>
 #include <sstream>
 
-#include "apollo/script/lua_bytecode_cache.hpp"  // load_manifest / fnv1a64 / bytecode_format_signature
+#include "apollo/script/lua_bytecode_cache.hpp"  // load_manifest / fnv1a64 /
+                                                  // bytecode_format_signature
 
 namespace apollo::script {
 namespace {
 
-// 字节文件读取（同 script_runtime read_bytes_file 形态；文件级私有）。
+// Byte file read (same shape as script_runtime's read_bytes_file; file-local).
 bool read_bytes(const std::string& path, std::vector<std::uint8_t>& out) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -42,7 +45,8 @@ PatchLoadResult load_patch_directory(const std::string& dir) {
     PatchLoadResult result;
     std::vector<ManifestEntry> manifest = load_manifest(dir + "/manifest");
     if (manifest.empty()) {
-        // manifest 缺失/全坏行 = 整体错误（控制面须感知目录不可装载）。
+        // Manifest missing or all lines bad = overall error (the control plane must
+        // be aware the directory cannot be loaded).
         result.errors.push_back("manifest: missing or empty in " + dir);
         return result;
     }
@@ -64,8 +68,10 @@ PatchLoadResult load_patch_directory(const std::string& dir) {
         m.source = std::move(source);
         std::vector<std::uint8_t> bytes;
         if (read_bytes(dir + "/" + e.name + ".luac", bytes)) {
-            // 字节码产物双校验：整块 hash（损坏）与版本头（跨 Lua 小版本）。
-            // 任一不符 = 丢字节码留源码（产物回退仍可用，不整体拒载）。
+            // Double validation of the bytecode artifact: whole-block hash
+            // (corruption) and version header (cross Lua minor versions).
+            // Either mismatch = discard the bytecode and keep the source
+            // (artifact fallback still works; no wholesale load rejection).
             if (e.bytecode_hash == fnv1a64(bytes.data(), bytes.size()) &&
                 e.format_sig == bytecode_format_signature()) {
                 m.bytecode = std::move(bytes);

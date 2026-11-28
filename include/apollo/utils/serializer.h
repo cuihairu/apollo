@@ -12,7 +12,7 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// 字节序转换
+// Byte-order conversion
 //==============================================================================
 
 inline bool isLittleEndian() {
@@ -60,7 +60,7 @@ inline T networkToHost(T value) {
 }
 
 //==============================================================================
-// BinaryWriter - 二进制写入器
+// BinaryWriter - binary writer
 //==============================================================================
 
 class BinaryWriter {
@@ -70,7 +70,7 @@ public:
         buffer_.reserve(reserved);
     }
 
-    // 写入基础类型
+    // Write a primitive type
     template<typename T>
     void write(T value) {
         static_assert(std::is_trivially_copyable_v<T>, "Type must be trivially copyable");
@@ -79,19 +79,19 @@ public:
         buffer_.insert(buffer_.end(), data, data + sizeof(T));
     }
 
-    // 写入字节数组
+    // Write a byte array
     void writeBytes(const void* data, size_t length) {
         const char* ptr = static_cast<const char*>(data);
         buffer_.insert(buffer_.end(), ptr, ptr + length);
     }
 
-    // 写入字符串（带长度前缀）
+    // Write a string (length-prefixed)
     void writeString(const std::string& str) {
         write(static_cast<uint32_t>(str.size()));
         writeBytes(str.data(), str.size());
     }
 
-    // 写入定长字符串
+    // Write a fixed-length string
     void writeFixedString(const std::string& str, size_t maxLength) {
         size_t len = std::min(str.size(), maxLength);
         writeBytes(str.data(), len);
@@ -100,12 +100,12 @@ public:
         }
     }
 
-    // 写入布尔值
+    // Write a boolean
     void writeBool(bool value) {
         buffer_.push_back(value ? 1 : 0);
     }
 
-    // 写入浮点数
+    // Write a float
     void writeFloat(float value) {
         uint32_t bits;
         std::memcpy(&bits, &value, sizeof(bits));
@@ -118,7 +118,7 @@ public:
         write(bits);
     }
 
-    // 写入容器
+    // Write a container
     template<typename T>
     void writeVector(const std::vector<T>& vec) {
         write(static_cast<uint32_t>(vec.size()));
@@ -127,27 +127,27 @@ public:
         }
     }
 
-    // 模板递归终止条件
+    // Template recursion terminator
     void write() {}
 
-    // 可变参数写入
+    // Variadic write
     template<typename T, typename... Args>
     void write(T first, Args... args) {
         write(first);
         write(args...);
     }
 
-    // 获取缓冲区
+    // Buffer access
     const std::vector<char>& buffer() const { return buffer_; }
     std::vector<char>& buffer() { return buffer_; }
 
-    // 清空
+    // Clear
     void clear() { buffer_.clear(); }
 
-    // 获取大小
+    // Size
     size_t size() const { return buffer_.size(); }
 
-    // 获取数据指针
+    // Data pointer
     const char* data() const { return buffer_.data(); }
 
 private:
@@ -155,7 +155,7 @@ private:
 };
 
 //==============================================================================
-// BinaryReader - 二进制读取器
+// BinaryReader - binary reader
 //==============================================================================
 
 class BinaryReader {
@@ -167,14 +167,14 @@ public:
     BinaryReader(const std::vector<char>& buffer)
         : data_(buffer.data()), size_(buffer.size()) {}
 
-    // 设置数据
+    // Set the data
     void setData(const void* data, size_t size) {
         data_ = static_cast<const char*>(data);
         size_ = size;
         pos_ = 0;
     }
 
-    // 读取基础类型
+    // Read a primitive type
     template<typename T>
     bool read(T& value) {
         static_assert(std::is_trivially_copyable_v<T>, "Type must be trivially copyable");
@@ -188,7 +188,7 @@ public:
         return true;
     }
 
-    // 读取字节数组
+    // Read a byte array
     bool readBytes(void* buffer, size_t length) {
         if (pos_ + length > size_) {
             return false;
@@ -198,7 +198,7 @@ public:
         return true;
     }
 
-    // 读取字符串
+    // Read a string
     bool readString(std::string& str) {
         uint32_t len;
         if (!read(len)) {
@@ -212,7 +212,7 @@ public:
         return true;
     }
 
-    // 读取定长字符串
+    // Read a fixed-length string
     bool readFixedString(std::string& str, size_t maxLength) {
         if (pos_ + maxLength > size_) {
             return false;
@@ -226,7 +226,7 @@ public:
         return true;
     }
 
-    // 读取布尔值
+    // Read a boolean
     bool readBool(bool& value) {
         if (pos_ >= size_) {
             return false;
@@ -235,7 +235,7 @@ public:
         return true;
     }
 
-    // 读取浮点数
+    // Read a float
     bool readFloat(float& value) {
         uint32_t bits;
         if (!read(bits)) {
@@ -254,7 +254,7 @@ public:
         return true;
     }
 
-    // 读取容器
+    // Read a container
     template<typename T>
     bool readVector(std::vector<T>& vec) {
         uint32_t size;
@@ -270,7 +270,7 @@ public:
         return true;
     }
 
-    // 跳过字节
+    // Skip bytes
     bool skip(size_t bytes) {
         if (pos_ + bytes > size_) {
             return false;
@@ -279,10 +279,10 @@ public:
         return true;
     }
 
-    // 获取当前位置
+    // Current position
     size_t position() const { return pos_; }
 
-    // 设置位置
+    // Set position
     bool seek(size_t pos) {
         if (pos > size_) {
             return false;
@@ -291,13 +291,13 @@ public:
         return true;
     }
 
-    // 是否还有数据
+    // Whether data remains
     bool hasRemaining() const { return pos_ < size_; }
 
-    // 剩余字节数
+    // Remaining byte count
     size_t remaining() const { return size_ - pos_; }
 
-    // 是否到达末尾
+    // Whether at the end
     bool eos() const { return pos_ >= size_; }
 
 private:
@@ -307,19 +307,19 @@ private:
 };
 
 //==============================================================================
-// 协议编解码辅助类
+// Protocol codec helpers
 //==============================================================================
 
 class ProtocolCodec {
 public:
-    // 编码消息头
+    // Encode a message header
     static void encodeHeader(BinaryWriter& writer, uint16_t msgId, uint32_t seq = 0) {
         writer.write(msgId);
         writer.write(seq);
-        writer.write(static_cast<uint32_t>(0)); // 占位：body长度
+        writer.write(static_cast<uint32_t>(0)); // placeholder: body length
     }
 
-    // 补充消息体长度
+    // Fill in the body length
     static void fillBodyLength(std::vector<char>& buffer, size_t headerSize) {
         if (buffer.size() < headerSize + 4) {
             return;
@@ -329,7 +329,7 @@ public:
         std::memcpy(buffer.data() + headerSize - 4, &bodyLen, 4);
     }
 
-    // 解码消息头
+    // Decode a message header
     static bool decodeHeader(BinaryReader& reader, uint16_t& msgId, uint32_t& seq, uint32_t& bodyLen) {
         if (!reader.read(msgId)) return false;
         if (!reader.read(seq)) return false;
@@ -337,7 +337,7 @@ public:
         return true;
     }
 
-    // 计算校验和（简单异或校验）
+    // Compute a checksum (simple XOR)
     static uint8_t calculateChecksum(const void* data, size_t size) {
         const uint8_t* ptr = static_cast<const uint8_t*>(data);
         uint8_t checksum = 0;
@@ -347,7 +347,7 @@ public:
         return checksum;
     }
 
-    // CRC16 校验
+    // CRC16 checksum
     static uint16_t calculateCRC16(const void* data, size_t size) {
         const uint8_t* ptr = static_cast<const uint8_t*>(data);
         uint16_t crc = 0xFFFF;
@@ -366,12 +366,12 @@ public:
 };
 
 //==============================================================================
-// Varint 编码（变长整数编码）
+// Varint encoding (variable-length integer encoding)
 //==============================================================================
 
 class Varint {
 public:
-    // 编码 uint32_t
+    // Encode uint32_t
     static size_t encodeUInt32(uint32_t value, char* output) {
         char* p = output;
         while (value > 0x7F) {
@@ -382,7 +382,7 @@ public:
         return p - output;
     }
 
-    // 解码 uint32_t
+    // Decode uint32_t
     static bool decodeUInt32(const char* input, size_t size, uint32_t& value, size_t& bytesConsumed) {
         value = 0;
         bytesConsumed = 0;
@@ -398,10 +398,10 @@ public:
             }
             shift += 7;
         }
-        return false; // 无效的 varint
+        return false; // invalid varint
     }
 
-    // 编码 uint64_t
+    // Encode uint64_t
     static size_t encodeUInt64(uint64_t value, char* output) {
         char* p = output;
         while (value > 0x7F) {
@@ -412,7 +412,7 @@ public:
         return p - output;
     }
 
-    // 解码 uint64_t
+    // Decode uint64_t
     static bool decodeUInt64(const char* input, size_t size, uint64_t& value, size_t& bytesConsumed) {
         value = 0;
         bytesConsumed = 0;
@@ -428,10 +428,10 @@ public:
             }
             shift += 7;
         }
-        return false; // 无效的 varint
+        return false; // invalid varint
     }
 
-    // 计算编码后的字节数
+    // Encoded byte count
     static size_t encodedSizeUInt32(uint32_t value) {
         if (value < (1U << 7)) {
             return 1;
@@ -472,34 +472,34 @@ public:
 };
 
 //==============================================================================
-// ZigZag 编码（有符号整数编码）
+// ZigZag encoding (signed integer encoding)
 //==============================================================================
 
 class ZigZag {
 public:
-    // 编码 int32_t
+    // Encode int32_t
     static uint32_t encode32(int32_t value) {
         return (static_cast<uint32_t>(value) << 1) ^ (value >> 31);
     }
 
-    // 解码 int32_t
+    // Decode int32_t
     static int32_t decode32(uint32_t value) {
         return (value >> 1) ^ -static_cast<int32_t>(value & 1);
     }
 
-    // 编码 int64_t
+    // Encode int64_t
     static uint64_t encode64(int64_t value) {
         return (static_cast<uint64_t>(value) << 1) ^ (value >> 63);
     }
 
-    // 解码 int64_t
+    // Decode int64_t
     static int64_t decode64(uint64_t value) {
         return (value >> 1) ^ -static_cast<int64_t>(value & 1);
     }
 };
 
 //==============================================================================
-// BitWriter - 位级写入器
+// BitWriter - bit-level writer
 //==============================================================================
 
 class BitWriter {
@@ -507,7 +507,7 @@ public:
     BitWriter() = default;
     explicit BitWriter(size_t reserved) : buffer_(reserved) {}
 
-    // 写入单个位
+    // Write a single bit
     void writeBit(bool bit) {
         if (bitCount_ == 8) {
             flush();
@@ -518,28 +518,28 @@ public:
         bitCount_++;
     }
 
-    // 写入多个位
+    // Write multiple bits
     void writeBits(uint32_t value, int numBits) {
         for (int i = numBits - 1; i >= 0; --i) {
             writeBit((value >> i) & 1);
         }
     }
 
-    // 写入变长整数
+    // Write a varint
     void writeVarint(uint32_t value) {
         char buffer[5];
         size_t size = Varint::encodeUInt32(value, buffer);
         writeBytes(buffer, size);
     }
 
-    // 写入字节数据（对齐到字节边界）
+    // Write byte data (aligned to a byte boundary)
     void writeBytes(const void* data, size_t length) {
         align();
         const char* ptr = static_cast<const char*>(data);
         buffer_.insert(buffer_.end(), ptr, ptr + length);
     }
 
-    // 写入字符串
+    // Write a string
     void writeString(const std::string& str) {
         align();
         BinaryWriter writer;
@@ -547,7 +547,7 @@ public:
         writeBytes(writer.data(), writer.size());
     }
 
-    // 对齐到字节边界
+    // Align to a byte boundary
     void align() {
         if (bitCount_ > 0) {
             buffer_.push_back(currentByte_);
@@ -556,7 +556,7 @@ public:
         }
     }
 
-    // 获取缓冲区
+    // Buffer access
     const std::vector<char>& buffer() const {
         return buffer_;
     }
@@ -588,7 +588,7 @@ private:
 };
 
 //==============================================================================
-// BitReader - 位级读取器
+// BitReader - bit-level reader
 //==============================================================================
 
 class BitReader {
@@ -604,7 +604,7 @@ public:
         bitPos_ = 0;
     }
 
-    // 读取单个位
+    // Read a single bit
     bool readBit(bool& bit) {
         if (pos_ >= size_) {
             return false;
@@ -618,7 +618,7 @@ public:
         return true;
     }
 
-    // 读取多个位
+    // Read multiple bits
     bool readBits(uint32_t& value, int numBits) {
         value = 0;
         for (int i = 0; i < numBits; ++i) {
@@ -631,7 +631,7 @@ public:
         return true;
     }
 
-    // 读取变长整数
+    // Read a varint
     bool readVarint(uint32_t& value) {
         align();
         size_t consumed;
@@ -639,7 +639,7 @@ public:
         pos_ += consumed;
     }
 
-    // 读取字节数据（对齐到字节边界）
+    // Read byte data (aligned to a byte boundary)
     bool readBytes(void* buffer, size_t length) {
         align();
         if (pos_ + length > size_) {
@@ -650,7 +650,7 @@ public:
         return true;
     }
 
-    // 对齐到字节边界
+    // Align to a byte boundary
     void align() {
         if (bitPos_ > 0) {
             pos_++;
@@ -669,7 +669,7 @@ private:
 };
 
 //==============================================================================
-// 辅助宏：定义可序列化结构体
+// Helper macros: defining serializable structs
 //==============================================================================
 
 #define SERIALIZE_BEGIN() \

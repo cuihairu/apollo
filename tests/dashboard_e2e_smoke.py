@@ -1,14 +1,17 @@
-"""DASH-1 阶段3 e2e：真 world 进程起 dashboard 浏览器面 HTTP 断言。
+"""DASH-1 phase 3 e2e: HTTP assertions against the dashboard browser surface
+of a real world process.
 
-验证点：
-1. world --dashboard-port 0（内核分配）起，stdout 报出实际监听端口。
-2. GET / 200 text/html：内嵌单页骨架（标题「Apollo 状态」+ 轮询脚本
-   setInterval + 日志尾渲染 pre 面）——浏览器面可加载。
-3. GET /api/state 200 application/json：六键（process/links/orders/fleet/
-   script/load）真实形状。
-4. GET /nope 404（未路由显形）。
-5. token 面：--dashboard-token 设置后无 Authorization → 401，带正确
-   Bearer → 200。
+Verification points:
+1. world starts with --dashboard-port 0 (kernel-assigned) and reports the
+   actual listening port on stdout.
+2. GET / 200 text/html: the embedded single-page skeleton (the "Apollo
+   status" title + the setInterval polling script + the log-tail pre
+   surface) — the browser surface loads.
+3. GET /api/state 200 application/json: real shapes for the six keys
+   (process/links/orders/fleet/script/load).
+4. GET /nope 404 (unrouted requests surface explicitly).
+5. token surface: with --dashboard-token set, no Authorization → 401; a
+   correct Bearer → 200.
 """
 import json
 import os
@@ -23,7 +26,8 @@ import time
 
 
 def free_port():
-    """分配一枚当前空闲 TCP 端口（bind :0 读回，随即关闭——极小竞态可接受）。"""
+    """Allocate a currently free TCP port (bind :0 to read it back, then close
+    immediately — a tiny race is acceptable)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
@@ -67,7 +71,7 @@ def stop(process):
 
 
 def http_get(host, port, path, token=None):
-    """返回 (status, headers, body)。"""
+    """Return (status, headers, body)."""
     with socket.create_connection((host, port), timeout=5) as sock:
         sock.settimeout(5)
         req = (f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
@@ -101,17 +105,20 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="apollo_dashboard_e2e_") as d:
             root = pathlib.Path(d)
-            # world 需要 route 表；m1-port 0 也让内核分配，避免端口冲突。
+            # world needs a route table; m1-port 0 is also kernel-assigned to avoid port clashes.
             dash_port = free_port()
             args = ["--m1-port", "0", "--dashboard-port", str(dash_port)]
-            # world 的 route 表来自编译期宏（APOLLO_WORLD_APP_CONTRACT_ROUTE_JSON），
-            # 无需 --route-json。m1-port 0 = 内核分配；dashboard 用空闲实端口
-            #（0 在 world 面 = 关，不能用内核分配）。
+            # world's route table comes from a compile-time macro
+            # (APOLLO_WORLD_APP_CONTRACT_ROUTE_JSON), so --route-json is not
+            # needed. m1-port 0 = kernel-assigned; the dashboard uses a real
+            # free port (0 on the world surface means off, so no kernel
+            # assignment there).
             world, _ = start(world_binary, args, root,
                              ["Dashboard listening on"])
-            # start() 已等待 "Dashboard listening on" 标记；端口由 free_port 分配。
-            # 实际绑定端口以 start 返回的输出为准（跨检查 stdout）。
-            # 1. 首页
+            # start() already waited for the "Dashboard listening on" marker;
+            # the port was assigned by free_port. The actually bound port is
+            # whatever start's output reports (checked across stdout).
+            # 1. Home page
             status, headers, body = http_get("127.0.0.1", dash_port, "/")
             assert status == 200, f"GET / status {status}"
             assert "text/html" in headers.get("content-type", ""), headers
@@ -119,7 +126,7 @@ def main():
             assert "setInterval" in body, "real-time refresh script missing"
             assert "log_tail" in body, "log tail renderer missing"
 
-            # 2. 状态 JSON
+            # 2. State JSON
             status, headers, body = http_get("127.0.0.1", dash_port, "/api/state")
             assert status == 200, f"GET /api/state status {status}"
             assert "application/json" in headers.get("content-type", ""), headers
@@ -135,7 +142,7 @@ def main():
             stop(world)
             world = None
 
-            # 4. token 面（重启带 token）
+            # 4. Token surface (restart with a token)
             dash_port2 = free_port()
             world2, _ = start(world_binary,
                               ["--m1-port", "0", "--dashboard-port", str(dash_port2),

@@ -1,14 +1,18 @@
 #pragma once
 
-// WebSocket 升级握手（net M1 内核之上的纯编解码件——零 socket 零线程，
-// 传输与生命周期归宿主泵；gateway 游戏入口与 interfaces HTTP 升级路由
-// 各自驱动本件，不在本件内置连接模型）。
+// WebSocket upgrade handshake (a pure codec on top of the net M1 core — no
+// sockets, no threads; transport and lifetime belong to the host pump). The
+// gateway game entry and the interfaces HTTP upgrade route each drive this
+// piece; it does not embed a connection model.
 //
-// RFC 6455 §4.2 服务端面：增量喂入升级请求字节，攒到头部终止
-// （\r\n\r\n）即就绪；解析只提取字段，合法性判据独立
-// （is_valid_upgrade）——解析成功 ≠ 升级合法，非法升级由调用方以
-// make_reject_response 显式拒绝（升级路由上不降级成普通 HTTP）。
-// 应答只产字节：发出去归传输层（TCP/TLS 同一缝）。
+// RFC 6455 §4.2 server side: feed upgrade request bytes incrementally; once
+// the header terminator (\r\n\r\n) is accumulated, the parser is ready.
+// Parsing only extracts fields; validity is a separate criterion
+// (is_valid_upgrade) — parse success ≠ legal upgrade. The caller must reject
+// illegal upgrades explicitly with make_reject_response (the upgrade route
+// never falls back to plain HTTP).
+// Responses are just bytes: sending them belongs to the transport layer
+// (same seam for TCP/TLS).
 
 #include <cstddef>
 #include <cstdint>
@@ -17,35 +21,37 @@
 
 namespace apollo::net::ws {
 
-// Sec-WebSocket-Accept（RFC 6455 §4.2.2：SHA-1(key + GUID) 的 base64）。
-// 空 key 或摘要失败返回空串——不产出假应答。
+// Sec-WebSocket-Accept (RFC 6455 §4.2.2: base64 of SHA-1(key + GUID)).
+// An empty key or a digest failure returns an empty string — no fake responses.
 std::string compute_accept_key(const std::string& client_key);
 
 struct UpgradeRequest {
-    std::string method;             // 请求行第一段（须 GET）
-    std::string path;               // 请求行第二段（升级路由判据）
+    std::string method;             // first request-line segment (must be GET)
+    std::string path;               // second request-line segment (upgrade route criterion)
     std::string key;                // Sec-WebSocket-Key
-    int version = 0;                // Sec-WebSocket-Version（须 13）
-    bool upgrade_websocket = false; // Upgrade 头值含 websocket（大小写不敏感）
-    bool connection_upgrade = false;  // Connection 头 token 列表含 upgrade
+    int version = 0;                // Sec-WebSocket-Version (must be 13)
+    bool upgrade_websocket = false; // Upgrade header value contains websocket (case-insensitive)
+    bool connection_upgrade = false;  // Connection header token list contains upgrade
 };
 
 class HandshakeParser {
 public:
     enum class State { kNeedMore, kReady, kBad };
 
-    // 增量喂入：攒到头部终止即 kReady（后续字节归帧层——本解析器只吃
-    // 头部）；超上限或请求行/头部行不可解析 → kBad。
+    // Incremental feed: once the header terminator is accumulated the state is
+    // kReady (subsequent bytes belong to the frame layer — this parser eats
+    // headers only); over the cap or an unparseable request/header line → kBad.
     State feed(const std::uint8_t* data, std::size_t size);
     State feed(const std::vector<std::uint8_t>& data) {
         return feed(data.data(), data.size());
     }
 
-    // 头部之后的字节（与头部同 chunk 粘发的帧字节）经此移交帧层——
-    // 仅 kReady 后有意义，后续 feed 续入残余；取走即清。
+    // Bytes after the header (frame bytes sent in the same chunk as the
+    // header) are handed to the frame layer here — meaningful only after
+    // kReady; later feeds append to the remainder; taking it clears it.
     std::vector<std::uint8_t> take_remainder();
 
-    // 仅 kReady 后有效。
+    // Valid only after kReady.
     const UpgradeRequest& request() const { return request_; }
 
     void reset();
@@ -58,15 +64,17 @@ private:
     bool done_ = false;
 };
 
-// 升级合法性判据（RFC 6455 §4.2.1）：GET、24 位 base64 key、版本 13、
-// Upgrade: websocket、Connection 含 upgrade token。解析层字段齐全 +
-// 本判据通过 = 可受理升级。
+// Upgrade validity criteria (RFC 6455 §4.2.1): GET, a 24-character base64
+// key, version 13, Upgrade: websocket, and Connection containing the upgrade
+// token. Complete fields from the parse layer + passing these criteria =
+// the upgrade can be accepted.
 bool is_valid_upgrade(const UpgradeRequest& request);
 
-// 101 应答（含算出的 Sec-WebSocket-Accept）。
+// The 101 response (including the computed Sec-WebSocket-Accept).
 std::vector<std::uint8_t> make_accept_response(const std::string& client_key);
 
-// 400 拒绝应答（升级路由上不降级：拒绝即断连语义，body 带原因）。
+// The 400 rejection response (no fallback on the upgrade route: rejection
+// means disconnect, with the reason carried in the body).
 std::vector<std::uint8_t> make_reject_response(const std::string& reason);
 
 }  // namespace apollo::net::ws

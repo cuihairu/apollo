@@ -5,8 +5,10 @@
 namespace gateway {
 
 SessionManager::SessionManager(std::uint32_t gateway_id) {
-    // 会话号基址含网关身份域（多网关同面共存：两网关各自从 1 起会在 World 会话
-    // 表互撞；单网关 gateway_id 0 基址 1 = 兼容旧编号）。
+    // The session id base carries the gateway identity domain (multi-gateway
+    // coexistence on one plane: two gateways both starting from 1 would collide
+    // in the World session table; single gateway gateway_id 0 base 1 = legacy
+    // numbering compatibility).
     nextSessionId_.store(gateway_id_base(gateway_id));
 }
 
@@ -86,9 +88,12 @@ void SessionManager::updateHeartbeat(SessionID sessionId) {
 }
 
 bool SessionManager::acceptUplinkSequence(SessionID sessionId, uint64_t sequence) {
-    // 重复/乱序规则（L51）：按会话记水位。0 = 无序语义占位头（直通不推
-    // 水位——占位帧不参与去重）；≤ 水位 = 重放/重复拒收；> 水位 = 受理并
-    // 推进（gap = 流传输丢帧空洞，容忍不停链）。
+    // Duplicate/out-of-order rule (L51): track a watermark per session.
+    // 0 = no-sequence placeholder header (passes through without advancing the
+    // watermark -- placeholder frames do not take part in dedup); <= watermark =
+    // replay/duplicate, rejected; > watermark = accepted and advanced
+    // (gap = a dropped-frame hole in stream transport, tolerated without
+    // stalling the chain).
     if (sequence == 0) {
         return true;
     }
@@ -96,20 +101,21 @@ bool SessionManager::acceptUplinkSequence(SessionID sessionId, uint64_t sequence
 
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end()) {
-        return true;  // 未知会话：分发层自会拒（此处不越权吞帧）
+        return true;  // unknown session: the dispatch layer rejects it anyway (do not overstep by swallowing frames here)
     }
     auto& session = *it->second;
     if (sequence <= session.uplinkSeqWatermark) {
         ++duplicateUplinkFrames_;
-        return false;  // 重放/重复：拒收
+        return false;  // replay/duplicate: rejected
     }
     session.uplinkSeqWatermark = sequence;
     return true;
 }
 
 uint64_t SessionManager::nextBindGeneration(SessionID sessionId) {
-    // 会话绑定代次取号（L116 session_version 源；保留会话重连重绑即 +1，
-    // 未知会话 = 0——绑定面只对在册会话发号）。
+    // Session binding generation issue (L116 session_version source; +1 on each
+    // rebind of a retained session; 0 for an unknown session -- the binding
+    // plane only issues numbers for registered sessions).
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end()) {
@@ -193,7 +199,7 @@ std::vector<SessionID> SessionManager::checkTimeouts(int timeoutMs) {
 
     for (auto& pair : sessions_) {
         if (pair.second->state == SessionState::DISCONNECTED) {
-            continue;  // 保留态不吃心跳超时（checkRetentions 单独裁决）
+            continue;  // retained state is exempt from the heartbeat timeout (checkRetentions rules it separately)
         }
         int64_t elapsed = now - pair.second->lastHeartbeatMs;
         if (elapsed > timeoutMs) {
@@ -210,11 +216,11 @@ bool SessionManager::markDisconnected(SessionID sessionId) {
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end() || it->second->playerId == 0 ||
         it->second->state == SessionState::DISCONNECTED) {
-        return false;  // 不存在/未认证/已在保留态：无可保留
+        return false;  // missing / unauthenticated / already retained: nothing to retain
     }
     it->second->state = SessionState::DISCONNECTED;
     it->second->disconnectedAtMs = getCurrentTimeMs();
-    it->second->connectionId = 0;  // 无活传输可投（sendToClient 落地丢弃）
+    it->second->connectionId = 0;  // no live transport to deliver to (sendToClient drops at its landing point)
     return true;
 }
 
@@ -224,10 +230,10 @@ bool SessionManager::resumeSession(SessionID sessionId, ConnectionID connectionI
 
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end() || it->second->state != SessionState::DISCONNECTED) {
-        return false;  // 不存在/非保留态（已恢复或已销毁）
+        return false;  // missing / not retained (already resumed or already destroyed)
     }
     if (retentionMs <= 0 || getCurrentTimeMs() - it->second->disconnectedAtMs > retentionMs) {
-        return false;  // 窗已过（到期销毁竞态下也守门）
+        return false;  // window expired (also guards the expiry-destruction race)
     }
     it->second->connectionId = connectionId;
     it->second->state = it->second->routeSnapshot.isAssigned() ? SessionState::IN_GAME

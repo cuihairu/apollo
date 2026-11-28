@@ -1,18 +1,19 @@
-// BI 分流 tap 测试（BiTapTests，P3-3 余项批）。
+// BI split tap tests (BiTapTests, P3-3 remainder batch).
 //
-// 覆盖（apps/logger/include/logger/bi_tap.hpp 头注；logging.md §5
-// collector 职责 + attribute-sync §8.2 BI 旁路）：
-//   1. cat 白名单过滤 + 原文透传逐位（非白名单零状态直返）；
-//   2. 确定性采样：每 N 条命中保 1（首条恒保），计数面 exported/
-//      sampled_out 对账；
-//   3. 缺省关：空 dir = enabled false，observe 无状态不落盘；
-//   4. open 失败降级：dir 为常规文件 = open false，observe 无害；
-//   5. 解析面：cat 白名单逗号解析（空白段剥离/空段跳过）+ 采样率
-//      （未设/空/坏值/0 归 1）。
+// Coverage (header note in apps/logger/include/logger/bi_tap.hpp; logging.md §5
+// collector duties + attribute-sync §8.2 BI bypass):
+//   1. cat whitelist filtering + byte-identical raw pass-through (non-whitelisted returns immediately with no state);
+//   2. Deterministic sampling: keep 1 of every N hits (first always kept), counters exported/
+//      sampled_out reconciled;
+//   3. Off by default: empty dir = enabled false, observe writes nothing and holds no state;
+//   4. open-failure degradation: dir is a regular file = open false, observe harmless;
+//   5. Parsing face: comma-parsed cat whitelist (trim whitespace segments / skip empty segments) + sample rate
+//      (unset/empty/bad value/0 maps to 1).
 //
-// Windows 口径（CI 实证两坑）：BiTap binary 打开无换行翻译（原文逐位
-// 含 Windows）；断言毕先出作用域析构关句柄，再 remove_all——句柄存活
-// 期删目录抛 filesystem_error（未捕获 = fastfail 0xc0000409）。
+// Windows contract (two pitfalls proven in CI): BiTap opens the file in binary mode with no newline translation
+// (raw bytes preserved byte-identical on Windows too); after assertions, let the scope end so the handle is
+// destroyed before remove_all -- deleting a directory while the handle is alive throws filesystem_error
+// (uncaught = fastfail 0xc0000409).
 
 #include "logger/bi_tap.hpp"
 
@@ -37,7 +38,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// 逐跑唯一临时目录（跑毕清理由调用方负责）
+// Unique temp directory per run (caller is responsible for cleanup afterwards)
 std::string make_tmp_dir() {
     static int seq = 0;
     const std::string dir = (fs::temp_directory_path() /
@@ -75,7 +76,7 @@ bool test_filter_and_passthrough() {
         TEST_ASSERT(tap.exported() == 2, "白名单内两行导出");
         TEST_ASSERT(slurp(dir + "/bi.log") == l1 + "\n" + l2 + "\n",
                     "原文透传逐位（含 kv 段）");
-    }  // tap 先析构关句柄——Windows 句柄存活期文件不可删
+    }  // let tap destruct first to close the handle -- a file cannot be deleted while its handle is alive on Windows
     fs::remove_all(dir);
     return true;
 }
@@ -86,7 +87,7 @@ bool test_sample_denom() {
         apollo::logger::BiTapConfig cfg;
         cfg.dir = dir;
         cfg.cats = {"trace"};
-        cfg.sample_rate_denom = 3;  // 每 3 条命中保 1
+        cfg.sample_rate_denom = 3;  // Keep 1 of every 3 hits
         apollo::logger::BiTap tap(cfg);
         TEST_ASSERT(tap.open(), "开启成功");
         for (int i = 0; i < 5; ++i) {
@@ -102,15 +103,15 @@ bool test_sample_denom() {
                     "确定性取模首条恒保");
         TEST_ASSERT(body.find("msg=m1") == std::string::npos,
                     "弃样行不落盘");
-    }  // 同上：句柄先释放再删目录
+    }  // Same as above: release the handle before deleting the directory
     fs::remove_all(dir);
     return true;
 }
 
 bool test_disabled_by_default() {
-    apollo::logger::BiTap tap(apollo::logger::BiTapConfig{});  // dir 空 = 关
+    apollo::logger::BiTap tap(apollo::logger::BiTapConfig{});  // Empty dir = off
     TEST_ASSERT(!tap.open() && !tap.enabled(), "缺省关");
-    tap.observe("ts=1 cat=trace msg=x", "trace");  // 无状态直返不抛
+    tap.observe("ts=1 cat=trace msg=x", "trace");  // Returns immediately with no state and does not throw
     TEST_ASSERT(tap.exported() == 0, "关面零导出");
     return true;
 }
@@ -120,7 +121,7 @@ bool test_open_failure_dir_is_file() {
     const std::string file = dir + "_as_file";
     { std::ofstream f(file); }
     apollo::logger::BiTapConfig cfg;
-    cfg.dir = file;  // dir 指向常规文件 = create_directories 失败
+    cfg.dir = file;  // dir points to a regular file = create_directories fails
     apollo::logger::BiTap tap(cfg);
     TEST_ASSERT(!tap.open(), "open 失败降级");
     tap.observe("ts=1 cat=trace msg=x", "trace");

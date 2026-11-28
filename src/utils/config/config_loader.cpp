@@ -13,7 +13,7 @@ namespace apollo {
 
 template<typename T>
 std::string ConfigLoader<T>::CalculateHash(const std::string& content) {
-    // 简单的哈希计算，实际项目中可以使用MD5或SHA1
+    // Simple hash computation; real projects could use MD5 or SHA1
     size_t hash = 0;
     for (char c : content) {
         hash = hash * 31 + c;
@@ -50,14 +50,14 @@ uint64_t ConfigLoader<T>::GetFileModifiedTime(const std::string& path) {
     }
 }
 
-// 显式实例化
+// Explicit instantiations
 template class ConfigLoader<std::unordered_map<std::string, std::string>>;
 template class ConfigLoader<std::vector<std::unordered_map<std::string, std::string>>>;
 
 bool LuaConfigLoader::LoadLuaTable(const std::string& luaFile,
                                      const std::string& tableName,
                                      std::unordered_map<std::string, std::string>& result) {
-    // 简化实现：假设Lua文件是key=value格式的文本
+    // Simplified implementation: assume the Lua file is key=value text
     std::ifstream file(luaFile);
     if (!file.is_open()) {
         return false;
@@ -68,12 +68,12 @@ bool LuaConfigLoader::LoadLuaTable(const std::string& luaFile,
     std::string currentTable;
 
     while (std::getline(file, line)) {
-        // 简单的解析逻辑
+        // Simple parsing logic
         if (line.empty() || line[0] == '#') {
             continue;
         }
 
-        // 检查表名
+        // Check for the table name
         if (line.find(tableName) != std::string::npos) {
             inTargetTable = true;
             continue;
@@ -85,13 +85,13 @@ bool LuaConfigLoader::LoadLuaTable(const std::string& luaFile,
                 std::string key = line.substr(0, equalPos);
                 std::string value = line.substr(equalPos + 1);
 
-                // 去除空格
+                // Trim whitespace
                 key.erase(0, key.find_first_not_of(" \t"));
                 key.erase(key.find_last_not_of(" \t") + 1);
                 value.erase(0, value.find_first_not_of(" \t"));
                 value.erase(value.find_last_not_of(" \t") + 1);
 
-                // 去除引号
+                // Strip quotes
                 if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
                     value = value.substr(1, value.size() - 2);
                 }
@@ -106,7 +106,7 @@ bool LuaConfigLoader::LoadLuaTable(const std::string& luaFile,
 
 bool JsonConfigLoader::LoadJsonFile(const std::string& jsonFile,
                                       std::unordered_map<std::string, std::string>& result) {
-    // 简化实现：假设JSON文件是扁平的键值对
+    // Simplified implementation: assume the JSON file holds flat key-value pairs
     std::ifstream file(jsonFile);
     if (!file.is_open()) {
         return false;
@@ -114,13 +114,13 @@ bool JsonConfigLoader::LoadJsonFile(const std::string& jsonFile,
 
     std::string line;
     while (std::getline(file, line)) {
-        // 简单的JSON解析
+        // Simple JSON parsing
         size_t colonPos = line.find(':');
         if (colonPos != std::string::npos) {
             std::string key = line.substr(0, colonPos);
             std::string value = line.substr(colonPos + 1);
 
-            // 去除空格和引号
+            // Trim whitespace and strip quotes
             key.erase(0, key.find_first_not_of(" \t\""));
             key.erase(key.find_last_not_of(" \t\"") + 1);
             value.erase(0, value.find_first_not_of(" \t\""));

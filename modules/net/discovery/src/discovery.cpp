@@ -6,8 +6,8 @@ namespace apollo::net::discovery {
 
 namespace {
 
-// 定长小端序读写原语（wire 序 = 小端；x86/ARM 宿主直接映射，逐字段编码保
-// 端序明确）
+// Fixed-width little-endian read/write primitives (wire order = little-endian;
+// x86/ARM hosts map directly; per-field encoding keeps endianness explicit)
 void put_u16(std::uint8_t* p, std::uint16_t v) noexcept {
     p[0] = static_cast<std::uint8_t>(v & 0xFF);
     p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
@@ -47,7 +47,7 @@ std::uint64_t get_u64(const std::uint8_t* p) noexcept {
 
 } // namespace
 
-// ---- WirePacket：定长编码（偏移表见头文件注释）----
+// ---- WirePacket: fixed-width encoding (see header comments for the offset table) ----
 
 void WirePacket::encode_to(std::uint8_t (&buf)[kWireSize]) const noexcept {
     std::memset(buf, 0, kWireSize);
@@ -60,13 +60,13 @@ void WirePacket::encode_to(std::uint8_t (&buf)[kWireSize]) const noexcept {
     put_u16(buf + 20, service_port);
     std::memcpy(buf + 22, reserved1, 3);
     put_u32(buf + 25, seq);
-    // 29..31 保持 memset 零（尾随保留）
+    // 29..31 stay zero from memset (trailing reserved)
 }
 
 bool WirePacket::decode_from(const std::uint8_t (&buf)[kWireSize],
                              WirePacket& out) noexcept {
     if (get_u32(buf + 0) != kWireMagic || get_u16(buf + 4) != kWireVersion) {
-        return false;  // magic/version 不符整包丢（版本协商骨架期无——单版期）
+        return false;  // Magic/version mismatch: drop whole packet (no version negotiation in skeleton phase -- single version)
     }
     out.magic = kWireMagic;
     out.version = kWireVersion;
@@ -78,7 +78,7 @@ bool WirePacket::decode_from(const std::uint8_t (&buf)[kWireSize],
         raw_op != static_cast<std::uint8_t>(Op::Advertise) &&
         raw_op != static_cast<std::uint8_t>(Op::DeathSubscribe) &&
         raw_op != static_cast<std::uint8_t>(Op::DeathNotify)) {
-        return false;  // 未知 op 丢
+        return false;  // Unknown op: drop
     }
     out.op = static_cast<Op>(raw_op);
     out.reserved0 = buf[7];
@@ -185,11 +185,11 @@ bool DiscoveryRegistry::on_packet(const std::uint8_t (&buf)[kWireSize],
     m.service_port = p.service_port;
     m.seq = p.seq;
     if (!m.is_valid()) {
-        return false;  // 零组件号非法（编队身份不变式）
+        return false;  // Zero component id is illegal (fleet identity invariant)
     }
     if (p.op == Op::Query || p.op == Op::Advertise || p.op == Op::DeathSubscribe ||
         p.op == Op::DeathNotify) {
-        return false;  // 发现层/死亡面 op 不入成员面（machined 路由层分流）
+        return false;  // Discovery/death-plane ops do not enter the member plane (machined routing layer splits them)
     }
 
     auto it = std::find_if(entries_.begin(), entries_.end(),
@@ -199,14 +199,15 @@ bool DiscoveryRegistry::on_packet(const std::uint8_t (&buf)[kWireSize],
 
     if (p.op == Op::Deregister) {
         if (it != entries_.end()) {
-            entries_.erase(it);  // 优雅注销直接下线（不入死亡队列——主动行为
-                                 // 与异常死亡语义分立，mgr 消费端只见异常）
+            entries_.erase(it);  // Graceful deregistration goes offline directly (not queued as a
+                                 // death -- deliberate action is semantically distinct from abnormal
+                                 // death; the mgr consumer only sees abnormal deaths)
         }
         return true;
     }
 
     if (it != entries_.end()) {
-        it->member = m;        // 重复注册/心跳 = 刷新（幂等；服务端口可变更）
+        it->member = m;        // Repeated register/heartbeat = refresh (idempotent; service port may change)
         it->last_seen_ms = now_ms;
     } else {
         entries_.push_back(RegistryEntry{m, now_ms});
@@ -220,7 +221,7 @@ void DiscoveryRegistry::expire(std::uint64_t now_ms) {
     alive.reserve(entries_.size());
     for (auto& e : entries_) {
         if (now_ms - e.last_seen_ms > ttl) {
-            deaths_.push_back(e.member);  // 超时死亡入队（mgr 消费端拉取）
+            deaths_.push_back(e.member);  // Timeout death queued (mgr consumer pulls)
         } else {
             alive.push_back(e);
         }
@@ -246,7 +247,7 @@ std::vector<MemberId> DiscoveryRegistry::drain_deaths() {
     return out;
 }
 
-// ---- 死亡事件跨进程上报（增量①）----
+// ---- Cross-process death-event reporting (increment (1)) ----
 
 bool death_event_from(const WirePacket& packet, DeathEvent& out) {
     if (packet.op != Op::DeathNotify) {
@@ -258,17 +259,17 @@ bool death_event_from(const WirePacket& packet, DeathEvent& out) {
     m.service_port = packet.service_port;
     m.seq = 0;
     if (!m.is_valid()) {
-        return false;  // 死者零组件号非法（编队身份不变式）
+        return false;  // Zero component id on the dead member is illegal (fleet identity invariant)
     }
     const auto raw_kind = packet.reserved0;
     if (raw_kind != static_cast<std::uint8_t>(DeathKind::TtlExpired) &&
         raw_kind != static_cast<std::uint8_t>(DeathKind::ChildDied) &&
         raw_kind != static_cast<std::uint8_t>(DeathKind::GaveUp)) {
-        return false;  // kind 越界整包丢
+        return false;  // Out-of-range kind: drop whole packet
     }
     out.member = m;
     out.kind = static_cast<DeathKind>(raw_kind);
-    out.exit_code = packet.seq;  // seq 字节复用：ChildDied 退出码
+    out.exit_code = packet.seq;  // seq bytes reused as the ChildDied exit code
     return true;
 }
 
@@ -283,14 +284,14 @@ bool DeathNotifier::on_subscribe(std::uint64_t component_id,
                                  const std::string& host,
                                  std::uint64_t now_ms) {
     if (component_id == 0 || service_port == 0) {
-        return false;  // 身份/回投端点缺一即拒
+        return false;  // Reject if either identity or reply endpoint is missing
     }
     auto it = std::find_if(subscribers_.begin(), subscribers_.end(),
                            [&](const Subscriber& s) {
                                return s.component_id == component_id;
                            });
     if (it != subscribers_.end()) {
-        it->host = host;  // 刷新：端点可迁移，last_seen 续期（幂等）
+        it->host = host;  // Refresh: endpoint may migrate, last_seen renewed (idempotent)
         it->port = service_port;
         it->last_seen_ms = now_ms;
         return false;
@@ -360,7 +361,7 @@ bool DeathListener::subscribe() {
     p.op = Op::DeathSubscribe;
     p.component_id = self_.component_id;
     p.zone_id = self_.zone_id;
-    p.service_port = self_.service_port;  // 监听 feed 端口（通知回投端点）
+    p.service_port = self_.service_port;  // Listening feed port (notification reply endpoint)
     std::uint8_t buf[kWireSize];
     p.encode_to(buf);
     return transport_->send_to(directory_host_, directory_port_, buf);

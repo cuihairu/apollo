@@ -1,16 +1,20 @@
 #pragma once
 
-// Gateway M1 路由解析客户端面（P4-4 批④：nng 迁移——gateway→manager
-// ResolveRoute 换装 link M1）。
+// Gateway M1 route resolution client plane (P4-4 batch 4: nng migration --
+// gateway->manager ResolveRoute reworked onto link M1).
 //
-// active 端点拨 manager M1 控制面 + linkrpc RpcClient：请求/响应体 =
-// MessageCodec 全帧，业务语义（编解码/成败裁决）归调用方
-// （GatewayServer::fetchRouteSnapshot），本面只管传输与关联。
+// The active endpoint dials the manager M1 control plane with linkrpc RpcClient:
+// request/response bodies are full MessageCodec frames, business semantics
+// (encoding/decoding, success/failure ruling) belong to the caller
+// (GatewayServer::fetchRouteSnapshot); this plane only handles transport and
+// correlation.
 //
-// 机制面自带泵线程（10ms 拍）——fetchRouteSnapshot 是同步等待语义且其
-// 调用点在 gateway ingress 宿主泵线程上，自泵自等 = 死锁（批①③ 同纪律）。
-// port = 0 = 面关（进程壳不接线，nng 桩路径行为不变）；路由表缺位 =
-// start false（装配错误显形，调用方降级）。
+// The mechanism runs its own pump thread (10ms tick) -- fetchRouteSnapshot has
+// synchronous wait semantics and its call site sits on the gateway ingress host
+// pump thread, so pumping and waiting on the same thread would deadlock
+// (same discipline as batches 1/3). port = 0 = plane off (process shell does not
+// wire up; nng stub-path behavior unchanged); missing route table = start false
+// (wiring error made visible, caller degrades).
 
 #include <chrono>
 #include <cstdint>
@@ -23,9 +27,9 @@ namespace gateway {
 
 struct M1RouteClientConfig {
     std::string host = "127.0.0.1";
-    std::uint16_t port = 0;              // 0 = 面关
-    std::string route_json;              // 契约路由表（缺位 = start false）
-    std::string self_name = "gateway";   // 本进程 M1 握手身份（多网关进程唯一）
+    std::uint16_t port = 0;              // 0 = plane off
+    std::string route_json;              // contract route table (missing = start false)
+    std::string self_name = "gateway";   // this process's M1 handshake identity (unique per gateway process)
 };
 
 class M1RouteClient {
@@ -35,12 +39,13 @@ public:
     virtual bool start() = 0;
     virtual void stop() = 0;
 
-    // 同步 RPC：入参/返回 = MessageCodec 全帧。返回空 = 传输不可达/超时
-    // （调用方降级，桩时代同缝）。禁止在本类泵线程上调用。
+    // Synchronous RPC: input/return are full MessageCodec frames. Empty return
+    // = transport unreachable / timeout (caller degrades, same seam as the stub
+    // era). Must not be called on this class's pump thread.
     virtual std::optional<std::vector<std::uint8_t>> call(
         const std::vector<std::uint8_t>& frame, std::chrono::milliseconds timeout) = 0;
 
-    // 对端链路 kUp（就绪观测面，测试与编排面用）。
+    // Peer link kUp (readiness observation plane, for tests and orchestration).
     virtual bool peerUp() const = 0;
 };
 

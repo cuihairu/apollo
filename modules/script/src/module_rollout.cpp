@@ -1,5 +1,7 @@
-// §3.2 Phase A 工程面投递编排实现。判定推进是纯状态机（不接触 Lua）；
-// 真正的换表/回滚只经既有 ScriptRuntime 面（commit_module / rollback_module）。
+// §3.2 Phase A engineering-side delivery orchestration. Progression decisions
+// are a pure state machine (no Lua contact); the actual table swap / rollback
+// only goes through the existing ScriptRuntime face (commit_module /
+// rollback_module).
 
 #include "apollo/script/module_rollout.hpp"
 
@@ -28,7 +30,9 @@ bool ModuleRollout::topological_order_(const std::vector<RolloutModule>& modules
     for (std::size_t i = 0; i < n; ++i) {
         index[modules[i].name] = i;
     }
-    // 入度 = 集内依赖数（集外依赖不参与排序——由预备/投递面的依赖闸拦截）。
+    // In-degree = number of dependencies inside the set (dependencies outside
+    // the set do not take part in ordering — they are intercepted by the
+    // dependency gate on the prepare / delivery face).
     std::vector<std::size_t> indeg(n, 0);
     for (std::size_t i = 0; i < n; ++i) {
         for (const auto& dep : modules[i].deps) {
@@ -59,14 +63,15 @@ bool ModuleRollout::topological_order_(const std::vector<RolloutModule>& modules
             progressed = true;
         }
         if (!progressed) {
-            return false;  // 依赖环
+            return false;  // dependency cycle
         }
     }
     return true;
 }
 
 bool ModuleRollout::prepare_set_(const std::vector<RolloutModule>& modules) {
-    prepared_.clear();  // 一轮一份交接面（预备沙盒保留，产物不跨轮累积）
+    prepared_.clear();  // one handover face per round (prepare sandbox is kept,
+                        // artifacts do not accumulate across rounds)
     std::vector<std::size_t> order;
     if (!topological_order_(modules, order)) {
         errors_.push_back("cyclic dependency in module set");
@@ -96,7 +101,8 @@ bool ModuleRollout::prepare(std::vector<RolloutModule> modules,
         state_ = RolloutState::kFailed;
         return false;
     };
-    // 在途不允许重开（预备产物与目标面状态都按「一轮一次」推进）。
+    // No restart while in flight (prepare artifacts and target-face state both
+    // advance on a "one round, one pass" contract).
     if (state_ != RolloutState::kIdle && state_ != RolloutState::kFailed &&
         state_ != RolloutState::kPromoted &&
         state_ != RolloutState::kRolledBack) {
@@ -132,8 +138,10 @@ bool ModuleRollout::prepare(std::vector<RolloutModule> modules,
     if (!prepare_set_(modules)) {
         return fail("prepare failed");
     }
-    // 轮间重置编排态（预备沙盒与产物保留——已备依赖跨轮可见，同预备面累积
-    // 纪律；prepared_ 即本轮交接面）。
+    // Reset orchestration state between rounds (prepare sandbox and artifacts
+    // are kept — already-prepared dependencies stay visible across rounds, same
+    // accumulation discipline as the prepare face; prepared_ is this round's
+    // handover face).
     for (auto& e : entries_) {
         e.canary = std::find(canary_keys.begin(), canary_keys.end(),
                              e.target.key) != canary_keys.end();
@@ -190,7 +198,8 @@ void ModuleRollout::evaluate_() {
         }
     }
     if (any_unhealthy) {
-        // 任一灰度窗判坏 = 早失败（不等其余窗满）→ 转回滚已提交的灰度目标。
+        // Any canary window judged bad = early failure (without waiting for the
+        // other windows to fill) → switch to rolling back committed canary targets.
         state_ = RolloutState::kRollingBack;
         return;
     }
@@ -232,7 +241,7 @@ void ModuleRollout::commit_target(const std::string& key) {
     }
     if (state_ == RolloutState::kCanaryPending) {
         if (!e->canary || e->commit_attempted) {
-            return;  // 非灰度目标 / 已投递：空转
+            return;  // not a canary target / already delivered: no-op
         }
         e->commit_attempted = true;
         bool all = true;
@@ -240,12 +249,14 @@ void ModuleRollout::commit_target(const std::string& key) {
             if (!e->target.rt->commit_module(p)) {
                 e->errors.push_back("commit failed: " + p.name);
                 all = false;
-                break;  // 中途失败即止（后续模块多半依赖失败者）
+                break;  // stop at the first mid-way failure (later modules most
+                        // likely depend on the failed one)
             }
         }
         e->committed = all;
         if (!all) {
-            // 灰度面装载失败 = 判坏（冒烟/装载闸同族纪律）。
+            // Canary-face load failure = judged bad (same family of discipline
+            // as the smoke / load gate).
             state_ = RolloutState::kRollingBack;
             return;
         }
@@ -257,7 +268,8 @@ void ModuleRollout::commit_target(const std::string& key) {
             }
         }
         if (!rest) {
-            // 灰度面全部提交完成 → 观察窗 T0（各目标窗起点 = 各自 runtime tick）。
+            // All canary-face commits done → observation window T0 (each
+            // target's window starts at its own runtime tick).
             begin_canaries_();
             state_ = RolloutState::kObserving;
         }
@@ -265,7 +277,7 @@ void ModuleRollout::commit_target(const std::string& key) {
     }
     if (state_ == RolloutState::kPromoting) {
         if (e->canary || e->commit_attempted) {
-            return;  // 非推广目标 / 已投递：空转
+            return;  // not a promote target / already delivered: no-op
         }
         e->commit_attempted = true;
         bool all = true;
@@ -278,7 +290,8 @@ void ModuleRollout::commit_target(const std::string& key) {
         }
         e->committed = all;
         if (promote_all_attempted_()) {
-            // 判好结论不改：推广失败是 per-target 错误（目标停留在补丁前版本）。
+            // The healthy verdict stands: a promote failure is a per-target
+            // error (the target stays on its pre-patch version).
             state_ = RolloutState::kPromoted;
         }
     }
@@ -286,11 +299,11 @@ void ModuleRollout::commit_target(const std::string& key) {
 
 void ModuleRollout::observe_target(const std::string& key) {
     if (state_ != RolloutState::kObserving) {
-        return;  // 非观察相位：空转
+        return;  // not the observing phase: no-op
     }
     Entry* e = find_(key);
     if (e == nullptr || !e->canary || !e->committed) {
-        return;  // 未知 / 非灰度 / 未投递目标：空转
+        return;  // unknown / non-canary / undelivered target: no-op
     }
     for (auto& c : e->canaries) {
         c.tick();
@@ -304,16 +317,17 @@ void ModuleRollout::observe_target(const std::string& key) {
 
 void ModuleRollout::rollback_target(const std::string& key) {
     if (state_ != RolloutState::kRollingBack) {
-        return;  // 非回滚相位：空转
+        return;  // not the rolling-back phase: no-op
     }
     Entry* e = find_(key);
     if (e == nullptr || !e->canary || !e->commit_attempted ||
         e->rollback_attempted) {
-        return;  // 未知 / 非灰度 / 未投递 / 已回滚：空转
+        return;  // unknown / non-canary / undelivered / already rolled back: no-op
     }
     e->rollback_attempted = true;
-    // 逆拓扑序回滚（先撤依赖方）。无冷冻区 = 拒回滚（新装模块无从回退，
-    // 既有面语义），按 per-target 错误记录。
+    // Roll back in reverse topological order (dependents first). No cold zone =
+    // rollback refused (a newly installed module has nothing to revert to,
+    // existing-face semantics), recorded as a per-target error.
     for (auto it = prepared_.rbegin(); it != prepared_.rend(); ++it) {
         if (!e->target.rt->rollback_module(it->name)) {
             e->errors.push_back("rollback failed: " + it->name);

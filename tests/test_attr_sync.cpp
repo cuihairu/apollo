@@ -214,7 +214,7 @@ TEST(DeltaBuilder, SnapshotOnEnter) {
     EXPECT_TRUE(frame.is_snapshot);
 }
 
-// ── DeltaBuilder 快照负载组装（§3.3）────────────────────────────────
+// ── DeltaBuilder snapshot payload assembly (§3.3) ──────────────────
 
 TEST(DeltaBuilder, SnapshotCarriesAllValues) {
     EntityAttrs attrs(42);
@@ -223,15 +223,15 @@ TEST(DeltaBuilder, SnapshotCarriesAllValues) {
     attrs.set(3, 300);
 
     ViewerAttrState viewer;
-    // viewer 从未见过（acked=0，world_seq=3 > 0 → 快照路径）
+    // viewer has never seen it (acked=0, world_seq=3 > 0 → snapshot path)
 
     DeltaBuilder builder;
     auto frame = builder.build(42, 999, attrs, viewer);
 
     EXPECT_TRUE(frame.is_snapshot);
-    // 快照负载 = 全量当前值（无域裁剪，域投影留契约批）
+    // Snapshot payload = all current values (no domain clipping; domain projection is left to the contract batch)
     ASSERT_EQ(frame.deltas.size(), 3u);
-    // 按 attr_id 排序后逐个核对
+    // verify one by one after sorting by attr_id
     std::sort(frame.deltas.begin(), frame.deltas.end(),
               [](const AttrDelta& a, const AttrDelta& b) {
                   return a.attr_id < b.attr_id;
@@ -246,26 +246,26 @@ TEST(DeltaBuilder, SnapshotCarriesAllValues) {
 
 TEST(DeltaBuilder, SnapshotAfterHistoryExhaustionCarriesValues) {
     EntityAttrs attrs(42, /*history_capacity=*/3);
-    attrs.set(1, 10);   // seq=1（被环形挤出）
-    attrs.set(2, 20);   // seq=2（被环形挤出）
+    attrs.set(1, 10);   // seq=1 (pushed out of the ring)
+    attrs.set(2, 20);   // seq=2 (pushed out of the ring)
     attrs.set(3, 30);   // seq=3
     attrs.set(4, 40);   // seq=4
     attrs.set(5, 50);   // seq=5
 
     ViewerAttrState viewer;
-    viewer.set_acked(42, 1);  // 进度落后 → 历史覆盖不了 → 快照
+    viewer.set_acked(42, 1);  // too far behind → history cannot cover it → snapshot
 
     DeltaBuilder builder;
     auto frame = builder.build(42, 999, attrs, viewer);
 
     EXPECT_TRUE(frame.is_snapshot);
-    // 负载含全部当前值（含被挤出的 attr 1/2 的最新值）
+    // Payload contains all current values (including the latest values of evicted attrs 1/2)
     ASSERT_EQ(frame.deltas.size(), 5u);
     std::sort(frame.deltas.begin(), frame.deltas.end(),
               [](const AttrDelta& a, const AttrDelta& b) {
                   return a.attr_id < b.attr_id;
               });
-    EXPECT_EQ(frame.deltas[0].value, 10);  // attr 1 仍是 10（最后一次写）
+    EXPECT_EQ(frame.deltas[0].value, 10);  // attr 1 is still 10 (the last write)
     EXPECT_EQ(frame.deltas[1].value, 20);
     EXPECT_EQ(frame.deltas[2].value, 30);
     EXPECT_EQ(frame.deltas[3].value, 40);
@@ -275,7 +275,7 @@ TEST(DeltaBuilder, SnapshotAfterHistoryExhaustionCarriesValues) {
 TEST(DeltaBuilder, SnapshotLatestValueWins) {
     EntityAttrs attrs(42);
     attrs.set(1, 100);
-    attrs.set(1, 250);  // 同 attr 重复写 → 快照取最终值
+    attrs.set(1, 250);  // repeated writes to the same attr → snapshot takes the final value
 
     ViewerAttrState viewer;
 
@@ -292,17 +292,17 @@ TEST(DeltaBuilder, SnapshotThenDelta) {
     EntityAttrs attrs(42);
     attrs.set(1, 100);
 
-    ViewerAttrState viewer;  // acked=0 → 快照
+    ViewerAttrState viewer;  // acked=0 → snapshot
     DeltaBuilder builder;
     auto snap = builder.build(42, 999, attrs, viewer);
     EXPECT_TRUE(snap.is_snapshot);
     ASSERT_EQ(snap.deltas.size(), 1u);
 
-    // 快照即推进（对方进度推到当前 seq）
+    // The snapshot itself advances progress (the peer is brought up to the current seq)
     viewer.set_acked(42, attrs.history().world_seq());
     attrs.clear_dirty();
 
-    // 后续变更走 delta
+    // Subsequent changes take the delta path
     attrs.set(2, 200);
     auto delta = builder.build(42, 999, attrs, viewer);
     EXPECT_FALSE(delta.is_snapshot);
@@ -311,20 +311,20 @@ TEST(DeltaBuilder, SnapshotThenDelta) {
     EXPECT_EQ(delta.deltas[0].value, 200);
 }
 
-// ── DeltaBuilder 域投影（§2.2）────────────────────────────────────
+// ── DeltaBuilder domain projection (§2.2) ─────────────────────────
 
 TEST(DeltaBuilder, SelfDomainHiddenFromOtherViewer) {
     EntityAttrs attrs(42);
     attrs.set(9, 777);
-    attrs.set_domain(9, AttrDomain::kSelf);  // 仅 owner 可见
+    attrs.set_domain(9, AttrDomain::kSelf);  // visible only to the owner
 
     ViewerAttrState viewer;  // viewer 999 ≠ entity 42
     DeltaBuilder builder;
     auto frame = builder.build(42, 999, attrs, viewer);
 
     EXPECT_TRUE(frame.is_snapshot);
-    EXPECT_TRUE(frame.deltas.empty());  // 全部被域裁剪
-    EXPECT_EQ(frame.base_seq, attrs.history().world_seq());  // 进度照推
+    EXPECT_TRUE(frame.deltas.empty());  // all clipped by domain projection
+    EXPECT_EQ(frame.base_seq, attrs.history().world_seq());  // progress still advances
 }
 
 TEST(DeltaBuilder, SelfDomainVisibleToOwner) {
@@ -334,7 +334,7 @@ TEST(DeltaBuilder, SelfDomainVisibleToOwner) {
 
     ViewerAttrState viewer;
     DeltaBuilder builder;
-    auto frame = builder.build(42, 42, attrs, viewer);  // owner 自见
+    auto frame = builder.build(42, 42, attrs, viewer);  // owner sees its own attrs
 
     EXPECT_TRUE(frame.is_snapshot);
     ASSERT_EQ(frame.deltas.size(), 1u);
@@ -343,7 +343,7 @@ TEST(DeltaBuilder, SelfDomainVisibleToOwner) {
 }
 
 TEST(DeltaBuilder, PublicDomainVisibleByDefault) {
-    // 未声明域 = kPublic：任何 tracked viewer 可见
+    // Undeclared domain = kPublic: visible to any tracked viewer
     EntityAttrs attrs(42);
     attrs.set(1, 100);
 
@@ -375,7 +375,7 @@ TEST(DeltaBuilder, TeamDomainHiddenWithoutGate) {
     attrs.set_domain(5, AttrDomain::kTeam);
 
     ViewerAttrState viewer;
-    DeltaBuilder builder;  // 无 group gate → 队/会域默认不可见
+    DeltaBuilder builder;  // no group gate → team/guild domains are invisible by default
     auto frame = builder.build(42, 999, attrs, viewer);
 
     EXPECT_TRUE(frame.is_snapshot);
@@ -391,7 +391,7 @@ TEST(DeltaBuilder, TeamDomainVisibleThroughGate) {
     DeltaBuilder builder;
     builder.set_group_gate([](std::uint64_t /*viewer*/, std::uint64_t /*entity*/,
                               AttrDomain domain) {
-        return domain == AttrDomain::kTeam;  // 判同队
+        return domain == AttrDomain::kTeam;  // treat as teammate
     });
     auto frame = builder.build(42, 999, attrs, viewer);
 
@@ -417,10 +417,10 @@ TEST(DeltaBuilder, DeltaPathRespectsDomain) {
 
     auto delta = builder.build(42, 999, attrs, viewer);
     EXPECT_FALSE(delta.is_snapshot);
-    ASSERT_EQ(delta.deltas.size(), 1u);  // 域裁剪后只剩 attr 2
+    ASSERT_EQ(delta.deltas.size(), 1u);  // after domain clipping only attr 2 remains
     EXPECT_EQ(delta.deltas[0].attr_id, 2u);
 
-    // owner 视角同一批变更 → 含 attr 9
+    // From the owner's perspective the same batch of changes includes attr 9
     ViewerAttrState owner;
     owner.set_acked(42, snap.base_seq);
     auto owner_delta = builder.build(42, 42, attrs, owner);
@@ -436,12 +436,12 @@ TEST(DeltaBuilder, ExhaustedHistorySnapshotAlsoFiltered) {
     attrs.set(3, 30);
     attrs.set_domain(9, AttrDomain::kSelf);
 
-    ViewerAttrState viewer;  // acked=0 → 快照（历史同时覆盖不了）
+    ViewerAttrState viewer;  // acked=0 → snapshot (history cannot cover it either)
     DeltaBuilder builder;
     auto frame = builder.build(42, 999, attrs, viewer);
 
     EXPECT_TRUE(frame.is_snapshot);
-    ASSERT_EQ(frame.deltas.size(), 3u);  // attr 1/2/3，无 self 域 attr 9
+    ASSERT_EQ(frame.deltas.size(), 3u);  // attrs 1/2/3, no self-domain attr 9
     std::sort(frame.deltas.begin(), frame.deltas.end(),
               [](const AttrDelta& a, const AttrDelta& b) {
                   return a.attr_id < b.attr_id;
@@ -451,23 +451,24 @@ TEST(DeltaBuilder, ExhaustedHistorySnapshotAlsoFiltered) {
     EXPECT_EQ(frame.deltas[2].attr_id, 3u);
 }
 
-// ── slice 复合类型（attribute-sync §2.2 机制层；§3.4 保序例外） ─────────
-// 组合 id 纪律：slot 0 = 容器长度格（(0<<16)|base = base 本体），数据 slot
-// 1..max；线上 attr_id 高 16 位为 slot（§7.1）。声明面（slice_count/slice_
-// type）归契约批——本组只锚机制：粒度、校验、收缩终态、先扩容后写的线序。
+// ── slice composite type (attribute-sync §2.2 mechanism layer; §3.4 order-preserving exception) ──
+// Composite id discipline: slot 0 = container length slot ((0<<16)|base = the base itself), data slots
+// 1..max; the high 16 bits of wire attr_id hold the slot (§7.1). The declaration surface
+// (slice_count/slice_type) belongs to the contract batch — this group anchors only the mechanism:
+// granularity, validation, shrink end state, and the grow-before-write wire order.
 
 TEST(SliceContainer, LenWriteReadAndHistoryEntry) {
     EntityAttrs attrs(42);
     attrs.declare_slice(7, 16);
     ASSERT_TRUE(attrs.is_slice(7));
     EXPECT_EQ(attrs.slice_max_slots(7), 16u);
-    EXPECT_EQ(attrs.slice_len(7), 0u);  // 声明未设长 = 0
+    EXPECT_EQ(attrs.slice_len(7), 0u);  // declared but no length set = 0
 
     attrs.set_slice_len(7, 3);
     EXPECT_EQ(attrs.slice_len(7), 3u);
-    EXPECT_EQ(attrs.get(7), 3);  // 长度格 = base 本体（快照/读面自然携带）
+    EXPECT_EQ(attrs.get(7), 3);  // the length slot is the base itself (naturally carried by snapshots/reads)
 
-    // 长度变更是同步 op：入 history（组合 id = base，值 = 新长）
+    // A length change is a sync op: entered into history (composite id = base, value = new length)
     auto entries = attrs.history().entries_since(0);
     ASSERT_EQ(entries.size(), 1u);
     EXPECT_EQ(entries[0].attr_id, 7u);
@@ -477,7 +478,7 @@ TEST(SliceContainer, LenWriteReadAndHistoryEntry) {
 TEST(SliceContainer, LenAboveMaxRejected) {
     EntityAttrs attrs(42);
     attrs.declare_slice(7, 4);
-    attrs.set_slice_len(7, 5);  // > max 拒绝
+    attrs.set_slice_len(7, 5);  // > max is rejected
     EXPECT_EQ(attrs.slice_len(7), 0u);
     EXPECT_TRUE(attrs.history().entries_since(0).empty());
 }
@@ -485,12 +486,12 @@ TEST(SliceContainer, LenAboveMaxRejected) {
 TEST(SliceContainer, DirectBaseWriteRejected) {
     EntityAttrs attrs(42);
     attrs.declare_slice(7, 4);
-    attrs.set(7, 999);  // base 直写绕过收缩联动纪律 → 拒绝
+    attrs.set(7, 999);  // direct base write bypasses the shrink-coordination discipline → rejected
     EXPECT_EQ(attrs.get(7), 0);
     EXPECT_TRUE(attrs.history().entries_since(0).empty());
     EXPECT_EQ(attrs.dirty_count(), 0u);
 
-    attrs.set_slice_len(7, 1);  // 正门写入仍可用
+    attrs.set_slice_len(7, 1);  // the front-door write still works
     EXPECT_EQ(attrs.get(7), 1);
 }
 
@@ -502,11 +503,11 @@ TEST(SliceContainer, SlotGranularWriteAndDirty) {
 
     attrs.set_slot(7, 2, 42);
     EXPECT_EQ(attrs.get_slot(7, 2), 42);
-    EXPECT_EQ(attrs.get_slot(7, 1), 0);  // 他格不动（slot 粒度同步单元）
+    EXPECT_EQ(attrs.get_slot(7, 1), 0);  // other slots untouched (slot is the sync unit granularity)
 
-    // 组合 id 入 history：高 16 位 slot、低 16 位 base（§7.1 wire 形态）。
-    // set_slice_len 本身也入 history（长度 = 同步属性）——entries[0] 是
-    // 长度格（base 本体），entries[1] 才是 slot 写。
+    // Composite ids enter history: high 16 bits slot, low 16 bits base (§7.1 wire form).
+    // set_slice_len itself also enters history (length = a synced attribute) — entries[0]
+    // is the length slot (the base itself), entries[1] is the slot write.
     const std::uint32_t slot2 = EntityAttrs::slice_slot_id(7, 2);
     auto entries = attrs.history().entries_since(0);
     ASSERT_EQ(entries.size(), 2u);
@@ -523,13 +524,13 @@ TEST(SliceContainer, SlotWriteValidation) {
     attrs.declare_slice(7, 8);
     attrs.set_slice_len(7, 2);
 
-    attrs.set_slot(7, 3, 99);   // 越界（slot > len）拒绝
-    attrs.set_slot(7, 0, 99);   // slot 0 = 长度格，正门是 set_slice_len
-    attrs.set_slot(8, 1, 99);   // 未声明容器拒绝
+    attrs.set_slot(7, 3, 99);   // out of range (slot > len) rejected
+    attrs.set_slot(7, 0, 99);   // slot 0 = the length slot; the front door is set_slice_len
+    attrs.set_slot(8, 1, 99);   // undeclared container rejected
     EXPECT_EQ(attrs.get_slot(7, 3), 0);
-    EXPECT_EQ(attrs.get_slot(7, 0), 2);  // slot 0 读穿 = 长度格（set_slice_len 已设 2）
+    EXPECT_EQ(attrs.get_slot(7, 0), 2);  // slot 0 reads through = the length slot (set_slice_len set 2)
     EXPECT_EQ(attrs.get_slot(8, 1), 0);
-    EXPECT_EQ(attrs.history().entries_since(0).size(), 1u);  // 只有 set_slice_len 那条
+    EXPECT_EQ(attrs.history().entries_since(0).size(), 1u);  // only the set_slice_len entry
 }
 
 TEST(SliceContainer, ShrinkErasesDeadSlotValues) {
@@ -540,7 +541,7 @@ TEST(SliceContainer, ShrinkErasesDeadSlotValues) {
     attrs.set_slot(7, 2, 22);
     attrs.set_slot(7, 3, 33);
 
-    attrs.set_slice_len(7, 1);  // 收缩即终态：越界格值擦除（快照面不携带死格）
+    attrs.set_slice_len(7, 1);  // shrink is final: out-of-range slot values are erased (snapshots carry no dead slots)
     EXPECT_EQ(attrs.get_slot(7, 2), 0);
     EXPECT_EQ(attrs.get_slot(7, 3), 0);
     EXPECT_EQ(attrs.values().count(EntityAttrs::slice_slot_id(7, 2)), 0u);
@@ -558,7 +559,7 @@ TEST(SliceContainer, CoordDecomposeAndDomainFallback) {
     EXPECT_EQ(coord->base, 7u);
     EXPECT_EQ(coord->slot, 2u);
 
-    // 长度格 = base 本体（slot 0）
+    // the length slot is the base itself (slot 0)
     const auto len_coord = attrs.slice_coord(7);
     ASSERT_TRUE(len_coord.has_value());
     EXPECT_EQ(len_coord->slot, 0u);
@@ -566,25 +567,25 @@ TEST(SliceContainer, CoordDecomposeAndDomainFallback) {
     EXPECT_FALSE(attrs.slice_coord(EntityAttrs::slice_slot_id(9, 2)).has_value());
     EXPECT_FALSE(attrs.slice_coord(9).has_value());
 
-    // slot 继承 base 域（§2.2 域按属性声明，slot 随 base）
+    // slot inherits the base's domain (§2.2 domains are declared per attribute, slots follow the base)
     EXPECT_EQ(attrs.domain(EntityAttrs::slice_slot_id(7, 2)), AttrDomain::kSelf);
     EXPECT_EQ(attrs.domain(EntityAttrs::slice_slot_id(7, 0)), AttrDomain::kSelf);
 }
 
-// ── DeltaBuilder × slice：先扩容后写的线序 + 收缩死格过滤 ─────────
+// ── DeltaBuilder × slice: grow-before-write wire order + shrink dead-slot filtering ──
 
 TEST(DeltaBuilder, SliceDeltaLenBeforeSlots) {
     EntityAttrs attrs(42);
     attrs.declare_slice(7, 8);
-    attrs.set_slice_len(7, 3);   // seq1 长度
+    attrs.set_slice_len(7, 3);   // seq1 the length
     attrs.set_slot(7, 1, 11);    // seq2
     attrs.set_slot(7, 2, 22);    // seq3
 
-    ViewerAttrState viewer;      // acked=0 → 快照路径
+    ViewerAttrState viewer;      // acked=0 → the snapshot path
     DeltaBuilder builder;
     auto frame = builder.build(42, 999, attrs, viewer);
     ASSERT_TRUE(frame.is_snapshot);
-    // 快照序 = attr_id 升序 = [长度(base), slot1, slot2]（先扩容后写 slot）
+    // Snapshot order = attr_id ascending = [length (base), slot1, slot2] (grow before writing slots)
     ASSERT_EQ(frame.deltas.size(), 3u);
     EXPECT_EQ(frame.deltas[0].attr_id, 7u);
     EXPECT_EQ(frame.deltas[0].value, 3);
@@ -592,15 +593,15 @@ TEST(DeltaBuilder, SliceDeltaLenBeforeSlots) {
     EXPECT_EQ(frame.deltas[1].value, 11);
     EXPECT_EQ(frame.deltas[2].attr_id, EntityAttrs::slice_slot_id(7, 2));
 
-    // delta 路径同序（下一拍新增 slot 3 写）
+    // the delta path follows the same order (slot 3 written on the next tick)
     attrs.set_slot(7, 3, 33);
     viewer.set_acked(42, attrs.history().world_seq());
-    attrs.set_slice_len(7, 4);   // 先扩容
-    attrs.set_slot(7, 3, 33);    // 后写格
+    attrs.set_slice_len(7, 4);   // grow first
+    attrs.set_slot(7, 3, 33);    // then the slot write
     auto delta = builder.build(42, 999, attrs, viewer);
     ASSERT_FALSE(delta.is_snapshot);
     ASSERT_EQ(delta.deltas.size(), 2u);
-    EXPECT_EQ(delta.deltas[0].attr_id, 7u);                              // 长度先到
+    EXPECT_EQ(delta.deltas[0].attr_id, 7u);                              // the length arrives first
     EXPECT_EQ(delta.deltas[0].value, 4);
     EXPECT_EQ(delta.deltas[1].attr_id, EntityAttrs::slice_slot_id(7, 3));
 }
@@ -611,10 +612,11 @@ TEST(DeltaBuilder, SliceDeltaShrinkDropsDeadSlotEntries) {
     attrs.set_slice_len(7, 3);
     attrs.set_slot(7, 1, 11);
     ViewerAttrState viewer;
-    viewer.set_acked(42, attrs.history().world_seq());  // 前态已确认
+    viewer.set_acked(42, attrs.history().world_seq());  // the prior state is confirmed
 
-    // 同批：先写 slot 3（当时 len=3 合法），后收缩到 1 —— 收缩越过 = 死格，
-    // 下发面丢弃死格条目（否则客户端先收到长度 1 再收到越界格写）。
+    // Same batch: slot 3 is written first (len=3 was legal at the time), then shrunk to 1 —
+    // shrinking past = a dead slot; the downstream face drops dead-slot entries (otherwise
+    // the client would receive length 1 followed by an out-of-range slot write).
     attrs.set_slot(7, 3, 33);
     attrs.set_slice_len(7, 1);
 
@@ -622,7 +624,7 @@ TEST(DeltaBuilder, SliceDeltaShrinkDropsDeadSlotEntries) {
     auto frame = builder.build(42, 999, attrs, viewer);
     ASSERT_FALSE(frame.is_snapshot);
     ASSERT_EQ(frame.deltas.size(), 1u);
-    EXPECT_EQ(frame.deltas[0].attr_id, 7u);   // 只有长度终值
+    EXPECT_EQ(frame.deltas[0].attr_id, 7u);   // only the final length value
     EXPECT_EQ(frame.deltas[0].value, 1);
 }
 
@@ -634,7 +636,7 @@ TEST(DeltaBuilder, SliceDeltaPerSlotLastWriteWins) {
     viewer.set_acked(42, attrs.history().world_seq());
 
     attrs.set_slot(7, 2, 10);
-    attrs.set_slot(7, 2, 20);   // 同拍同格合并：last-write-wins + 计数
+    attrs.set_slot(7, 2, 20);   // same-tick same-slot merge: last-write-wins + count
 
     DeltaBuilder builder;
     auto frame = builder.build(42, 999, attrs, viewer);
@@ -648,7 +650,7 @@ TEST(DeltaBuilder, SliceDeltaPerSlotLastWriteWins) {
 TEST(DeltaBuilder, SliceDomainHiddenFromOtherViewer) {
     EntityAttrs attrs(42);
     attrs.declare_slice(7, 8);
-    attrs.set_domain(7, AttrDomain::kSelf);  // slot 继承 base 域
+    attrs.set_domain(7, AttrDomain::kSelf);  // slots inherit the base's domain
     attrs.set_slice_len(7, 2);
     attrs.set_slot(7, 1, 11);
 
@@ -659,7 +661,7 @@ TEST(DeltaBuilder, SliceDomainHiddenFromOtherViewer) {
 
     auto for_other = builder.build(42, 999, attrs, other);
     ASSERT_TRUE(for_other.is_snapshot);
-    EXPECT_TRUE(for_other.deltas.empty());  // 长度与 slot 全部随 base 域隐藏
+    EXPECT_TRUE(for_other.deltas.empty());  // length and slots are all hidden with the base domain
 
     auto for_owner = builder.build(42, 42, attrs, owner);
     ASSERT_TRUE(for_owner.is_snapshot);

@@ -1,6 +1,7 @@
 /**
  * @file contract_model.cpp
- * @brief 模型助手：类型/方向命名、sync 掩码 ↔ token、相等比较（往返测试用）。
+ * @brief Model helpers: type/direction naming, sync mask <-> token conversion,
+ * equality comparison (used by the round-trip tests).
  */
 
 #include "apollo/contract/contract_model.hpp"
@@ -65,9 +66,11 @@ const char* msgBindingToString(MsgBinding b) {
 }
 
 MsgBinding defaultBindingForChannel(const std::string& channel) {
-    // events 通道缺省 reflect（业务消息 → bin 反射 + Lua handler）；
-    // movement/attributes/control 缺省 native（框架固定消息族）。通道非法值
-    // 已在解析层报错，此处对未知通道退 native 不掩盖诊断。
+    // the events channel defaults to reflect (business messages -> bin reflection
+    // + Lua handler); movement/attributes/control default to native (framework
+    // fixed message family). Invalid channel values are already rejected in the
+    // parser, so falling back to native for an unknown channel here does not mask
+    // any diagnostic.
     return channel == "events" ? MsgBinding::Reflect : MsgBinding::Native;
 }
 
@@ -106,7 +109,7 @@ bool operator==(const AttrDef& a, const AttrDef& b) {
            a.type == b.type && a.syncMask == b.syncMask && a.channel == b.channel &&
            a.predict == b.predict && a.defaultValue == b.defaultValue && a.desc == b.desc &&
            a.sliceCount == b.sliceCount && a.sliceType == b.sliceType;
-    // sourceFile 不参与语义相等（同一文件名下往返）
+    // sourceFile is excluded from semantic equality (round-trips under the same file name)
 }
 
 bool operator==(const FieldDef& a, const FieldDef& b) {
@@ -122,7 +125,7 @@ bool operator==(const MsgDef& a, const MsgDef& b) {
 bool operator==(const EntityDef& a, const EntityDef& b) {
     return a.name == b.name && a.parent == b.parent && a.desc == b.desc &&
            a.ownAttrs == b.ownAttrs && a.flattenedAttrs == b.flattenedAttrs;
-    // ancestors 由语义层推导，同样不进结构相等
+    // ancestors is derived by the semantic layer and likewise excluded from structural equality
 }
 
 bool operator==(const ErrorDef& a, const ErrorDef& b) {

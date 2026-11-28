@@ -18,8 +18,9 @@ constexpr std::size_t ch_index(Channel ch) {
 
 GameConnection::GameConnection(apollo::net::link::LinkConfig config, SessionConfig session_config)
     : link_(std::move(config)), cfg_(session_config) {
-    // 通道环水位判据 = 环字节占用 / 环容量（§4.2）——Watermark 分母与环
-    // 容量同源（默认阈值 500/750/950‰）。
+    // Channel ring watermark criterion = ring bytes used / ring capacity (§4.2) --
+    // the Watermark denominator shares its source with ring capacity (default
+    // thresholds 500/750/950 per mille).
     const auto init_queue = [this](Channel ch, std::uint64_t cap) {
         auto& q = queues_[ch_index(ch)];
         q.capacity = cap;
@@ -31,7 +32,8 @@ GameConnection::GameConnection(apollo::net::link::LinkConfig config, SessionConf
     init_queue(Channel::kAttributes, cfg_.attributes_capacity_bytes);
     init_queue(Channel::kEvents, cfg_.events_capacity_bytes);
     init_queue(Channel::kControl, cfg_.control_capacity_bytes);
-    // 链路事件内收（用户 sink 走 set_session_sink，不与链路 sink 竞争）。
+    // Link events are consumed internally; the user sink goes through
+    // set_session_sink and does not compete with the link sink.
     link_.set_sink(apollo::net::link::LinkEventSink{
         [this]() { on_link_up(); },
         [this](apollo::net::link::LinkDownReason r) { on_link_down(r); },
@@ -77,8 +79,10 @@ SendCode GameConnection::send(std::uint16_t msg_id, const std::uint8_t* payload,
     return SendCode::kBackPressured;
 }
 
-// movement（§4.1）：不可靠，同 id 只发最新（覆盖队内未发送旧帧）；环满丢
-// 最旧；永不拒收——最新帧必收（单帧超容量时清空旧帧仍入队）。
+// movement (§4.1): unreliable; only the latest frame per id is sent (overwriting
+// older unsent frames in the queue); the oldest is dropped when the ring fills;
+// never rejected -- the newest frame is always accepted (if a single frame
+// exceeds capacity, older frames are cleared and it is still enqueued).
 SendCode GameConnection::admit_movement(std::uint16_t msg_id, Pending&& f) {
     auto& q = queues_[ch_index(Channel::kMovement)];
     const std::uint64_t sz = wire_size(f.payload.size());
@@ -101,8 +105,9 @@ SendCode GameConnection::admit_movement(std::uint16_t msg_id, Pending&& f) {
     return SendCode::kAccepted;
 }
 
-// attributes（§4.2 行为表）：cut 冻结；hard 起 NORM 拒收；腾位 = 丢最旧的
-// LOW 帧（§2 TRIMMED_LOW：入队但同通道低优先级帧被丢弃腾位，计数上报）。
+// attributes (§4.2 behavior table): frozen at cut; NORM rejected at hard and
+// above; making room = drop the oldest LOW frame (§2 TRIMMED_LOW: enqueued but
+// same-channel low-priority frames were dropped to make room; reported in stats).
 SendCode GameConnection::admit_attributes(ChannelQueue& q, Priority p, std::uint64_t sz,
                                           Pending&& f) {
     const auto level = q.wm.level(q.bytes);
@@ -129,8 +134,8 @@ SendCode GameConnection::admit_attributes(ChannelQueue& q, Priority p, std::uint
     return trimmed ? SendCode::kTrimmedLow : SendCode::kAccepted;
 }
 
-// events / control FIFO：环满即拒（events 在 cut 冻结——§4.2 reliable 冻结
-// 行，control 豁免）。
+// events / control FIFO: reject when the ring is full (events freeze at cut --
+// §4.2 reliable freeze row; control is exempt).
 SendCode GameConnection::admit_fifo(ChannelQueue& q, Pending&& f, bool freeze_at_cut) {
     const std::uint64_t sz = wire_size(f.payload.size());
     if (freeze_at_cut && q.wm.level(q.bytes) == WatermarkLevel::kCut) {
@@ -144,7 +149,8 @@ SendCode GameConnection::admit_fifo(ChannelQueue& q, Pending&& f, bool freeze_at
     return SendCode::kAccepted;
 }
 
-// 四通道环 → 链路（control 先刷保饿不死；遇链路背压即停留环下拍再刷）。
+// Four channel rings -> link (control is flushed first so it cannot starve; on
+// link backpressure, stop and retry on the next pump).
 void GameConnection::flush_channels() {
     const auto drain = [this](ChannelQueue& q, SendClass cls) {
         while (!q.frames.empty() && forward_front(q, cls)) {
@@ -173,7 +179,8 @@ void GameConnection::subscribe(std::uint16_t msg_id,
         std::lock_guard<std::mutex> lk(inbound_mutex_);
         handlers_[msg_id] = handler;
     }
-    // 链路分发器挂转发器：pump 线程只拷贝入队，handler 由 owning 线程执行。
+    // Attach a forwarder to the link dispatcher: the pump thread only copies
+    // and enqueues; the owning thread executes the handler.
     link_.dispatcher().set_handler(
         msg_id, [this](std::uint16_t id, const std::uint8_t* data, std::size_t size) {
             std::vector<std::uint8_t> copy(data, data + size);
@@ -241,8 +248,9 @@ std::uint64_t GameConnection::channel_bytes(Channel ch) const {
     return queues_[ch_index(ch)].bytes;
 }
 
-// 同 epoch 重连 + resume 窗口内 = 恢复：报 missing_seq 范围后转 kActive；
-// 过期/对端重启（epoch 变）/首连 = 全新会话。
+// Reconnect within the same epoch and inside the resume window = recovery:
+// report the missing_seq range, then transition to kActive; expired / peer
+// restart (epoch changed) / first connect = a brand-new session.
 void GameConnection::on_link_up() {
     const bool within_ttl = cfg_.resume_ttl_ms > 0 && last_pump_ms_ >= down_ms_ &&
                             last_pump_ms_ - down_ms_ <= cfg_.resume_ttl_ms;
@@ -266,8 +274,9 @@ void GameConnection::on_link_up() {
     }
 }
 
-// 断线快照 resume 候选（仅到过 kUp 的会话）：epoch、断线时刻、missing_seq
-// 范围 =（对端已确认, 本端已发出]；无未确认帧则范围归零。
+// Snapshot resume candidates on disconnect (only for sessions that reached
+// kUp): epoch, disconnect time, and the missing_seq range = (peer-acked,
+// locally-sent]; the range is zeroed when there are no unacked frames.
 void GameConnection::on_link_down(apollo::net::link::LinkDownReason reason) {
     if (ever_up_) {
         resume_pending_ = true;

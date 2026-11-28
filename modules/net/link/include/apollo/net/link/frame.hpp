@@ -1,27 +1,35 @@
 #pragma once
 
-// 帧定界（net M1 内核 · 增量 1；net-abstraction §3 L1 帧格式 + §5.6 M1 行）。
+// Frame delineation (net M1 core · increment 1; net-abstraction §3 L1 frame
+// format + §5.6 M1 row).
 //
-// 同一套帧语义两路通用（§5.6 M0「同一套语义、同一个层」）：客户端路径与
-// 进程间路径只差传输与拓扑，帧格式一份。
+// One set of frame semantics shared by two paths (§5.6 M0 "one set of
+// semantics, one layer"): the client path and the inter-process path differ
+// only in transport and topology, the frame format is one.
 //
-// 线形（16B 头 + 载荷 + 4B 尾校验，全部小端）：
-//   magic u16 (0x5041, 字节序 'A''P')
+// Wire shape (16B header + payload + 4B trailer check, all little-endian):
+//   magic u16 (0x5041, byte order 'A''P')
 //   ver   u8  (=1)
-//   flags u8  (bit0 = control：链路自身帧 Hello/Ack/Ping/Pong；载荷帧为 0)
-//   seq   u32 (链路内单调递增；对端按 epoch 去重)
-//   len   u32 (载荷字节数，不含头与尾校验)
+//   flags u8  (bit0 = control: the link's own frames Hello/Ack/Ping/Pong;
+//                 payload frames are 0)
+//   seq   u32 (monotonically increasing within a link; peers dedup by epoch)
+//   len   u32 (payload byte count, excluding header and trailer check)
 //   rsvd  u16 (=0)
-//   hcrc  u16 (前 14 字节 CRC32C 截断低 16 位——护住 len，坏头可重同步)
+//   hcrc  u16 (low 16 bits of the truncated CRC32C of the first 14 bytes —
+//                 protects len, a bad header can be resynchronized)
 //   payload len B
-//   pcrc  u32 (载荷 CRC32C)
+//   pcrc  u32 (CRC32C of the payload)
 //
-// 容错分界：头坏（magic/hcrc 不过）→ 逐字节重同步扫下一 magic；len 超上限
-// 或尾校验不过 → 协议错误（Parser 结果带 fatal，链路层据此断连——TCP 流上
-// 出现载荷级损坏只能是实现错，静默跳过会掩盖分界错位）。
+// Error tolerance boundary: bad header (magic/hcrc fail) → resynchronize
+// byte-by-byte scanning for the next magic; len over the limit or trailer
+// check failure → protocol error (the Parser result carries fatal, the link
+// disconnects on it — payload-level corruption on a TCP stream can only be an
+// implementation bug, silently skipping would mask a delineation slip).
 //
-// 载荷语义本层不解释：业务帧载荷 = u16 msg id + 载荷（offload_wire 信封
-// 纪律同源，id 归契约 internal 域）；control 帧载荷由 InterServerLink 定。
+// This layer does not interpret payload semantics: a business frame payload =
+// u16 msg id + payload (same envelope discipline as offload_wire, the id
+// belongs to the contract internal domain); control frame payload is defined
+// by InterServerLink.
 
 #include <cstddef>
 #include <cstdint>
@@ -29,8 +37,8 @@
 
 namespace apollo::net::link {
 
-// CRC32C（Castagnoli，反射多项式 0x82F63B78）。
-// 校验值：crc32c("123456789") == 0xE3069283。
+// CRC32C (Castagnoli, reflected polynomial 0x82F63B78).
+// Check value: crc32c("123456789") == 0xE3069283.
 std::uint32_t crc32c(const std::uint8_t* data, std::size_t size) noexcept;
 std::uint32_t crc32c(const std::vector<std::uint8_t>& data) noexcept;
 
@@ -38,10 +46,14 @@ inline constexpr std::uint16_t kFrameMagic = 0x5041;  // 'A','P'
 inline constexpr std::uint8_t kFrameVersion = 1;
 inline constexpr std::size_t kFrameHeaderSize = 16;
 inline constexpr std::size_t kFrameTailSize = 4;
-inline constexpr std::uint32_t kFlagControl = 0x01;  // 链路自身帧（Hello/Ack/Ping/Pong）
-inline constexpr std::uint32_t kFlagReliable = 0x02;  // 可靠业务帧：收端按 seq 去重 + 累积 ack
+inline constexpr std::uint32_t kFlagControl = 0x01;  // link's own frames
+                                                     // (Hello/Ack/Ping/Pong)
+inline constexpr std::uint32_t kFlagReliable = 0x02;  // reliable business
+                                                      // frames: receiver dedups
+                                                      // by seq + cumulative ack
 
-// 载荷上限（进程间消息没有合法的超 1 MiB 单帧；超限按协议错误断连）。
+// Payload limit (no legitimate inter-process message has a single frame over
+// 1 MiB; going over is a protocol error and disconnects).
 inline constexpr std::uint32_t kMaxPayload = 1024 * 1024;
 
 struct Frame {
@@ -52,7 +64,8 @@ struct Frame {
 
 bool is_control(const Frame& frame) noexcept;
 
-// 编码一帧追加到 out。seq 由调用方（链路层）分配。
+// Encode one frame appended to out. seq is allocated by the caller (the link
+// layer).
 void append_frame(std::vector<std::uint8_t>& out, std::uint32_t seq, std::uint8_t flags,
                   const std::uint8_t* payload, std::size_t size);
 
@@ -61,18 +74,23 @@ inline void append_frame(std::vector<std::uint8_t>& out, std::uint32_t seq, std:
     append_frame(out, seq, flags, payload.data(), payload.size());
 }
 
-// 流式拆帧。feed 任意长度字节流，攒够整帧即产出；partial 留存到下次 feed。
+// Streaming frame parsing. feed accepts a byte stream of any length, emitting
+// frames as soon as a whole one is buffered; a partial frame is kept for the
+// next feed.
 struct ParseOutcome {
     std::vector<Frame> frames;
-    // 协议错误（len 超限 / 尾校验不过）：true 时 frames 作废，链路必须断连。
+    // Protocol error (len over the limit / trailer check failure): when true,
+    // frames are void and the link must disconnect.
     bool fatal = false;
-    // 重同步丢弃的字节数（坏头扫描；观测面，不构成错误）。
+    // Number of bytes dropped during resynchronization (bad-header scan;
+    // observation face, not an error).
     std::size_t resync_dropped = 0;
 };
 
 class FrameParser {
 public:
-    // 喂字节，吐完整帧。fatal=true 后解析器作废（重建即新链路语义）。
+    // Feed bytes, emit complete frames. Once fatal=true the parser is void
+    // (recreating it means new-link semantics).
     ParseOutcome feed(const std::uint8_t* data, std::size_t size);
     ParseOutcome feed(const std::vector<std::uint8_t>& data) {
         return feed(data.data(), data.size());

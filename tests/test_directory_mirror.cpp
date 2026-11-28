@@ -1,24 +1,24 @@
-// 在线目录跨进程镜像单测（P3-1 G-1 收尾批增量②）。
+// Cross-process mirror unit test for the online directory (P3-1 G-1 close-out batch, increment 2).
 //
-// 覆盖（直编源惯例同 player_directory_tests）：
-//   1. Delta wire：编码→解码往返 + 布局断言（magic/version/kind/86B 定长）
-//      + 守卫（截断/错 magic/错 version/错 kind/event_kind 越界/长度漂移）；
-//   2. SnapshotRequest wire：8B 定长编码 + is_snapshot_request 判别守卫；
-//   3. SnapshotReply wire：分片往返（多条目）+ 守卫（total_parts 0 /
-//      part_index 越界 / 条目数越限 / 长度与声明不符）；
-//   4. Publisher：事件→Delta seq 单调、零号玩家拒发、发送失败仍推进 seq
-//      （fire-and-forget，丢包归快照 healing）；全量快照分片（300 条 →
-//      3 片、同 snapshot_id、baseline_seq 取当前 seq、空表 = 1 空片）；
-//   5. Mirror 全事件类应用：Up 写入 / Moved 只动定位列 / Down、Kicked 删除
-//      （顶号流 = Kicked erase + Up 写入）；
-//   6. Mirror seq 纪律：首包定基线 / 重复丢 / 断档 stale + 请求钩子一次性
-//      触发 / 快照到货复位后可再请求；
-//   7. 快照分片重组：乱序非起始片丢、跨 snapshot_id 重启、完成后全量重置
-//      （旧表清除 + last_seq = baseline_seq + stale 清）；
-//   8. 端到端（进程内）：真 PlayerDirectory 事件 → Publisher（sink 链）→
-//      字节流 → Mirror 投影（Up/Moved/Kicked/Down 全链一致）；
-//   9. UDP loopback：owner Feed 收 SnapshotRequest → 应答快照分片 + 消费侧
-//      镜像收 Delta/快照全链（真 socket 面含变长 try_receive）。
+// Coverage (direct-source compilation convention same as player_directory_tests):
+//   1. Delta wire: encode/decode round trip + layout assertions (magic/version/kind/86-byte fixed length)
+//      + guards (truncation/bad magic/bad version/bad kind/event_kind out of range/length drift);
+//   2. SnapshotRequest wire: 8-byte fixed-length encoding + is_snapshot_request discriminator guards;
+//   3. SnapshotReply wire: fragmented round trip (multiple entries) + guards (total_parts 0 /
+//      part_index out of range / entry count over limit / length not matching declaration);
+//   4. Publisher: event-to-Delta seq monotonicity, player zero refused, seq still advances on send failure
+//      (fire-and-forget, packet loss left to snapshot healing); full snapshot chunking (300 entries ->
+//      3 parts, same snapshot_id, baseline_seq = current seq, empty table = 1 empty part);
+//   5. Mirror applies every event kind: Up inserts / Moved updates location columns only / Down and Kicked delete
+//      (relogin flow = Kicked erase + Up insert);
+//   6. Mirror seq discipline: first packet sets baseline / duplicates dropped / gap -> stale plus one-shot
+//      request hook / request allowed again after snapshot arrival resets state;
+//   7. Snapshot fragment reassembly: out-of-order non-initial parts dropped, restart across snapshot_id, full reset
+//      on completion (old table cleared + last_seq = baseline_seq + stale cleared);
+//   8. End-to-end (in-process): real PlayerDirectory event -> Publisher (sink chain) ->
+//      byte stream -> Mirror projection (Up/Moved/Kicked/Down all consistent);
+//   9. UDP loopback: owner Feed receives SnapshotRequest -> answers with snapshot parts + consumer side
+//      mirrors the full Delta/snapshot chain (real socket path including variable-length try_receive).
 
 #include "apollo/game/session/directory_mirror.hpp"
 #include "apollo/game/session/player_directory.hpp"
@@ -110,7 +110,7 @@ bool test_delta_wire_roundtrip_and_guards() {
                 "标量列往返一致");
     TEST_ASSERT(out.entry == body.entry, "条目列往返一致");
 
-    // 守卫：截断 / 错 magic / 错 version / 错 kind / kind 越界 / 长度漂移
+    // Guards: truncation / bad magic / bad version / bad kind / kind out of range / length drift
     TEST_ASSERT(!decode_delta(buf, len - 1, out), "截断包丢");
     TEST_ASSERT(!decode_delta(buf, len + 1, out), "超长包丢（长度不符即非本协议）");
     std::uint8_t bad[86];
@@ -124,7 +124,7 @@ bool test_delta_wire_roundtrip_and_guards() {
     bad[6] = 9;
     TEST_ASSERT(!decode_delta(bad, 86, out), "错 kind 丢");
     std::memcpy(bad, buf, 86);
-    bad[12] = 4;  // event_kind 越界（SessionKicked=3 之上）
+    bad[12] = 4;  // event_kind out of range (above SessionKicked=3)
     TEST_ASSERT(!decode_delta(bad, 86, out), "event_kind 越界整包丢");
     return true;
 }
@@ -162,17 +162,17 @@ bool test_snapshot_part_roundtrip_and_guards() {
                     out.baseline_seq == 77 && out.entries == part.entries,
                 "分片字段往返一致");
 
-    // 守卫：total_parts=0 / part_index 越界 / 条目数越限 / 长度与声明不符
+    // Guards: total_parts=0 / part_index out of range / entry count over limit / length not matching declaration
     std::uint8_t bad[2048];
     std::memcpy(bad, buf, len);
-    bad[12] = 0;  // total_parts 低字节 → 0
+    bad[12] = 0;  // total_parts low byte -> 0
     bad[13] = 0;
     TEST_ASSERT(!decode_snapshot_part(bad, len, out), "total_parts=0 丢");
     std::memcpy(bad, buf, len);
     bad[14] = 9;  // part_index=9 ≥ total_parts=2
     TEST_ASSERT(!decode_snapshot_part(bad, len, out), "part_index 越界丢");
     std::memcpy(bad, buf, len);
-    bad[20] = 200;  // entry_count=200 > 128 且与长度不符
+    bad[20] = 200;  // entry_count=200 > 128 and also inconsistent with length
     TEST_ASSERT(!decode_snapshot_part(bad, len, out), "条目数越限丢");
     TEST_ASSERT(!decode_snapshot_part(buf, len - 1, out), "截断丢");
 
@@ -198,7 +198,7 @@ bool test_publisher_seq_and_snapshot_chunking() {
     TEST_ASSERT(publisher.seq() == 0, "初始 seq 0");
 
     DirectoryDeltaBody fake;
-    fake.seq = 999;  // publisher 忽略调用方 seq——内部自增
+    fake.seq = 999;  // publisher ignores the caller's seq -- it increments internally
     PlayerDirectory::Event up;
     up.kind = PlayerDirectory::Event::Kind::SessionUp;
     up.player_id = 8;
@@ -212,7 +212,7 @@ bool test_publisher_seq_and_snapshot_chunking() {
 
     PlayerDirectory::Event zero;
     zero.kind = PlayerDirectory::Event::Kind::SessionUp;
-    zero.player_id = 0;  // 零号玩家拒发
+    zero.player_id = 0;  // player zero refused
     publisher.publish(zero);
     TEST_ASSERT(publisher.seq() == 1 && sent.size() == 1, "零号玩家不发不占 seq");
 
@@ -225,7 +225,7 @@ bool test_publisher_seq_and_snapshot_chunking() {
     TEST_ASSERT(publisher.seq() == 2 && sent.size() == 1,
                 "发送失败仍推进 seq（fire-and-forget，丢包归快照 healing）");
 
-    // 全量快照分片：300 条 → 3 片（128+128+44）
+    // Full snapshot chunking: 300 entries -> 3 parts (128+128+44)
     std::vector<MirrorEntry> authoritative;
     for (std::uint64_t i = 1; i <= 300; ++i) {
         authoritative.push_back(make_entry(i));
@@ -253,7 +253,7 @@ bool test_publisher_seq_and_snapshot_chunking() {
     TEST_ASSERT(total_entries == 300, "分片条目总数守恒");
     TEST_ASSERT(baseline == 2, "baseline 与 seq() 一致");
 
-    // 空表 = 1 空片（镜像清空 + 基线同步）
+    // Empty table = 1 empty part (clears the mirror and syncs the baseline)
     sent.clear();
     TEST_ASSERT(publisher.publish_snapshot({}) == 1, "空表发 1 空片");
     DirectorySnapshotPart empty_part;
@@ -263,7 +263,7 @@ bool test_publisher_seq_and_snapshot_chunking() {
     return true;
 }
 
-// ---- 5. Mirror 全事件类 ----
+// ---- 5. Mirror: all event kinds ----
 
 bool test_mirror_apply_all_kinds() {
     DirectoryMirror mirror;
@@ -283,7 +283,7 @@ bool test_mirror_apply_all_kinds() {
     moved.event_kind = PlayerDirectory::Event::Kind::SessionMoved;
     moved.entry = make_entry(8);
     moved.entry.assignment.world_id = 99;
-    moved.entry.session_id = 555555;  // Moved 不该动 session 列
+    moved.entry.session_id = 555555;  // Moved must not touch the session column
     mirror.apply_delta(moved);
     TEST_ASSERT(mirror.find(8) != nullptr && mirror.find(8)->assignment.world_id == 99 &&
                     mirror.find(8)->session_id == 1008,
@@ -296,7 +296,7 @@ bool test_mirror_apply_all_kinds() {
     mirror.apply_delta(down);
     TEST_ASSERT(mirror.find(8) == nullptr && mirror.size() == 0, "Down 删除条目");
 
-    // 顶号流：Kicked erase + 新 Up 写入（新 epoch 新 session）
+    // Relogin flow: Kicked erase + new Up insert (new epoch, new session)
     DirectoryDeltaBody up_old;
     up_old.seq = 4;
     up_old.event_kind = PlayerDirectory::Event::Kind::SessionUp;
@@ -324,7 +324,7 @@ bool test_mirror_apply_all_kinds() {
     return true;
 }
 
-// ---- 6. seq 纪律 ----
+// ---- 6. seq discipline ----
 
 bool test_mirror_seq_discipline() {
     DirectoryMirror mirror;
@@ -332,28 +332,28 @@ bool test_mirror_seq_discipline() {
     mirror.set_snapshot_requester([&requests]() { ++requests; });
 
     DirectoryDeltaBody d;
-    d.seq = 10;  // 首包定基线（晚加入投影由快照收敛）
+    d.seq = 10;  // First packet sets the baseline (late joiners converge via snapshot)
     d.event_kind = PlayerDirectory::Event::Kind::SessionUp;
     d.entry = make_entry(1);
     mirror.apply_delta(d);
     TEST_ASSERT(mirror.last_seq() == 10 && !mirror.stale(), "首包定基线");
 
-    d.seq = 10;  // 重复丢
+    d.seq = 10;  // Duplicate dropped
     mirror.apply_delta(d);
     TEST_ASSERT(mirror.last_seq() == 10 && mirror.size() == 1, "重复 seq 丢");
 
-    d.seq = 8;  // 迟到丢
+    d.seq = 8;  // Late packet dropped
     mirror.apply_delta(d);
     TEST_ASSERT(mirror.last_seq() == 10, "迟到 seq 丢");
 
-    d.seq = 13;  // 断档 → stale + 请求一次
+    d.seq = 13;  // Gap -> stale + one request
     mirror.apply_delta(d);
     TEST_ASSERT(mirror.stale() && requests == 1, "断档进 stale 并触发请求钩子");
     mirror.apply_delta(d);
     TEST_ASSERT(requests == 1, "同轮断档不重复请求");
     TEST_ASSERT(mirror.size() == 1, "断档包不落表");
 
-    // 快照到货复位：stale 清 + 请求位清（下轮断档可再请求）
+    // Snapshot arrival reset: stale cleared + request bit cleared (next gap may request again)
     DirectorySnapshotPart part;
     part.snapshot_id = 1;
     part.total_parts = 1;
@@ -363,13 +363,13 @@ bool test_mirror_seq_discipline() {
     mirror.apply_snapshot_part(part);
     TEST_ASSERT(!mirror.stale() && mirror.size() == 1 && mirror.last_seq() == 12,
                 "快照到货重置投影与基线");
-    mirror.apply_delta(d);  // seq 13 = 12+1 连续，恢复应用
+    mirror.apply_delta(d);  // seq 13 = 12+1 is contiguous, so application resumes
     TEST_ASSERT(!mirror.stale() && mirror.size() == 2 && mirror.last_seq() == 13,
                 "快照基线上连续 delta 恢复应用");
     return true;
 }
 
-// ---- 7. 快照分片重组 ----
+// ---- 7. Snapshot fragment reassembly ----
 
 bool test_snapshot_reassembly_and_reset() {
     DirectoryMirror mirror;
@@ -394,16 +394,16 @@ bool test_snapshot_reassembly_and_reset() {
     p1.part_index = 1;
     p1.entries = {make_entry(4)};
 
-    // 乱序：非起始片先到，无处挂靠丢
+    // Out of order: non-initial part arrives first and is dropped for lack of context
     mirror.apply_snapshot_part(p1);
     TEST_ASSERT(mirror.size() == 2 && mirror.last_seq() == 2, "乱序非起始片不落表");
 
-    // 起始片到 → 重组中
+    // Initial part arrives -> reassembly in progress
     mirror.apply_snapshot_part(p0);
     TEST_ASSERT(mirror.size() == 2 && mirror.last_seq() == 2,
                 "重组未完成不落表（原子替换）");
 
-    // 收尾片 → 全量重置：旧表清除、基线取 baseline_seq
+    // Final part -> full reset: old table cleared, baseline taken from baseline_seq
     mirror.apply_snapshot_part(p1);
     TEST_ASSERT(mirror.size() == 2 && mirror.find(1) == nullptr && mirror.find(2) == nullptr,
                 "快照完成全量重置（旧条目清除）");
@@ -411,7 +411,7 @@ bool test_snapshot_reassembly_and_reset() {
                     mirror.last_seq() == 9,
                 "快照条目落表 + 基线同步");
 
-    // 跨 snapshot_id 重启：新一轮 part0 到达即重启重组
+    // Restart across snapshot_id: arrival of part0 in a new round restarts reassembly
     DirectorySnapshotPart q0;
     q0.snapshot_id = 8;
     q0.total_parts = 2;
@@ -419,7 +419,7 @@ bool test_snapshot_reassembly_and_reset() {
     q0.baseline_seq = 20;
     q0.entries = {make_entry(5)};
     mirror.apply_snapshot_part(q0);
-    DirectorySnapshotPart stale_old = p1;  // 旧快照 part1 迟到（id=7 ≠ 8）丢
+    DirectorySnapshotPart stale_old = p1;  // Stale part1 from the old snapshot arrives late (id=7 != 8) and is dropped
     mirror.apply_snapshot_part(stale_old);
     TEST_ASSERT(mirror.find(3) != nullptr, "跨 id 旧片丢（重组重启，未落表）");
     DirectorySnapshotPart q1 = q0;
@@ -432,7 +432,7 @@ bool test_snapshot_reassembly_and_reset() {
     return true;
 }
 
-// ---- 8. 端到端（进程内：真目录 → Publisher → Mirror）----
+// ---- 8. End-to-end (in-process: real directory -> Publisher -> Mirror) ----
 
 bool test_e2e_directory_to_mirror() {
     std::vector<std::vector<std::uint8_t>> sent;
@@ -490,7 +490,7 @@ bool test_e2e_directory_to_mirror() {
     }
     TEST_ASSERT(mirror.size() == 0, "SessionDown 事件到镜像（条目删除）");
 
-    // 消费侧收到 SnapshotRequest 静默丢（请求面只对 owner 有意义）
+    // SnapshotRequest received on the consumer side is silently dropped (requests matter only to the owner)
     std::uint8_t req[8];
     TEST_ASSERT(encode_snapshot_request(req, sizeof(req)) == 8, "请求编码");
     mirror.on_datagram(req, sizeof(req));
@@ -498,11 +498,11 @@ bool test_e2e_directory_to_mirror() {
     return true;
 }
 
-// ---- 9. UDP loopback 全链 ----
+// ---- 9. UDP loopback full chain ----
 
 namespace {
 
-// 非阻塞轮询收一条（短重试窗——loopback 本机无丢包，给调度余量）
+// Non-blocking poll for one datagram (short retry window -- no loss on local loopback, allows for scheduling)
 bool poll_receive(disco::UdpFeed& feed, std::uint8_t* buf, std::size_t cap,
                   std::size_t& len_out) {
     for (int i = 0; i < 100; ++i) {
@@ -517,11 +517,11 @@ bool poll_receive(disco::UdpFeed& feed, std::uint8_t* buf, std::size_t cap,
 } // namespace
 
 bool test_udp_mirror_loopback() {
-    // 消费侧先开（owner 发送目标要其真实端口）
+    // Open the consumer side first (the owner's send target needs its real port)
     disco::UdpFeed mirror_feed;
     TEST_ASSERT(mirror_feed.open(0, "127.0.0.1"), "消费侧收包口就绪");
 
-    // owner 侧：发 Delta/快照的 Transport + 收 SnapshotRequest 的 Feed
+    // Owner side: Transport for Delta/snapshot sends + Feed for SnapshotRequest receives
     disco::UdpFeed owner_feed;
     disco::UdpBeaconTransport owner_transport;
     TEST_ASSERT(owner_feed.open(0, "127.0.0.1") && owner_transport.open(),
@@ -545,14 +545,14 @@ bool test_udp_mirror_loopback() {
         ++requests;
     });
 
-    // 消费侧制造断档 → 触发快照请求 → owner 收请求并应答快照
+    // Consumer induces a gap -> triggers a snapshot request -> owner receives it and answers with a snapshot
     DirectoryDeltaBody up;
     up.seq = 5;
     up.event_kind = PlayerDirectory::Event::Kind::SessionUp;
     up.entry = make_entry(1);
     mirror.apply_delta(up);
     DirectoryDeltaBody gap;
-    gap.seq = 9;  // 断档
+    gap.seq = 9;  // Gap
     gap.event_kind = PlayerDirectory::Event::Kind::SessionUp;
     gap.entry = make_entry(2);
     mirror.apply_delta(gap);
@@ -563,7 +563,7 @@ bool test_udp_mirror_loopback() {
     TEST_ASSERT(poll_receive(owner_feed, buf, sizeof(buf), len), "owner 收到请求");
     TEST_ASSERT(is_snapshot_request(buf, len), "请求报文判别");
 
-    // owner 应答：全量快照（1 玩家 1 片）经真 UDP 到消费侧
+    // Owner answers: full snapshot (1 part for 1 player) reaches the consumer over real UDP
     const std::vector<MirrorEntry> authoritative = {make_entry(1), make_entry(2)};
     TEST_ASSERT(publisher.publish_snapshot(authoritative) == 1, "owner 发快照 1 片");
     TEST_ASSERT(poll_receive(mirror_feed, buf, sizeof(buf), len), "消费侧收到快照片");
@@ -572,7 +572,7 @@ bool test_udp_mirror_loopback() {
     TEST_ASSERT(mirror.last_seq() == publisher.seq(),
                 "基线同步 = owner 发布序（本例未发过 delta，基线 0）");
 
-    // delta 经真 UDP：连续 seq 恢复应用
+    // delta over real UDP: contiguous seq resumes application
     DirectoryDeltaBody next;
     next.seq = mirror.last_seq() + 1;
     next.event_kind = PlayerDirectory::Event::Kind::SessionMoved;

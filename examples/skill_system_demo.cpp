@@ -1,12 +1,12 @@
 /**
  * @file skill_system_demo.cpp
- * @brief 技能系统示例 - 使用时间轮和最小堆
+ * @brief Skill system demo - using a timing wheel and a min-heap
  *
- * 演示内容：
- * 1. 时间轮管理技能冷却
- * 2. 最小堆管理技能释放优先级
- * 3. 对象池复用技能事件对象
- * 4. Buff/Debuff 效果管理
+ * What this demo shows:
+ * 1. Timing wheel managing skill cooldowns
+ * 2. Min-heap managing skill cast priority
+ * 3. Object pool reusing skill event objects
+ * 4. Buff/Debuff effect management
  */
 
 #include "apollo/algorithm/timing_wheel.h"
@@ -22,21 +22,21 @@
 using namespace apollo::utils;
 
 //==============================================================================
-// 技能定义
+// Skill definitions
 //==============================================================================
 
 /**
- * @brief 技能类型
+ * @brief Skill types
  */
 enum class SkillType {
-    Active,      // 主动技能
-    Passive,     // 被动技能
-    Channeling,  // 引导技能
-    Toggle       // 开关技能
+    Active,      // Active skill
+    Passive,     // Passive skill
+    Channeling,  // Channeled skill
+    Toggle       // Toggle skill
 };
 
 /**
- * @brief 技能优先级（用于最小堆排序）
+ * @brief Skill priority (used for min-heap ordering)
  */
 enum class SkillPriority {
     Low = 0,
@@ -46,27 +46,27 @@ enum class SkillPriority {
 };
 
 /**
- * @brief 技能定义
+ * @brief Skill definition
  */
 struct Skill {
-    uint32_t id;              // 技能 ID
-    std::string name;         // 技能名称
-    SkillType type;           // 技能类型
-    int32_t cooldownMs;       // 冷却时间（毫秒）
-    SkillPriority priority;   // 释放优先级
-    uint32_t manaCost;        // 法力消耗
+    uint32_t id;              // Skill ID
+    std::string name;         // Skill name
+    SkillType type;           // Skill type
+    int32_t cooldownMs;       // Cooldown time (milliseconds)
+    SkillPriority priority;   // Cast priority
+    uint32_t manaCost;        // Mana cost
 
-    // 运行时状态
-    int64_t lastCastTime = 0; // 上次释放时间
-    bool isReady = true;      // 是否就绪
+    // Runtime state
+    int64_t lastCastTime = 0; // Last cast time
+    bool isReady = true;      // Whether the skill is ready
 };
 
 //==============================================================================
-// 技能事件（用于对象池复用）
+// Skill events (reused through the object pool)
 //==============================================================================
 
 /**
- * @brief 技能事件（定时任务）
+ * @brief Skill event (scheduled task)
  */
 struct SkillEvent {
     uint64_t playerId;
@@ -83,41 +83,41 @@ struct SkillEvent {
 };
 
 //==============================================================================
-// Buff/Debuff 系统
+// Buff/Debuff system
 //==============================================================================
 
 /**
- * @brief 效果类型
+ * @brief Effect types
  */
 enum class BuffType {
-    Buff,      // 增益
-    Debuff,    // 减益
-    Control    // 控制
+    Buff,      // Beneficial effect
+    Debuff,    // Harmful effect
+    Control    // Control effect
 };
 
 /**
- * @brief Buff 定义
+ * @brief Buff definition
  */
 struct Buff {
     uint32_t id;
     std::string name;
     BuffType type;
-    int32_t durationMs;    // 持续时间
-    int32_t tickIntervalMs; // 跳动间隔（DoT 效果）
+    int32_t durationMs;    // Duration
+    int32_t tickIntervalMs; // Tick interval (for DoT effects)
 
-    // 效果参数
-    int32_t value;         // 数值（如攻击力加成）
-    bool stackable;        // 是否可叠加
-    int32_t maxStacks;     // 最大叠加层数
+    // Effect parameters
+    int32_t value;         // Magnitude (e.g. attack power bonus)
+    bool stackable;        // Whether stacks are allowed
+    int32_t maxStacks;     // Maximum number of stacks
 
-    // 运行时状态
+    // Runtime state
     int32_t currentStacks = 1;
     int64_t applyTime;
     int64_t lastTickTime;
 };
 
 /**
- * @brief Buff 定时任务
+ * @brief Buff scheduled task
  */
 class BuffTimer : public ITimerTask {
 public:
@@ -167,16 +167,16 @@ private:
 };
 
 //==============================================================================
-// 技能系统（使用时间轮管理冷却）
+// Skill system (cooldowns managed by a timing wheel)
 //==============================================================================
 
 /**
- * @brief 技能系统
+ * @brief Skill system
  *
- * 使用时间轮管理：
- * - 技能冷却
- * - 引导技能持续时间
- * - Buff 效果持续时间
+ * Managed with a timing wheel:
+ * - Skill cooldowns
+ * - Channeled skill durations
+ * - Buff effect durations
  */
 class SkillSystem {
 public:
@@ -186,10 +186,10 @@ public:
         , buffWheel_({100, 256, 5})      // 100ms tick for Buffs
         , nextCastId_(1) {
 
-        // 初始化技能池
+        // Initialize the skill pool
         initSkills();
 
-        // 启动处理线程
+        // Start the processing thread
         running_ = true;
         tickThread_ = std::thread([this]() { tickLoop(); });
     }
@@ -202,8 +202,8 @@ public:
     }
 
     /**
-     * @brief 释放技能
-     * @return 是否成功释放
+     * @brief Cast a skill
+     * @return Whether the cast succeeded
      */
     bool castSkill(uint32_t skillId) {
         auto it = skills_.find(skillId);
@@ -214,7 +214,7 @@ public:
 
         Skill& skill = it->second;
 
-        // 检查冷却
+        // Check the cooldown
         if (!skill.isReady) {
             int64_t remainingMs = skill.cooldownMs -
                 (getCurrentTimeMs() - skill.lastCastTime);
@@ -223,14 +223,14 @@ public:
             return false;
         }
 
-        // 执行技能效果
+        // Execute the skill effects
         executeSkill(skill);
 
-        // 更新冷却
+        // Update the cooldown
         skill.lastCastTime = getCurrentTimeMs();
         skill.isReady = false;
 
-        // 添加冷却定时器
+        // Add a cooldown timer
         cooldownWheel_.add(skill.cooldownMs, [this, skillId]() {
             onCooldownReady(skillId);
         });
@@ -239,12 +239,12 @@ public:
     }
 
     /**
-     * @brief 添加 Buff
+     * @brief Add a Buff
      */
     void addBuff(const Buff& buff) {
         uint64_t buffId = nextBuffId_++;
 
-        // 创建 Buff 定时器
+        // Create the Buff timer
         auto timer = std::make_shared<BuffTimer>(
             playerId_,
             buff,
@@ -266,7 +266,7 @@ public:
     }
 
     /**
-     * @brief 移除 Buff
+     * @brief Remove a Buff
      */
     void removeBuff(uint32_t buffId) {
         auto it = activeBuffs_.find(buffId);
@@ -278,7 +278,7 @@ public:
     }
 
     /**
-     * @brief 获取技能状态
+     * @brief Print skill status
      */
     void printSkillStatus() const {
         std::cout << "\n=== Skill Status ===\n";
@@ -308,7 +308,7 @@ public:
     }
 
     /**
-     * @brief 获取统计信息
+     * @brief Print statistics
      */
     void printStats() const {
         std::cout << "\n=== Statistics ===\n";
@@ -319,7 +319,7 @@ public:
 
 private:
     /**
-     * @brief 初始化技能列表
+     * @brief Initialize the skill list
      */
     void initSkills() {
         skills_ = {
@@ -333,7 +333,7 @@ private:
     }
 
     /**
-     * @brief 执行技能效果
+     * @brief Execute a skill's effects
      */
     void executeSkill(Skill& skill) {
         uint64_t castId = nextCastId_++;
@@ -342,25 +342,25 @@ private:
                   << " casts " << skill.name
                   << " (Cast ID: " << castId << ")\n";
 
-        // 引导技能特殊处理
+        // Special handling for channeled skills
         if (skill.type == SkillType::Channeling) {
-            // 添加引导完成定时器
+            // Add a channel-completion timer
             // cooldownWheel_.add(2000, [this, skillId]() {
             //     onChannelingComplete(skillId);
             // });
         }
 
-        // 技能命中效果可以立即应用
+        // On-hit effects can be applied immediately
         applySkillEffect(skill);
     }
 
     /**
-     * @brief 应用技能效果
+     * @brief Apply a skill's effects
      */
     void applySkillEffect(Skill& skill) {
         std::cout << "  -> Effect applied: " << skill.name << "\n";
 
-        // 某些技能会附加 Buff
+        // Some skills apply an additional Buff
         if (skill.id == 1) {  // Fireball
             Buff burn;
             burn.id = 101;
@@ -386,7 +386,7 @@ private:
     }
 
     /**
-     * @brief 冷却就绪回调
+     * @brief Cooldown-ready callback
      */
     void onCooldownReady(uint32_t skillId) {
         auto it = skills_.find(skillId);
@@ -397,7 +397,7 @@ private:
     }
 
     /**
-     * @brief Buff 过期回调
+     * @brief Buff-expiration callback
      */
     void onBuffExpire(uint64_t buffId, const Buff& buff) {
         auto it = activeBuffs_.find(buffId);
@@ -408,7 +408,7 @@ private:
     }
 
     /**
-     * @brief 时间轮处理循环
+     * @brief Timing-wheel processing loop
      */
     void tickLoop() {
         int64_t lastTick = getCurrentTimeMs();
@@ -416,13 +416,13 @@ private:
         while (running_) {
             int64_t now = getCurrentTimeMs();
 
-            // 处理冷却时间轮
+            // Process the cooldown timing wheel
             auto cooldownTasks = cooldownWheel_.tick(now);
             for (auto& task : cooldownTasks) {
                 task->run();
             }
 
-            // 处理 Buff 时间轮
+            // Process the Buff timing wheel
             auto buffTasks = buffWheel_.tick(now);
             for (auto& task : buffTasks) {
                 task->run();
@@ -460,11 +460,11 @@ private:
 };
 
 //==============================================================================
-// 技能优先级队列（使用最小堆）
+// Skill priority queue (using a min-heap)
 //==============================================================================
 
 /**
- * @brief 技能释放请求（用于优先级队列）
+ * @brief Skill cast request (for the priority queue)
  */
 struct CastRequest {
     uint64_t playerId;
@@ -472,31 +472,31 @@ struct CastRequest {
     SkillPriority priority;
     int64_t requestTime;
 
-    // 用于比较（最小堆，优先级高的在顶）
+    // Comparison for the min-heap: highest priority at the top
     bool operator<(const CastRequest& other) const {
         if (priority != other.priority) {
             return static_cast<int>(priority) > static_cast<int>(other.priority);
         }
-        return requestTime > other.requestTime;  // 同优先级，时间短的优先
+        return requestTime > other.requestTime;  // Same priority: earlier request first
     }
 };
 
 /**
- * @brief 技能调度器（使用最小堆）
+ * @brief Skill scheduler (using a min-heap)
  */
 class SkillScheduler {
 public:
     SkillScheduler() = default;
 
     /**
-     * @brief 添加释放请求
+     * @brief Add a cast request
      */
     void addCastRequest(const CastRequest& request) {
         requestHeap_.push(request);
     }
 
     /**
-     * @brief 处理下一个请求
+     * @brief Process the next request
      */
     bool processNext() {
         if (requestHeap_.empty()) {
@@ -511,12 +511,12 @@ public:
                   << ", Priority " << static_cast<int>(request.priority)
                   << "\n";
 
-        // 这里会调用 SkillSystem::castSkill()
+        // This is where SkillSystem::castSkill() would be called
         return true;
     }
 
     /**
-     * @brief 处理所有请求
+     * @brief Process all requests
      */
     void processAll() {
         while (!requestHeap_.empty()) {
@@ -525,10 +525,10 @@ public:
     }
 
     /**
-     * @brief 取消玩家的所有请求
+     * @brief Cancel all requests from a player
      */
     void cancelPlayerRequests(uint64_t playerId) {
-        // 需要遍历堆并移除（实际实现可能需要更高效的方式）
+        // Need to walk the heap and remove entries (a real implementation may need a faster approach)
         std::vector<CastRequest> remaining;
 
         while (!requestHeap_.empty()) {
@@ -552,25 +552,25 @@ private:
 };
 
 //==============================================================================
-// 对象池示例（复用技能事件）
+// Object-pool example (reusing skill events)
 //==============================================================================
 
 /**
- * @brief 技能事件管理器（使用对象池）
+ * @brief Skill event manager (using an object pool)
  */
 class SkillEventManager {
 public:
     SkillEventManager() : eventPool_(ObjectPoolConfig{16, 1000, 2, false, true}) {}
 
     /**
-     * @brief 创建事件
+     * @brief Create an event
      */
     std::shared_ptr<SkillEvent> createEvent(uint64_t playerId, uint32_t skillId) {
-        // 从对象池获取
+        // Take one from the object pool
         SkillEvent* raw = eventPool_.allocate();
 
         if (!raw) {
-            // 池已满，创建新对象
+            // Pool is full; create a new object
             return std::make_shared<SkillEvent>(SkillEvent{playerId, skillId, getCurrentTimeMs()});
         }
 
@@ -579,7 +579,7 @@ public:
         raw->triggerTime = getCurrentTimeMs();
         raw->isCancelled = false;
 
-        // 使用自定义删除器归还到池
+        // Use a custom deleter to return it to the pool
         return std::shared_ptr<SkillEvent>(raw, [this](SkillEvent* ptr) {
             eventPool_.deallocate(ptr);
         });
@@ -603,7 +603,7 @@ private:
 };
 
 //==============================================================================
-// 主函数
+// Main function
 //==============================================================================
 
 int main() {
@@ -611,17 +611,17 @@ int main() {
     std::cout << "    Skill System Demo\n";
     std::cout << "========================================\n\n";
 
-    // 创建技能系统
-    SkillSystem skillSystem(1001);  // 玩家 ID = 1001
+    // Create the skill system
+    SkillSystem skillSystem(1001);  // Player ID = 1001
 
-    // 创建调度器
+    // Create the scheduler
     SkillScheduler scheduler;
 
-    // 创建事件管理器
+    // Create the event manager
     SkillEventManager eventManager;
 
     //==========================================================================
-    // 示例 1: 技能释放和冷却
+    // Example 1: skill casting and cooldowns
     //==========================================================================
 
     std::cout << "\n--- Test 1: Skill Casting ---\n";
@@ -632,11 +632,11 @@ int main() {
 
     skillSystem.printSkillStatus();
 
-    // 尝试在冷却中释放
+    // Try to cast while still on cooldown
     std::cout << "\nTrying to cast Fireball again...\n";
     skillSystem.castSkill(1);
 
-    // 等待冷却
+    // Wait for the cooldown
     std::this_thread::sleep_for(std::chrono::seconds(4));
     skillSystem.printSkillStatus();
 
@@ -644,7 +644,7 @@ int main() {
     skillSystem.printSkillStatus();
 
     //==========================================================================
-    // 示例 2: 优先级队列
+    // Example 2: priority queue
     //==========================================================================
 
     std::cout << "\n--- Test 2: Priority Queue ---\n";
@@ -657,7 +657,7 @@ int main() {
     scheduler.processAll();
 
     //==========================================================================
-    // 示例 3: Buff 系统
+    // Example 3: Buff system
     //==========================================================================
 
     std::cout << "\n--- Test 3: Buff System ---\n";
@@ -679,7 +679,7 @@ int main() {
     skillSystem.printSkillStatus();
 
     //==========================================================================
-    // 示例 4: 对象池
+    // Example 4: object pool
     //==========================================================================
 
     std::cout << "\n--- Test 4: Object Pool ---\n";
@@ -692,11 +692,11 @@ int main() {
         eventManager.printStats();
     }
 
-    // 事件离开作用域，自动归还
+    // Events leave scope and are returned automatically
     eventManager.printStats();
 
     //==========================================================================
-    // 统计信息
+    // Statistics
     //==========================================================================
 
     skillSystem.printStats();

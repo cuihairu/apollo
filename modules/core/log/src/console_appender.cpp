@@ -1,6 +1,6 @@
 /**
  * @file console_appender.cpp
- * @brief 控制台日志追加器实现
+ * @brief Console log appender implementation
  */
 
 #include "apollo/core/log/console_appender.h"
@@ -15,14 +15,14 @@ namespace core {
 namespace log {
 
 //==============================================================================
-// ConsoleAppender 实现
+// ConsoleAppender implementation
 //==============================================================================
 
 ConsoleAppender::ConsoleAppender(const ConsoleAppenderConfig& config)
     : config_(config)
 {
 #ifdef _WIN32
-    // Windows: 启用虚拟终端处理（支持 ANSI 颜色代码）
+    // Windows: enable virtual terminal processing (ANSI color code support)
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     if (hOut != INVALID_HANDLE_VALUE) {
         DWORD mode = 0;
@@ -44,22 +44,22 @@ ConsoleAppender::ConsoleAppender(const ConsoleAppenderConfig& config)
 void ConsoleAppender::append(const LogRecord& record) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // 检查级别
+    // Check level
     if (!isEnabled(record.getLevel())) {
         return;
     }
 
     auto& stream = getStream();
 
-    // 设置颜色
+    // Set the color
     if (config_.useColor) {
         setColor(getColorForLevel(record.getLevel()));
     }
 
-    // 格式化并输出
+    // Format and output
     stream << format(record) << std::endl;
 
-    // 重置颜色
+    // Reset the color
     if (config_.useColor) {
         resetColor();
     }
@@ -77,7 +77,8 @@ void ConsoleAppender::flush() {
 
 void ConsoleAppender::setColor(ConsoleColor color) {
 #ifdef _WIN32
-    // Windows 使用 ANSI 转义序列（需要 Win10+ 或已启用虚拟终端）
+    // Windows uses ANSI escape sequences (needs Win10+ or virtual terminal
+    // enabled)
     static const char* ansiColors[] = {
         "\033[0m",      // Default
         "\033[30m",     // Black
@@ -92,7 +93,7 @@ void ConsoleAppender::setColor(ConsoleColor color) {
     auto& stream = getStream();
     stream << ansiColors[static_cast<int>(color)];
 #else
-    // Linux/Mac 使用 ANSI 转义序列
+    // Linux/Mac use ANSI escape sequences
     static const char* ansiColors[] = {
         "\033[0m",      // Default
         "\033[30m",     // Black

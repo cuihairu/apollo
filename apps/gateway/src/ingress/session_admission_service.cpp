@@ -25,9 +25,10 @@ namespace gateway {
 
 namespace {
 
-// 退化容忍面（P4-4 批⑤：nng 桩准入退役）：仅拒空票，非空票放行——桩
-// 时代同缝（桩传输恒 throw → catch 容忍），ingress 主线全接线前保持
-// admit 容忍（P3-2 收口）。
+// Degraded-tolerance service (P4-4 batch 5: nng stub admission retired):
+// rejects only empty tickets, admits any non-empty one — same seam as the
+// stub era (stub transport always threw and was tolerated by catch); keep
+// admitting until the ingress mainline is fully wired (P3-2 close out).
 class DefaultSessionAdmissionService final : public SessionAdmissionService {
 public:
     AdmissionResult admit(const AdmissionRequest& request) override {
@@ -41,14 +42,18 @@ public:
     }
 };
 
-// Link M1 准入面（P4-4 批①）：active 端点拨 login 准入受理面 + linkrpc
-// 关联原语。自带泵线程（LogPushClient 同型）——准入是同步等待语义，泵
-// 必须独立于调用方存活（gateway 的准入调用点在 ingress 宿主泵线程上，
-// 自泵自等 = 死锁）。
+// Link M1 admission service (P4-4 batch 1): an active endpoint dialing the
+// login admission service plus the linkrpc correlation primitives. Owns its
+// own pump thread (same shape as LogPushClient) — admission is a synchronous
+// wait, so the pump must outlive the caller independently (the gateway's
+// admission call site sits on the ingress host pump thread; pumping itself
+// and waiting on itself = deadlock).
 //
-// 降级口径与桩时代同缝：传输不可达/信封残缺不放大成拒绝（准入面缺席
-// ≠ 会话非法，ingress 主线全接线前保持 admit 容忍）；仅 login 明确
-// success=false 才拒。
+// Degradation contract, same seam as the stub era: unreachable transport or
+// a malformed envelope is not escalated into a rejection (the admission
+// surface being absent is not the same as the session being illegal; keep
+// admitting until the ingress mainline is fully wired). Only an explicit
+// login success=false rejects.
 class LinkSessionAdmissionService final : public SessionAdmissionService {
 public:
     LinkSessionAdmissionService(std::string host, std::uint16_t port,
@@ -70,18 +75,18 @@ public:
         route_table_ = std::make_unique<apollo::net::link::RouteTable>();
         if (!load_route_table(*route_table_)) {
             route_table_.reset();
-            return false;  // 装配错误显形（空路径/坏 JSON = 拒起，调用方退桩）
+            return false;  // surface assembly errors (empty path / bad JSON = refuse to start, caller falls back to stub)
         }
 
         apollo::net::link::LinkManagerConfig mc;
-        mc.self_name = self_name_;  // 本进程握手身份（多网关 peer 键区分）
+        mc.self_name = self_name_;  // this process's handshake identity (distinguishes peer keys across gateways)
         mc.route_version =
             apollo::net::link::route_version_from_hash(route_table_->schema_hash());
         mc.compat_route_versions = apollo::net::link::compat_route_versions_from_env();
         manager_ = std::make_unique<apollo::net::link::LinkManager>(mc);
 
         apollo::net::link::EndpointConfig ep;
-        ep.name = "login";  // 对端 G-1 组件名（握手身份 = 其 Link self_name）
+        ep.name = "login";  // peer G-1 component name (handshake identity = its Link self_name)
         ep.host = host_;
         ep.port = port_;
         ep.role = apollo::net::link::EndpointRole::kActive;
@@ -91,11 +96,13 @@ public:
             return false;
         }
 
-        // 链路对象随 add_endpoint 即存在且跨重连稳定——路由表/白名单/
-        // 响应 handler 装配一次，重连不复装（rpc_channel.hpp 纪律）。
+        // The link object exists as soon as add_endpoint returns and stays
+        // stable across reconnects — the route table / whitelist / response
+        // handler are assembled once and not reassembled on reconnect
+        // (rpc_channel.hpp discipline).
         auto* peer = manager_->link(ep.name);
         peer->dispatcher().set_route_table(route_table_.get());
-        peer->dispatcher().allow_domain("internal");  // RPC 信封族入闸
+        peer->dispatcher().allow_domain("internal");  // let the RPC envelope family through the gate
         client_ = std::make_unique<apollo::net::linkrpc::RpcClient>(*peer);
 
         running_.store(true, std::memory_order_release);
@@ -108,7 +115,7 @@ public:
         });
         return true;
 #else
-        return false;  // link TCP 底座 POSIX only——Windows 退桩传输
+        return false;  // link TCP base is POSIX-only — Windows falls back to the stub transport
 #endif
     }
 
@@ -120,9 +127,11 @@ public:
         if (pump_thread_.joinable()) {
             pump_thread_.join();
         }
-        fail_pending_admits();  // 迟到的在途 admit 立即败（不拖到调用方超时）
-        // 先停泵再拆面：RpcClient 摘响应 handler 后链路随之析构（in-flight
-        // admit 由调用方线程先于 shutdown 收口——宿主 stop 序保证）。
+        fail_pending_admits();  // late in-flight admits fail immediately (not dragged out to the caller's timeout)
+        // Stop the pump before tearing down the surface: after RpcClient
+        // detaches its response handler the link is destroyed with it
+        // (in-flight admits are closed out by caller threads ahead of
+        // shutdown — guaranteed by the host stop ordering).
         client_.reset();
         manager_.reset();
         route_table_.reset();
@@ -144,10 +153,13 @@ public:
         auto frame =
             apollo::protocol::MessageCodec::encode(rpc_request, request.sessionId);
 
-        // 链路核心单线程（零内部锁）：请求受理/响应到达都在本类泵线程，
-        // 调用方线程直发（call_async → InterServerLink::send）与泵拍并发
-        // 是无同步 UB（macOS Debug CI SEGFAULT 根因）——请求过桥到泵线程
-        // 受理，调用方同步等完成（logpush 泵内单写者同纪律）。
+        // The link core is single-threaded (zero internal locks): both
+        // request acceptance and response arrival happen on this class's
+        // pump thread. A direct send from the caller thread (call_async →
+        // InterServerLink::send) racing a pump tick is unsynchronized UB
+        // (the root cause of the macOS Debug CI SEGFAULT) — hand the request
+        // over to the pump thread for acceptance while the caller waits
+        // synchronously (same single-writer-in-pump discipline as logpush).
         auto slot = std::make_shared<AdmitSlot>();
         slot->frame = std::move(frame);
         slot->deadline = std::chrono::steady_clock::now() +
@@ -161,7 +173,7 @@ public:
                             [&slot] { return slot->done; });
         lock.unlock();
         if (!slot->done || !slot->response) {
-            // 无权威确认不准入（超时/停机/受理失败同口径）。
+            // No admission without authoritative confirmation (timeout / shutdown / acceptance failure all the same terms).
             return {false, "login service unavailable"};
         }
         const auto& response = *slot->response;
@@ -189,22 +201,25 @@ public:
     }
 
 private:
-    // 调用方 ↔ 泵线程 admit 过桥槽：泵线程受理（call_async/poll 全在泵拍，
-    // rpc_channel 单线程测试口径同款），完成置 done 唤醒等待方。
+    // Caller ↔ pump-thread admit handoff slot: the pump thread accepts
+    // (call_async/poll all occur on pump ticks, same terms as the
+    // rpc_channel single-threaded tests); setting done wakes the waiter.
     struct AdmitSlot {
-        std::vector<std::uint8_t> frame;   // MessageCodec 全帧请求
+        std::vector<std::uint8_t> frame;   // full-frame request via MessageCodec
         std::chrono::steady_clock::time_point deadline;
-        std::uint64_t corr = 0;            // 泵线程单写者（0 = 未受理）
+        std::uint64_t corr = 0;            // pump-thread single writer (0 = not yet accepted)
         std::mutex mutex;
         std::condition_variable cv;
-        bool done = false;                 // mutex 内
-        std::optional<std::vector<std::uint8_t>> response;  // nullopt = 失败/超时
+        bool done = false;                 // guarded by mutex
+        std::optional<std::vector<std::uint8_t>> response;  // nullopt = failure / timeout
     };
 
-    static constexpr std::uint32_t kTimeoutMs = 500;  // 准入同步等待上限
+    static constexpr std::uint32_t kTimeoutMs = 500;  // cap on the synchronous admission wait
 
-    // 泵线程拍内受理：新槽发 round（call_async），在途槽收 round（poll），
-    // 到点即摘表完成（迟到响应由 RpcClient 迟到弃数兜底）。
+    // Acceptance within a pump tick: new slots send a round (call_async),
+    // in-flight slots collect a round (poll), and at the deadline the slot
+    // is removed and completed (late responses are discarded by RpcClient's
+    // late-response backstop).
     void pump_admits() {
         if (client_ == nullptr) {
             return;
@@ -228,7 +243,7 @@ private:
             }
             if (now >= slot->deadline) {
                 if (slot->corr != 0) {
-                    (void)client_->poll(slot->corr);  // 摘表（迟到响应弃）
+                    (void)client_->poll(slot->corr);  // remove from table (discard late response)
                 }
                 complete_admit(*slot, std::nullopt);
             } else {
@@ -251,7 +266,8 @@ private:
         slot.cv.notify_all();
     }
 
-    // 停机拍：泵已停，未受理的在途 admit 立即败（等待方不必耗满超时）。
+    // Shutdown tick: the pump has stopped, so unaccepted in-flight admits
+    // fail immediately (waiters need not burn the full timeout).
     void fail_pending_admits() {
         std::vector<std::shared_ptr<AdmitSlot>> dropped;
         {
@@ -291,16 +307,16 @@ private:
     std::string host_;
     std::uint16_t port_ = 0;
     std::string route_json_;
-    std::string self_name_;  // 本进程 M1 握手身份（多网关进程唯一）
+    std::string self_name_;  // this process's M1 handshake identity (unique among gateway processes)
 #if !defined(_WIN32)
-    // link 传输底座 POSIX only（Windows 工厂 start false 退桩，成员同收守卫）
+    // link transport base is POSIX-only (Windows factory returns start=false and falls back to stub; members share the same guard)
     std::unique_ptr<apollo::net::link::RouteTable> route_table_;
     std::unique_ptr<apollo::net::link::LinkManager> manager_;
     std::thread pump_thread_;
 #endif
     std::unique_ptr<apollo::net::linkrpc::RpcClient> client_;
     std::atomic<bool> running_{false};
-    std::mutex admit_mutex_;  // admit_slots_ 互斥（调用方 ↔ 泵线程过桥）
+    std::mutex admit_mutex_;  // admit_slots_ mutex (caller ↔ pump-thread handoff)
     std::vector<std::shared_ptr<AdmitSlot>> admit_slots_;
 };
 
@@ -314,8 +330,9 @@ std::unique_ptr<SessionAdmissionService> makeLinkSessionAdmissionService(
     const std::string& host, std::uint16_t port, const std::string& route_json,
     std::string self_name
 ) {
-    // 工厂即装配：start false = 装配缺位（路由表缺/Windows），返回 null
-    // 由调用方退桩传输（起进程不拦，处方①同口径）。
+    // The factory does the assembly: start false = missing assembly (no
+    // route table / Windows), return null and let the caller fall back to
+    // stub transport (do not block process startup; prescription 1 terms).
     auto service = std::make_unique<LinkSessionAdmissionService>(
         host, port, route_json, std::move(self_name));
     if (!service->start()) {

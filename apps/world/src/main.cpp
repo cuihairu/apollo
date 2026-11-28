@@ -23,11 +23,13 @@
 
 using namespace world_app;
 
-// 全局停机钩子（L98 双角色：manager/cell 两壳各自装配；信号上下文直调
-// stop——同旧 g_server->stop() 语义）
+// Global shutdown hook (L98 dual role: both manager and cell shells wire their
+// own; the signal context calls stop directly -- same semantics as the old
+// g_server->stop())
 static std::function<void()> g_stop_request;
 
-// 信号处理（信号上下文保持直写 console——logger 面带锁，信号路径不进）
+// Signal handling (the signal context keeps writing directly to the console --
+// the logger facade is lock-bearing, so the signal path does not go through it)
 void signalHandler(int signal) {
     if (g_stop_request) {
         std::cout << "\nReceived signal " << signal << ", shutting down..." << std::endl;
@@ -35,8 +37,9 @@ void signalHandler(int signal) {
     }
 }
 
-// 日志接线（ADR-013 L1+L2）：console 人读 + 本地结构化文件真相源并行；
-// push 出口 = APOLLO_LOG_PUSH_ADDR 环境接线（logging.md §5；未设 = 关）。
+// Logging wiring (ADR-013 L1+L2): human-readable console plus the local
+// structured-file source of truth in parallel; the push outlet = wiring the
+// APOLLO_LOG_PUSH_ADDR environment (logging.md §5; unset = off).
 static apollo::core::log::LoggerPtr initLogging() {
     auto& logs = apollo::core::log::global_log_manager();
     apollo::core::log::LogManagerConfig config;
@@ -44,9 +47,10 @@ static apollo::core::log::LoggerPtr initLogging() {
     config.fileEnabled = true;
     config.fileConfig.directory = "log";
     config.fileConfig.baseName = "world";
-    config.fileConfig.structuredOutput = true;  // §5.1 结构化行（六键固定序）
-    // L4 push 出口（logging.md §5 双出口）：APOLLO_LOG_PUSH_ADDR 非空才接
-    // （collector 缺席 = 客户端有界队列缓冲，本地文件恒真相源）
+    config.fileConfig.structuredOutput = true;  // §5.1 structured lines (six keys, fixed order)
+    // L4 push outlet (logging.md §5 dual outlets): wire only when
+    // APOLLO_LOG_PUSH_ADDR is non-empty (no collector = bounded client queue
+    // buffering; the local file is always the source of truth)
     if (auto push_client = apollo::net::logpush::make_log_push_from_env("world")) {
         config.pushSink = [push_client](const std::string& line) {
             push_client->push(line);
@@ -56,18 +60,20 @@ static apollo::core::log::LoggerPtr initLogging() {
     return logs.createLogger("world");
 }
 
-// 编队面参数（loadFleetOptions 解析；本循环放行不解析，防未知参数守卫误判）
+// Fleet-face parameters (parsed by loadFleetOptions; this loop passes them
+// through without parsing so the unknown-arg guard does not misjudge them)
 bool is_fleet_arg(const std::string& arg) {
     return arg == "--machined-host" || arg == "--machined-port" ||
            arg == "--component-id" || arg == "--zone-id";
 }
 
-// 加载配置
+// Load configuration
 WorldAppConfig loadConfig(int argc, char* argv[]) {
     WorldAppConfig config;
 
-    // 分角色（L27）：缺省 manager；cell/manager 之外与缺值在入口显式拒绝
-    // （退出非零），不静默回退默认角色。
+    // Role selection (L27): manager by default; anything outside cell/manager
+    // or a missing value is rejected explicitly at the entry (nonzero exit),
+    // never falling back silently to a default role.
     std::string role_err;
     if (!parse_world_role(argc, argv, config.role, role_err)) {
         std::cerr << "world: " << role_err << std::endl;
@@ -135,7 +141,8 @@ WorldAppConfig loadConfig(int argc, char* argv[]) {
                               << std::endl;
                     std::exit(2);
                 }
-                // 0 条目忽略（未声明/不可验证语义不变；见 config.hpp 注）。
+                // Zero entries are ignored (undeclared/unverifiable semantics
+                // unchanged; see the note in config.hpp).
                 if (value != 0) {
                     config.compatWhitelist.push_back(
                         static_cast<std::int64_t>(value));
@@ -153,8 +160,9 @@ WorldAppConfig loadConfig(int argc, char* argv[]) {
                 if (item.empty()) {
                     continue;
                 }
-                // 条目格式 <id> 或 <id>:<needs>——needs = 该 Space 的
-                // 能力位要求（容量申报裁决；十进制/十六进制 0x 皆可）。
+                // Entry format <id> or <id>:<needs> -- needs is the Space's
+                // capability-bit requirement (capacity-claim adjudication;
+                // decimal or 0x hexadecimal both accepted).
                 const auto colon = item.find(':');
                 const std::string id_text =
                     colon == std::string::npos ? item : item.substr(0, colon);
@@ -269,31 +277,39 @@ WorldAppConfig loadConfig(int argc, char* argv[]) {
                       << "  --help, -h                 Show this help\n";
             std::exit(0);
         } else if (arg == "--role" || arg.rfind("--role=", 0) == 0) {
-            // 角色面由 parse_world_role 处理（--role <v> 与 --role=<v>）；
-            // 取值形式吃掉参数，否则被下面的未知参数守卫误判
+            // The role face is handled by parse_world_role (--role <v> and
+            // --role=<v>); consume the value here so the unknown-arg guard below
+            // does not misjudge it
             if (arg == "--role" && i + 1 < argc) {
                 ++i;
             }
         } else if (is_fleet_arg(arg)) {
-            // 编队面由 loadFleetOptions 处理（本循环只放行不解析）
+            // The fleet face is handled by loadFleetOptions (this loop only
+            // passes it through without parsing)
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 ++i;
             }
         } else {
-            // 入口显形：未知参数过去静默忽略（drill 脚本曾传 --host/
-            // --report-to-port 等本进程无解析分支的 flag，整段配置带病无效）
+            // Surface at the entry: unknown args used to be silently ignored
+            // (drill scripts once passed --host / --report-to-port and other flags
+            // with no parsing branch in this process, leaving whole chunks of
+            // config silently broken)
             std::cerr << "world: unknown arg " << arg << " (see --help)"
                       << std::endl;
             std::exit(2);
         }
     }
 
-    // 启动凭据经环境注入（L109 认证凭据面声明通道）：凭据不进可公开日志、
-    // 不落 /proc/<pid>/cmdline——命令行 `--register-token` 会被同宿主任意
-    // 用户经 ps 读取，且 machined 子进程 exec 失败会把完整命令行打到
-    // stderr（supervisor.cpp:201）。改由 APOLLO_REGISTER_TOKEN 环境传递：
-    // 部署方必须把它设进 World 与 cell 共享的进程环境（machined fork+
-    // execvp 或同源启动脚本透传）；本进程仅读 World 侧配置，不代子进程注入。
+    // The startup credential is injected via the environment (the declared
+    // channel of the L109 auth-credential face): credentials must not reach
+    // publicly readable logs or /proc/<pid>/cmdline -- a command-line
+    // `--register-token` would be readable by any user on the same host via ps,
+    // and a failed exec of the machined child would print the full command line
+    // to stderr (supervisor.cpp:201). Instead pass it through the
+    // APOLLO_REGISTER_TOKEN environment: the deployer must set it into the
+    // process environment shared by World and cell (machined fork+execvp or an
+    // origin-matching startup script passing it through); this process only
+    // reads the World-side config and does not inject for child processes.
     if (const char* token = std::getenv("APOLLO_REGISTER_TOKEN")) {
         config.registerToken = token;
     }
@@ -301,10 +317,12 @@ WorldAppConfig loadConfig(int argc, char* argv[]) {
     return config;
 }
 
-// 编队成员注册（P3-4 收尾批）：--machined-port 0 = 关（standalone 跑不依赖
-// 编队）；--component-id 0 = 未入编队（仅跑服务不注册）。身份 service_port
-// = M1 受理端口（消费方拨号键）；zone_id 进编队名册（死亡事件携带，目录
-// owner 按 zone 行反查死亡处置——不进名册 = 死亡不带 zone）。
+// Fleet member registration (P3-4 closing batch): --machined-port 0 = off (a
+// standalone run does not depend on the fleet); --component-id 0 = not in the
+// fleet (run the service only, register nothing). The identity's service_port
+// = the M1 acceptance port (the dial key for consumers); zone_id goes into the
+// fleet roster (carried by death events so the directory owner can look up
+// death handling by the zone row -- not in the roster = death carries no zone).
 struct FleetOptions {
     std::string machined_host = "127.0.0.1";
     std::uint16_t machined_port = 0;
@@ -333,12 +351,16 @@ static FleetOptions loadFleetOptions(int argc, char* argv[]) {
 }
 
 int main(int argc, char* argv[]) {
-    // 先于 crash capture：write() 在未初始化时会惰性按默认配置建管理器（仅 console），
-    // 顺序颠倒会使本进程的文件面配置被默认初始化顶掉（initialize 幂等早退）
+    // Before crash capture: when uninitialized, write() lazily creates a
+    // manager with default config (console only); reversing the order would let
+    // default initialization override this process's file-face config
+    // (initialize is idempotent, returning early)
     const auto logger = initLogging();
-    // L4 指标 push 出口（logging.md §5.1 采样流）：APOLLO_METRICS_PUSH_ADDR
-    // 环境接线（未设 = 关；exporter 缺席 = 丢拍不积压最新者胜）。句柄进程期
-    // 存活，注册表快照渲染在客户端泵线程自拉。
+    // L4 metrics push outlet (logging.md §5.1 sampling stream): wired via the
+    // APOLLO_METRICS_PUSH_ADDR environment (unset = off; no exporter = drop
+    // ticks without backlog, latest value wins). The handle lives for the
+    // process lifetime; registry snapshot rendering pulls on the client pump
+    // thread itself.
     auto metrics_push = apollo::net::metricspush::make_metrics_push_from_env("world");
     (void)metrics_push;
     apollo::runtime::init_crash_capture(argc, argv, "world");
@@ -356,7 +378,7 @@ int main(int argc, char* argv[]) {
     logger->info("  Tick rate: " + std::to_string(config.tickRateMs) + "ms ("
                  + std::to_string(1000 / config.tickRateMs) + " Hz)");
 
-    // 注册信号处理
+    // Register signal handlers
     std::signal(SIGINT, signalHandler);
     std::signal(SIGTERM, signalHandler);
 
@@ -366,10 +388,13 @@ int main(int argc, char* argv[]) {
         WorldApp server(config);
         g_stop_request = [&server] { server.stop(); };
 
-        // 执行位置投影发布拨号（L115 位置投影首切片）：与 service register
-        // 同址拨 loginServer；发布面先于 start() 注入（journal 装载后首拍
-        // seed 已提交归属，kUp 重放补投目录——见 set_position_projection）。
-        // 装配失败降级警告不拦启动（同 service register 惯例）。
+        // Execution-position projection publisher dial (L115 first
+        // position-projection slice): dials loginServer at the same address as
+        // the service register; the publish face is injected before start()
+        // (after the journal loads, the first tick seeds committed ownership and
+        // kUp replay re-delivers it to the directory -- see
+        // set_position_projection). Assembly failure degrades with a warning
+        // without blocking startup (same convention as service register).
         std::unique_ptr<world_app::M1PositionProjectionClient> position_projection;
         if (config.serviceRegisterPort != 0) {
             world_app::M1PositionProjectionConfig ppc;
@@ -391,10 +416,13 @@ int main(int argc, char* argv[]) {
         logger->info("Starting server...");
         server.start();
 
-        // login 服务注册拨号（L123 拨号次切片，manager 角色）：配置了 login
-        // 服务注册地址即登记 World 逻辑身份（kind=World, id=worldId，自报面
-        // = M1 实占监听）。泵挂管理侧拍首钩子（内核线程同拍，单写者纪律不
-        // 破）；装配失败降级警告不拦启动（同 admission/cell 注册面惯例）。
+        // login service-registration dial (L123 second dial slice, manager role):
+        // when a login service-register address is configured, advertise World's
+        // logical identity (kind=World, id=worldId, advertised face = the
+        // actually occupied M1 listen port). The pump hangs off the manager-side
+        // pre-tick hook (same tick on the kernel thread, preserving single-writer
+        // discipline); assembly failure degrades with a warning without blocking
+        // startup (same convention as the admission/cell registration face).
         std::unique_ptr<login::M1ServiceRegisterClient> service_register;
         if (config.serviceRegisterPort != 0) {
             login::M1ServiceRegisterClientConfig src;
@@ -411,8 +439,10 @@ int main(int argc, char* argv[]) {
                 server.set_manager_pre_tick(
                     [&service_register, &position_projection](std::uint64_t now_ms) {
                         service_register->pump(now_ms);
-                        // 投影发布泵（L115）：与注册泵同拍（publish 与 pump 同
-                        // 管理泵线程——同线程纪律，见客户端头）。
+                        // Projection publish pump (L115): same tick as the
+                        // registration pump (publish and pump run on the same
+                        // manager pump thread -- same-thread discipline, see the
+                        // client header).
                         if (position_projection) {
                             position_projection->pump(now_ms);
                         }
@@ -428,9 +458,9 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 内部状态 Dashboard（DASH-1 阶段2）：数据聚合器采集 links/load
-        // （manager 泵 pre_tick 内），dashboard HTTP 泵读。fleet 读本机编队
-        // 文件面（APOLLO_FLEET_DIR）。
+        // Internal-state Dashboard (DASH-1 phase 2): the data collector gathers
+        // links/load (inside the manager pump's pre_tick), read by the dashboard
+        // HTTP pump. Fleet reads the local fleet file face (APOLLO_FLEET_DIR).
         DashboardProcessInfo dash_info;
         dash_info.role = "world";
         dash_info.started_ms = config.bootAtMs;
@@ -460,8 +490,9 @@ int main(int argc, char* argv[]) {
                                 ? " (no token)"
                                 : " (token auth)"));
         }
-        // 数据源采集挂 manager 泵拍首钩子（与 service_register 共用——组合
-        // 既有钩子与采集，不覆盖 service_register 的注册泵）。
+        // Data-source collection hangs off the manager pump's pre-tick hook
+        // (shared with service_register -- compose the existing hook with
+        // collection; do not override the service_register pump).
         if (dashboard_data) {
             const auto prior_pre_tick = [&server, &service_register](
                                             std::uint64_t now_ms) {
@@ -483,8 +514,10 @@ int main(int argc, char* argv[]) {
                 });
         }
 
-        // 编队成员注册（P3-4 收尾批）：machined 在位才上 wire；beat 交给
-        // 主循环秒拍，退出路径优雅注销（TTL 兜底覆盖注销包丢失）
+        // Fleet member registration (P3-4 closing batch): only go on wire when
+        // machined is present; beats are driven by the main loop's one-second
+        // tick, and the exit path deregisters gracefully (TTL backstop covers a
+        // lost deregistration packet)
         apollo::net::discovery::UdpBeaconTransport fleet_transport;
         std::unique_ptr<apollo::net::discovery::FleetMember> fleet_member;
         if (fleet.machined_port != 0) {

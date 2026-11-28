@@ -9,9 +9,10 @@ namespace metrics {
 
 namespace {
 
-// 标签按键序规范化（原地排序），返回用于查表的规范键：
-// `<name>|<k1>=<v1>|<k2>=<v2>`。键序规范化保证 {a=1,b=2} 与 {b=2,a=1}
-// 同一性，也使快照输出确定性（同名条目标签序稳定）。
+// Normalize labels to key order (sorted in place) and build the canonical
+// lookup key: `<name>|<k1>=<v1>|<k2>=<v2>`. Key-order normalization makes
+// {a=1,b=2} and {b=2,a=1} identical, and keeps snapshot output deterministic
+// (stable label order for same-name entries).
 std::string canonical_key(const std::string& name, Labels& labels) {
     std::sort(labels.begin(), labels.end());
     std::string key = name;
@@ -94,7 +95,7 @@ std::vector<MetricRegistry::Sample> MetricRegistry::snapshot() const {
             cum += h.bucket(i);
             s.histogram_buckets.push_back(cum);
         }
-        s.histogram_buckets.push_back(h.count());  // +Inf 尾桶 = 全量
+        s.histogram_buckets.push_back(h.count());  // +Inf tail bucket = total
         s.histogram_sum = h.sum();
         s.histogram_count = h.count();
         samples.push_back(std::move(s));
@@ -115,7 +116,8 @@ std::vector<MetricRegistry::Sample> MetricRegistry::snapshot() const {
         s.gauge_value = kv.second->metric.load();
         samples.push_back(std::move(s));
     }
-    // 稳定序：name 升序，同名按标签字典序（标签已规范序，逐位比较即可）。
+    // Stable order: name ascending, then lexicographic label order for the
+    // same name (labels are already canonical, so plain comparison suffices).
     std::sort(samples.begin(), samples.end(),
               [](const Sample& a, const Sample& b) {
                   if (a.name != b.name) {

@@ -1,5 +1,5 @@
-// LoggerApp 实现：检索面 v1（scan/follow）+ collector 受理面（serve，L4）
-// + 目录摄取 + 过滤。
+// LoggerApp implementation: retrieval face v1 (scan/follow) + collector
+// receive face (serve, L4) + directory ingestion + filtering.
 
 #include "logger/logger_app.hpp"
 #include "logger/serve.hpp"
@@ -172,8 +172,9 @@ int LoggerApp::run(int argc, char* argv[]) {
 }
 
 int LoggerApp::run_scan(const std::string& dir, const RetrievalFilter& filter) {
-    // 检索输出 = 解析重排：六键序稳定（§5.1 键集契约），kv 段序保持解析序；
-    // stdout 是查询结果面，按行冲刷（stderr 走汇总）
+    // Retrieval output = parse and re-render: the six keys keep a stable order
+    // (§5.1 key-set contract) and kv extensions retain parse order; stdout is
+    // the query result face and flushes per line (stderr carries the summary)
     class RenderSink final : public IPushSink {
     public:
         const RetrievalFilter* filter = nullptr;
@@ -224,7 +225,8 @@ void LoggerApp::poll_once(const std::string& dir, const RetrievalFilter& filter,
         const auto known = offsets->find(key);
         const std::streamoff start =
             known != offsets->end() ? known->second : 0;
-        // 从 start 读到 EOF；半行（末尾无 '\n'）留待下轮
+        // Read from start to EOF; a partial line (no trailing '\n') waits for
+        // the next round
         in.seekg(0, std::ios::end);
         const std::streamoff end = in.tellg();
         if (end <= start) {
@@ -235,7 +237,7 @@ void LoggerApp::poll_once(const std::string& dir, const RetrievalFilter& filter,
         in.read(chunk.data(), end - start);
         const std::size_t last_newline = chunk.find_last_of('\n');
         if (last_newline == std::string::npos) {
-            continue;  // 整段还是半行
+            continue;  // the whole chunk is still a partial line
         }
         std::size_t pos = 0;
         while (pos <= last_newline) {
@@ -249,14 +251,15 @@ void LoggerApp::poll_once(const std::string& dir, const RetrievalFilter& filter,
             StructuredLine record;
             if (!line.empty() && parse_structured_line(line, &record)) {
                 if (filter.passes(record)) {
-                    std::cout << line << std::endl;  // 原行透传（保真）
+                    std::cout << line << std::endl;  // raw line passthrough (faithful)
                 }
             }
             pos = stop + 1;
         }
         (*offsets)[key] = start + static_cast<std::streamoff>(last_newline) + 1;
     }
-    // 已消失文件（滚动清理）的偏移记录清除，防 map 无界
+    // Drop offset records for files that disappeared (rotation cleanup) so the
+    // map cannot grow without bound
     for (auto it = offsets->begin(); it != offsets->end();) {
         const bool still_there =
             std::find(files.begin(), files.end(), fs::path(it->first)) != files.end();

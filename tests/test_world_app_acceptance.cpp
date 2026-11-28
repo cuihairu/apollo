@@ -1,9 +1,10 @@
-// Cell 受理面批测试（P3-2 批 B / ADR-015(a)/016/017；2b-iii 迁 M1 受理缝）：
-//   受理队列单元面（FIFO/顶格拒收/两级水位滞回）。内核级受理判定（维护闸
-//   /tick 边界 drain/顶格拒收）与畸形意图已由 cell_app_tests 直接测执行内
-//   核宿主（切片3 删除内嵌内核后 WorldApp 不再承载模拟域）；wire 回执面
-//   （2101/2001/延时 929）归 world_m1_link_tests（真 M1 链路断言）。
-// 直编惯例同 scene_tests（无 GTest，plain-assert + main 汇总）；
+// Cell acceptance-surface batch test (P3-2 batch B / ADR-015(a)/016/017; moved to the M1 acceptance seam in 2b-iii):
+//   Acceptance queue unit surface (FIFO / full-cap rejection / two-level watermark hysteresis). Kernel-level
+//   acceptance decisions (maintenance gate / tick-boundary drain / full-cap rejection) and malformed intents
+//   are tested directly against the execution kernel host by cell_app_tests (after slice 3 removed the embedded
+//   kernel, WorldApp no longer hosts the simulation domain); wire reply surfaces (2101/2001/deferred 929)
+//   belong to world_m1_link_tests (assertions over a real M1 link).
+// Directly compiled, same convention as scene_tests (no GTest; plain asserts with a summary in main);
 #include "world_app/acceptance_queue.hpp"
 #include "apollo/protocol/codec.hpp"
 #include "apollo/protocol/messages.hpp"
@@ -33,7 +34,7 @@ using world_app::AcceptanceQueue;
 using world_app::IntentEnvelope;
 namespace protocol = apollo::protocol;
 
-// ---------- 受理队列单元面 ----------
+// ---------- Acceptance queue unit surface ----------
 
 bool test_queue_fifo_order_and_drain() {
     AcceptanceQueue queue;
@@ -55,7 +56,7 @@ bool test_queue_fifo_order_and_drain() {
 }
 
 bool test_queue_cap_rejects_new_keeps_old() {
-    // ADR-016：顶格拒收不丢旧——先入条目保留，新到者被拒并计数
+    // ADR-016: full-cap rejection does not drop old entries — already-queued entries are kept, newcomers are rejected and counted
     AcceptanceQueue queue(/*cap=*/4, /*high_watermark=*/4);
     for (int i = 0; i < 6; ++i) {
         IntentEnvelope intent;
@@ -70,7 +71,7 @@ bool test_queue_cap_rejects_new_keeps_old() {
 }
 
 bool test_queue_high_watermark_hysteresis() {
-    // ADR-016 两级水位：越线只报一次，回落后重新武装
+    // ADR-016 two-level watermark: report only once when crossed, re-arm after falling back
     AcceptanceQueue queue(/*cap=*/8, /*high_watermark=*/5);
     for (int i = 0; i < 4; ++i) {
         IntentEnvelope intent;
@@ -86,7 +87,7 @@ bool test_queue_high_watermark_hysteresis() {
         auto result = queue.push(std::move(intent));
         TEST_ASSERT(result.accepted && !result.high_watermark, "no repeat report while high");
     }
-    // 回落：降到水位线下后重新武装
+    // Falling back: re-arm after dropping below the watermark
     while (queue.size() > 4) {
         (void)queue.try_pop();
     }

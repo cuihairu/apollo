@@ -1,6 +1,6 @@
 /**
  * @file rpc.cpp
- * @brief RPC 系统实现
+ * @brief RPC system implementation
  */
 
 #include "apollo/net/rpc.h"
@@ -12,7 +12,7 @@ namespace apollo {
 namespace net {
 
 //==============================================================================
-// RpcResponseWaiter 实现
+// RpcResponseWaiter implementation
 //==============================================================================
 
 RpcResponseWaiter::RpcResponseWaiter()
@@ -32,7 +32,7 @@ bool RpcResponseWaiter::wait(std::vector<uint8_t>& data, int32_t& errorCode, int
 
     if (!cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
                      [this] { return ready_; })) {
-        return false;  // 超时
+        return false;  // timeout
     }
 
     data = data_;
@@ -48,7 +48,7 @@ void RpcResponseWaiter::cancel() {
 }
 
 //==============================================================================
-// RpcServer 实现
+// RpcServer implementation
 //==============================================================================
 
 RpcServer::RpcServer() {
@@ -101,7 +101,7 @@ bool RpcServer::hasMethod(uint16_t serviceId, uint16_t methodId) const {
 }
 
 //==============================================================================
-// RpcClient 实现
+// RpcClient implementation
 //==============================================================================
 
 RpcClient::RpcClient()
@@ -110,7 +110,7 @@ RpcClient::RpcClient()
 }
 
 RpcClient::~RpcClient() {
-    // 取消所有待处理请求
+    // cancel all pending requests
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& pair : pendingRequests_) {
         pair.second->cancel();
@@ -127,17 +127,17 @@ bool RpcClient::call(ISession* session, uint16_t serviceId, uint16_t methodId,
         return false;
     }
 
-    // 生成请求 ID
+    // generate the request ID
     uint32_t requestId = nextRequestId_++;
 
-    // 创建等待器
+    // create the waiter
     auto waiter = std::make_unique<RpcResponseWaiter>();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pendingRequests_[requestId] = std::move(waiter);
     }
 
-    // 构建请求头
+    // build the request header
     RpcHeader header;
     header.requestId = requestId;
     header.serviceId = serviceId;
@@ -145,7 +145,7 @@ bool RpcClient::call(ISession* session, uint16_t serviceId, uint16_t methodId,
     header.type = RpcMsgType::Request;
     header.errorCode = 0;
 
-    // 编码并发送请求
+    // encode and send the request
     auto requestPacket = RpcHelper::encodeRequest(header, requestData, requestLength);
     if (!session->send(requestPacket)) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -154,7 +154,7 @@ bool RpcClient::call(ISession* session, uint16_t serviceId, uint16_t methodId,
         return false;
     }
 
-    // 等待响应
+    // wait for the response
     RpcResponseWaiter* waiterPtr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -164,7 +164,7 @@ bool RpcClient::call(ISession* session, uint16_t serviceId, uint16_t methodId,
     bool success = waiterPtr->wait(responseData, errorCode,
                                    timeoutMs > 0 ? timeoutMs : defaultTimeoutMs_);
 
-    // 清理
+    // clean up
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pendingRequests_.erase(requestId);
@@ -184,20 +184,20 @@ void RpcClient::asyncCall(ISession* session, uint16_t serviceId, uint16_t method
 
     uint32_t requestId = nextRequestId_++;
 
-    // 注册回调
+    // register the callback
     {
         std::lock_guard<std::mutex> lock(mutex_);
         asyncCallbacks_[requestId] = std::move(callback);
     }
 
-    // 构建请求头
+    // build the request header
     RpcHeader header;
     header.requestId = requestId;
     header.serviceId = serviceId;
     header.methodId = methodId;
     header.type = RpcMsgType::Request;
 
-    // 发送请求
+    // send the request
     auto requestPacket = RpcHelper::encodeRequest(header, requestData, requestLength);
     session->send(requestPacket);
 }
@@ -209,7 +209,7 @@ bool RpcClient::oneWayCall(ISession* session, uint16_t serviceId, uint16_t metho
     }
 
     RpcHeader header;
-    header.requestId = 0;  // 单向调用不需要请求 ID
+    header.requestId = 0;  // one-way calls need no request ID
     header.serviceId = serviceId;
     header.methodId = methodId;
     header.type = RpcMsgType::OneWay;
@@ -219,7 +219,7 @@ bool RpcClient::oneWayCall(ISession* session, uint16_t serviceId, uint16_t metho
 }
 
 void RpcClient::handleResponse(const RpcHeader& header, const uint8_t* data, size_t length) {
-    // 查找同步请求的等待器
+    // look up the waiter of the synchronous request
     std::unique_ptr<RpcResponseWaiter> waiter;
     AsyncCallback asyncCallback;
 
@@ -239,7 +239,7 @@ void RpcClient::handleResponse(const RpcHeader& header, const uint8_t* data, siz
         }
     }
 
-    // 设置响应或调用回调
+    // set the response or invoke the callback
     std::vector<uint8_t> dataVec;
     if (data && length > 0) {
         dataVec.assign(data, data + length);
@@ -257,12 +257,12 @@ void RpcClient::handleResponse(const RpcHeader& header, const uint8_t* data, siz
 void RpcClient::cleanupTimeouts() {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // 简化处理：实际应该跟踪每个请求的时间
-    // 这里暂不实现
+    // Simplified handling: a real implementation should track the time of
+    // each request; not implemented here for now
 }
 
 //==============================================================================
-// RpcManager 实现
+// RpcManager implementation
 //==============================================================================
 
 RpcManager& RpcManager::instance() {
@@ -271,7 +271,7 @@ RpcManager& RpcManager::instance() {
 }
 
 void RpcManager::initialize() {
-    // 初始化 RPC 系统
+    // initialize the RPC system
 }
 
 void RpcManager::handleMessage(const uint8_t* data, size_t length, ISession* session) {
@@ -279,7 +279,7 @@ void RpcManager::handleMessage(const uint8_t* data, size_t length, ISession* ses
         return;
     }
 
-    // 解析消息头
+    // parse the message header
     RpcHeader header;
     if (!RpcHelper::parseHeader(data, length, header)) {
         return;
@@ -291,13 +291,13 @@ void RpcManager::handleMessage(const uint8_t* data, size_t length, ISession* ses
     switch (header.type) {
         case RpcMsgType::Request:
         case RpcMsgType::OneWay: {
-            // 处理服务端请求
+            // handle the server-side request
             std::vector<uint8_t> responseData;
             int32_t errorCode = 0;
 
             server_.handleRequest(header, bodyData, bodyLength, responseData, errorCode);
 
-            // 发送响应（单向调用除外）
+            // send the response (except for one-way calls)
             if (header.type == RpcMsgType::Request && session) {
                 header.type = RpcMsgType::Response;
                 header.errorCode = errorCode;
@@ -311,7 +311,7 @@ void RpcManager::handleMessage(const uint8_t* data, size_t length, ISession* ses
 
         case RpcMsgType::Response:
         case RpcMsgType::Error: {
-            // 处理客户端响应
+            // handle the client-side response
             client_.handleResponse(header, bodyData, bodyLength);
             break;
         }
@@ -322,7 +322,7 @@ void RpcManager::handleMessage(const uint8_t* data, size_t length, ISession* ses
 }
 
 //==============================================================================
-// RpcHelper 实现
+// RpcHelper implementation
 //==============================================================================
 
 namespace RpcHelper {
@@ -330,10 +330,10 @@ namespace RpcHelper {
 std::vector<uint8_t> encodeRequest(const RpcHeader& header, const uint8_t* data, size_t length) {
     std::vector<uint8_t> result(RpcHeader::SIZE + length);
 
-    // 编码消息头
+    // encode the message header
     header.encode(result.data());
 
-    // 复制数据
+    // copy the data
     if (data && length > 0) {
         std::memcpy(result.data() + RpcHeader::SIZE, data, length);
     }
@@ -344,10 +344,10 @@ std::vector<uint8_t> encodeRequest(const RpcHeader& header, const uint8_t* data,
 std::vector<uint8_t> encodeResponse(const RpcHeader& header, const uint8_t* data, size_t length) {
     std::vector<uint8_t> result(RpcHeader::SIZE + length);
 
-    // 编码消息头
+    // encode the message header
     header.encode(result.data());
 
-    // 复制数据
+    // copy the data
     if (data && length > 0) {
         std::memcpy(result.data() + RpcHeader::SIZE, data, length);
     }

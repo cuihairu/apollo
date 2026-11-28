@@ -47,9 +47,10 @@ bool ApplicationHost::start() {
     for (auto it = services_.begin(); it != services_.end(); ++it) {
         if (!(*it)->start()) {
             stop_reason_ = StopReason::StartupFailed;
-            // 失败回滚（P0-4，lifecycle 审计：例外安全缺口）：逆序停掉所有
-            // 已启动的 service（失败项之前的），不留半启动态；未尝试的
-            // service 不触碰。stop 幂等契约由实现保证。
+            // Failure rollback (P0-4, lifecycle audit: exception-safety gap): stop
+            // every started service (those before the failing one) in reverse
+            // order, leaving no half-started state; services never attempted are
+            // untouched. The idempotent-stop contract is guaranteed by the implementation.
             for (auto rollback = std::reverse_iterator(it); rollback != services_.rend();
                  ++rollback) {
                 (*rollback)->stop();
@@ -111,8 +112,9 @@ void ApplicationHost::stop() {
     transition_to(apollo::core::ApplicationPhase::Stopping);
     notify_stop();
 
-    // is_running 检查语义修正（P0-4）：不再以 is_running() 跳过——自停或
-    // 半启动的 service 也要走一遍 stop（幂等契约），否则关闭 flush 会被跳过。
+    // is_running check semantics fix (P0-4): do not skip on is_running() —
+    // self-stopped or half-started services must also run stop (idempotent
+    // contract), otherwise the shutdown flush would be skipped.
     for (auto it = services_.rbegin(); it != services_.rend(); ++it) {
         (*it)->stop();
     }

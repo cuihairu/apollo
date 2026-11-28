@@ -1,21 +1,21 @@
-// 网关服务端主动下行测试（L51 游戏 WS/WSS → 下行/广播/Lua 消费全链）：
-// World 939 client_deliver → Gateway sendToClient → 真实客户端 socket。
+// Gateway server-initiated downlink test (L51 game WS/WSS -> downlink/broadcast/Lua consumption full chain):
+// World 939 client_deliver -> Gateway sendToClient -> real client socket.
 //
-// 既有 egress 级用例（world_drain/update_continuity）只用 ClientFace 汇流点
-// 证明下行到达 egress——本批从真实 TCP/WS 客户端走完整个游戏帧/会话/意图
-// 路径：PING 建会话 → 准入绑玩家 → CELL_CREATE_ENTITY 造玩家实体 →
-// PARTY_CREATE_REQUEST → World 经 M1 939 回推 PARTY_RESULT → 网关按会话号
-// 真投真实 socket。覆盖：
-//   1. TCP 明文客户端收到 World 主动推送（帧头 sessionId = 本会话号）；
-//   2. WS 客户端收到同一路推送（升级 /game → masked binary → 服务端 binary）；
-//   3. 推送按会话寻址：非队长会话收不到 PARTY_RESULT（多会话隔离）；
-//   4. AOI 移动广播只达视野内会话（逐 viewer 重编帧头；视野外零帧）；
-//   5. 同一移动广播经 WS 视野内客户端复现（跨传输）；
-//   6. 技能伤害广播：零会话号帧头按 viewer 重编（战斗下发面）；
-//   7. 客户端消息 → Lua 契约路由消费 → world 模块挂推送源（脚本源帧回环）；
-//   8. 上行重复/乱序规则：重放/旧序帧闸外（负窗零帧）、跳空容忍、零序直通。
-// 下行证据走线缆可见面（客户端 socket 真收到协议全帧），非日志非计数。
-// Windows：link TCP/TLS 底座不进 M1 批，用例本体空转。
+// Existing egress-level cases (world_drain/update_continuity) only use the ClientFace confluence point to prove
+// downlink reaches egress — this batch walks the full game-frame/session/intent path from a real TCP/WS client:
+// PING creates the session -> admission binds the player -> CELL_CREATE_ENTITY spawns the player entity ->
+// PARTY_CREATE_REQUEST -> World pushes PARTY_RESULT back over M1 939 -> the gateway delivers it to the real socket
+// addressed by session id. Coverage:
+//   1. A plaintext TCP client receives a World-initiated push (frame header sessionId = this session id);
+//   2. A WS client receives the same push (upgrade /game -> masked binary -> server binary);
+//   3. Pushes are session-addressed: non-leader sessions never see PARTY_RESULT (multi-session isolation);
+//   4. AOI move broadcasts reach only in-view sessions (frame headers re-addressed per viewer; zero frames out of view);
+//   5. The same move broadcast reaches an in-view WS client (cross-transport);
+//   6. Skill damage broadcast: zero-session-id headers re-addressed per viewer (combat delivery face);
+//   7. Client message -> Lua contract route consumption -> world module attaching a push source (script-sourced frame loop);
+//   8. Uplink duplicate/out-of-order rules: replay/stale frames gated out (zero frames in a negative window), gaps tolerated, zero sequence passes through.
+// Downlink evidence comes from the wire-visible face (the client socket actually receives the full protocol frame), not logs or counters.
+// Windows: the link TCP/TLS base is out of scope for the M1 batch, so the test body is a no-op.
 
 #include "gateway/gateway_server.hpp"
 #include "world_app/world_app.hpp"
@@ -70,7 +70,7 @@ using world_app::WorldAppConfig;
 
 #if !defined(_WIN32)
 
-// macOS CI 裸自旋必 flake：重试循环每拍 sleep ≥2ms。
+// Bare spinning flakes on macOS CI: the retry loop sleeps at least 2 ms per tick.
 const auto kTick = std::chrono::milliseconds(2);
 
 const char* kRouteJson = APOLLO_TEST_ROUTE_JSON;
@@ -82,7 +82,7 @@ std::vector<std::uint8_t> frame_bytes(std::uint32_t seq, std::uint8_t flags,
     return out;
 }
 
-// 空闲端口探测（GatewayConfig 层 0 = 监听关闭，测试需要真实端口）。
+// Probe a free port (at the GatewayConfig layer 0 means listening disabled; the test needs a real port).
 std::uint16_t probe_free_port() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     std::uint16_t port = 0;
@@ -102,7 +102,7 @@ std::uint16_t probe_free_port() {
     return port;
 }
 
-// ---- TCP 测试客户端（阻塞 socket；独立实现，不复用被测代码收发路径）----
+// ---- TCP test client (blocking socket; standalone implementation, does not reuse the send/receive path under test) ----
 
 class TcpTestClient {
 public:
@@ -115,7 +115,7 @@ public:
         }
         timeval tv{};
         tv.tv_sec = 0;
-        tv.tv_usec = 200000;  // 200ms 单收上限：下行轮询拍
+        tv.tv_usec = 200000;  // 200 ms per-recv cap: downlink polling tick
         ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ::sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -143,7 +143,7 @@ public:
         }
     }
 
-    // 读一个 link 帧，回载荷（协议全帧）。
+    // Read one link frame and return its payload (the full protocol frame).
     bool recvLinkFrame(std::vector<std::uint8_t>& payload) {
         for (;;) {
             if (!pending_.empty()) {
@@ -189,7 +189,7 @@ private:
     std::deque<std::vector<std::uint8_t>> pending_;
 };
 
-// ---- ws 测试客户端（与 ws 入口测试同款最小实现）----
+// ---- WS test client (minimal implementation, same as the WS ingress test) ----
 
 const char* kClientKey = "dGhlIHNhbXBsZSBub25jZQ==";
 
@@ -238,7 +238,7 @@ public:
         }
         timeval tv{};
         tv.tv_sec = 0;
-        tv.tv_usec = 200000;  // 200ms 单收上限
+        tv.tv_usec = 200000;  // 200 ms per-recv cap
         ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ::sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -293,7 +293,7 @@ public:
                 const std::uint8_t b0 = buf_[0];
                 const std::uint8_t b1 = buf_[1];
                 if ((b1 & 0x80) != 0) {
-                    return false;  // 服务端帧不掩码
+                    return false;  // Server frames are never masked
                 }
                 const std::size_t len7 = b1 & 0x7F;
                 if ((len7 == 126 && buf_.size() < 4) ||
@@ -353,7 +353,7 @@ private:
     std::vector<std::uint8_t> buf_;
 };
 
-// ---- 协议消息帮手 ----
+// ---- Protocol message helpers ----
 
 std::vector<std::uint8_t> ping_packet(std::uint64_t session_id) {
     protocol::Ping ping;
@@ -361,8 +361,8 @@ std::vector<std::uint8_t> ping_packet(std::uint64_t session_id) {
     return protocol::MessageCodec::encode(ping, session_id);
 }
 
-// 控序协议帧：encode 产物改写协议头 sequence（重复/乱序闸面在协议头序号，
-// 链路层帧号不参与判定）。
+// Sequence-controlled protocol frame: rewrite the protocol header sequence of an encode product (the duplicate/out-of-order gate lives on the protocol header sequence;
+// the link-layer frame number plays no part in the decision).
 std::vector<std::uint8_t> with_sequence(const std::vector<std::uint8_t>& frame,
                                         std::uint64_t sequence) {
     auto header = protocol::MessageCodec::parseHeader(frame.data(), frame.size());
@@ -378,13 +378,13 @@ protocol::MessageHeader header_of(const std::vector<std::uint8_t>& protocol_fram
 
 protocol::CellCreateEntity make_player_spawn(std::uint64_t player_id) {
     protocol::CellCreateEntity msg;
-    msg.entityId = player_id;  // P0-2：player 身份 = 创建请求实体号
+    msg.entityId = player_id;  // P0-2: player identity = the entity id of the creation request
     msg.entityType = protocol::EntityType::PLAYER;
-    msg.spaceId = 0;  // 默认 scene
+    msg.spaceId = 0;  // default scene
     return msg;
 }
 
-// 落点显式的玩家实体（AOI 视野关系由进场位置决定：view_radius 默认 20）。
+// Player entity with an explicit landing position (AOI visibility is determined by the entry position: view_radius defaults to 20).
 protocol::CellCreateEntity make_player_spawn_at(std::uint64_t player_id,
                                                 float x, float y, float z) {
     auto msg = make_player_spawn(player_id);
@@ -400,7 +400,7 @@ protocol::CellEntityMove make_move(std::uint64_t entity_id, float x, float y, fl
     return msg;
 }
 
-// 收到的协议全帧（会话号 + 类型 + body），下行断言事实源。
+// A received full protocol frame (session id + type + body); the source of truth for downlink assertions.
 struct ProtocolFrame {
     std::uint64_t session_id;
     std::uint16_t type;
@@ -420,8 +420,8 @@ bool wait_until(const std::function<bool()>& pred, int timeout_ms) {
 }
 
 
-// 从 TCP 客户端收帧直到命中目标类型/会话（其间帧记入 sink）；超时 false。
-// 200ms 单收超时 = 轮询拍；重试循环每拍 sleep ≥2ms（macOS CI 纪律）。
+// Receive frames from the TCP client until the target type/session matches (intermediate frames are recorded into the sink); false on timeout.
+// The 200 ms per-recv timeout is the polling tick; the retry loop sleeps at least 2 ms per tick (macOS CI discipline).
 bool wait_tcp_frame(TcpTestClient& client, std::uint16_t want_type,
                     std::uint64_t want_session, ProtocolFrame& out,
                     std::vector<ProtocolFrame>& sink, int timeout_ms) {
@@ -447,7 +447,7 @@ bool wait_tcp_frame(TcpTestClient& client, std::uint16_t want_type,
     }
 }
 
-// 从 WS 客户端收帧直到命中目标类型/会话（跳过控制帧与异构帧）；超时 false。
+// Receive frames from the WS client until the target type/session matches (skipping control and heterogeneous frames); false on timeout.
 bool wait_ws_frame(WsTestClient& ws, std::uint16_t want_type,
                    std::uint64_t want_session, ProtocolFrame& out,
                    std::vector<ProtocolFrame>& sink, int timeout_ms) {
@@ -458,7 +458,7 @@ bool wait_ws_frame(WsTestClient& ws, std::uint16_t want_type,
         std::vector<std::uint8_t> payload;
         if (ws.recvWsFrame(opcode, payload)) {
             if (opcode != static_cast<std::uint8_t>(ws::OpCode::kBinary)) {
-                continue;  // 控制帧（ping/pong/close）不下断言面
+                continue;  // Control frames (ping/pong/close) never enter the assertion face
             }
             netlink::FrameParser parser;
             const auto outcome = parser.feed(payload);
@@ -483,7 +483,7 @@ bool wait_ws_frame(WsTestClient& ws, std::uint16_t want_type,
     }
 }
 
-// ---- 服务端壳 ----
+// ---- Server shell ----
 
 struct TemporaryDirectory {
     std::filesystem::path path = std::filesystem::temp_directory_path() /
@@ -495,13 +495,13 @@ struct TemporaryDirectory {
     }
 };
 
-// WorldApp（m1Port 0 内核分配；档案宿主已迁 base，此面不触）。
+// WorldApp (m1Port 0 is kernel-assigned; the profile host has moved to base, so this face is untouched).
 struct WorldEnd {
     TemporaryDirectory files;
     WorldAppConfig config;
     std::unique_ptr<world_app::WorldApp> world;
     std::unique_ptr<cell_test::CellHost> cell;
-    // 脚本源（非空 = 落临时文件并接进启动装载序 handler → 契约）。
+    // Script sources (non-empty = write to a temporary file and wire into the startup load order handler -> contract).
     std::string scriptHandlersSrc;
     std::string scriptContractSrc;
 
@@ -512,8 +512,8 @@ struct WorldEnd {
         config.m1RouteJson = kRouteJson;
         config.tickRateMs = 20;
         if (!scriptHandlersSrc.empty() || !scriptContractSrc.empty()) {
-            // TemporaryDirectory 只算路径不建目录——落盘前显式建（ofstream
-            // 静默失败面：目录缺失时 f<< 为 no-op，读端只会拿到 nullopt）。
+            // TemporaryDirectory only computes the path, it does not create the directory — create it explicitly before writing (the silent
+            // ofstream failure face: with the directory missing, f<< is a no-op and the reader only ever gets nullopt).
             std::error_code ec;
             std::filesystem::create_directories(files.path, ec);
         }
@@ -569,8 +569,8 @@ struct WorldEnd {
     }
 };
 
-// 等玩家实体出栏（spawn intent 在 tick 边界消费；resolveIntentPlayer 非零 =
-// 会话已绑玩家，场景 Avatar 已入 AOI）。
+// Wait for the player entity to come online (the spawn intent is consumed at tick boundaries; a non-zero resolveIntentPlayer means
+// the session has a bound player and the scene Avatar has entered AOI).
 bool wait_player_spawned(cell_test::CellHost& cell, std::uint64_t session_id,
                          std::uint64_t player_id, int timeout_ms) {
     return wait_until(
@@ -580,25 +580,25 @@ bool wait_player_spawned(cell_test::CellHost& cell, std::uint64_t session_id,
         timeout_ms);
 }
 
-// 网关配置：世界 M1 真端点 + 可选 WS 入口；base/login/directory 面全关
-//（准入默认放行，激活面缺席 = 旧语义，不干扰下行路径）。
+// Gateway config: a real world M1 endpoint plus an optional WS ingress; base/login/directory faces all closed
+// (admission defaults to allow, an absent activation face = legacy semantics, so the downlink path stays undisturbed).
 gateway::GatewayConfig gateway_config(std::uint16_t world_m1_port,
                                       std::uint16_t ws_port) {
     gateway::GatewayConfig config;
     config.host = "127.0.0.1";
     config.port = probe_free_port();
     config.wsPort = ws_port;
-    config.sessionTimeoutMs = 600000;         // 防心跳超时干扰
+    config.sessionTimeoutMs = 600000;         // keep heartbeat timeouts out of the way
     config.heartbeatCheckIntervalMs = 50;
     config.controlM1Port = 0;
     config.worldM1Host = "127.0.0.1";
     config.worldM1Port = world_m1_port;
     config.worldM1RouteJson = kRouteJson;
-    config.baseM1Port = 0;                    // 激活面关：准入过即绑玩家
+    config.baseM1Port = 0;                    // activation face closed: admission accepted means the player is bound
     return config;
 }
 
-// 建 TCP 会话：连网关 → PING → 取 PONG 头回显会话号 → 准入绑玩家。
+// Establish a TCP session: connect to the gateway -> PING -> read the echoed session id from the PONG header -> admission binds the player.
 bool tcp_establish(TcpTestClient& client, gateway::GatewayServer& server,
                    std::uint16_t port, std::uint64_t player_id,
                    std::uint64_t& session_id) {
@@ -617,7 +617,7 @@ bool tcp_establish(TcpTestClient& client, gateway::GatewayServer& server,
     return server.authenticateSession(session_id, player_id, "ticket");
 }
 
-// 建 WS 会话：升级 /game → PING（link 帧包协议帧）→ PONG → 准入绑玩家。
+// Establish a WS session: upgrade /game -> PING (a link frame wrapping a protocol frame) -> PONG -> admission binds the player.
 bool ws_establish(WsTestClient& ws, gateway::GatewayServer& server,
                   std::uint16_t port, std::uint64_t player_id,
                   std::uint64_t& session_id) {
@@ -653,7 +653,7 @@ bool ws_establish(WsTestClient& ws, gateway::GatewayServer& server,
     return server.authenticateSession(session_id, player_id, "ticket");
 }
 
-// 单玩家建队链路：造玩家实体（实体号 = 玩家号）→ 建队请求（帧头会话号 = 本会话）。
+// Single-player party-create chain: spawn the player entity (entity id = player id) -> party create request (frame header session id = this session).
 void send_spawn_and_party(TcpTestClient& client, std::uint64_t player_id,
                           std::uint64_t session_id) {
     client.sendAll(frame_bytes(2, 0,
@@ -662,7 +662,7 @@ void send_spawn_and_party(TcpTestClient& client, std::uint64_t player_id,
         protocol::MessageCodec::encode(protocol::PartyCreateRequest{}, session_id)));
 }
 
-// ---- 1. TCP 客户端收到 World 主动推送 ----
+// ---- 1. TCP client receives a World-initiated push ----
 
 bool test_tcp_push_downlink() {
     std::cout << "Running: test_tcp_push_downlink..." << std::endl;
@@ -693,7 +693,7 @@ bool test_tcp_push_downlink() {
     return true;
 }
 
-// ---- 2. WS 客户端收到同一路 World 推送 ----
+// ---- 2. WS client receives the same World push ----
 
 bool test_ws_push_downlink() {
     std::cout << "Running: test_ws_push_downlink..." << std::endl;
@@ -739,7 +739,7 @@ bool test_ws_push_downlink() {
     return true;
 }
 
-// ---- 3. 推送按会话寻址：非队长会话收不到 PARTY_RESULT ----
+// ---- 3. Pushes are session-addressed: non-leader sessions never see PARTY_RESULT ----
 
 bool test_push_session_addressed() {
     std::cout << "Running: test_push_session_addressed..." << std::endl;
@@ -748,14 +748,14 @@ bool test_push_session_addressed() {
     gateway::GatewayServer server(gateway_config(world.world->m1Link().listenPort(), 0));
     server.start();
 
-    // A = 队长会话：造实体 + 建队。
+    // A = leader session: spawn entity + create party.
     TcpTestClient leader;
     std::uint64_t sid_a = 0;
     TEST_ASSERT(tcp_establish(leader, server, server.listenPort(), 9011, sid_a),
                 "leader session established + authenticated");
     send_spawn_and_party(leader, 9011, sid_a);
 
-    // B = 旁观会话：只造实体，不建队。
+    // B = observer session: spawn entity only, no party.
     TcpTestClient observer;
     std::uint64_t sid_b = 0;
     TEST_ASSERT(tcp_establish(observer, server, server.listenPort(), 9012, sid_b),
@@ -773,7 +773,7 @@ bool test_push_session_addressed() {
                     result.code == 0,
                 "leader party create accepted");
 
-    // B 窗内不得见 PARTY_RESULT（隔离证明走线缆可见面）。
+    // B must not see PARTY_RESULT within the window (isolation proven on the wire-visible face).
     ProtocolFrame out_b;
     std::vector<ProtocolFrame> sink_b;
     TEST_ASSERT(!wait_tcp_frame(observer,
@@ -791,27 +791,27 @@ bool test_push_session_addressed() {
     return true;
 }
 
-// ---- 3.5 下行绑定真实会话：陈旧下行不串线、恢复后跟随新连接 ----
+// ---- 3.5 Downlink binds the live session only: stale downlinks do not cross wires, and after resume they follow the new connection ----
 //
-// 真链三面（World 939 → 网关 sendToClient 会话闸，World 侧无断线通知
-// 接线 = A 的实体留场，A 的寻址拷贝持续可造）：
-//   ① 保留窗内：A 断线留存（connectionId=0）→ AOI 广播仍寻址 sid_a →
-//     网关闸不投任何 socket（B 缆面零 sid_a 帧）+ 计数前进；
-//   ② 窗内恢复：A 同号重连 → 广播帧头 sid_a 真投新 socket（绑定跟随
-//     活会话，不随旧连接死亡）；
-//   ③ 窗到期销毁：会话移除 → 迟到 939(sid_a) 落 unknown-session 闸 →
-//     不投 + 网关存活（B PING→PONG）。
+// Three faces of the real chain (World 939 -> gateway sendToClient session gate; no drop-notification wiring on the World side means
+// A's entity stays in the scene and A's addressed copies keep being produced):
+//   ① Within the retention window: A drops and is retained (connectionId=0) -> AOI broadcasts still address sid_a ->
+//     the gateway gate delivers to no socket (B's wire face sees zero sid_a frames) + the counter advances;
+//   ② Resume within the window: A reconnects with the same id -> broadcast headers bearing sid_a are really delivered to the new socket (the binding follows
+//     the live session and does not die with the old connection);
+//   ③ Window expiry destroys the session: the session is removed -> a late 939(sid_a) lands in the unknown-session gate ->
+//     not delivered + the gateway survives (B PING -> PONG).
 
 bool test_downlink_binds_live_session_only() {
     std::cout << "Running: test_downlink_binds_live_session_only..." << std::endl;
     WorldEnd world;
     TEST_ASSERT(world.start(60), "world started with M1 port");
     auto config = gateway_config(world.world->m1Link().listenPort(), 0);
-    config.sessionRetentionMs = 800;  // 断线保留窗缩窗：窗内恢复/窗后销毁两面
+    config.sessionRetentionMs = 800;  // shortened drop retention window: covers both the resume-within-window and destroy-after-window faces
     gateway::GatewayServer server(config);
     server.start();
 
-    // A 原点，B 视野内 (1,0,0)——B 动即广播达 A 的寻址拷贝。
+    // A at the origin, B in view at (1,0,0) — when B moves, the broadcast reaches A's addressed copy.
     TcpTestClient a;
     std::uint64_t sid_a = 0;
     TEST_ASSERT(tcp_establish(a, server, server.listenPort(), 9501, sid_a),
@@ -830,8 +830,8 @@ bool test_downlink_binds_live_session_only() {
 
     const auto drops0 = server.staleDownlinkDrops();
 
-    // ① A 断线留存：连接拆、会话留（connectionId=0）→ 广播含 sid_a 拷贝
-    //    → 闸落不投，B 只见自己的重编帧头。
+    // ① A drops and is retained: connection torn down, session kept (connectionId=0) -> the broadcast carries a sid_a copy
+    //    -> it lands in the gate undelivered, and B sees only its own re-addressed header.
     a.close();
     TEST_ASSERT(wait_until([&] { return server.getRegisteredConnectionCount() == 1; }, 2000),
                 "A connection torn down, session retained");
@@ -849,7 +849,7 @@ bool test_downlink_binds_live_session_only() {
                     "no frame bearing stale sid_a reached B while A retained");
     }
 
-    // ② 窗内恢复：A 同号重连 → 下行跟随活会话新连接（缆线可见）。
+    // ② Resume within the window: A reconnects with the same id -> downlink follows the live session's new connection (wire-visible).
     TcpTestClient a2;
     TEST_ASSERT(a2.connect("127.0.0.1", server.listenPort()), "A reconnected");
     a2.sendAll(frame_bytes(1, 0, ping_packet(sid_a)));
@@ -868,7 +868,7 @@ bool test_downlink_binds_live_session_only() {
     const auto move = protocol::MessageCodec::decodeBody<protocol::CellEntityMove>(out_a.body);
     TEST_ASSERT(move.entityId == 9502, "move body is B's broadcast");
 
-    // ③ 窗到期销毁：会话移除 → 迟到 939(sid_a) 落 unknown-session 闸。
+    // ③ Window expiry destroys the session: the session is removed -> a late 939(sid_a) lands in the unknown-session gate.
     a2.close();
     TEST_ASSERT(wait_until([&] { return server.getSessionCount() == 1; }, 4000),
                 "A session destroyed after retention window");
@@ -895,7 +895,7 @@ bool test_downlink_binds_live_session_only() {
     return true;
 }
 
-// ---- 4. AOI 移动广播只达视野内会话（缆线可见：真客户端收帧） ----
+// ---- 4. AOI move broadcasts reach only in-view sessions (wire-visible: real clients receive frames) ----
 
 bool test_aoi_broadcast_to_viewers() {
     std::cout << "Running: test_aoi_broadcast_to_viewers..." << std::endl;
@@ -904,8 +904,8 @@ bool test_aoi_broadcast_to_viewers() {
     gateway::GatewayServer server(gateway_config(world.world->m1Link().listenPort(), 0));
     server.start();
 
-    // mover 原点；near 视野内 (1,0,0)；far 视野外 (500,0,0)（world 默认
-    // 视野半径 200，SceneAoi 类默认 20 不适用）。
+    // mover at the origin; near in view at (1,0,0); far out of view at (500,0,0) (the world default
+    // view radius is 200; the SceneAoi class default of 20 does not apply).
     TcpTestClient mover;
     std::uint64_t sid_mover = 0;
     TEST_ASSERT(tcp_establish(mover, server, server.listenPort(), 9201, sid_mover),
@@ -927,12 +927,12 @@ bool test_aoi_broadcast_to_viewers() {
     far_c.sendAll(frame_bytes(2, 0,
         protocol::MessageCodec::encode(make_player_spawn_at(9203, 500.0f, 0.0f, 0.0f), sid_far)));
 
-    // 三玩家全出栏再动——AOI 视野关系随 scene.enter 建立。
+    // Move only after all three players have spawned — AOI visibility relations are established by scene.enter.
     TEST_ASSERT(wait_player_spawned(*world.cell, sid_mover, 9201, 8000), "mover spawned");
     TEST_ASSERT(wait_player_spawned(*world.cell, sid_near, 9202, 8000), "near viewer spawned");
     TEST_ASSERT(wait_player_spawned(*world.cell, sid_far, 9203, 8000), "far client spawned");
 
-    // 清先导帧（spawn 无响应，但为 far 负例断言做隔离）。
+    // Drain lead-in frames (spawn produces no reply, but this isolates the far negative-case assertion).
     {
         std::vector<std::uint8_t> scratch;
         while (mover.recvLinkFrame(scratch)) {}
@@ -940,7 +940,7 @@ bool test_aoi_broadcast_to_viewers() {
         while (far_c.recvLinkFrame(scratch)) {}
     }
 
-    // mover 移动：world 广播给视野内所有玩家（含自身）。
+    // mover moves: world broadcasts to every player in view (including itself).
     mover.sendAll(frame_bytes(3, 0,
         protocol::MessageCodec::encode(make_move(9201, 3.0f, 0.0f, 0.0f), sid_mover)));
 
@@ -953,14 +953,14 @@ bool test_aoi_broadcast_to_viewers() {
     TEST_ASSERT(move.entityId == 9201 && move.newPos.x == 3.0f && move.newPos.y == 0.0f,
                 "move body intact for near viewer (entity + new position)");
 
-    // 己方回传（服务端权威：mover 知道自己动了）。
+    // Self echo (server-authoritative: the mover learns that it moved).
     ProtocolFrame out_self;
     std::vector<ProtocolFrame> sink_self;
     TEST_ASSERT(wait_tcp_frame(mover, static_cast<std::uint16_t>(protocol::MessageType::CELL_ENTITY_MOVE),
                                sid_mover, out_self, sink_self, 8000),
                 "mover receives its own move echo");
 
-    // 视野外客户端不得收到任何移动广播。
+    // The out-of-view client must not receive any move broadcast.
     ProtocolFrame out_far;
     std::vector<ProtocolFrame> sink_far;
     TEST_ASSERT(!wait_tcp_frame(far_c, static_cast<std::uint16_t>(protocol::MessageType::CELL_ENTITY_MOVE),
@@ -977,7 +977,7 @@ bool test_aoi_broadcast_to_viewers() {
     return true;
 }
 
-// ---- 5. WS 视野内客户端收到同一路移动广播（跨传输） ----
+// ---- 5. An in-view WS client receives the same move broadcast (cross-transport) ----
 
 bool test_aoi_broadcast_to_ws_viewer() {
     std::cout << "Running: test_aoi_broadcast_to_ws_viewer..." << std::endl;
@@ -1000,7 +1000,7 @@ bool test_aoi_broadcast_to_ws_viewer() {
     std::uint64_t sid_viewer = 0;
     TEST_ASSERT(ws_establish(viewer, server, server.wsListenPort(), 9212, sid_viewer),
                 "ws viewer session established");
-    // WS 上行：link 帧包协议帧，客户端掩码。
+    // WS uplink: a link frame wrapping a protocol frame, client-masked.
     const auto spawn = frame_bytes(2, 0,
         protocol::MessageCodec::encode(make_player_spawn_at(9212, 2.0f, 0.0f, 0.0f), sid_viewer));
     std::vector<std::uint8_t> ws_spawn;
@@ -1040,7 +1040,7 @@ bool test_aoi_broadcast_to_ws_viewer() {
     return true;
 }
 
-// ---- 6. 技能伤害广播：零会话号帧头按 viewer 重编（战斗下发面） ----
+// ---- 6. Skill damage broadcast: zero-session-id headers re-addressed per viewer (combat delivery face) ----
 
 bool test_skill_damage_broadcast() {
     std::cout << "Running: test_skill_damage_broadcast..." << std::endl;
@@ -1049,8 +1049,8 @@ bool test_skill_damage_broadcast() {
     gateway::GatewayServer server(gateway_config(world.world->m1Link().listenPort(), 0));
     server.start();
 
-    // caster 与 target 都在视野内（半径 200）；CombatDamage 帧头会话号为 0，
-    // 下行必须按各 viewer 会话号重编才可寻址。
+    // caster and target are both in view (radius 200); the CombatDamage frame header session id is 0,
+    // so the downlink must be re-addressed with each viewer's session id to be routable.
     TcpTestClient caster;
     std::uint64_t sid_caster = 0;
     TEST_ASSERT(tcp_establish(caster, server, server.listenPort(), 9301, sid_caster),
@@ -1073,7 +1073,7 @@ bool test_skill_damage_broadcast() {
         while (target.recvLinkFrame(scratch)) {}
     }
 
-    // 施放：COMBAT_SKILL_CAST → world 广播 COMBAT_DAMAGE 给目标视野内全员。
+    // Cast: COMBAT_SKILL_CAST -> world broadcasts COMBAT_DAMAGE to everyone in the target's view.
     protocol::CombatSkillCast cast;
     cast.casterId = 9301;
     cast.targetId = 9302;
@@ -1082,7 +1082,7 @@ bool test_skill_damage_broadcast() {
     cast.targetPos = {1.0f, 0.0f, 0.0f};
     caster.sendAll(frame_bytes(3, 0, protocol::MessageCodec::encode(cast, sid_caster)));
 
-    // 目标收到伤害帧（帧头会话号 = 本会话，body 完整）。
+    // The target receives the damage frame (frame header session id = this session, body intact).
     ProtocolFrame out_target;
     std::vector<ProtocolFrame> sink_target;
     TEST_ASSERT(wait_tcp_frame(target, static_cast<std::uint16_t>(protocol::MessageType::COMBAT_DAMAGE),
@@ -1092,7 +1092,7 @@ bool test_skill_damage_broadcast() {
     TEST_ASSERT(damage.targetId == 9302 && damage.sourceId == 9301 && damage.damage == -10,
                 "damage body intact for target");
 
-    // 施法者同在目标视野，也收同一路广播（自己的会话号寻址）。
+    // The caster is also within the target's view and receives the same broadcast (addressed with its own session id).
     ProtocolFrame out_caster;
     std::vector<ProtocolFrame> sink_caster;
     TEST_ASSERT(wait_tcp_frame(caster, static_cast<std::uint16_t>(protocol::MessageType::COMBAT_DAMAGE),
@@ -1105,14 +1105,14 @@ bool test_skill_damage_broadcast() {
     return true;
 }
 
-// ---- 7. 客户端消息 → Lua 契约路由消费 → world 模块挂推送源（脚本源帧回环）----
-// CELL_ENTITY_MOVE 上行 → C++ handler（权威状态）→ dispatch_script_intent 按
-// 契约路由带参调 Lua cell_entity_move → 脚本 world.broadcast_viewers 挂源 →
-// 逐 viewer 重编帧头走 939 下行。缆线可见面验收「客户端消息到 Lua/场景逻辑」。
+// ---- 7. Client message -> Lua contract route consumption -> world module attaching a push source (script-sourced frame loop) ----
+// CELL_ENTITY_MOVE uplink -> C++ handler (authoritative state) -> dispatch_script_intent invokes Lua cell_entity_move with arguments via the
+// contract route -> the script's world.broadcast_viewers attaches a push source ->
+// headers re-addressed per viewer go out over the 939 downlink. The wire-visible face accepts "client message reaching Lua/scene logic".
 bool test_lua_intent_push_loop() {
     WorldEnd world;
-    // 契约只覆盖移动一路：路由 926 → 全局函数 cell_entity_move（参数面 =
-    // 帧体字段 entity + 前后坐标，typed LuaValue 推栈）。
+    // The contract covers only the move route: route 926 -> the global function cell_entity_move (the parameter face =
+    // the frame body entity field plus old/new coordinates, pushed as typed LuaValues).
     world.scriptContractSrc =
         "return { routes = { [" +
         std::to_string(static_cast<int>(apollo::contract::gen::MsgId::cell_entity_move)) +
@@ -1125,8 +1125,8 @@ bool test_lua_intent_push_loop() {
     gateway::GatewayServer server(gateway_config(world.world->m1Link().listenPort(), 0));
     server.start();
 
-    // mover 与 viewer 相邻（同在半径 200 视野内）：移动后两者都应收到脚本源
-    // 7777 帧（viewer 旁观 + mover 自 echo），帧头会话号各自重编。
+    // mover and viewer are adjacent (both within the radius-200 view): after the move both should receive the script-sourced
+    // 7777 frame (viewer observing + mover self echo), with frame headers re-addressed per recipient.
     TcpTestClient mover;
     std::uint64_t sid_mover = 0;
     TEST_ASSERT(tcp_establish(mover, server, server.listenPort(), 9401, sid_mover),
@@ -1149,12 +1149,12 @@ bool test_lua_intent_push_loop() {
         while (viewer.recvLinkFrame(scratch)) {}
     }
 
-    // 移动上行：C++ handler 先落权威状态，Lua 路由随后带参消费并挂推送源。
+    // Move uplink: the C++ handler records the authoritative state first, then the Lua route consumes it with arguments and attaches a push source.
     mover.sendAll(frame_bytes(3, 0,
         protocol::MessageCodec::encode(make_move(9401, 3.0f, 0.0f, 0.0f), sid_mover)));
 
-    // viewer 收到脚本源帧：类型 7777、本会话号寻址、body = 'lua-push:' ..
-    // tostring(nx)。Lua 5.4 tostring(3.0) = "3.0"，故按前缀匹配。
+    // The viewer receives the script-sourced frame: type 7777, addressed with its own session id, body = lua-push: .. tostring(nx).
+    // In Lua 5.4 tostring(3.0) yields 3.0, hence the prefix match.
     ProtocolFrame out_viewer;
     std::vector<ProtocolFrame> sink_viewer;
     TEST_ASSERT(wait_tcp_frame(viewer, 7777, sid_viewer, out_viewer, sink_viewer, 8000),
@@ -1163,7 +1163,7 @@ bool test_lua_intent_push_loop() {
     TEST_ASSERT(body_viewer.rfind("lua-push:3", 0) == 0,
                 "lua body carries new-x argument (tostring(3.0) prefix)");
 
-    // mover 自 echo：同一路广播按其会话号寻址到达自己。
+    // mover self echo: the same broadcast arrives at itself, addressed with its own session id.
     ProtocolFrame out_mover;
     std::vector<ProtocolFrame> sink_mover;
     TEST_ASSERT(wait_tcp_frame(mover, 7777, sid_mover, out_mover, sink_mover, 8000),
@@ -1175,10 +1175,10 @@ bool test_lua_intent_push_loop() {
     return true;
 }
 
-// ---- 8. 重复/乱序规则：重放帧闸外、gap 容忍、零序直通（缆线可见负例）----
-// 闸在网关会话层按协议头 sequence 记水位：≤ 水位 = 重放/重复不分发，
-// > 水位（含跳空）= 受理，0 = 无序占位直通不推水位。以 mover 自 echo 的
-// AOI 移动广播为「已受理」证据面——重复帧不受理即零帧到达。
+// ---- 8. Duplicate/out-of-order rules: replayed frames gated out, gaps tolerated, zero sequence passthrough (wire-visible negative cases) ----
+// The gate sits in the gateway session layer and tracks a watermark by protocol header sequence: <= watermark = replay/duplicate is not dispatched,
+// > watermark (gaps included) = accepted, 0 = unordered placeholder passthrough that does not advance the watermark. The mover self echo of the
+// AOI move broadcast serves as the "accepted" evidence face — an unaccepted duplicate means zero frames arrive.
 bool test_uplink_duplicate_frames_gated() {
     std::cout << "Running: test_uplink_duplicate_frames_gated..." << std::endl;
 
@@ -1192,8 +1192,8 @@ bool test_uplink_duplicate_frames_gated() {
     TEST_ASSERT(tcp_establish(mover, server, server.listenPort(), 9501, sid),
                 "mover session established");
 
-    // nextSequence 为进程全局自增（PING 已占号）——建会话后取新基，测序恒
-    // 大于 PING 建立的水位，判定不依赖计数器绝对值。
+    // nextSequence is a process-global increment (PING already consumed a number) — take a fresh base after the session is established so the test
+    // sequence is always greater than the watermark left by the PING; the verdict never depends on the counter's absolute value.
     const auto base = protocol::MessageCodec::nextSequence();
 
     const auto spawn = with_sequence(
@@ -1212,24 +1212,24 @@ bool test_uplink_duplicate_frames_gated() {
     TEST_ASSERT(wait_tcp_frame(mover, move_type, sid, out, sink, 8000),
                 "move A broadcast to mover");
 
-    // 原帧重放（同序 base+2 ≤ 水位）：闸外——窗内零移动帧。
+    // Original-frame replay (same sequence base+2 <= watermark): gated out — zero move frames in the window.
     mover.sendAll(frame_bytes(3, 0, move_a));
     TEST_ASSERT(!wait_tcp_frame(mover, move_type, sid, out, sink, 500),
                 "replayed frame gated out");
 
-    // 跳空前进（base+2 → base+7）：流传输丢帧空洞容忍，受理并广播。
+    // Forward gap (base+2 -> base+7): holes from stream frame loss are tolerated; accepted and broadcast.
     const auto move_b = with_sequence(
         protocol::MessageCodec::encode(make_move(9501, 4.0f, 0.0f, 0.0f), sid), base + 7);
     mover.sendAll(frame_bytes(3, 0, move_b));
     TEST_ASSERT(wait_tcp_frame(mover, move_type, sid, out, sink, 8000),
                 "forward gap tolerated");
 
-    // 旧序重放（base+2 < 水位 base+7）：同闸拦截。
+    // Stale replay (base+2 < watermark base+7): intercepted by the same gate.
     mover.sendAll(frame_bytes(3, 0, move_a));
     TEST_ASSERT(!wait_tcp_frame(mover, move_type, sid, out, sink, 500),
                 "stale replay gated out");
 
-    // 零序占位（无序语义）：两帧均直通受理——零序不推水位，不参与去重。
+    // Zero-sequence placeholders (unordered semantics): both frames pass through and are accepted — zero sequence does not advance the watermark and skips dedup.
     for (const auto step : {5.0f, 6.0f}) {
         mover.sendAll(frame_bytes(3, 0,
             with_sequence(protocol::MessageCodec::encode(make_move(9501, step, 0.0f, 0.0f), sid), 0)));
@@ -1243,10 +1243,10 @@ bool test_uplink_duplicate_frames_gated() {
     return true;
 }
 
-// audit m2（P1#11 入口回归保护）：客户端坏帧（PING 头合法——dispatch 认
-// Heartbeat；体截断——decodeBody 裸抛）在 handleClientMessage 兜底翼转
-// 断连语义：会话移除、进程照常。摘除 try/catch 复验：异常穿出宿主泵线程
-// 即 std::terminate 进程死，用例到不了断言。
+// audit m2 (P1#11 ingress regression protection): a corrupt client frame (a legal PING header — dispatch classifies it as
+// Heartbeat; a truncated body — decodeBody throws bare) hits the backstop wing of handleClientMessage and converts to
+// disconnect semantics: the session is removed and the process carries on. Re-verified with the try/catch removed: an exception escaping the host pump
+// thread triggers std::terminate and kills the process, so the case never reaches its assertions.
 bool test_corrupt_body_frame_disconnects_session() {
     std::cout << "Running: test_corrupt_body_frame_disconnects_session..." << std::endl;
 
@@ -1259,14 +1259,14 @@ bool test_corrupt_body_frame_disconnects_session() {
                 "session established");
     TEST_ASSERT(server.getSessionCount() == 1, "session created");
 
-    // 坏帧：头合法（type=PING）、体截到 2 字节（decodeBody<Ping> 抛）
+    // Corrupt frame: legal header (type=PING), body truncated to 2 bytes (decodeBody<Ping> throws)
     auto corrupt = ping_packet(sid);
     TEST_ASSERT(corrupt.size() > sizeof(protocol::MessageHeader) + 2,
                 "ping frame has a body to truncate");
     corrupt.resize(sizeof(protocol::MessageHeader) + 2);
     client.sendAll(frame_bytes(2, 0, corrupt));
 
-    // 兜底翼：会话移除（断连语义），进程照常——轮询等泵线程收尾
+    // Backstop wing: session removed (disconnect semantics), process unharmed — poll until the pump thread winds down
     bool removed = false;
     for (int i = 0; i < 250; ++i) {
         if (server.getSessionCount() == 0) {
@@ -1283,8 +1283,8 @@ bool test_corrupt_body_frame_disconnects_session() {
     return true;
 }
 
-// L122 前递回执收帧：Base 前递回执经 baseResponse 下行面回本会话——
-// 读帧直到命中本会话的该笔积分回执（其间异型帧落地丢弃）。
+// L122 forward-reply frame receive: Base forward replies come back to this session over the baseResponse downlink face —
+// read frames until the credit reply for this session matches (heterogeneous frames seen along the way are dropped).
 bool wait_credit_reply(TcpTestClient& client, std::uint64_t want_request,
                        std::uint64_t want_session, const char* what) {
     const auto deadline = std::chrono::steady_clock::now()
@@ -1306,10 +1306,10 @@ bool wait_credit_reply(TcpTestClient& client, std::uint64_t want_request,
     }
 }
 
-// L122 基础业务直连选路：路由快照声明归属 Base 端点（918 base_host/base_port
-// ← 915 落点 ← 目录名册）时，Base 前递直连快照端点；快照未声明 = 回退激活面
-// 静态链路（旧语义零回归）。静态链路（A）与目录归属（B）分置两 Base——积分
-// 落在 B 证明走的是快照直连面而非静态链路。
+// L122 base-business direct routing: when the route snapshot declares a home Base endpoint (918 base_host/base_port
+// <- 915 assignment <- the directory roster), the Base forward connects directly to the snapshot endpoint; an undeclared snapshot = fall back to the activation
+// face static link (legacy semantics, zero regression). The static link (A) and the directory home (B) sit on two separate Bases — the credit
+// landing on B proves the snapshot direct face was used rather than the static link.
 bool test_base_forward_via_directory_endpoint() {
     std::cout << "Running: test_base_forward_via_directory_endpoint..." << std::endl;
 
@@ -1341,13 +1341,13 @@ bool test_base_forward_via_directory_endpoint() {
     TEST_ASSERT(baseB.store->m1_listen_port() != 0, "base B M1 face listening");
     TEST_ASSERT(baseB.store->adoptPlayer(1301, "", 0, 0, 2), "seed base B 1301");
 
-    // 真 OnlineDirectory + M1 控制面（ephemeral）——网关路由解析面拨此处。
+    // A real OnlineDirectory plus an M1 control face (ephemeral) — the gateway route-resolution face dials here.
     online_directory::OnlineDirectory directory(0);
     directory.set_m1_face(0, kRouteJson);
     directory.start();
     TEST_ASSERT(directory.listenPort() != 0, "directory M1 face listening");
 
-    // 激活面静态链路指 A；目录路由解析面指目录——两者端点分立是本用例前提。
+    // The activation-face static link points at A; the directory route-resolution face points at the directory — the two endpoints being separate is a precondition of this case.
     gateway::GatewayConfig config;
     config.host = "127.0.0.1";
     config.port = probe_free_port();
@@ -1380,9 +1380,9 @@ bool test_base_forward_via_directory_endpoint() {
                               undeclaredSession),
                 "undeclared player session established");
 
-    // 目录名册（915 落点随登录实拨成行）：1301 声明归属 Base = B；1302 落点
-    // 在册但不带端点（Base 面关/未承接口径）= 未声明。快照懒解析在此后首个
-    // World 意图触发——名册先于意图落目录。
+    // Directory roster (915 assignments come into effect as actually dialed at login): 1301 declares its home Base = B; 1302 is
+    // on the roster but carries no endpoint (Base face closed / not-accepted contract) = undeclared. Snapshot lazy resolution is triggered by the first
+    // World intent after this — the roster lands in the directory before the intent.
     const auto seed_directory = [&](std::uint64_t player_id, std::uint64_t session_id,
                                     std::uint16_t base_port) {
         apollo::game::base::SessionBinding binding;
@@ -1405,7 +1405,7 @@ bool test_base_forward_via_directory_endpoint() {
     seed_directory(1301, declaredSession, baseB.store->m1_listen_port());
     seed_directory(1302, undeclaredSession, 0);
 
-    // 首个 World 意图触发懒解析（ensureRouteSnapshot）——快照随目录落点成行。
+    // The first World intent triggers lazy resolution (ensureRouteSnapshot) — the snapshot materializes from the directory assignment.
     declaredClient.sendAll(frame_bytes(2, 0,
         protocol::MessageCodec::encode(make_move(1301, 1, 2, 3), declaredSession)));
     undeclaredClient.sendAll(frame_bytes(2, 0,
@@ -1428,14 +1428,14 @@ bool test_base_forward_via_directory_endpoint() {
     undeclaredClient.sendAll(frame_bytes(3, 0,
         player_store::business::encodeFrame(undeclaredRequest, undeclaredSession)));
 
-    // 两笔前递各回本会话（快照直连与静态回退共用 baseResponse 下行面）。
+    // Both forwards reply to their own sessions (snapshot direct and static fallback share the baseResponse downlink face).
     wait_credit_reply(declaredClient, 91, declaredSession,
                       "declared base forwarded reply reached the session");
     wait_credit_reply(undeclaredClient, 92, undeclaredSession,
                       "static base fallback reply reached the session");
 
-    // 落点分置：1301（快照声明端点）落 B、不落 A；1302（快照未声明）落静态
-    // 链路 A、B 无痕。
+    // Landing split: 1301 (snapshot-declared endpoint) lands on B and not on A; 1302 (snapshot-undeclared) lands on the
+    // static link A with no trace on B.
     const auto declaredAvatarB = baseB.store->findAvatar(1301);
     TEST_ASSERT(declaredAvatarB &&
                 declaredAvatarB->progress(apollo::game::base::AvatarRewardSink::kExpKey) == 30,

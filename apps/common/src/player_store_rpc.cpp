@@ -20,7 +20,7 @@ namespace player_store {
 
 namespace {
 
-// 库面日志出口（detail 单定义，本单元转发——定义在 player_store.cpp）
+// Library-side log outlet (single definition in detail; this unit forwards - defined in player_store.cpp)
 apollo::core::log::Logger& blog() {
     return store_detail::blog();
 }
@@ -49,9 +49,11 @@ const char* toAvatarStateString(apollo::game::base::AvatarState state) {
 } // namespace
 
 std::vector<uint8_t> PlayerStore::dispatchRequest(const std::vector<uint8_t>& data) {
-    // 维护闸（G-3，§10.2-①）：停机中不再受理新请求——受理面统一回维护
-    // 中应答（与 Unknown message type 同族错误回包；stub 传输树无 control
-    // 通道面，维护中语义落在受理入口）
+    // Maintenance gate (G-3, §10.2-(1)): no new requests are accepted while shutting
+    // down - the acceptance surface uniformly replies with the under-maintenance response
+    // (an error reply in the same family as Unknown message type; the stub transport tree
+    // has no control channel surface, so the maintenance semantics live at the acceptance
+    // entry)
     if (shuttingDown_) {
         protocol::ErrorMessage err;
         err.code = static_cast<uint32_t>(protocol::MessageType::ERROR);
@@ -63,8 +65,10 @@ std::vector<uint8_t> PlayerStore::dispatchRequest(const std::vector<uint8_t>& da
     auto header = protocol::MessageCodec::parseHeader(data);
     auto msgType = static_cast<protocol::MessageType>(header.type);
 
-    // L69 受理面兼容底线：合法帧头下的畸形/旧形消息体（残缺 JSON、未升级
-    // 客户端载荷）结构化 ERROR 回包（会话号保留），绝不向泵线程抛异常。
+    // L69 acceptance-surface compatibility floor: malformed or legacy-shaped message
+    // bodies under a valid frame header (truncated JSON, payload from an unupgraded
+    // client) get a structured ERROR reply (session id preserved) and never throw an
+    // exception at the pump thread.
     try {
     switch (msgType) {
         case protocol::MessageType::DB_LOAD_REQUEST:
@@ -82,9 +86,10 @@ std::vector<uint8_t> PlayerStore::dispatchRequest(const std::vector<uint8_t>& da
         case protocol::MessageType::PLAYER_BIND_SESSION_REQUEST:
             return handlePlayerBindSessionRequest(data);
 
-        // 玩家迁移族（P0-2 路 2；933/935 老 zone 受理、937 新 zone 受理——
-        // 同一受理面两角色由编排决定。TYPE 钉生成器 MsgId（legacy 枚举不含
-        // internal 族），case 标签回投 enum）
+        // Player migration family (P0-2 route 2; 933/935 accepted by the old zone, 937
+        // accepted by the new zone - orchestration decides which role this one acceptance
+        // surface plays. TYPE pins the generated MsgId (the legacy enum has no internal
+        // family); the case labels cast back to the enum)
         case static_cast<protocol::MessageType>(migration::FreezeRequest::TYPE):
             return handlePlayerFreezeRequest(data);
 
@@ -94,13 +99,15 @@ std::vector<uint8_t> PlayerStore::dispatchRequest(const std::vector<uint8_t>& da
         case static_cast<protocol::MessageType>(migration::HandoffRequest::TYPE):
             return handlePlayerHandoffRequest(data);
 
-        // 结算分值入账（P1 基础业务与结算迁入；958——World 结算返回业务
-        // 请求，锚点写权在本 store）
+        // Settlement score crediting (P1 core business and settlement migration; 958 - the
+        // business request returned by World settlement, anchor write authority lives in
+        // this store)
         case static_cast<protocol::MessageType>(business::ScoreCreditRequest::TYPE):
             return handlePlayerScoreCreditRequest(data);
 
         // PLAYER_ASSIGN_WORLD_REQUEST / PLAYER_RESOLVE_ROUTE_REQUEST
-        // 归 baseappmgr 域（目录 + 落点裁决），base 不再受理。
+        // belong to the baseappmgr domain (directory plus placement adjudication); base no
+        // longer accepts them.
 
         case protocol::MessageType::PING:
             return handlePing(data);
@@ -151,27 +158,31 @@ std::vector<uint8_t> PlayerStore::handleDbSaveRequest(const std::vector<uint8_t>
     protocol::DbSaveResponse response;
     response.success = false;
 
-    // 存档串行化：态判定、exp 口径、journal 入段与入队同一临界区——与
-    // 自动保存 flush 的入队点原子交错，同玩家任务序在 SaveQueue 槽内定序
+    // Save serialization: state checks, the exp contract, journal append and enqueue all
+    // share one critical section - interleaving atomically with the auto-save flush enqueue
+    // point, so a player's task order is sequenced inside its SaveQueue slot
     bool accepted = false;
     bool frozen = false;
     {
         std::lock_guard<std::mutex> lock(storeMutex_);
-        // 冻结锚点拒存（P3-6 迟到输入）：迁移只读态不入 journal/队列，不置
-        // Saving——旧路径在此翻写态（覆盖 Transferring）+ 入段，与无双写不变
-        // 量（§9.2 ①）正面冲突
+        // Frozen anchors reject saves (P3-6 late input): the migration read-only state
+        // neither appends to the journal/queue nor sets Saving - the old path flipped the
+        // write state here (overwriting Transferring) and appended, in direct conflict with
+        // the double-write invariant (§9.2 (1))
         const auto avatar = avatarManager_->find(saveReq.playerId);
         if (avatar &&
             avatar->state() == apollo::game::base::AvatarState::Transferring) {
             frozen = true;
         } else {
-            // 异步保存
+            // Asynchronous save
             SaveTask task;
             task.playerId = saveReq.playerId;
             task.data = PlayerData::fromJson(saveReq.jsonData);
-            // exp 以锚点长期态为准（真实奖励持久化口径）：外部载荷的 exp
-            // 可能是旧快照回放——锚点即真源，覆盖写入防旧值回卷。原区服
-            // 同口径（L118）：载荷 homeZoneId 可能是旧域回放，锚点现值覆盖
+            // exp defers to the anchor's long-term state (real reward persistence
+            // contract): the payload's exp may be a stale snapshot replay - the anchor is
+            // the source of truth, and overwriting prevents an old value from rolling back.
+            // Same contract for the home zone (L118): the payload's homeZoneId may be a
+            // stale-domain replay, and the anchor's current value overrides it
             if (avatar) {
                 task.data.exp = avatar->progress(
                     apollo::game::base::AvatarRewardSink::kExpKey);
@@ -181,13 +192,14 @@ std::vector<uint8_t> PlayerStore::handleDbSaveRequest(const std::vector<uint8_t>
                 if (task.data.playerId != saveReq.playerId) {
                     response.errorMessage = "profile identity mismatch";
                 } else {
-                    // 写端自持代次（L64 Base 半；database 半验单调）
+                    // Write side keeps its own generations (L64 Base half; the database half checks monotonicity)
                     task.data.writeGen = nextWriteGen(saveReq.playerId, nullptr);
                     response.success = database_->savePlayer(task.data);
                     if (avatar && response.success) avatar->clear_dirty();
                     if (!response.success) {
-                        // 拒收不烧代次（L120）：重试复用同代——迟到写不得经
-                        // 重试追平/越过地板「迟必收」
+                        // Rejection does not burn a generation (L120): retries reuse the same
+                        // generation - a late write must not use retries to catch up with or
+                        // pass the floor (late writes must be accepted)
                         refundWriteGen(saveReq.playerId, task.data.writeGen);
                         response.errorMessage = "database write not confirmed";
                     }
@@ -196,16 +208,18 @@ std::vector<uint8_t> PlayerStore::handleDbSaveRequest(const std::vector<uint8_t>
             }
             task.createdAtMs = getCurrentTimeMs();
 
-            // 先置 Saving 再入段/入队（worker finalize 才有 Saving 可回写；
-            // 后置会与快速完成竞态把锚点卡死 Saving）
+            // Set Saving before appending/enqueuing (only then does worker finalize have a
+            // Saving state to write back; setting it later races a fast completion and can
+            // leave the anchor stuck in Saving)
             const auto prev = avatar ? avatar->state()
                                      : apollo::game::base::AvatarState::Online;
             if (avatar) {
                 avatar->mark_dirty("db_save_request");
                 avatar->set_state(apollo::game::base::AvatarState::Saving);
             }
-            // write-ahead（P1-5）：先落 journal 恢复位点，再异步落档——
-            // 合并被拒时载荷由 journal 段承载（下轮 drain 经队列落档）
+            // Write-ahead (P1-5): land the journal recovery point first, then persist the
+            // archive asynchronously - when the merge is refused the payload is carried by
+            // the journal segment (the next drain persists it through the queue)
             task.journalSeq = appendJournal(task.data);
             task.callback = [this, playerId = saveReq.playerId,
                              seq = task.journalSeq](bool success) {
@@ -213,7 +227,7 @@ std::vector<uint8_t> PlayerStore::handleDbSaveRequest(const std::vector<uint8_t>
             };
             accepted = saveQueue_->enqueue(task);
             if (avatar && !accepted) {
-                // 同玩家在途任务合并跳过：恢复原态留脏，载荷走 journal 段
+                // Same-player in-flight task merged and skipped: restore the previous state and stay dirty; the payload rides the journal segment
                 avatar->set_state(prev);
             }
         }
@@ -226,7 +240,7 @@ std::vector<uint8_t> PlayerStore::handleDbSaveRequest(const std::vector<uint8_t>
         return protocol::MessageCodec::encode(response, header.sessionId);
     }
 
-    // 简化处理：直接返回成功（实际应该等保存完成）
+    // Simplified handling: return success directly (should really wait for the save to complete)
     response.success = true;
 
     blog().info("Queued save for player " + std::to_string(saveReq.playerId)
@@ -238,7 +252,7 @@ std::vector<uint8_t> PlayerStore::handleDbSaveRequest(const std::vector<uint8_t>
 std::vector<uint8_t> PlayerStore::handleDbQueryRequest(const std::vector<uint8_t>& request) {
     auto header = protocol::MessageCodec::parseHeader(request);
 
-    // 简化处理
+    // Simplified handling
     protocol::DbQueryResponse response;
     response.success = false;
     response.errorMessage = "Not implemented";
@@ -281,7 +295,7 @@ std::vector<uint8_t> PlayerStore::handlePlayerBindSessionRequest(const std::vect
     binding.gateway_id = bindReq.gatewayId;
     binding.gateway_addr = bindReq.gatewayAddr;
     binding.bind_time_ms = getCurrentTimeMs();
-    binding.session_version = bindReq.sessionVersion;  // L116：绑定代次随帧入册
+    binding.session_version = bindReq.sessionVersion;  // L116: the binding generation enters the record with the frame
 
     if (bindSession(bindReq.playerId, binding)) {
         response.success = true;

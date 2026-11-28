@@ -158,8 +158,8 @@ bool test_attribute_container_listener_reentrant() {
 //==============================================================================
 
 bool test_vector3_distance() {
-    // 等价迁移（P1-3，legacy aoi.hpp 删除）：Vector3.Distance → SceneAoi::Vec3
-    // + 局部距离（语义：3-4-5 三角形）
+    // Equivalent migration (P1-3, legacy aoi.hpp removed): Vector3.Distance → SceneAoi::Vec3
+    // + local distance (semantics: 3-4-5 triangle)
     const SceneAoi::Vec3 v1{0, 0, 0};
     const SceneAoi::Vec3 v2{3, 4, 0};
 
@@ -174,7 +174,7 @@ bool test_vector3_distance() {
 }
 
 bool test_aoi_entity_default() {
-    // 等价迁移：AOIEntity 默认态 → SceneAoi 默认构造空态
+    // Equivalent migration: AOIEntity default state → SceneAoi default-constructed empty state
     SceneAoi aoi;
     TEST_ASSERT(aoi.entity_count() == 0, "Default scene AOI should be empty");
     TEST_ASSERT(!aoi.contains(EntityId(1)), "Default scene AOI should not contain entity");
@@ -183,7 +183,7 @@ bool test_aoi_entity_default() {
 }
 
 bool test_aoi_grid_update_entity() {
-    // 等价迁移：单实体入格无邻居 → SceneAoi 单实体 viewers_of 只含自身
+    // Equivalent migration: one entity in a cell with no neighbors → SceneAoi viewers_of contains only itself
     SceneAoi aoi(1000.0f, 1000.0f, 100.0f, 10.0f);
     aoi.enter(EntityId(1), {50, 0, 50});
 
@@ -195,7 +195,7 @@ bool test_aoi_grid_update_entity() {
 }
 
 bool test_aoi_grid_two_entities() {
-    // 等价迁移：两实体近距互见 → SceneAoi 半径内互见
+    // Equivalent migration: two nearby entities see each other → SceneAoi mutual visibility within radius
     SceneAoi aoi(1000.0f, 1000.0f, 100.0f, 20.0f);
     aoi.enter(EntityId(1), {50, 0, 50});
     aoi.enter(EntityId(2), {60, 0, 60});
@@ -212,7 +212,7 @@ bool test_aoi_grid_two_entities() {
 }
 
 bool test_aoi_grid_out_of_range() {
-    // 等价迁移：远距不可见 → SceneAoi 半径外不进查询结果
+    // Equivalent migration: distant entities are invisible → SceneAoi excludes out-of-radius entities from query results
     SceneAoi aoi(1000.0f, 1000.0f, 100.0f, 10.0f);
     aoi.enter(EntityId(1), {50, 0, 50});
     aoi.enter(EntityId(2), {200, 0, 200});  // Far away
@@ -224,7 +224,7 @@ bool test_aoi_grid_out_of_range() {
 }
 
 bool test_aoi_grid_remove_entity() {
-    // 等价迁移：移除后不可查 → SceneAoi leave 出集合
+    // Equivalent migration: removed entities cannot be queried → SceneAoi leave removes them from the set
     SceneAoi aoi(1000.0f, 1000.0f, 100.0f, 20.0f);
     aoi.enter(EntityId(1), {50, 0, 50});
 
@@ -236,7 +236,7 @@ bool test_aoi_grid_remove_entity() {
 }
 
 bool test_aoi_grid_range_query() {
-    // 等价迁移：范围查询 → SceneAoi viewers_at
+    // Equivalent migration: range query → SceneAoi viewers_at
     SceneAoi aoi(1000.0f, 1000.0f, 100.0f, 20.0f);
     aoi.enter(EntityId(1), {50, 0, 50});
     aoi.enter(EntityId(2), {55, 0, 55});
@@ -248,8 +248,8 @@ bool test_aoi_grid_range_query() {
 }
 
 bool test_aoi_manager_singleton() {
-    // 等价升级（P1-3）：God 单例删除 → scene_id 隔离（每 Scene 独享实例，
-    // 互不串扰——旧单例靠 sceneId 分桶，隔离语义由 Scene 所有权天然承载）
+    // Equivalent upgrade (P1-3): God singleton removed → scene_id isolation (each Scene owns its instance,
+    // no cross-talk — the old singleton bucketed by sceneId; isolation now follows naturally from Scene ownership)
     SceneAoi aoi_a(1000.0f, 1000.0f, 100.0f, 20.0f);
     SceneAoi aoi_b(1000.0f, 1000.0f, 100.0f, 20.0f);
     aoi_a.enter(EntityId(1), {50, 0, 50});
@@ -260,7 +260,7 @@ bool test_aoi_manager_singleton() {
 }
 
 bool test_aoi_manager_initialize() {
-    // 等价迁移：Initialize(cellSize) → 构造参数网格化（边界 clamp 可观察）
+    // Equivalent migration: Initialize(cellSize) → gridding via constructor argument (boundary clamping is observable)
     SceneAoi aoi(500.0f, 500.0f, 50.0f, 30.0f);
     aoi.enter(EntityId(1), {10, 0, 10});
     aoi.enter(EntityId(2), {490, 0, 490});
@@ -270,7 +270,7 @@ bool test_aoi_manager_initialize() {
 }
 
 bool test_aoi_manager_update_entity() {
-    // 等价迁移：UpdateEntity 移动语义 → SceneAoi move（跨格仍可查）
+    // Equivalent migration: UpdateEntity movement semantics → SceneAoi move (still queryable across cells)
     SceneAoi aoi(1000.0f, 1000.0f, 100.0f, 10.0f);
     aoi.enter(EntityId(1), {50, 0, 50});
     aoi.move(EntityId(1), {950, 0, 950});
@@ -404,7 +404,7 @@ struct TestInfo {
 };
 
 int main() {
-    // P1-3：AOIManager 单例退役——AOI 归 Scene 持有（SceneAoi），无全局初始化面
+    // P1-3: AOIManager singleton retired — AOI is owned by Scene (SceneAoi); no global initialization surface
 
     std::vector<TestInfo> tests = {
         // AttributeContainer Tests
@@ -416,7 +416,7 @@ int main() {
         {"Attribute: Change Listener", test_attribute_container_change_listener},
         {"Attribute: Listener Reentrant", test_attribute_container_listener_reentrant},
 
-        // AOI Tests（P1-3 等价迁移：legacy aoi.hpp 删除，场景 1:1 迁 SceneAoi）
+        // AOI Tests (P1-3 equivalent migration: legacy aoi.hpp removed; scenes migrated 1:1 to SceneAoi)
         {"AOI: Vector3 Distance", test_vector3_distance},
         {"AOI: Entity Default", test_aoi_entity_default},
         {"AOI: Grid Update Entity", test_aoi_grid_update_entity},

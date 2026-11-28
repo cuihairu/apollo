@@ -1,11 +1,15 @@
 #include "base/world_squad_client.hpp"
 
-// Base→World M1 小队准入链路客户端真实现（D11 issuer=Base 批①）：LinkManager
-// active 端点拨 world M1 管理面 + 契约 wire 972-976。机制零内部线程——泵由
-// 宿主（tick 钩子 / 主循环拍）驱动，入向记账与回调都发生在宿主泵上下文内
-// （m1_service_register_client 同型，镜像它的锁面纪律：mutex 只守计数账面，
-// 不跨 manager_->pump() 持锁——入向 handler 在 pump 内同步回调，宿主回调里
-// 直接调 send_* 安全，重入 pump() 即死锁）。
+// Base→World M1 squad-admission link client, real implementation (D11
+// issuer=Base batch ①): a LinkManager active endpoint dials the world M1
+// management face + contract wire 972-976. The mechanism has zero internal
+// threads — the pump is driven by the host (tick hook / main-loop beat), and
+// both inbound accounting and callbacks happen inside the host's pump
+// context (same shape as m1_service_register_client, mirroring its lock-face
+// discipline: the mutex only guards the counter ledger, never held across
+// manager_->pump() — inbound handlers callback synchronously inside pump, so
+// calling send_* directly from a host callback is safe while re-entering
+// pump() deadlocks).
 
 #include "apollo/core/log/log_manager.h"
 #include "apollo/net/link/link_manager.hpp"
@@ -37,7 +41,7 @@ constexpr std::uint16_t kValidationReplyId = id_of(MsgId::squad_validation_reply
 constexpr std::uint16_t kCapacityRequestId = id_of(MsgId::squad_capacity_request);
 constexpr std::uint16_t kCapacityGrantId = id_of(MsgId::squad_capacity_grant);
 constexpr std::uint16_t kCredentialBundleId = id_of(MsgId::squad_credential_bundle);
-constexpr char kWorldEndpoint[] = "world";  // 对端组件名（World M1 self_name）
+constexpr char kWorldEndpoint[] = "world";  // peer component name (World M1 self_name)
 
 class WorldSquadClientImpl final : public WorldSquadClient {
 public:
@@ -50,9 +54,10 @@ public:
 
     bool start() override {
         if (manager_) {
-            return true;  // 已在运行（幂等）
+            return true;  // already running (idempotent)
         }
-        // 入口校验显形（配置缺位/路由表不可读 = 拒起，不带隐式回退）。
+        // Entry validation made visible (missing config / unreadable route
+        // table = refuse to start, no implicit fallback).
         if (config_.world_host.empty() || config_.world_port == 0
             || config_.base_id == 0 || config_.route_json.empty()) {
             return false;
@@ -64,7 +69,7 @@ public:
         }
 
         link::LinkManagerConfig mc;
-        mc.self_name = config_.self_name;  // peer 自报名（World 按名回链路）
+        mc.self_name = config_.self_name;  // self-reported peer name (World routes the link back by name)
         mc.route_version = link::route_version_from_hash(route_table_->schema_hash());
         mc.compat_route_versions = link::compat_route_versions_from_env();
         manager_ = std::make_unique<link::LinkManager>(mc);
@@ -79,8 +84,10 @@ public:
             route_table_.reset();
             return false;
         }
-        // active 端点链路对象随 add_endpoint 即在且重连复用同链——分发面一次
-        // 装配即可。入向两帧（972 转 cell 受理 / 975 预留裁决）。
+        // The active endpoint's link object exists as soon as add_endpoint
+        // runs and reconnects reuse the same link — the dispatch face needs
+        // one-time assembly only. Two inbound frames (972 forwarded to the
+        // cell acceptor / 975 reservation verdict).
         auto& dispatcher = manager_->link(kWorldEndpoint)->dispatcher();
         dispatcher.set_route_table(route_table_.get());
         dispatcher.allow_domain("internal");
@@ -101,13 +108,13 @@ public:
         manager_.reset();
         route_table_.reset();
         std::lock_guard<std::mutex> lock(state_mutex_);
-        state_ = WorldSquadLinkState{};  // 宿主意图停机：账面随新生命周期重置
+        state_ = WorldSquadLinkState{};  // host intends shutdown: the ledger resets with the new lifecycle
     }
 
     void pump(std::uint64_t now_ms) override {
-        (void)now_ms;  // 哑管道无周期发送——出向全由宿主显式发起
+        (void)now_ms;  // dumb pipe, no periodic sends — all outbound traffic is host-initiated
         if (manager_) {
-            manager_->pump(now_ms);  // 入向记账/回调在 handler 内自取锁
+            manager_->pump(now_ms);  // inbound accounting/callbacks take the lock inside the handler
         }
     }
 
@@ -137,8 +144,8 @@ public:
                                const std::string& roster_hash,
                                const std::string& failed_members,
                                std::int32_t code) override {
-        // 973 五字段：request_id / accepted / roster_hash / failed_members /
-        // code（受理面同序解）。
+        // 973 five fields: request_id / accepted / roster_hash / failed_members
+        // / code (the acceptor face decodes in the same order).
         std::vector<wire::FieldValue> fields(5);
         fields[0].integer = static_cast<std::int64_t>(request_id);
         fields[1].integer = accepted ? 1 : 0;
@@ -157,8 +164,8 @@ public:
                                std::uint64_t instance_id, std::uint64_t cell_id,
                                const std::string& roster_hash,
                                std::int32_t slots) override {
-        // 974 六字段：request_id / party_id / instance_id / cell_id /
-        // roster_hash / slots。
+        // 974 six fields: request_id / party_id / instance_id / cell_id /
+        // roster_hash / slots.
         std::vector<wire::FieldValue> fields(6);
         fields[0].integer = static_cast<std::int64_t>(request_id);
         fields[1].integer = static_cast<std::int64_t>(party_id);
@@ -181,9 +188,10 @@ public:
         std::uint64_t cell_id, const std::string& roster_hash,
         std::uint64_t issued_at, std::uint64_t expires_at,
         const std::string& issuer) override {
-        // 976 十一字段：request_id / reservation_id / credential_id /
+        // 976 eleven fields: request_id / reservation_id / credential_id /
         // player_id / squad_id / instance_id / cell_id / roster_hash /
-        // issued_at / expires_at / issuer（字段序全口径同 messages.xml）。
+        // issued_at / expires_at / issuer (field order matches messages.xml
+        // exactly).
         std::vector<wire::FieldValue> fields(11);
         fields[0].integer = static_cast<std::int64_t>(request_id);
         fields[1].integer = static_cast<std::int64_t>(reservation_id);
@@ -208,7 +216,7 @@ private:
     bool send_frame(std::uint16_t msg_id, const std::vector<wire::FieldValue>& fields) {
         auto* l = manager_ ? manager_->link(kWorldEndpoint) : nullptr;
         if (l == nullptr || l->state() != link::LinkState::kUp) {
-            return false;  // 链路未 up 拒发（哑管道不自动重试）
+            return false;  // refuse to send while the link is not up (the dumb pipe never auto-retries)
         }
         std::vector<std::uint8_t> payload;
         if (!wire::encode_payload(msg_id, fields, payload)) {
@@ -220,12 +228,12 @@ private:
 
     void handle_validation_request(const std::uint8_t* data, std::size_t size) {
         std::vector<wire::FieldValue> fields;
-        // 972 五字段：request_id / party_id / instance_id / cell_id / members。
+        // 972 five fields: request_id / party_id / instance_id / cell_id / members.
         if (!wire::decode_payload(kValidationRequestId, data, size, fields)
             || fields.size() != 5) {
             std::lock_guard<std::mutex> lock(state_mutex_);
             ++state_.bad_frames_in;
-            return;  // 残帧不回调（对面拒收计数在 World 受理面）
+            return;  // a mangled frame never reaches the callback (the peer's rejection count lives in the World acceptor face)
         }
         SquadValidationRequest request;
         request.request_id = static_cast<std::uint64_t>(fields[0].integer);
@@ -238,13 +246,13 @@ private:
             ++state_.validation_requests_in;
         }
         if (validation_handler_) {
-            validation_handler_(request);  // 泵上下文同步回调
+            validation_handler_(request);  // synchronous callback in pump context
         }
     }
 
     void handle_capacity_grant(const std::uint8_t* data, std::size_t size) {
         std::vector<wire::FieldValue> fields;
-        // 975 五字段：request_id / granted / reservation_id / expires_at / code。
+        // 975 five fields: request_id / granted / reservation_id / expires_at / code.
         if (!wire::decode_payload(kCapacityGrantId, data, size, fields)
             || fields.size() != 5) {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -304,8 +312,9 @@ std::unique_ptr<WorldSquadClient> makeWorldSquadClient(
 
 std::unique_ptr<WorldSquadClient> makeWorldSquadClient(
     WorldSquadClientConfig /*config*/) {
-    // link TCP 底座不进本批（POSIX only）：Windows 退 null 桩（start false
-    // = 不拨，宿主装配面无 #if）。
+    // The link TCP base does not join this batch (POSIX only): Windows falls
+    // back to a null stub (start false = never dials; the host assembly face
+    // needs no #if).
     class NullWorldSquadClient final : public WorldSquadClient {
     public:
         bool start() override { return false; }

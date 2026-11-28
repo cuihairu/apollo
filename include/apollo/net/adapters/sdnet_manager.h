@@ -14,7 +14,7 @@ namespace net {
 namespace adapters {
 
 /**
- * @brief SDNet 网络管理器实现
+ * @brief SDNet network manager implementation
  */
 class SDNetNetworkManager : public NetworkManager {
 public:
@@ -23,7 +23,7 @@ public:
         , running_(false)
         , ioType_(0) {
 
-        // 根据平台选择默认 I/O 类型
+        // Choose the default I/O type per platform
 #ifdef _WIN32
         ioType_ = SSCP::NETIO_COMPLETIONPORT;
 #else
@@ -35,11 +35,11 @@ public:
         stop();
     }
 
-    // NetworkManager 接口实现
+    // NetworkManager interface implementation
     bool initialize(const NetworkConfig& config) override {
         config_ = config;
 
-        // 获取 SDNet 模块
+        // Get the SDNet module
         // nativeNetwork_ = SSCP::SSNetGetModule(&SSCP::SDNET_VERSION);
         // if (!nativeNetwork_) {
         //     return false;
@@ -57,19 +57,19 @@ public:
     void stop() override {
         if (!running_) return;
 
-        // 停止所有监听器
+        // Stop all listeners
         for (auto& kv : listeners_) {
             kv.second->stop();
         }
         listeners_.clear();
 
-        // 停止所有连接器
+        // Stop all connectors
         for (auto& kv : connectors_) {
             kv.second->stop();
         }
         connectors_.clear();
 
-        // 释放 SDNet 模块
+        // Release the SDNet module
         // if (nativeNetwork_) {
         //     nativeNetwork_->Release();
         //     nativeNetwork_ = nullptr;
@@ -83,7 +83,7 @@ public:
     void update() override {
         if (!running_ || !nativeNetwork_) return;
 
-        // 处理网络事件 (非阻塞)
+        // Process network events (non-blocking)
         // nativeNetwork_->Run(0);
     }
 
@@ -94,7 +94,7 @@ public:
             return nullptr;
         }
 
-        // 创建 SDNet 监听器
+        // Create an SDNet listener
         // SSCP::ISSListener* nativeListener = nativeNetwork_->CreateListener(ioType_);
         // if (!nativeListener) {
         //     return nullptr;
@@ -138,7 +138,7 @@ public:
             return nullptr;
         }
 
-        // 创建 SDNet 连接器
+        // Create an SDNet connector
         // SSCP::ISSConnector* nativeConnector = nativeNetwork_->CreateConnector(ioType_);
         // if (!nativeConnector) {
         //     return nullptr;
@@ -192,7 +192,7 @@ public:
         uint32_t count = 0;
         for (const auto& kv : listeners_) {
             (void)kv;
-            // TODO: 向监听器的所有连接广播
+            // TODO: broadcast to all connections of the listener
         }
         return count;
     }
@@ -205,7 +205,7 @@ public:
 
     const NetworkConfig& getConfig() const override { return config_; }
 
-    // SDNet 特定方法
+    // SDNet-specific methods
     SSCP::ISSNet* getNativeNetwork() const { return nativeNetwork_; }
     void setNativeNetwork(SSCP::ISSNet* network) { nativeNetwork_ = network; }
 

@@ -1,6 +1,6 @@
 /**
  * @file websocket_demo.cpp
- * @brief WebSocket 服务器和客户端使用示例
+ * @brief Usage examples for the WebSocket server and client
  */
 
 #include "apollo/net/websocket.h"
@@ -13,68 +13,68 @@ using namespace apollo::net;
 using namespace apollo::net::websocket;
 
 //==============================================================================
-// 示例 1: WebSocket 消息创建
+// Example 1: WebSocket message creation
 //==============================================================================
 
 void messageCreationDemo() {
     std::cout << "\n========== 示例 1: WebSocket 消息创建 ==========\n" << std::endl;
 
-    // 文本消息
+    // Text message
     auto textMsg = Message::text("Hello, WebSocket!");
     std::cout << "Text message: " << textMsg.getText() << std::endl;
 
-    // 二进制消息
+    // Binary message
     std::vector<uint8_t> binaryData = {0x01, 0x02, 0x03, 0x04};
     auto binaryMsg = Message::binary(binaryData);
     std::cout << "Binary message size: " << binaryMsg.data.size() << std::endl;
 
-    // 关闭消息
+    // Close message
     auto closeMsg = Message::close(CloseStatus::Normal);
     std::cout << "Close message opcode: " << static_cast<int>(closeMsg.opcode) << std::endl;
 
-    // Ping 消息
+    // Ping message
     auto pingMsg = Message::ping();
     std::cout << "Ping message opcode: " << static_cast<int>(pingMsg.opcode) << std::endl;
 }
 
 //==============================================================================
-// 示例 2: WebSocket 握手
+// Example 2: WebSocket handshake
 //==============================================================================
 
 void handshakeDemo() {
     std::cout << "\n========== 示例 2: WebSocket 握手 ==========\n" << std::endl;
 
-    // 生成客户端 Key
+    // Generate the client key
     std::string clientKey = generateWebSocketKey();
     std::cout << "Client Key: " << clientKey << std::endl;
 
-    // 计算服务端 Accept
+    // Compute the server accept key
     std::string acceptKey = Handshake::computeAcceptKey(clientKey);
     std::cout << "Server Accept: " << acceptKey << std::endl;
 
-    // 生成客户端握手请求
+    // Generate the client handshake request
     std::string request = Handshake::generateClientRequest(
         "/chat", "example.com:8080", "https://example.com", {"chat", "superchat"});
     std::cout << "\nClient Request:\n" << request << std::endl;
 
-    // 生成服务端握手响应
+    // Generate the server handshake response
     std::string response = Handshake::generateServerResponse(acceptKey, "chat");
     std::cout << "Server Response:\n" << response << std::endl;
 }
 
 //==============================================================================
-// 示例 3: 帧编码和解码
+// Example 3: frame encoding and decoding
 //==============================================================================
 
 void frameCodecDemo() {
     std::cout << "\n========== 示例 3: 帧编码和解码 ==========\n" << std::endl;
 
-    // 编码文本帧 (服务器 -> 客户端, 不掩码)
+    // Encode a text frame (server -> client, unmasked)
     std::string text = "Hello, WebSocket!";
     auto frame = FrameParser::encodeText(text, false);
     std::cout << "Encoded frame size: " << frame.size() << " bytes" << std::endl;
 
-    // 解码帧
+    // Decode the frame
     FrameParser parser;
     FrameParser::Frame decoded;
     int parsed = parser.parse(frame.data(), frame.size(), decoded);
@@ -83,18 +83,18 @@ void frameCodecDemo() {
         std::cout << "Decoded text: " << std::string(decoded.payload.begin(), decoded.payload.end()) << std::endl;
     }
 
-    // 编码二进制帧
+    // Encode a binary frame
     std::vector<uint8_t> binaryData = {0x00, 0x01, 0x02, 0x03, 0x04};
     auto binaryFrame = FrameParser::encodeBinary(binaryData, false);
     std::cout << "\nBinary frame size: " << binaryFrame.size() << " bytes" << std::endl;
 
-    // 编码关闭帧
+    // Encode a close frame
     auto closeFrame = FrameParser::encodeClose(CloseStatus::Normal, "Goodbye!");
     std::cout << "Close frame size: " << closeFrame.size() << " bytes" << std::endl;
 }
 
 //==============================================================================
-// 示例 4: URL 解析
+// Example 4: URL parsing
 //==============================================================================
 
 void urlParsingDemo() {
@@ -119,7 +119,7 @@ void urlParsingDemo() {
 }
 
 //==============================================================================
-// 示例 5: 状态码
+// Example 5: status codes
 //==============================================================================
 
 void statusCodeDemo() {
@@ -144,7 +144,7 @@ void statusCodeDemo() {
 }
 
 //==============================================================================
-// 示例 6: 操作码
+// Example 6: opcodes
 //==============================================================================
 
 void opcodeDemo() {
@@ -165,7 +165,7 @@ void opcodeDemo() {
 }
 
 //==============================================================================
-// 示例 7: 配置选项
+// Example 7: configuration options
 //==============================================================================
 
 void configDemo() {
@@ -180,7 +180,7 @@ void configDemo() {
     std::cout << "Ping Interval: " << config.pingIntervalMs << " ms" << std::endl;
     std::cout << "Pong Timeout: " << config.pongTimeoutMs << " ms" << std::endl;
 
-    // 自定义配置
+    // Custom configuration
     Config customConfig;
     customConfig.maxMessageSize = 32 * 1024 * 1024;  // 32MB
     customConfig.autoPing = true;
@@ -189,7 +189,7 @@ void configDemo() {
 }
 
 //==============================================================================
-// 示例 8: Base64 编解码
+// Example 8: Base64 encode/decode
 //==============================================================================
 
 void base64Demo() {
@@ -206,7 +206,7 @@ void base64Demo() {
 }
 
 //==============================================================================
-// 示例 9: SHA-1 哈希
+// Example 9: SHA-1 hashing
 //==============================================================================
 
 void sha1Demo() {
@@ -224,7 +224,7 @@ void sha1Demo() {
 }
 
 //==============================================================================
-// 主函数
+// Main function
 //==============================================================================
 
 int main() {

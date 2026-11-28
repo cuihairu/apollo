@@ -1,16 +1,24 @@
 #pragma once
 
-// Gateway 排空控制受理面（P4 排空批；契约 954/955）：ops 控制面上行——
-// 更新 Gateway 时旧实例停止接受新连接，既有连接服务至自然退出或明确期限
-// （session-and-online-directory §2、gateway-topology-survey §2）。
+// Gateway drain control admission face (P4 drain batch; contract 954/955): an
+// ops control-plane uplink — when the Gateway is updated, the old instance
+// stops accepting new connections and serves existing connections until they
+// drain naturally or until an explicit deadline
+// (session-and-online-directory §2, gateway-topology-survey §2).
 //
-// 缝纪律同 world M1 接收端（宿主泵驱动，机制零内部线程）：泵 = Gateway
-// 客户端入口泵同线程（acceptNewConnections 循环），on_request 回调发生在
-// 本调用内——排空状态机因此单线程独占，无锁。POSIX 真实实现 / Windows 退
-// null 桩由工厂收口（link TCP 底座不进 M1 批，同 ingress 口径）。
+// Seam discipline same as the world M1 receiver (host-pump driven, the
+// mechanism spawns zero internal threads): the pump runs on the same thread as
+// the Gateway client ingress pump (the acceptNewConnections loop), and the
+// on_request callback fires inside this call — the drain state machine is
+// therefore single-threaded and exclusive, no lock. The POSIX real
+// implementation / the Windows fallback null stub are closed out by the
+// factory (the link TCP base does not enter the M1 batch, same contract as the
+// ingress face).
 //
-// 受理面纪律：954 裸帧受理（952 同型——控制编排族不走 932 信封）；应答
-// 955 kReliable 现场回带（受理点同步执行，无延时面）。
+// Admission-face discipline: 954 is admitted as a bare frame (same shape as
+// 952 — the control-orchestration family does not use the 932 envelope); the
+// 955 reply is written back inline as kReliable (synchronously at the
+// admission point, no delayed face).
 
 #include <cstdint>
 #include <functional>
@@ -19,19 +27,19 @@
 
 namespace gateway {
 
-// 排空状态机原值（955 state 字段口径）
-inline constexpr std::int32_t kDrainServing = 0;   // 正常服务（未排空）
-inline constexpr std::int32_t kDrainDraining = 1;  // 已关监听，既有连接服务中
-inline constexpr std::int32_t kDrainDrained = 2;   // 终态：连接清零或期限强停
+// Raw drain state machine values (contract of the 955 state field)
+inline constexpr std::int32_t kDrainServing = 0;   // serving normally (not draining)
+inline constexpr std::int32_t kDrainDraining = 1;  // listener closed, existing connections still served
+inline constexpr std::int32_t kDrainDrained = 2;   // terminal: connections drained to zero or deadline forced close
 
-// 954 gateway_drain_request 解包面
+// 954 gateway_drain_request unpack face
 struct DrainControlRequest {
     std::uint64_t request_id = 0;
     std::int32_t op = 0;  // 1=begin 2=status
-    std::uint64_t deadline_s = 0;  // 排空期限（秒；0 = 无期限自然排空）
+    std::uint64_t deadline_s = 0;  // drain deadline (seconds; 0 = drain naturally with no deadline)
 };
 
-// 955 gateway_drain_reply 渲染面（宿主状态快照；ok=0 时 detail 为拒绝原因）
+// 955 gateway_drain_reply render face (host state snapshot; when ok=0, detail carries the rejection reason)
 struct DrainStatus {
     bool ok = true;
     std::int32_t state = kDrainServing;
@@ -43,33 +51,36 @@ class GatewayControlServer {
 public:
     virtual ~GatewayControlServer() = default;
 
-    // 装配 + 监听（passive bind/listen）；失败 false——装配错误显形，宿主
-    // 降级收口（警告 + ops 不可达，客户端服务不受影响）。
-    // 缺省实现 = Windows null 桩（start true / 泵空转 / 端口 0——WorldApp
-    // M1 缝缺省实现同口径），宿主装配面无 #if。
+    // Assemble + listen (passive bind/listen); false on failure — the assembly
+    // error becomes visible and the host degrades as its close-out path
+    // (warning + ops unreachable; client service unaffected).
+    // The default implementation = the Windows null stub (start true / pump
+    // idles / port 0 — same contract as the WorldApp M1 seam default
+    // implementation), so the host assembly face needs no #if.
     virtual bool start() { return true; }
 
-    // 停机（监听器与链路随管理器析构关闭）。
+    // Shutdown (listener and links close with the manager's destructor).
     virtual void stop() {}
 
-    // 宿主泵一拍（accept / 链路收发）。on_request 回调发生在本调用内。
+    // One host-pump tick (accept / link rx-tx). The on_request callback fires inside this call.
     virtual void pump(std::uint64_t now_ms) { (void)now_ms; }
 
-    // 实际监听端口（port 0 = 内核分配时经此读回；null 桩恒 0）。
+    // Actual listening port (a kernel-assigned port 0 is read back here; the null stub is always 0).
     virtual std::uint16_t listenPort() const { return 0; }
 };
 
 struct GatewayControlConfig {
     std::string host = "0.0.0.0";
-    std::uint16_t port = 9106;  // 0 = 内核分配（listenPort 查实占）
-    // 契约路由表 JSON（生成物）：dispatcher 白名单 + 握手 route_version
-    // 事实源。空路径 = 装配失败（start false）。
+    std::uint16_t port = 9106;  // 0 = kernel-assigned (query listenPort for the actual port)
+    // Contract route table JSON (a generated artifact): the source of truth for
+    // the dispatcher whitelist + handshake route_version.
+    // Empty path = assembly failure (start false).
     std::string route_json;
-    std::string self_name = "gateway";  // 本进程 M1 握手身份（多网关进程唯一）
+    std::string self_name = "gateway";  // this process's M1 handshake identity (unique across gateway processes)
 };
 
-// 工厂：on_request 在泵线程内同步调用（宿主 = GatewayServer 泵线程），
-// 返回值现场渲染回 955。
+// Factory: on_request is invoked synchronously on the pump thread (the host =
+// the GatewayServer pump thread); the return value is rendered back inline as 955.
 std::unique_ptr<GatewayControlServer> makeGatewayControlServer(
     GatewayControlConfig config,
     std::function<DrainStatus(const DrainControlRequest&)> on_request);

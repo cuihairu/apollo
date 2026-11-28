@@ -27,62 +27,62 @@ namespace protocol = apollo::protocol;
 using PlayerID = uint64_t;
 using SessionID = uint64_t;
 
-// 登录尝试记录
+// Login attempt record
 struct LoginAttempt {
     int attempts;
     int64_t lastAttemptMs;
     int64_t lockoutUntilMs;
 };
 
-// 用户信息
+// User information
 struct UserInfo {
     PlayerID playerId;
     std::string username;
-    std::string passwordHash;  // 实际应该是 bcrypt 等
+    std::string passwordHash;  // should really be bcrypt or the like
     int64_t lastLoginMs;
     int64_t createdAtMs;
 };
 
-// 认证器
+// Authenticator
 class Authenticator {
 public:
     explicit Authenticator(const LoginConfig& config);
 
-    // 验证账号密码
+    // Verify account and password
     bool authenticate(const std::string& username, const std::string& password,
                      PlayerID& outPlayerId, std::string& errorMessage);
 
-    // 检查是否被锁定
+    // Check whether the account is locked out
     bool isLockedOut(const std::string& username);
 
-    // 记录登录尝试
+    // Record a login attempt
     void recordAttempt(const std::string& username, bool success);
 
 private:
     LoginConfig config_;
     mutable std::mutex mutex_;
 
-    // 用户数据库 (简化版，实际应该从 BaseApp 加载)
+    // User database (simplified; should really be loaded from BaseApp)
     std::unordered_map<std::string, UserInfo> users_;
 
-    // 登录尝试记录
+    // Login attempt records
     std::unordered_map<std::string, LoginAttempt> loginAttempts_;
 
-    // 初始化测试用户
+    // Initialize test users
     void initTestUsers();
 
     int64_t getCurrentTimeMs() const;
 };
 
-// 网关分配器
+// Gateway allocator
 class GatewayAllocator {
 public:
     explicit GatewayAllocator(const LoginConfig& config);
 
-    // 选择最优网关
+    // Select the optimal gateway
     std::string selectGateway();
 
-    // 更新网关负载
+    // Update gateway load
     void updateGatewayLoad(const std::string& gatewayUrl, int connections);
 
 private:
@@ -99,30 +99,32 @@ private:
     int64_t getCurrentTimeMs() const;
 };
 
-// 会话管理器
+// Session manager
 class SessionManager {
 public:
     explicit SessionManager(const LoginConfig& config);
 
-    // 创建会话
+    // Create a session
     SessionID createSession(PlayerID playerId, const std::string& gatewayUrl, std::string& outLoginTicket);
 
-    // 验证会话
+    // Validate a session
     bool validateSession(SessionID sessionId, const std::string& loginTicket,
                          PlayerID& outPlayerId, std::string& outGatewayUrl);
 
-    // 准入跨端校验（L174）：ticket 为跨端凭证主键——gateway 会话号与 login
-    // 会话号分属两个编号空间，不要求一致。以 ticket 反查 login 会话，
-    // 回传 login 会话号供观测/目录追踪。
+    // Cross-peer admission validation (L174): the ticket is the primary key of
+    // the cross-peer credential -- the gateway session id and the login session
+    // id belong to two separate id spaces and need not match. Look up the login
+    // session by ticket and return the login session id for observation and
+    // directory tracking.
     bool validateSessionByTicket(const std::string& loginTicket,
                                  SessionID& outSessionId,
                                  PlayerID& outPlayerId,
                                  std::string& outGatewayUrl);
 
-    // 移除会话
+    // Remove a session
     void removeSession(SessionID sessionId);
 
-    // 清理过期会话
+    // Clean up expired sessions
     void cleanupExpiredSessions();
 
 private:
@@ -146,63 +148,71 @@ private:
     std::string generateLoginTicket(PlayerID playerId, SessionID sessionId) const;
 };
 
-// LoginApp 服务器
+// LoginApp server
 class LoginServer {
 public:
     explicit LoginServer(const LoginConfig& config);
     ~LoginServer();
 
-    // 启动服务器
+    // Start the server
     void start();
 
-    // 停止服务器
+    // Stop the server
     void stop();
 
-    // 是否运行中
+    // Whether it is running
     bool isRunning() const { return running_; }
     online_directory::OnlineDirectory* onlineDirectory() noexcept { return directory_.get(); }
     std::uint16_t admissionPort() const { return m1Admission_ ? m1Admission_->listenPort() : 0; }
-    // 服务目录注册表观测面（L123；受理在 M1 服务注册面泵线程——跨线程只读
-    // 计数/查找与 WorldApp 注册表同口径）
+    // Service directory registry observation face (L123; acceptance happens on
+    // the M1 service-registration face pump thread -- cross-thread read-only
+    // counts/lookups follow the same contract as the WorldApp registry)
     ServiceRegistry* serviceRegistry() noexcept { return serviceRegistry_.get(); }
-    // 位置投影登记表观测面（L115；受理在 M1 服务注册面泵线程——跨线程只读
-    // 计数/查找同 serviceRegistry 口径）
+    // Position-projection ledger observation face (L115; acceptance happens on
+    // the M1 service-registration face pump thread -- cross-thread read-only
+    // counts/lookups follow the same contract as serviceRegistry)
     PositionProjectionRegistry* positionProjectionRegistry() noexcept {
         return positionProjectionRegistry_.get();
     }
     std::uint16_t serviceRegisterPort() const {
         return m1ServiceRegister_ ? m1ServiceRegister_->listenPort() : 0;
     }
-    // 残帧拒收计数透传（测试/运维观测面；面关 = 0）
+    // Rejected-frame count pass-through (test/ops observation face; face off = 0)
     std::uint64_t serviceRegisterRejectedFrames() const {
         return m1ServiceRegister_ ? m1ServiceRegister_->rejectedFrames() : 0;
     }
-    // 编队恢复 intake 实占端口（recoveryPort = 0 绑定 = 内核分配；测试/演练
-    // 拨号键）。面关 = 0。
+    // Fleet-recovery intake actual bound port (recoveryPort = 0 binding =
+    // kernel-assigned; dial key for tests/drills). Face off = 0.
     std::uint16_t recoveryListenPort() const { return recoveryFeed_.port(); }
-    // 死亡订阅收包口实占端口（machined 死亡通知回投地址；面关 = 0）
+    // Death-subscription feed actual bound port (return address for machined
+    // death notifications; face off = 0)
     std::uint16_t deathFeedPort() const { return deathFeed_.port(); }
     std::vector<std::uint8_t> dispatchRequest(const std::vector<std::uint8_t>& request);
 
-    // 网关分配请求处理（M1 准入面 handler 直通——MessageCodec 全帧进出，
-    // 会话校验逻辑与 M1 面直通零分叉）
+    // Gateway assignment request handling (pass-through from the M1 admission
+    // face handler -- full MessageCodec frames in and out, session-validation
+    // logic forks zero from the M1 face pass-through)
     std::vector<uint8_t> handleGatewayAssignRequest(const std::vector<uint8_t>& request);
 
-    // Base 激活面对端链路就绪观测面（L174；编排/测试用，不得以此代业务
-    // 等待——拨号后激活仍以 RPC 返回为准）。面关/装配缺位 = false。
+    // Base activation peer-link readiness observation face (L174; for
+    // orchestration/tests, must not replace business waiting -- after dialing,
+    // activation is still governed by the RPC reply). Face off / not assembled
+    // = false.
     bool baseActivationReady() const {
         return worldStoreClient_ && worldStoreClient_->peerUp();
     }
 
 private:
-    // 编队面主循环（P3-1 re-home，秒拍）：恢复 intake 收包/收敛、周期全量
-    // 快照、死亡行窗口扫描、死亡订阅刷新与收包处置。任一面启用才起线程。
+    // Fleet-face main loop (P3-1 re-home, one-second tick): recovery intake
+    // receive/convergence, periodic full snapshots, death-row window scans,
+    // death-subscription refresh and feed handling. The thread starts only when
+    // at least one face is enabled.
     void fleetLoop();
 
-    // 处理登录请求
+    // Handle a login request
     std::vector<uint8_t> handleLoginRequest(const std::vector<uint8_t>& request);
 
-    // 处理心跳
+    // Handle a heartbeat
     std::vector<uint8_t> handlePing(const std::vector<uint8_t>& request);
 
     bool preparePlayerOnline(PlayerID playerId, SessionID sessionId,
@@ -221,36 +231,46 @@ private:
 
     std::thread cleanupThread_;
 
-    // M1 准入受理面（P4-4 批①；m1Port = 0 = 不装配）
+    // M1 admission acceptance face (P4-4 batch item 1; m1Port = 0 = not
+    // assembled)
     std::unique_ptr<M1AdmissionServer> m1Admission_;
 
-    // 服务目录注册受理面（L123 首切片；显式 opt-in——CLI 传
-    // --service-register-port 才装配，不传 = 不装配；port 0 = 内核分配）
+    // Service-directory registration acceptance face (L123 first slice;
+    // explicit opt-in -- assembled only when the CLI passes
+    // --service-register-port, otherwise not assembled; port 0 = kernel-assigned)
     std::unique_ptr<ServiceRegistry> serviceRegistry_;
-    // Space 执行位置投影登记表（L115；968 受理随注册面装配，缺面 = 记账但
-    // 不受理——表常驻（面关也可观测），同 registry 口径）
+    // Space execution-position projection ledger (L115; 968 acceptance is
+    // assembled along with the registration face; face absent = accounting but no
+    // acceptance -- the ledger stays resident (observable even with the face off),
+    // same contract as registry)
     std::unique_ptr<PositionProjectionRegistry> positionProjectionRegistry_;
     std::unique_ptr<M1ServiceRegisterServer> m1ServiceRegister_;
 
-    // M1 base 客户端面（P4-4 批③；worldStoreM1Port = 0 = 不装配，RPC 面缺席
-    // = 降级缝 throw）
+    // M1 base client face (P4-4 batch item 3; worldStoreM1Port = 0 = not
+    // assembled, absent RPC face = degradation seam throw)
     std::unique_ptr<M1BaseClient> worldStoreClient_;
 
-    // M1 manager 客户端面（P4-4 批④；m1OnlineDirectoryPort = 0 = 不装配，同上）
+    // M1 manager client face (P4-4 batch item 4; m1OnlineDirectoryPort = 0 = not
+    // assembled, same as above)
     std::unique_ptr<M1BaseClient> m1OnlineDirectoryClient_;
 
-    // ---- 编队面（P3-1 re-home：baseappmgr 退场后目录 owner = Login 进程，
-    //      旧进程壳三面移植——镜像 publisher / 恢复 intake / 死亡订阅）----
-    // 目录镜像 owner 面（增量②）：事件 → Delta + 周期快照；mirrorPort = 0 关
+    // ---- Fleet faces (P3-1 re-home: with baseappmgr retired the directory
+    //      owner is the Login process; the old process shell's three faces were
+    //      ported here -- mirror publisher / recovery intake / death
+    //      subscription) ----
+    // Directory mirror owner face (increment 2): events -> Delta + periodic
+    // snapshots; mirrorPort = 0 off
     apollo::net::discovery::UdpBeaconTransport mirrorTransport_;
     std::shared_ptr<apollo::game::session::DirectoryPublisher> mirrorPublisher_;
 
-    // 恢复相位 intake 面（增量③）：FullReport 收包 + 收敛裁决；recoveryPort
-    // = 0 关。intake 回调落 directory_（start() 装配）
+    // Recovery-phase intake face (increment 3): FullReport reception +
+    // convergence adjudication; recoveryPort = 0 off. The intake callback lands
+    // in directory_ (assembled by start())
     apollo::net::discovery::UdpFeed recoveryFeed_;
     std::unique_ptr<apollo::game::session::FleetRecoveryCoordinator> recovery_;
 
-    // 死亡订阅面：machined 死亡通知 → 目录死亡行窗口处置；machinedPort = 0 关
+    // Death-subscription face: machined death notifications -> directory
+    // death-row window handling; machinedPort = 0 off
     apollo::net::discovery::UdpFeed deathFeed_;
     apollo::net::discovery::UdpBeaconTransport deathTransport_;
     std::unique_ptr<apollo::net::discovery::DeathListener> deathListener_;

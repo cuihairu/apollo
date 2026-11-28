@@ -24,7 +24,8 @@ apollo::core::log::Logger& glog() {
     return *apollo::core::log::global_log_manager().createLogger("gateway_ingress");
 }
 
-// 跨线程投递面：send/close 从任意线程入队，泵线程出队落 socket。
+// Cross-thread handoff surface: send/close enqueue from any thread, the pump
+// thread dequeues and lands them on the socket.
 struct HandedOp {
     ConnectionID connectionId{0};
     bool isClose{false};
@@ -32,8 +33,9 @@ struct HandedOp {
     std::vector<std::uint8_t> payload;
 };
 
-// 观测事件：泵线程内先攒后发——observer 回调可能重入 send/close，
-// 不得在遍历连接表期间同步触发。
+// Observer events: the pump thread buffers them and fires them after the
+// work — observer callbacks may re-enter send/close, so they must not fire
+// synchronously while walking the connection table.
 struct ObserverEvent {
     enum class Kind { kOpened, kPacket, kClosed };
 
@@ -49,8 +51,8 @@ struct IngressConnection {
     ClientEndpoint endpoint;
     std::unique_ptr<netlink::ILinkTransport> transport;
     netlink::FrameParser parser;
-    std::vector<std::uint8_t> tx;  // 出站残余（短写余量），泵线程独占
-    std::uint32_t nextSeq{1};      // 入口侧无去重语义，仅按帧格式填位
+    std::vector<std::uint8_t> tx;  // outbound remainder (short-write leftover), pump-thread exclusive
+    std::uint32_t nextSeq{1};      // no dedup semantics on the ingress side, just fills the slot by frame format
     bool closing{false};
     DisconnectReason closeReason{DisconnectReason::TransportError};
 };
@@ -73,8 +75,10 @@ public:
     }
 
     void stop() override {
-        // 前置契约：宿主先停驱泵线程再调 stop（GatewayServer::stop 先 join
-        // 泵线程）——连接表为泵线程独占，跨线程并发拆表不在契约内。
+        // Precondition: the host stops driving the pump thread before calling
+        // stop (GatewayServer::stop joins the pump thread first) — the
+        // connection table is pump-thread exclusive; tearing it down
+        // concurrently from other threads is out of contract.
         if (!started_) {
             return;
         }
@@ -112,8 +116,10 @@ public:
         return started_ ? listener_.port() : 0;
     }
 
-    // 排空面（P4 排空批）：关监听 = 新连接内核层拒（backlog 全 RST）；
-    // 既有连接照常 io_round。幂等——排水期重入不再动监听器。
+    // Drain surface (P4 drain batch): closing the listener = the kernel
+    // rejects new connections (backlog all RST); existing connections keep
+    // running io_round as usual. Idempotent — re-entry while draining does
+    // not touch the listener again.
     void beginDrain() override {
         if (!started_ || draining_) {
             return;
@@ -151,8 +157,11 @@ public:
         handoff_.push_back(HandedOp{connectionId, false,
                                     DisconnectReason::TransportError,
                                     {payload.begin(), payload.end()}});
-        // 有界积压：投递面顶格丢最旧（send 侧生产快过泵消费 = 泵停或慢读
-        // 在途，老状态先作废；警告每次溢出记一行，恢复由泵自然排水）。
+        // Bounded backlog: when the handoff surface is at its cap, drop the
+        // oldest (send producing faster than the pump consumes = the pump is
+        // stopped or a slow reader is in flight, so stale state is voided
+        // first; one warning line per overflow, recovery comes from the
+        // pump's natural draining).
         while (handoff_.size() > kMaxHandoffOps) {
             handoff_.pop_front();
             glog().warning("client ingress handoff at cap, dropping oldest queued op");
@@ -176,7 +185,7 @@ private:
         for (auto& op : ops) {
             const auto it = connections_.find(op.connectionId);
             if (it == connections_.end() || it->second->closing) {
-                continue;  // 迟到操作：连接已断即落地丢弃（会话竞态容忍）
+                continue;  // late op: drop on arrival when the connection is gone (session race tolerance)
             }
             if (op.isClose) {
                 mark_closed(*it->second, op.closeReason);
@@ -195,7 +204,7 @@ private:
 
     void accept_new() {
         if (draining_) {
-            return;  // 排空期不接受新连接（监听已关，守卫兜底竞速入站的尾批）
+            return;  // no new connections while draining (listener is closed; guard backstops a racing late inbound batch)
         }
         while (auto transport = listener_.accept()) {
             if (maxConnections_ != 0 && connections_.size() >= maxConnections_) {
@@ -236,13 +245,15 @@ private:
                 return;
             }
             if (n == 0) {
-                break;  // 暂不可写：余量留到下个泵周期
+                break;  // not writable right now: keep the remainder for the next pump cycle
             }
             conn.tx.erase(conn.tx.begin(), conn.tx.begin() + n);
         }
-        // 有界积压：写不尽且超限 = 对端不读——踢线（SlowConsumer，会话
-        // 保留窗承接重连续传）；closing 在途的收尾回执不受此限（字节小，
-        // 由既有停泵兜底面处理——本连接走 mark_closed 后 closing 已置位）。
+        // Bounded backlog: can't flush and over the cap = the peer isn't
+        // reading — kick the line (SlowConsumer; the session retention window
+        // carries the reconnect resume). A closing in-flight final ack is
+        // exempt (small, handled by the existing pump-stop backstop — this
+        // connection has already set closing via mark_closed).
         if (!conn.closing && conn.tx.size() > kMaxTxBacklogBytes) {
             glog().warning("client ingress tx backlog " + std::to_string(conn.tx.size()) +
                            " bytes over cap, kicking slow consumer conn " +
@@ -258,8 +269,10 @@ private:
             if (n > 0) {
                 const auto outcome = conn.parser.feed(buf, static_cast<std::size_t>(n));
                 if (outcome.fatal) {
-                    // 分界损坏（len 超限/尾校验不过）：帧流已不可信，断连
-                    // 不静默跳过（frame.hpp 容错分界纪律）。
+                    // Framing corrupted (len over the cap / tail checksum
+                    // fails): the frame stream is no longer trustworthy, so
+                    // disconnect rather than silently skipping (frame.hpp
+                    // tolerant-framing discipline).
                     mark_closed(conn, DisconnectReason::TransportError);
                     return;
                 }
@@ -268,8 +281,10 @@ private:
                         break;
                     }
                     if (netlink::is_control(frame)) {
-                        // control 帧是 InterServerLink 专用——客户端发出即
-                        // 契约外消息，断连（不开放契约外消息纪律）。
+                        // control frames are InterServerLink-only — a client
+                        // sending one is an out-of-contract message, so
+                        // disconnect (out-of-contract messages are not
+                        // tolerated).
                         mark_closed(conn, DisconnectReason::TransportError);
                         return;
                     }
@@ -283,15 +298,16 @@ private:
                     return;
                 }
                 if (static_cast<std::size_t>(n) < sizeof buf) {
-                    return;  // 缓冲未满即收尽：少转一轮空读
+                    return;  // buffer drained before full: skip one extra empty read round
                 }
                 continue;
             }
             if (n == 0) {
-                return;  // 暂无数据
+                return;  // no data available
             }
-            // -1：对端关闭与传输错误同形（缝语义）——按对端关闭记账，
-            // 会话层收到的是同一条断开事实。
+            // -1: peer close and transport error look identical (seam
+            // semantics) — account it as peer close; the session layer
+            // receives the same disconnect fact either way.
             mark_closed(conn, DisconnectReason::NormalClose);
             return;
         }
@@ -310,7 +326,7 @@ private:
 
     void mark_closed(IngressConnection& conn, DisconnectReason reason) {
         if (conn.closing) {
-            return;  // 首因记账：不覆盖已有断开原因
+            return;  // first-cause accounting: never overwrite an existing disconnect reason
         }
         conn.closing = true;
         conn.closeReason = reason;
@@ -355,7 +371,7 @@ private:
     ConnectionID nextConnectionId_{1};
     IClientIngressObserver* observer_{nullptr};
     bool started_{false};
-    bool draining_{false};  // 泵线程独占（beginDrain 归宿主泵线程调）
+    bool draining_{false};  // pump-thread exclusive (beginDrain is called on the host pump thread)
 };
 
 } // namespace
@@ -376,7 +392,7 @@ namespace gateway {
 std::unique_ptr<ClientIngressServer> makeTcpClientIngressServer(
     std::string /*host*/, std::uint16_t /*port*/, std::size_t /*maxConnections*/,
     std::uint64_t /*connectionIdBase*/) {
-    // link TCP 底座不进 M1 批（POSIX only）——Windows 退回 null 桩。
+    // The link TCP base is not part of the M1 batch (POSIX only) — Windows falls back to the null stub.
     return makeNullClientIngressServer();
 }
 

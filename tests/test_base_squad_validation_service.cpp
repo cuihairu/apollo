@@ -1,7 +1,10 @@
-// Base 侧小队资格盖章与凭证签发编排单测（D11 issuer=Base 批③验收，
-// 04 §4.3 分批表：资格单测——存在/缺席/冻结/序无关 hash 稳定 + 签发字段
-// 口径）。假 WorldSquadClient（哑管道同接口，录帧不拨线）+ 可编程资格
-// 视图，逐例注入 972/975 驱动编排裁决。
+// Base-side squad eligibility stamping and credential issuance orchestration
+// unit tests (D11 issuer=Base batch 3 acceptance; 04 §4.3 batch table:
+// eligibility unit tests — exists/missing/frozen/order-independent hash
+// stability plus issuance field contract). Fake WorldSquadClient (dumb pipe
+// with the same interface; records frames, never dials) plus a programmable
+// eligibility view; injects 972/975 per case to drive the orchestration
+// decisions.
 #include "base/squad_validation_service.hpp"
 
 #include "squad_instance/roster_hash.hpp"
@@ -38,7 +41,7 @@ int g_failures = 0;
         }                                                                          \
     } while (0)
 
-// 发送录帧。
+// Sent-frame records.
 struct SentReply {
     std::uint64_t request_id = 0;
     bool accepted = false;
@@ -68,7 +71,8 @@ struct SentCredential {
     std::string issuer;
 };
 
-// 假哑管道：录发送帧、存回调、测试直接注入入向（同接口不拨线）。
+// Fake dumb pipe: records sent frames, stores callbacks; the test injects
+// inbound traffic directly (same interface, no dialing).
 class FakeSquadLink final : public WorldSquadClient {
 public:
     std::function<void(const SquadValidationRequest&)> on_validation;
@@ -158,7 +162,8 @@ public:
     }
 };
 
-// 可编程资格视图：测试事实源（在册/冻结集逐例注入）。
+// Programmable eligibility view: the test's source of truth (the known/frozen
+// sets are injected per case).
 class FakeEligibility final : public SquadEligibilityView {
 public:
     std::vector<std::uint64_t> known;
@@ -182,7 +187,7 @@ public:
     }
 };
 
-// 装配帮助：固定钟（T=1000），issuer=base:77。
+// Assembly helper: fixed clock (T=1000), issuer=base:77.
 struct Rig {
     FakeSquadLink link;
     FakeEligibility view;
@@ -197,8 +202,9 @@ struct Rig {
     }
 };
 
-// 全员合格正路径：973 盖章（序无关 hash 同 roster_hash_of）+ 974 申请
-// （新关联键、槽数=成员数、字段镜像）。
+// Fully eligible positive path: 973 stamp (order-independent hash equal to
+// roster_hash_of) + 974 request (fresh correlation key, slots = member count,
+// mirrored fields).
 bool test_eligible_roster_stamps_and_requests() {
     Rig rig;
     rig.view.known = {100, 200, 300};
@@ -230,7 +236,8 @@ bool test_eligible_roster_stamps_and_requests() {
     return true;
 }
 
-// 序无关 hash 稳定：同成员不同入队次序 → 同盖章（04 §4.3 盖戳口径）。
+// Order-independent hash stability: same members in a different enqueue order
+// → same stamp (04 §4.3 stamping contract).
 bool test_roster_hash_order_independent() {
     Rig rig_a;
     rig_a.view.known = {100, 200, 300};
@@ -248,7 +255,7 @@ bool test_roster_hash_order_independent() {
     return true;
 }
 
-// 缺档（code 1）：拒因成员清单回带、不盖章、不发 974。
+// Missing (code 1): the rejected-member list is returned, no stamp, no 974.
 bool test_missing_member_rejects_code1() {
     Rig rig;
     rig.view.known = {100, 200};
@@ -265,7 +272,7 @@ bool test_missing_member_rejects_code1() {
     return true;
 }
 
-// 冻结（code 2）：迁移冻结标记在册即拒。
+// Frozen (code 2): any member carrying the migration-frozen mark is rejected.
 bool test_frozen_member_rejects_code2() {
     Rig rig;
     rig.view.known = {100, 200};
@@ -281,7 +288,8 @@ bool test_frozen_member_rejects_code2() {
     return true;
 }
 
-// 缺档与冻结并存：报缺档码（1），清单带命中码类别成员。
+// Missing and frozen together: report the missing code (1), with a list that
+// includes the members hit by that code category.
 bool test_mixed_missing_wins_code() {
     Rig rig;
     rig.view.known = {100};
@@ -295,7 +303,8 @@ bool test_mixed_missing_wins_code() {
     return true;
 }
 
-// 名册空/非法（code 3）：空串与坏段（空位/非数字）皆拒。
+// Empty/invalid roster (code 3): empty strings and bad segments (empty slot /
+// non-number) are all rejected.
 bool test_bad_roster_rejects_code3() {
     Rig rig;
     rig.link.inject_validation(1, 42, 7, 9, "");
@@ -318,15 +327,16 @@ bool test_bad_roster_rejects_code3() {
     return true;
 }
 
-// 签发字段口径：975 granted → 逐成员 976（同 974 关联键、预留 id 回带、
-// 凭证号单调唯一、字段镜像、窗原值、issuer=base:<id>）。
+// Issuance field contract: 975 granted → one 976 per member (same correlation
+// key as 974, reservation id returned, monotonically unique credential ids,
+// mirrored fields, verbatim window, issuer=base:<id>).
 bool test_grant_issues_bundle() {
     Rig rig;
     rig.view.known = {100, 200, 300};
     rig.link.inject_validation(501, 42, 7, 9, "100,200,300");
     TEST_ASSERT(rig.link.capacities.size() == 1, "前置 974 已发");
 
-    rig.link.inject_grant(1, true, 9, 2000, 0);  // 974 关联键 1，窗至 2000
+    rig.link.inject_grant(1, true, 9, 2000, 0);  // 974 correlation key 1, window to 2000
 
     TEST_ASSERT(rig.link.credentials.size() == 3, "逐成员三帧 976");
     std::uint64_t expect_credential = 1;
@@ -356,14 +366,15 @@ bool test_grant_issues_bundle() {
     return true;
 }
 
-// 签发时预留窗已过：不放凭证（04 §4.3 预留生命周期）。
+// Reservation window already past at issuance: no credentials issued (04
+// §4.3 reservation lifecycle).
 bool test_expired_grant_issues_nothing() {
     Rig rig;
     rig.view.known = {100, 200};
     rig.link.inject_validation(1, 42, 7, 9, "100,200");
     TEST_ASSERT(rig.link.capacities.size() == 1, "前置 974 已发");
 
-    rig.now = 3000;  // 窗至 2000，签发钟已过窗
+    rig.now = 3000;  // window to 2000, issuance clock already past it
     rig.link.inject_grant(1, true, 9, 2000, 0);
 
     TEST_ASSERT(rig.link.credentials.empty(), "窗已过零凭证");
@@ -372,12 +383,13 @@ bool test_expired_grant_issues_nothing() {
     return true;
 }
 
-// 容量拒绝（granted=0）：整批不放凭证，收册。
+// Capacity rejection (granted=0): the whole batch gets no credentials; the
+// entry is closed out.
 bool test_rejected_grant_issues_nothing() {
     Rig rig;
     rig.view.known = {100, 200};
     rig.link.inject_validation(1, 42, 7, 9, "100,200");
-    rig.link.inject_grant(1, false, 0, 0, 1);  // code 1 无容量
+    rig.link.inject_grant(1, false, 0, 0, 1);  // code 1, no capacity
 
     TEST_ASSERT(rig.link.credentials.empty(), "拒绝零凭证");
     TEST_ASSERT(rig.service->counters().grants_rejected == 1, "拒绝计数");
@@ -385,7 +397,8 @@ bool test_rejected_grant_issues_nothing() {
     return true;
 }
 
-// 重放/未知号 grant 不签发；裁决一次性（成功后重放同号不再发）。
+// Replayed/unknown-key grants issue nothing; decisions are one-shot (after a
+// success, replaying the same key issues no more).
 bool test_grant_unknown_or_replayed_ignored() {
     Rig rig;
     rig.view.known = {100};
@@ -393,14 +406,15 @@ bool test_grant_unknown_or_replayed_ignored() {
     rig.link.inject_grant(1, true, 9, 5000, 0);
     TEST_ASSERT(rig.link.credentials.size() == 1, "首次签发一帧");
 
-    rig.link.inject_grant(1, true, 9, 5000, 0);   // 同号重放
-    rig.link.inject_grant(99, true, 8, 5000, 0);  // 未知号
+    rig.link.inject_grant(1, true, 9, 5000, 0);   // same-key replay
+    rig.link.inject_grant(99, true, 8, 5000, 0);  // unknown key
     TEST_ASSERT(rig.link.credentials.size() == 1, "重放/未知号零新增");
     TEST_ASSERT(rig.service->counters().grants_unknown == 2, "未知号计数");
     return true;
 }
 
-// 链路未 up：发送面拒发只计数不崩溃（哑管道不重试）。
+// Link not up: the send face rejects sends, counting them only, without
+// crashing (a dumb pipe does not retry).
 bool test_link_down_counts_send_failures() {
     Rig rig;
     rig.link.up = false;

@@ -1,15 +1,17 @@
 #pragma once
 
-// Recovery（P1-5；lifecycle §3 矩阵 + 任务书 §20 三档清单）：
-//   - recovery_manifest()：「必须持久化 / 可重算 / 可丢」三档清单，以代码
-//     承载 lifecycle §3 矩阵，逐项标注恢复动作；
-//   - RecoveryCoordinator：进程启动序列 restore→admission→ready（缺一进
-//     Failed，拒绝服务）；
-//   - restore_avatars：落盘玩家按需重建Avatar（恢复态 Offline——档案在、
-//     会话无；登录路径 activatePlayer 再转 Online）。
+// Recovery (P1-5; lifecycle §3 matrix + charter §20 three-tier list):
+//   - recovery_manifest(): the "must-persist / recomputable / lossy" three-tier
+//     list, carrying the lifecycle §3 matrix in code with a recovery action
+//     annotated per item;
+//   - RecoveryCoordinator: process startup sequence restore→admission→ready (any
+//     missing step lands Failed and refuses service);
+//   - restore_avatars: rebuilds Avatars on demand for persisted players (restored
+//     state Offline — profile present, session absent; the login path
+//     activatePlayer then moves to Online).
 //
-// journal 消费侧经 RestoreStep 注入（本模块不依赖 data 栈；base-app 以
-// PersistJournal::replay 充当 restore_step）。
+// The journal consumer is injected via RestoreStep (this module does not depend on
+// the data stack; base-app supplies PersistJournal::replay as restore_step).
 
 #include <cstdint>
 #include <functional>
@@ -21,20 +23,20 @@ namespace apollo::game::base {
 class AvatarManager;
 
 enum class RecoveryTier : std::uint8_t {
-    MustPersist = 0,  // 必须持久化
-    Recomputable,     // 可以重新计算
-    Lossy,            // 可以丢失
+    MustPersist = 0,  // must be persisted
+    Recomputable,     // can be recomputed
+    Lossy,            // may be lost
 };
 
 const char* to_string(RecoveryTier tier);
 
 struct RecoveryItem {
-    const char* object;  // 恢复对象
+    const char* object;  // recovery object
     RecoveryTier tier;
-    const char* action;  // 承载机制 / 恢复动作
+    const char* action;  // carrying mechanism / recovery action
 };
 
-// 三档清单（lifecycle §3 恢复矩阵的代码形态）
+// Three-tier list (code form of the lifecycle §3 recovery matrix)
 const std::vector<RecoveryItem>& recovery_manifest();
 
 enum class RecoveryPhase : std::uint8_t {
@@ -49,15 +51,17 @@ const char* to_string(RecoveryPhase phase);
 
 class RecoveryCoordinator {
 public:
-    // 回放/恢复一步，返回恢复条数（如 journal replay 应用数）
+    // One replay/restore step, returning the number of restored entries (e.g. the
+    // number applied by a journal replay)
     using RestoreStep = std::function<std::size_t()>;
-    // 准入检查：数据面/场景面可服务才放行
+    // Admission check: only admits when the data/scene surface can serve
     using AdmissionCheck = std::function<bool()>;
 
     RecoveryCoordinator(std::string component, RestoreStep restore_step,
                         AdmissionCheck admission);
 
-    // 完整序列：restore→admission→ready；任一步失败落 Failed 并返回 false
+    // Full sequence: restore→admission→ready; any step failing lands Failed and
+    // returns false
     bool run();
 
     bool restore();
@@ -76,8 +80,8 @@ private:
     std::size_t replayed_ = 0;
 };
 
-// Avatar 恢复：为落盘玩家重建Avatar并置 Offline（会话未至）。
-// 返回恢复Avatar数。
+// Avatar restore: rebuilds Avatars for persisted players and puts them Offline
+// (no session yet). Returns the number of Avatars restored.
 std::size_t restore_avatars(AvatarManager& manager,
                             const std::vector<std::uint64_t>& player_ids);
 

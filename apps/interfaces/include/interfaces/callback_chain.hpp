@@ -1,20 +1,31 @@
 #pragma once
 
-// 平台回调受理链（todo L62）：interfaces 入口收到的平台账号/支付回调，
-// 解析完即快照入链，业务执行（Lua/渠道验签发货逻辑）在自己的单写者上
-// drain——入口泵只做入队 + 回执（202 受理 / 429 顶格拒收），不执行业务。
-// interfaces 本就是独立进程，业务耗时既不阻塞入口泵，更不碰游戏模拟。
+// Platform callback acceptance chain (todo L62): platform account/payment
+// callbacks received at the interfaces ingress are snapshotted into the
+// chain as soon as parsed; business execution (Lua / channel signature
+// verification and delivery logic) drains on its own single writer — the
+// ingress pump only enqueues and replies (202 accepted / 429 rejected at
+// capacity), it runs no business logic. interfaces is a standalone process,
+// so slow business neither blocks the ingress pump nor touches the game
+// simulation.
 //
-// 口径与 world AcceptanceQueue 同源（ADR-016 有界两级水位）：cap 顶格
-// 拒收、告警线越线报一次回落再报（滞回）、拒绝由调用方显式回执（429），
-// 不丢旧不静默。业务执行侧（单写者）另加两条预算：单拍消费上限（慢业
-// 务不霸占写者一整拍）与滞留过期（迟到的回调不执行、丢弃并计数——渠道
-// 回调的重试语义由对端补，本地不追旧账）。
+// Contract shared with world AcceptanceQueue (ADR-016 bounded two-level
+// watermarks): reject at the cap ceiling, report once on crossing the
+// warning line and again after it falls back (hysteresis), rejections are
+// explicitly acknowledged by the caller (429) — no silent dropping of old
+// entries. The business side (single writer) adds two more budgets: a
+// per-tick consumption limit (slow business cannot monopolize the writer
+// for a whole tick) and staleness expiry (late callbacks are not executed,
+// they are dropped and counted — the channel's retry semantics are the
+// peer's responsibility; locally we do not chase old accounts).
 //
-// 单写者纪律：drain() 只应由一个业务线程调用（入口泵线程入队、业务线
-// 程消费的两线程模型；或宿主单线程先 pump 后 drain）。队列状态有锁保护
-// 不会坏，但执行顺序与计数语义以单 drain 调用方为前提。Lua/业务 executor
-// 的真实接线 = P3 Base 玩法意图词汇落地后的挂账面（本链交付的是调度面）。
+// Single-writer discipline: drain() should be called by only one business
+// thread (two-thread model: ingress pump thread enqueues, business thread
+// consumes; or a single host thread pumps first, then drains). Queue state
+// is lock-protected and cannot be corrupted, but execution order and
+// counting semantics assume a single drain caller. The real Lua/business
+// executor wiring = the pending-work account once P3 Base gameplay-intent
+// vocabulary lands (this chain delivers the scheduling face).
 
 #include "interfaces/http_ingress.hpp"
 
@@ -32,19 +43,22 @@
 
 namespace interfaces {
 
-// 回调快照：验签输入的完整保真面。body = 原始请求体逐字节（未规范化）；
-// raw_request = 逐字节原始请求帧（请求行 + 头 + 体，头名保留原始大小写）。
+// Callback snapshot: the complete fidelity face of the verification input.
+// body = byte-identical original request body (not normalized);
+// raw_request = byte-identical original request frame (request line + headers
+// + body, header names retain their original casing).
 struct CallbackRequest {
-    std::uint64_t id{0};  // 受理序号（drain 侧 FIFO 观测/幂等测试面）
+    std::uint64_t id{0};  // Acceptance sequence number (drain-side FIFO observation / idempotence test face)
     std::string method;
     std::string path;
-    std::vector<std::pair<std::string, std::string>> headers;  // 名已小写
+    std::vector<std::pair<std::string, std::string>> headers;  // Names lowercased
     std::vector<std::uint8_t> body;
     std::vector<std::uint8_t> raw_request;
-    std::int64_t received_ms{0};  // 受理时刻（steady_clock 毫秒，观测面）
+    std::int64_t received_ms{0};  // Acceptance time (steady_clock milliseconds, observation face)
 };
 
-// 由入口请求构造快照（main 与测试共用同一构造点，保真口径不漂移）。
+// Build a snapshot from an ingress request (main and tests share this single
+// construction point so the fidelity contract does not drift).
 inline CallbackRequest snapshot(const HttpRequest& request) {
     CallbackRequest out;
     out.method = request.method;
@@ -60,10 +74,10 @@ inline CallbackRequest snapshot(const HttpRequest& request) {
 }
 
 struct CallbackChainConfig {
-    std::size_t cap{1024};            // 顶格拒收线（同 world AcceptanceQueue 起步值）
-    std::size_t high_watermark{768};  // 75% 告警线（越线报一次、回落再报）
-    std::size_t max_per_pump{64};     // 单拍消费上限（业务执行预算）
-    std::chrono::milliseconds expire_after{0};  // 0 = 不过期；>0 = 滞留超期即丢
+    std::size_t cap{1024};            // Reject-at-capacity line (same starting value as world AcceptanceQueue)
+    std::size_t high_watermark{768};  // 75% warning line (report on crossing, again after fallback)
+    std::size_t max_per_pump{64};     // Per-tick consumption limit (business execution budget)
+    std::chrono::milliseconds expire_after{0};  // 0 = never expires; >0 = drop when past the staleness limit
 };
 
 class CallbackChain {
@@ -77,11 +91,12 @@ public:
 
     struct PushResult {
         bool accepted{false};
-        bool high_watermark{false};  // 本次入队后越告警线（仅 accepted 时有意义）
-        std::uint64_t id{0};         // 受理分配的受理号（拒收 = 0）
+        bool high_watermark{false};  // Warning line crossed by this enqueue (meaningful only when accepted)
+        std::uint64_t id{0};         // Assigned acceptance number (0 when rejected)
     };
 
-    // 入口泵侧：入队（顶格拒收 = false，调用方回 429，不丢旧不静默）。
+    // Ingress pump side: enqueue (reject at capacity = false; the caller
+    // replies 429 — no silent dropping of old entries).
     PushResult push(CallbackRequest request) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (queue_.size() >= cap_) {
@@ -110,8 +125,10 @@ public:
         std::size_t failed{0};
     };
 
-    // 业务单写者侧：单拍至多 max_per_pump 条。队首过期先丢（计 expired，
-    // 不占消费预算）；业务抛异常计 failed，链不断（同拍余量继续）。
+    // Business single-writer side: at most max_per_pump entries per tick.
+    // An expired head is dropped first (counted as expired, does not consume
+    // the budget); if business throws, count failed and keep the chain
+    // running (continue with the rest of this tick's budget).
     DrainStats drain(const std::function<void(const CallbackRequest&)>& business) {
         DrainStats stats;
         for (std::size_t budget = max_per_pump_; budget > 0; --budget) {
@@ -124,12 +141,12 @@ public:
                         queue_.pop_front();
                         ++expired_;
                         ++stats.expired;
-                        continue;  // 丢弃不占消费预算
+                        continue;  // Dropping does not consume the budget
                     }
                     auto entry = std::move(queue_.front());
                     queue_.pop_front();
                     if (queue_.size() < high_watermark_) {
-                        high_watermark_reported_ = false;  // 水位回落，允许再告
+                        high_watermark_reported_ = false;  // Watermark fell back, allow reporting again
                     }
                     item = std::move(entry.request);
                     break;

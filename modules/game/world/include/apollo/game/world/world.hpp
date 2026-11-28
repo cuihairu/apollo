@@ -14,43 +14,52 @@
 
 namespace apollo::game::world {
 
-// World：游戏逻辑进程内的运行时容器，管理多个 Scene 与 Instance。
+// World: the in-process runtime container of the game logic process, managing
+// multiple Scenes and Instances.
 //
-// 任务书 §27 目标 API 的落点（P0-3 起为真实代码路径）：
-//   world.create_scene(descriptor)          → 建运行时 Scene（+ AOI 网格）
-//   scene.create_instance(...)              → Instance（玩法八态载体，见 instance.hpp）
-//   instance.enter(player_id) / leave(...)  → 玩家进出
+// Landing spot for the target APIs of task brief section 27 (real code paths
+// from P0-3 onward):
+//   world.create_scene(descriptor)          -> build a runtime Scene (+ AOI grid)
+//   scene.create_instance(...)              -> Instance (carrier of the
+//                                               gameplay eight states, see instance.hpp)
+//   instance.enter(player_id) / leave(...)  -> player enter/leave
 //
-// World 不做持久化（世界配置属 Definition 层）；生命周期随 World 进程启停。
+// World does no persistence (world configuration belongs to the Definition
+// layer); its lifetime follows the World process start/stop.
 class World {
 public:
-    // 创建运行时场景：descriptor 校验失败（未绑定资产）返回 nullptr。
-    // scene_id 自增分配（进程内单调，0 保留为无效哨兵）。
+    // Create a runtime scene: returns nullptr on descriptor validation failure
+    // (no asset bound). scene_ids are assigned by increment (monotonic within
+    // the process; 0 is reserved as an invalid sentinel).
     Scene* create_scene(const SceneDescriptor& descriptor);
     Scene* find_scene(std::uint64_t scene_id);
-    // 拒绝删除仍有活动 Instance 的 Scene。
+    // Refuse to delete a Scene that still has an active Instance.
     bool destroy_scene(std::uint64_t scene_id);
     [[nodiscard]] std::size_t scene_count() const noexcept;
     [[nodiscard]] const std::vector<Scene*>& scenes() const noexcept;
 
-    // 场景内建玩法实例（scene.create_instance 语义的宿主侧入口：
-    // 校验场景存在 + 实例 id 进程内唯一）
+    // Create a gameplay instance inside a scene (host-side entry point for
+    // the scene.create_instance semantics: verify the scene exists + the
+    // instance id is unique within the process)
     InstancePtr create_instance(std::uint64_t scene_id, const std::string& name = {});
     Instance* find_instance(Instance::InstanceId instance_id);
-    // 场景 → 实例定位（换幕准入预检用；一 scene 至多挂一实例——P1 口径）
+    // Scene -> instance lookup (for scene-change admission pre-checks; at
+    // most one instance per scene — P1 contract)
     Instance* find_instance_by_scene(std::uint64_t scene_id);
-    // 仅回收终态 Instance；同时释放其临时 Scene。重复回收返回 false。
+    // Reclaim only terminal Instances; their temporary Scenes are released at
+    // the same time. Repeated reclamation returns false.
     bool destroy_instance(Instance::InstanceId instance_id);
     [[nodiscard]] std::size_t instance_count() const noexcept;
 
-    // 全场 tick（WorldHost 服务侧调用；逐 scene 六阶段）
+    // Whole-world tick (called on the WorldHost service side; six phases per
+    // scene)
     void tick(double delta_seconds) noexcept;
 
 private:
     std::uint64_t next_scene_id_ = 1;
     Instance::InstanceId next_instance_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<Scene>> scenes_;
-    std::vector<Scene*> scene_order_;  // 创建顺序可观察
+    std::vector<Scene*> scene_order_;  // creation order is observable
     std::unordered_map<Instance::InstanceId, InstancePtr> instances_;
 };
 

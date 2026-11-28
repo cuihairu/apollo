@@ -1,6 +1,6 @@
 /**
  * @file timer_manager.cpp
- * @brief 分层时间轮定时器管理器实现
+ * @brief Hierarchical timing-wheel timer manager implementation
  */
 
 #include "apollo/core/timer/timer_manager.h"
@@ -15,18 +15,18 @@ namespace core {
 namespace timer {
 
 //==============================================================================
-// 辅助函数
+// Helper functions
 //==============================================================================
 
 namespace {
 
 /**
- * @brief 测试时钟偏移（set_clock_offset_for_test 写入，模拟高 uptime 主机）
+ * @brief Test clock offset (written by set_clock_offset_for_test, simulating a high-uptime host)
  */
 std::atomic<int64_t> g_clockOffsetMs{0};
 
 /**
- * @brief 获取单调时钟时间（毫秒）
+ * @brief Get monotonic clock time (milliseconds)
  */
 uint64_t getSteadyTimeMs() {
     auto now = std::chrono::steady_clock::now();
@@ -36,14 +36,14 @@ uint64_t getSteadyTimeMs() {
 }
 
 /**
- * @brief 原子定时器ID生成器
+ * @brief Atomic timer ID generator
  */
 std::atomic<uint64_t> g_nextTimerId{1};
 
 } // anonymous namespace
 
 //==============================================================================
-// TimerManager 实现
+// TimerManager implementation
 //==============================================================================
 
 TimerManager::TimerManager(uint32_t resolutionMs)
@@ -73,7 +73,7 @@ TimerId TimerManager::setTimer(uint64_t intervalMs, TimerCallback callback,
     TimerId id = generateTimerId();
     TimerDesc desc(id, intervalMs, std::move(callback), repeat);
     desc.userData = userData;
-    desc.repeat = (repeat == 0) ? 1 : repeat;  // 0表示只执行一次
+    desc.repeat = (repeat == 0) ? 1 : repeat;  // 0 means execute once
 
     timers_[id] = std::move(desc);
     addToWheel(timers_[id]);
@@ -112,7 +112,7 @@ bool TimerManager::setTimer(TimerId timerId, uint64_t intervalMs, TimerCallback 
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // 检查是否已存在
+    // Check whether it already exists
     auto it = timers_.find(timerId);
     if (it != timers_.end()) {
         removeFromWheel(it->second);
@@ -152,29 +152,31 @@ size_t TimerManager::getTimerCount() const {
 bool TimerManager::update(int maxProcess) {
     uint64_t now = getSteadyTimeMs();
 
-    // 计算需要处理的tick数
-    // 注意：currentTime_ 是相对时间，单位是tick
+    // Compute the number of ticks to process
+    // Note: currentTime_ is relative time, measured in ticks
     uint64_t nowTicks = now / resolutionMs_;
 
-    // 首次 update()：构造时尚无定时器，跳到当前拍——回放 epoch 积压
-    // （currentTime_ 初值 0 → nowTicks 量级 = uptime_ms，可达 10^8+）
-    // 无意义且纯自旋。置位后从当前拍起算，后续 update 只处理增量。
+    // First update(): no timers existed at construction, so jump straight to
+    // the current tick -- replaying the epoch backlog (initial currentTime_ 0
+    // makes nowTicks of the order of uptime_ms, which can reach 10^8+) would
+    // be meaningless pure spinning. After the first call counting starts from
+    // the current tick, so later updates only process the delta.
     if (!started_) {
         started_ = true;
         currentTime_ = nowTicks;
-        tickCount_ = nowTicks;  // 与 currentTime_ 同域（uint64），禁截断
+        tickCount_ = nowTicks;  // Same domain as currentTime_ (uint64), never truncate
         return false;
     }
 
     if (nowTicks <= currentTime_) {
-        return false;  // 没有新的tick需要处理
+        return false;  // No new ticks to process
     }
 
     int processed = 0;
 
     while (currentTime_ < nowTicks) {
         if (maxProcess > 0 && processed >= maxProcess) {
-            return true;  // 达到处理上限
+            return true;  // Processing limit reached
         }
 
         processTick();
@@ -219,19 +221,19 @@ std::string TimerManager::dumpInfo() const {
 }
 
 //==============================================================================
-// 私有方法实现
+// Private methods
 //==============================================================================
 
 TimerManager::WheelPosition TimerManager::calculatePosition(uint64_t intervalMs) const {
     WheelPosition pos;
     pos.ticks = static_cast<uint32_t>((intervalMs + resolutionMs_ - 1) / resolutionMs_);
 
-    uint32_t ticks = pos.ticks - 1;  // 转换为0-based索引
+    uint32_t ticks = pos.ticks - 1;  // Convert to a 0-based index
 
     pos.level = 0;
     pos.slot = 0;
 
-    // 确定时间轮层级
+    // Determine the wheel level
     for (uint32_t i = 0; i < WHEEL_COUNT; ++i) {
         if ((ticks >> (i * WHEEL_BITS)) == 0) {
             pos.level = i;
@@ -240,7 +242,7 @@ TimerManager::WheelPosition TimerManager::calculatePosition(uint64_t intervalMs)
         pos.level = i;
     }
 
-    // 计算槽位
+    // Compute the slot
     if (pos.level > 0) {
         uint32_t shift = (pos.level - 1) * WHEEL_BITS;
         pos.slot = (ticks >> shift) & WHEEL_MASK;
@@ -257,8 +259,8 @@ void TimerManager::addToWheel(const TimerDesc& timer) {
 }
 
 void TimerManager::removeFromWheel(const TimerDesc& timer) {
-    // 由于是分层时间轮，删除时需要遍历所有层查找
-    // 这在实际应用中开销不大，因为删除操作不频繁
+    // Because this is a hierarchical timing wheel, removal must search every
+    // level. In practice the cost is small because deletions are infrequent.
     for (auto& wheel : wheels_) {
         for (auto& slot : wheel) {
             auto it = std::find(slot.begin(), slot.end(), timer.id);
@@ -274,11 +276,11 @@ void TimerManager::processTick() {
     tickCount_++;
     uint32_t slotIndex = tickCount_ & WHEEL_MASK;
 
-    // 处理第一层时间轮的当前槽
+    // Process the current slot of the first-level wheel
     processSlot(0, slotIndex);
 
-    // 检查是否需要降级
-    // 每当低8位全为0时，检查上一层
+    // Check whether cascading is needed
+    // Whenever the low 8 bits are all zero, check the next higher level
     if (slotIndex == 0) {
         for (uint32_t level = 1; level < WHEEL_COUNT; ++level) {
             uint32_t checkIndex = (tickCount_ >> (level * WHEEL_BITS)) & WHEEL_MASK;
@@ -293,7 +295,8 @@ void TimerManager::processTick() {
 }
 
 size_t TimerManager::processSlot(uint32_t level, uint32_t slot) {
-    // 先整桶摘出（加锁），回调内 schedule/cancel 不破坏桶结构
+    // Detach the whole bucket first (under lock) so schedule/cancel inside
+    // callbacks cannot corrupt the bucket structure
     std::vector<TimerId> toProcess;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -306,21 +309,25 @@ size_t TimerManager::processSlot(uint32_t level, uint32_t slot) {
 
     size_t count = 0;
     for (TimerId timerId : toProcess) {
-        // 回调参数拷出（加锁，仅拷贝不持 map 引用跨回调窗口——回调内
-        // killTimer 可 erase 致悬空，audit P0#2）；TimerDesc 值拷贝，
-        // 闭包/接口指针在锁外触发期不指向容器。
+        // Copy out the callback parameters (under lock; copy only, never hold a
+        // map reference across the callback window -- a killTimer inside the
+        // callback could erase it and leave a dangling reference, audit P0#2).
+        // TimerDesc is copied by value so no closure/interface pointer points
+        // into the container while firing outside the lock.
         TimerDesc desc;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = timers_.find(timerId);
             if (it == timers_.end()) {
-                continue;  // 定时器已被删除
+                continue;  // Timer was already deleted
             }
             desc = it->second;
         }
 
-        // 锁外触发（参照 modules/base TimerWheel fire_slot 出锁范式，删除
-        // 原 executeTimer 的 unlock/lock 手法——原实现 unlock 未持有的锁 UB）
+        // Fire outside the lock (following the modules/base TimerWheel
+        // fire_slot pattern of leaving the lock; drop the old executeTimer
+        // unlock/lock trick -- the old code unlocked a mutex it did not hold,
+        // which is undefined behavior)
         try {
             if (desc.callback) {
                 desc.callback(desc.id, desc.userData);
@@ -328,13 +335,14 @@ size_t TimerManager::processSlot(uint32_t level, uint32_t slot) {
                 desc.interfaceCb->onTimer(desc.id);
             }
         } catch (...) {
-            // 捕获回调中的异常，防止影响定时器系统
+            // Swallow callback exceptions so they cannot affect the timer system
         }
         count++;
 
-        // 回调后按 id 重查推进 repeat（加锁）：回调内 killTimer(timerId) 已
-        // 删条目 → 不再重插（尊重回调自停）；仍在 → 递减并按 repeat 决定
-        // 重插/终结。
+        // After the callback, re-look up by id and advance repeat (under lock):
+        // if the callback called killTimer(timerId) the entry is gone, so do not
+        // re-insert (respect a callback's self-stop); otherwise decrement and
+        // decide between re-insertion and termination based on repeat.
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = timers_.find(timerId);
         if (it == timers_.end()) {
@@ -345,10 +353,10 @@ size_t TimerManager::processSlot(uint32_t level, uint32_t slot) {
             timer.repeat--;
         }
         if (timer.repeat == 0) {
-            // 单次定时器或重复次数用完
+            // One-shot timer or repeat count exhausted
             timers_.erase(it);
         } else {
-            // 重新添加到时间轮
+            // Re-add to the timing wheel
             addToWheel(timer);
         }
     }
@@ -361,8 +369,9 @@ void TimerManager::cascadeTimer(uint32_t level) {
         return;
     }
 
-    // 整桶摘出再逐项重排（加锁：并发 setTimer/killTimer 与 processTick 同访
-    // wheels_/timers_ 的竞态，audit P0#2 一并封口）
+    // Detach the whole bucket, then rearrange items one by one (under lock:
+    // this also closes the race where concurrent setTimer/killTimer and
+    // processTick both access wheels_/timers_, audit P0#2)
     std::vector<TimerId> toCascade;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -381,9 +390,9 @@ void TimerManager::cascadeTimer(uint32_t level) {
             continue;
         }
 
-        // 计算在低层时间轮中的新位置
-        // 这里简化处理：直接重新添加
-        // 实际应该计算剩余时间
+        // Compute the new position in the lower-level wheel
+        // Simplified here: just re-add directly
+        // In reality the remaining time should be computed
         addToWheel(it->second);
     }
 }

@@ -1,9 +1,12 @@
-// Guild/Party 最小 CRUD 单测（P2-4，P2 出口判据④）。
+// Minimal Guild/Party CRUD unit tests (P2-4, P2 exit criterion 4).
 //
-// 覆盖（improvement-plan P2-4 口径）：
-//   1. Guild：创建/加入/退出/解散/会长转让 + 满员/重复/会长保护拒绝面；
-//   2. Party：创建/加入/退队/踢人/解散 + 队长移交（退队自动移交最早成员）；
-//   3. Manager：双唯一裁决（guild id/name；party id）、空队回收、越权拒绝。
+// Coverage (improvement-plan P2-4 contract):
+//   1. Guild: create/join/leave/disband/leader transfer + full/duplicate/
+//      leader-protection rejection surfaces;
+//   2. Party: create/join/leave/kick/disband + leader handover (leaving
+//      automatically hands over to the earliest member);
+//   3. Manager: dual uniqueness rulings (guild id/name; party id), empty-party
+//      reclamation, unauthorized-operation rejection.
 
 #include "apollo/game/social/guild.hpp"
 #include "apollo/game/social/party.hpp"
@@ -71,7 +74,8 @@ bool test_guild_manager_uniqueness_and_disband() {
     TEST_ASSERT(mgr.guild_count() == 0 && mgr.find(1) == nullptr, "解散即销毁");
     TEST_ASSERT(!mgr.disband(1, 100), "重复解散拒绝");
 
-    // 尾段下标回填（多会删除中间会后的索引一致性）
+    // Tail index backfill (index consistency after deleting a middle guild
+    // among several)
     mgr.create(10, "甲", 1);
     mgr.create(11, "乙", 2);
     mgr.create(12, "丙", 3);
@@ -103,7 +107,8 @@ bool test_party_crud_and_leader_handover() {
 
     TEST_ASSERT(p->leave(102), "队长退队");
     TEST_ASSERT(p->member_count() == 0 && p->empty(), "空队");
-    // 首位成员即队长的移交路径：重建一队验证
+    // Handover path where the first member is the leader: verify with a
+    // freshly created party
     auto* q = mgr.create(2, 200);
     TEST_ASSERT(q != nullptr, "重建队列");
     TEST_ASSERT(q->add_member(201) && q->add_member(202), "纳新");
@@ -123,7 +128,7 @@ bool test_party_manager_rules() {
     TEST_ASSERT(mgr.disband(1, 100), "队长解散");
     TEST_ASSERT(mgr.party_count() == 0, "回收");
 
-    // 尾段下标回填
+    // Tail index backfill
     mgr.create(10, 1);
     mgr.create(11, 2);
     mgr.create(12, 3);

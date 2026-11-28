@@ -1,20 +1,20 @@
-// cell 执行进程注册端到端（L101 注册首切片；契约 960/961）：
-//   lifecycle：首注册受理（回带管理代次 + 确认 cell_id，自报面入表）→
-//   同 ID 同代次重注册幂等刷新（自报面更新、登记数不变）→ 新代次替换
-//   （重启换代）→ 旧代次拒绝（stale 不可覆盖，登记保持新代次）→ 第二
-//   cell 并存；
-//   invalid：cell_id=0 / start_epoch=0 显式驳回（code 4，不入表），
-//   request_id=0 保留（无回执无登记）；
-//   malformed：残帧拒收计数（注册表不触碰，拒收不堵链路）。
-// 断言事实源：961 回执内容 + WorldApp 注册表观测面（日志不算）。
-// 服务端 gameLoop 自泵，本线程泵客户端（同 test_world_drain 惯例）。
-// 无 GTest，plain-assert + main 汇总。
+// End-to-end cell executor process registration (L101 first registration slice; contracts 960/961):
+//   lifecycle: first registration admitted (reply echoes the management epoch + confirms cell_id, self-reported face enters the table) ->
+//   same-ID same-epoch re-registration is an idempotent refresh (self-report updated, registration count unchanged) -> new epoch replaces
+//   (restart generation change) -> stale epoch rejected (stale cannot overwrite, registration keeps the new epoch) -> a second
+//   cell coexists;
+//   invalid: cell_id=0 / start_epoch=0 explicitly rejected (code 4, not entered into the table),
+//   request_id=0 reserved (no receipt, no registration);
+//   malformed: truncated frames rejected and counted (registry untouched, rejection does not stall the link).
+// Source of truth for assertions: 961 receipt contents + the WorldApp registry observation face (logs do not count).
+// The server gameLoop pumps itself; this thread pumps the client (same convention as test_world_drain).
+// No GTest: plain asserts with a main() rollup.
 #include "world_app/world_app.hpp"
 #include "world_app/cell_register_client.hpp"
 #include "world_app/m1_link_server.hpp"
 #include "apollo/protocol/messages.hpp"
 #include "apollo/protocol/codec.hpp"
-#include "cell_host.hpp"  // cell_test::CellHost（D24 时间线例：真执行端装配）
+#include "cell_host.hpp"  // cell_test::CellHost (D24 timeline example: real executor assembly)
 #include "apollo/net/link/link_manager.hpp"
 #include "apollo/net/link/route_json.hpp"
 #include "apollo/net/linktrace/envelope.hpp"
@@ -41,7 +41,7 @@ namespace {
 namespace link = apollo::net::link;
 namespace wire = apollo::net::wire;
 namespace trace = apollo::net::trace;
-namespace protocol = apollo::protocol;  // D24 时间线例：意图帧构造（同 test_cell_app 惯例）
+namespace protocol = apollo::protocol;  // D24 timeline example: intent frame construction (same convention as test_cell_app)
 using namespace std::chrono_literals;
 using world_app::WorldApp;
 using world_app::WorldAppConfig;
@@ -78,7 +78,7 @@ std::uint64_t now_ms() {
             .count());
 }
 
-// 961 回执账（cell dispatcher 写；register_roundtrip 读取；测试串行，指针注入）。
+// 961 receipt ledger (written by the cell dispatcher; read by register_roundtrip; tests are serial, injected by pointer).
 struct RegisterReply {
     bool accepted = false;
     std::int32_t code = 0;
@@ -90,7 +90,7 @@ struct RegisterReply {
 std::mutex g_replies_mutex;
 std::map<std::uint64_t, RegisterReply>* g_replies = nullptr;
 
-// 962 分配账（同上惯例：dispatcher 写 / 断言读，指针注入 + 串行）。
+// 962 assignment ledger (same convention as above: dispatcher writes / asserts read; pointer injection + serial).
 struct SpaceAssignFrame {
     std::uint64_t version = 0;
     std::uint64_t management_epoch = 0;
@@ -100,7 +100,7 @@ struct SpaceAssignFrame {
 std::mutex g_assigns_mutex;
 std::map<std::uint64_t, SpaceAssignFrame>* g_assigns = nullptr;  // space_id → frame
 
-// 966 缩容回执账（同上惯例：dispatcher 写 / 断言读，指针注入 + 串行）。
+// 966 retire receipt ledger (same convention as above: dispatcher writes / asserts read; pointer injection + serial).
 struct RetireReply {
     bool accepted = false;
     std::int32_t code = 0;
@@ -111,7 +111,7 @@ struct RetireReply {
 std::mutex g_retire_replies_mutex;
 std::map<std::uint64_t, RetireReply>* g_retire_replies = nullptr;
 
-// 971 动态创建分配回执账（同上惯例：dispatcher 写 / 断言读，指针注入 + 串行）。
+// 971 dynamic-create assignment receipt ledger (same convention as above: dispatcher writes / asserts read; pointer injection + serial).
 struct SpaceCreateReply {
     std::uint64_t space_id = 0;
     std::uint64_t cell_id = 0;
@@ -120,8 +120,8 @@ struct SpaceCreateReply {
 std::mutex g_space_create_replies_mutex;
 std::map<std::uint64_t, SpaceCreateReply>* g_space_create_replies = nullptr;
 
-// cell 侧投影：cell→World M1 控制受理面（裸 960 上行，961 按 request_id
-// 收账）。peer 自报名 = 链路名（服务端按名回链路与记入注册表）。
+// Cell-side projection: the cell->World M1 control admission face (raw 960 uplink, 961 booked by request_id
+// there). peer self-name = link name (the server replies over the link by name and records it in the registry).
 struct CellEnd {
     std::unique_ptr<link::RouteTable> table;
     std::unique_ptr<link::LinkManager> manager;
@@ -177,7 +177,7 @@ struct CellEnd {
                                        (*g_replies)[request_id] = std::move(r);
                                    }
                                });
-        // 962 分配（World 推；test_cell_space_assignment 断言面）
+        // 962 assignment (World pushes; assertion face of test_cell_space_assignment)
         dispatcher.set_handler(kSpaceAssignId,
                                [](std::uint16_t, const std::uint8_t* data,
                                   std::size_t size) {
@@ -201,7 +201,7 @@ struct CellEnd {
                                        (*g_assigns)[space_id] = f;
                                    }
                                });
-        // 966 缩容回执（World 回；test_cell_retire_management_command 断言面）
+        // 966 retire receipt (World replies; assertion face of test_cell_retire_management_command)
         dispatcher.set_handler(kRetireReplyId,
                                [](std::uint16_t, const std::uint8_t* data,
                                   std::size_t size) {
@@ -227,7 +227,7 @@ struct CellEnd {
                                        (*g_retire_replies)[request_id] = std::move(r);
                                    }
                                });
-        // 971 动态创建分配回执（World 回；test_cell_space_create_dynamic 断言面）
+        // 971 dynamic-create assignment receipt (World replies; assertion face of test_cell_space_create_dynamic)
         dispatcher.set_handler(kSpaceCreateReplyId,
                                [](std::uint16_t, const std::uint8_t* data,
                                   std::size_t size) {
@@ -251,8 +251,8 @@ struct CellEnd {
                                        (*g_space_create_replies)[request_id] = r;
                                    }
                                });
-        // 932 意图转发接收（多 cell 路由测试；World→cell 原样转发）——
-        // 记录原始 packed payload，测试侧解包断言路由目标。
+        // 932 intent-forwarding reception (multi-cell routing test; World forwards to the cell verbatim) --
+        // records the raw packed payload; the test side unpacks it and asserts the routing target.
         dispatcher.set_handler(kIntentEnvelopeId,
                                [this](std::uint16_t, const std::uint8_t* data,
                                       std::size_t size) {
@@ -294,7 +294,7 @@ struct CellEnd {
                == link::SendCode::kAccepted;
     }
 
-    // 残帧：合法 960 载荷截断（decode 必败 → 服务端拒收计数）。
+    // Truncated frame: a valid 960 payload cut short (decode must fail -> server rejection counter).
     bool send_truncated_register(std::uint64_t request_id) {
         std::vector<wire::FieldValue> f(11);
         f[0].integer = static_cast<std::int64_t>(request_id);
@@ -312,14 +312,14 @@ struct CellEnd {
         if (!wire::encode_payload(kRegisterRequestId, f, payload)) {
             return false;
         }
-        payload.resize(payload.size() / 2);  // 截断 → decode 失败
+        payload.resize(payload.size() / 2);  // truncated -> decode fails
         return manager->link("world")
                    ->send(kRegisterRequestId, payload.data(), payload.size(),
                           link::SendClass::kReliable)
                == link::SendCode::kAccepted;
     }
 
-    // 旧版 960 帧（10 字段，无 credential 第 11 字段）：向后兼容线格式。
+    // Legacy 960 frame (10 fields, no 11th credential field): backward-compatible wire format.
     bool send_register_legacy_10(std::uint64_t request_id, std::uint64_t cell_id,
                                  std::uint64_t start_epoch, const std::string& host,
                                  std::int32_t port, std::int32_t capabilities,
@@ -346,7 +346,7 @@ struct CellEnd {
                == link::SendCode::kAccepted;
     }
 
-    // 963 缩容命令（fleetctl 同口；op 字面量 = 963 契约词汇 1=begin 2=cancel）。
+    // 963 retire command (same entry point as fleetctl; op literals = 963 contract vocabulary 1=begin 2=cancel).
     bool send_retire(std::uint64_t request_id, std::int32_t op,
                      std::uint64_t cell_id) {
         std::vector<wire::FieldValue> f(3);
@@ -363,7 +363,7 @@ struct CellEnd {
                == link::SendCode::kAccepted;
     }
 
-    // 残帧：合法 963 载荷截断（decode 必败 → 服务端拒收计数）。
+    // Truncated frame: a valid 963 payload cut short (decode must fail -> server rejection counter).
     bool send_truncated_retire(std::uint64_t request_id) {
         std::vector<wire::FieldValue> f(3);
         f[0].integer = static_cast<std::int64_t>(request_id);
@@ -373,14 +373,14 @@ struct CellEnd {
         if (!wire::encode_payload(kRetireRequestId, f, payload)) {
             return false;
         }
-        payload.resize(payload.size() / 2);  // 截断 → decode 失败
+        payload.resize(payload.size() / 2);  // truncated -> decode fails
         return manager->link("world")
                    ->send(kRetireRequestId, payload.data(), payload.size(),
                           link::SendClass::kReliable)
                == link::SendCode::kAccepted;
     }
 
-    // 970 动态创建命令（fleetctl 同口；L134 动态创建分配路径批）。
+    // 970 dynamic-create command (same entry point as fleetctl; L134 dynamic-create assignment path batch).
     bool send_space_create(std::uint64_t request_id, std::uint64_t cell_id) {
         std::vector<wire::FieldValue> f(2);
         f[0].integer = static_cast<std::int64_t>(request_id);
@@ -395,7 +395,7 @@ struct CellEnd {
                == link::SendCode::kAccepted;
     }
 
-    // 967 自报（对账批B）：已应用归属视图逐 Space 一帧。
+    // 967 self-report (reconciliation batch B): one frame per Space for the applied ownership view.
     bool send_space_report(std::uint64_t request_id, std::uint64_t cell_id,
                            std::uint64_t start_epoch, std::uint64_t space_id,
                            std::uint64_t applied_version,
@@ -417,8 +417,8 @@ struct CellEnd {
                == link::SendCode::kAccepted;
     }
 
-    // 932 internal_envelope 上行（多 cell 路由测试）：pack 产物直接发 World
-    //（send 自封 u16 信封）。
+    // 932 internal_envelope uplink (multi-cell routing test): the pack output is sent directly to World
+    // (send wraps it in a u16 envelope itself).
     bool send_envelope(const std::vector<std::uint8_t>& packed) {
         auto* link = manager->link("world");
         if (link == nullptr) {
@@ -428,7 +428,7 @@ struct CellEnd {
                           link::SendClass::kReliable) == link::SendCode::kAccepted;
     }
 
-    // 收到的 932 转发计数（World→cell 路由测试断言面；串行泵读）。
+    // Received 932 forwarding count (assertion face of the World->cell routing test; read under serial pumping).
     std::size_t envelope_count() const {
         std::lock_guard<std::mutex> lock(envelope_mutex_);
         return received_envelopes_.size();
@@ -439,7 +439,7 @@ struct CellEnd {
         received_envelopes_.clear();
         return n;
     }
-    // 解包路由提示（最近转发；cell 执行端语义 = unpack_envelope 原样）。
+    // Unpacked routing hints (most recent forward; cell executor semantics = unpack_envelope verbatim).
     bool last_envelope_hints(std::uint64_t& space_id, std::uint64_t& cell_id) const {
         std::lock_guard<std::mutex> lock(envelope_mutex_);
         if (received_envelopes_.empty()) {
@@ -459,8 +459,8 @@ struct CellEnd {
     std::vector<std::vector<std::uint8_t>> received_envelopes_;
 };
 
-// 960 单发 + 961 等（request_id 关联；服务端 gameLoop 自泵，本线程泵客户端）。
-// 期望无回执的用例（request_id=0 保留）靠 timeout 判负。
+// One 960 shot + wait for 961 (correlated by request_id; the server gameLoop pumps itself, this thread pumps the client).
+// Cases expecting no receipt (reserved request_id=0) are judged failed by timeout.
 bool register_roundtrip(CellEnd& cell, std::uint64_t request_id, std::uint64_t cell_id,
                         std::uint64_t start_epoch, const std::string& host,
                         std::int32_t port, std::int32_t capabilities, std::int32_t load,
@@ -489,8 +489,8 @@ bool register_roundtrip(CellEnd& cell, std::uint64_t request_id, std::uint64_t c
     return false;
 }
 
-// 963 单发 + 966 等（request_id 关联；服务端 gameLoop 自泵，本线程泵客户端）。
-// 期望无回执的用例（request_id=0 保留）靠 timeout 判负。
+// One 963 shot + wait for 966 (correlated by request_id; the server gameLoop pumps itself, this thread pumps the client).
+// Cases expecting no receipt (reserved request_id=0) are judged failed by timeout.
 bool retire_roundtrip(CellEnd& cell, std::uint64_t request_id, std::int32_t op,
                       std::uint64_t cell_id, RetireReply& out, int timeout_ms = 5000) {
     if (!cell.send_retire(request_id, op, cell_id)) {
@@ -513,7 +513,7 @@ bool retire_roundtrip(CellEnd& cell, std::uint64_t request_id, std::int32_t op,
     return false;
 }
 
-// 970 单发 + 971 等（request_id 关联；服务端 gameLoop 自泵，本线程泵客户端）。
+// One 970 shot + wait for 971 (correlated by request_id; the server gameLoop pumps itself, this thread pumps the client).
 bool space_create_roundtrip(CellEnd& cell, std::uint64_t request_id,
                             std::uint64_t cell_id, SpaceCreateReply& out,
                             int timeout_ms = 5000) {
@@ -537,9 +537,9 @@ bool space_create_roundtrip(CellEnd& cell, std::uint64_t request_id,
     return false;
 }
 
-// 服务端壳：WorldApp（m1Port 0 内核分配；档案宿主已迁 base）。
-// m1AuthorityEpoch = 管理代次注入（§5.7 透传；961 回带断言面）。
-// fixed_m1_port 非 0 = 绑定该端口（重启同址——失联冻结/重拨例用；0 = 内核分配）。
+// Server shell: WorldApp (m1Port 0 = kernel-assigned; the journal host has moved to base).
+// m1AuthorityEpoch = management epoch injection (§5.7 pass-through; echoed in 961, assertion face).
+// fixed_m1_port non-zero = bind that port (restart at the same address -- used by the link-loss freeze / redial examples; 0 = kernel-assigned).
 struct WorldEnd {
     WorldAppConfig config;
     std::unique_ptr<WorldApp> world;
@@ -574,8 +574,8 @@ struct WorldEnd {
     }
 };
 
-// 拨装：cell（960 控制面）拨 WorldApp M1 端点并等待链路 up。自报名可配
-//（多 cell 并存用例必配不同名——同名双活竞态归 L101 旧执行端隔离批）。
+// Dial-and-wire: the cell (960 control plane) dials the WorldApp M1 endpoint and waits for the link to come up. The self name is configurable
+// (multi-cell coexistence cases must use distinct names -- the duplicate-name dual-active race belongs to the L101 stale-executor isolation batch).
 bool dial_cell(WorldEnd& server, CellEnd& cell, const char* self_name = "cell-x") {
     if (!cell.start(server.world->m1Link().listenPort(), self_name)) {
         return false;
@@ -591,7 +591,7 @@ bool dial_cell(WorldEnd& server, CellEnd& cell, const char* self_name = "cell-x"
     return true;
 }
 
-// ---------- lifecycle：代次规则（同代次幂等 / 新代次替换 / 旧代次拒）----------
+// ---------- lifecycle: epoch rules (same-epoch idempotent / new-epoch replace / stale-epoch reject) ----------
 
 bool test_cell_register_lifecycle() {
     std::cout << "Running: test_cell_register_lifecycle..." << std::endl;
@@ -602,7 +602,7 @@ bool test_cell_register_lifecycle() {
     CellEnd cell;
     TEST_ASSERT(dial_cell(server, cell), "cell dialed");
 
-    // 首注册：受理 + 回带管理代次 + 确认 cell_id
+    // First registration: admitted + management epoch echoed back + cell_id confirmed
     RegisterReply r;
     TEST_ASSERT(register_roundtrip(cell, 9001, 7, 1, "127.0.0.1", 9201, 1, 30, 0, true,
                                    r),
@@ -624,7 +624,7 @@ bool test_cell_register_lifecycle() {
     TEST_ASSERT(reg->registered_at_ms != 0, "registered_at recorded");
     TEST_ASSERT(reg->peer == "cell-x", "peer recorded");
 
-    // 同代次重注册：幂等刷新（自报面更新，登记数不变，代次不变）
+    // Same-epoch re-registration: idempotent refresh (self-report updated, registration count unchanged, epoch unchanged)
     TEST_ASSERT(register_roundtrip(cell, 9002, 7, 1, "127.0.0.1", 9201, 1, 55, 1, false,
                                    r),
                 "same-epoch reply arrived");
@@ -639,7 +639,7 @@ bool test_cell_register_lifecycle() {
     TEST_ASSERT(reg->drain_state == 1, "drain refreshed");
     TEST_ASSERT(!reg->ready, "ready refreshed");
 
-    // 新代次替换（重启换代）
+    // New epoch replaces (restart generation change)
     TEST_ASSERT(register_roundtrip(cell, 9003, 7, 3, "127.0.0.1", 9201, 1, 10, 0, true,
                                    r),
                 "new-epoch reply arrived");
@@ -648,7 +648,7 @@ bool test_cell_register_lifecycle() {
     reg = server.world->find_cell_registration(7);
     TEST_ASSERT(reg != nullptr && reg->start_epoch == 3, "epoch replaced");
 
-    // 旧代次拒绝：不可覆盖新登记（代次与自报面均保持）
+    // Stale epoch rejected: cannot overwrite the new registration (epoch and self-report both preserved)
     TEST_ASSERT(register_roundtrip(cell, 9004, 7, 2, "10.0.0.9", 9999, 9, 99, 2, false,
                                    r),
                 "stale reply arrived");
@@ -660,7 +660,7 @@ bool test_cell_register_lifecycle() {
     TEST_ASSERT(reg != nullptr && reg->load == 10, "load not overwritten");
     TEST_ASSERT(reg != nullptr && reg->host == "127.0.0.1", "host not overwritten");
 
-    // 第二 cell 并存
+    // Second cell coexists
     TEST_ASSERT(register_roundtrip(cell, 9005, 8, 1, "127.0.0.1", 9202, 2, 0, 0, false,
                                    r),
                 "second cell reply arrived");
@@ -675,7 +675,7 @@ bool test_cell_register_lifecycle() {
     return true;
 }
 
-// ---------- invalid：身份/代次非法显式驳回；request_id=0 保留 ----------
+// ---------- invalid: illegal identity/epoch explicitly rejected; request_id=0 reserved ----------
 
 bool test_cell_register_invalid_and_reserved() {
     std::cout << "Running: test_cell_register_invalid_and_reserved..." << std::endl;
@@ -686,14 +686,14 @@ bool test_cell_register_invalid_and_reserved() {
     CellEnd cell;
     TEST_ASSERT(dial_cell(server, cell), "cell dialed");
 
-    // request_id = 0 保留：无回执、无登记（500ms 窗口判负）
+    // request_id = 0 reserved: no receipt, no registration (500ms window judges failure)
     RegisterReply r;
     TEST_ASSERT(!register_roundtrip(cell, 0, 9, 1, "127.0.0.1", 9201, 1, 10, 0, true, r,
                                     world_app::contract_compat_projection(), "", 500),
                 "request_id 0 silent");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "no registration");
 
-    // cell_id = 0：显式驳回（逻辑 ID 缺位——PID/IP 不当身份）
+    // cell_id = 0: explicitly rejected (logical ID missing -- PID/IP are not an identity)
     TEST_ASSERT(register_roundtrip(cell, 9006, 0, 1, "127.0.0.1", 9201, 1, 10, 0, true,
                                    r),
                 "invalid cell_id reply arrived");
@@ -701,7 +701,7 @@ bool test_cell_register_invalid_and_reserved() {
     TEST_ASSERT(r.code == world_app::kCellRegisterRejectedInvalid, "invalid code");
     TEST_ASSERT(r.detail.find("invalid") != std::string::npos, "invalid detail");
 
-    // start_epoch = 0：显式驳回（代次缺位）
+    // start_epoch = 0: explicitly rejected (epoch missing)
     TEST_ASSERT(register_roundtrip(cell, 9007, 9, 0, "127.0.0.1", 9201, 1, 10, 0, true,
                                    r),
                 "invalid epoch reply arrived");
@@ -717,7 +717,7 @@ bool test_cell_register_invalid_and_reserved() {
     return true;
 }
 
-// ---------- malformed：残帧拒收计数（注册表不触碰，拒收不堵链路）----------
+// ---------- malformed: truncated frames rejected and counted (registry untouched, rejection does not stall the link) ----------
 
 bool test_cell_register_malformed_rejected() {
     std::cout << "Running: test_cell_register_malformed_rejected..." << std::endl;
@@ -743,7 +743,7 @@ bool test_cell_register_malformed_rejected() {
     TEST_ASSERT(server.world->registered_cell_count() == 0, "registry untouched");
     TEST_ASSERT(server.world->find_cell_registration(5) == nullptr, "no ghost cell");
 
-    // 拒收后续照常受理（拒收不堵链路）
+    // Admissions continue normally after a rejection (rejection does not stall the link)
     RegisterReply r;
     TEST_ASSERT(register_roundtrip(cell, 9501, 6, 1, "127.0.0.1", 9201, 1, 5, 0, true,
                                    r),
@@ -756,7 +756,7 @@ bool test_cell_register_malformed_rejected() {
     return true;
 }
 
-// ---------- production client：真 CellRegisterClient 拨装注册 + 重拨幂等 ----------
+// ---------- production client: real CellRegisterClient dial-and-wire registration + idempotent redial ----------
 
 template <typename Pred>
 bool wait_until(Pred&& done, int timeout_ms) {
@@ -782,10 +782,10 @@ bool test_production_client_registers_and_redials() {
     cfg.advertise_port = 8801;
     cfg.start_epoch = 5;
     cfg.route_json = kRouteJson;
-    cfg.heartbeat_ms = 0;  // 0 = 关（仅 kUp 跃迁单发形态由本例钉住；心跳归下一例）
+    cfg.heartbeat_ms = 0;  // 0 = off (this example pins only the kUp-transition single-shot form; heartbeats belong to the next one)
     auto client = world_app::makeCellRegisterClient(cfg);
     TEST_ASSERT(client->start(), "client started");
-    // 服务端 gameLoop 自泵受理，本线程泵客户端（同 test_world_drain 惯例）。
+    // The server gameLoop pumps admissions itself; this thread pumps the client (same convention as test_world_drain).
     TEST_ASSERT(wait_until([&] {
                     client->pump(now_ms());
                     return server.world->find_cell_registration(42) != nullptr
@@ -794,7 +794,7 @@ bool test_production_client_registers_and_redials() {
                 "first registration roundtrip");
     TEST_ASSERT(client->linkUp(), "client link up");
 
-    // 回执记账：受理裁决原样显形（码/管理代次/确认 ID）
+    // Receipt ledger: the admission verdict surfaces verbatim (code / management epoch / confirmed ID)
     const auto st = client->state();
     TEST_ASSERT(st.sent, "request sent");
     TEST_ASSERT(st.accepted, "accepted");
@@ -803,7 +803,7 @@ bool test_production_client_registers_and_redials() {
     TEST_ASSERT(st.assigned_cell_id == 42, "cell id confirmed");
     TEST_ASSERT(st.attempts == 1 && st.replies == 1, "attempt/reply counted once");
 
-    // World 端注册表：自报面 + peer 自报名入表
+    // World-side registry: self-reported face + peer self name recorded in the table
     const auto* reg = server.world->find_cell_registration(42);
     TEST_ASSERT(reg != nullptr, "registry entry");
     TEST_ASSERT(reg->start_epoch == 5, "epoch recorded");
@@ -813,7 +813,7 @@ bool test_production_client_registers_and_redials() {
     TEST_ASSERT(reg->peer == "cell-42", "peer self name recorded");
     TEST_ASSERT(server.world->registered_cell_count() == 1, "one registration");
 
-    // 重拨（断链重建，同代次）→ 幂等刷新 code 2；自报排空态随行更新
+    // Redial (reconnect after link loss, same epoch) -> idempotent refresh code 2; the self-reported drain state travels along and updates
     client->setReportedDrainState(1);
     client->stop();
     TEST_ASSERT(client->start(), "client re-dialed");
@@ -831,9 +831,9 @@ bool test_production_client_registers_and_redials() {
     TEST_ASSERT(reg != nullptr && reg->start_epoch == 5, "epoch unchanged");
     TEST_ASSERT(server.world->registered_cell_count() == 1, "count unchanged");
 
-    // 新代次重拨（重启换代语义：旧进程先退，新进程换代注册）→ 替换 code 1。
-    // 旧客户端必须先 stop——双活同名 peer（同 cell-42 两链）不是本例语义，
-    // 同名链路替换竞态归 L101 旧执行端隔离批。
+    // New-epoch redial (restart generation semantics: the old process exits first, the new process registers with a new epoch) -> replace code 1.
+    // The old client must stop first -- dual-active peers with the same name (two links for the same cell-42) are not this example's semantics;
+    // the same-name link replacement race belongs to the L101 stale-executor isolation batch.
     client->stop();
     cfg.start_epoch = 6;
     auto client2 = world_app::makeCellRegisterClient(cfg);
@@ -857,7 +857,7 @@ bool test_production_client_registers_and_redials() {
 
 bool test_production_client_invalid_config() {
     std::cout << "Running: test_production_client_invalid_config..." << std::endl;
-    // cell_id 缺位 = 装配拒绝
+    // Missing cell_id = assembly rejection
     world_app::CellRegisterConfig bad;
     bad.world_host = "127.0.0.1";
     bad.world_port = 9;
@@ -869,7 +869,7 @@ bool test_production_client_invalid_config() {
     const auto st = client->state();
     TEST_ASSERT(!st.sent && st.attempts == 0, "nothing sent");
 
-    // 路由表缺位 = 装配拒绝
+    // Missing route table = assembly rejection
     world_app::CellRegisterConfig bad2 = bad;
     bad2.cell_id = 1;
     bad2.route_json.clear();
@@ -880,22 +880,22 @@ bool test_production_client_invalid_config() {
     return true;
 }
 
-// ---------- heartbeat + expiry：心跳续活 / 停发过期摘除 / 过期后重注册 ----------
-// World 过期窗 cellExpiryMs = 服务端单方裁决注册表存活（last-heard = 每次
-// 受理刷新的 registered_at_ms）；心跳 = 周期 960 走幂等刷新路径（兼作 961
-// 回执丢失重试）。过期 = 整条移除；代次水位（本进程曾受理的最高代次）
-// 保留——旧代次复活拒 code 3、同代次复活仍首注册（隔离切片见
-// test_stale_epoch_watermark_isolation）；持久墓碑随管理日志批。
+// ---------- heartbeat + expiry: heartbeats keep alive / silence expires and removes / re-registration after expiry ----------
+// World expiry window cellExpiryMs = the server unilaterally adjudicates registry liveness (last-heard = the registered_at_ms refreshed by every
+// admission); a heartbeat = periodic 960 taking the idempotent-refresh path (doubling as the 961
+// lost-receipt retry). Expiry = remove the whole entry; the epoch watermark (the highest epoch this process has ever admitted)
+// is kept -- a stale-epoch resurrection is rejected code 3, a same-epoch resurrection is still admitted as first registration (isolation slice in
+// test_stale_epoch_watermark_isolation); persistent tombstones follow the management journal batch.
 
 bool test_cell_heartbeat_and_expiry() {
     std::cout << "Running: test_cell_heartbeat_and_expiry..." << std::endl;
     WorldEnd server;
-    server.config.cellExpiryMs = 150;  // 测试窗（生产默认 30000）
+    server.config.cellExpiryMs = 150;  // test window (production default 30000)
     TEST_ASSERT(server.start(115), "world started with M1 port");
     std::map<std::uint64_t, RegisterReply> replies;
     g_replies = &replies;
 
-    // 阶段 1：裸 960 注册后停发 → 过期窗内整条摘除
+    // Phase 1: register via raw 960 then go silent -> whole entry removed within the expiry window
     CellEnd cell;
     TEST_ASSERT(dial_cell(server, cell), "cell dialed");
     RegisterReply r;
@@ -903,21 +903,21 @@ bool test_cell_heartbeat_and_expiry() {
                 "register accepted");
     TEST_ASSERT(r.code == world_app::kCellRegisterAccepted, "code accepted");
     TEST_ASSERT(server.world->registered_cell_count() == 1, "one registration");
-    // 停发（不再泵不再发 960），等过期窗 + 清扫拍（服务端 gameLoop 自泵）
+    // Silence (no more pumping, no more 960 sends), wait out the expiry window + a sweep tick (the server gameLoop pumps itself)
     TEST_ASSERT(wait_until([&] {
                     return server.world->find_cell_registration(7) == nullptr;
                 }, 3000),
                 "expired entry removed");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "registry empty");
 
-    // 过期后同代次重注册 → 首注册受理（登记忘却；同代次=水位不拦，见隔离切片）
+    // Same-epoch re-registration after expiry -> admitted as first registration (registration forgotten; same-epoch = the watermark does not block, see the isolation slice)
     TEST_ASSERT(register_roundtrip(cell, 9602, 7, 1, "127.0.0.1", 9201, 1, 10, 0, true, r),
                 "re-register after expiry reply arrived");
     TEST_ASSERT(r.accepted && r.code == world_app::kCellRegisterAccepted,
                 "re-register after expiry = fresh admission");
     TEST_ASSERT(server.world->registered_cell_count() == 1, "re-registered");
 
-    // 阶段 2：生产客户端周期心跳 > 过期窗持续续活
+    // Phase 2: production client periodic heartbeats > expiry window keep it alive continuously
     world_app::CellRegisterConfig cfg;
     cfg.world_host = "127.0.0.1";
     cfg.world_port = server.world->m1Link().listenPort();
@@ -926,7 +926,7 @@ bool test_cell_heartbeat_and_expiry() {
     cfg.advertise_port = 8801;
     cfg.start_epoch = 5;
     cfg.route_json = kRouteJson;
-    cfg.heartbeat_ms = 40;  // 测试窗（生产默认 5000；0 = 关 = 仅跃迁单发形态）
+    cfg.heartbeat_ms = 40;  // test window (production default 5000; 0 = off = transition single-shot form only)
     auto client = world_app::makeCellRegisterClient(cfg);
     TEST_ASSERT(client->start(), "heartbeat client started");
     TEST_ASSERT(wait_until([&] {
@@ -935,7 +935,7 @@ bool test_cell_heartbeat_and_expiry() {
                 }, 5000),
                 "first heartbeat roundtrip");
 
-    // 持续跑 > 3×过期窗：心跳刷新 last-heard → 条目不摘除
+    // Keep running > 3x the expiry window: heartbeats refresh last-heard -> the entry is not removed
     const auto keep_deadline = std::chrono::steady_clock::now() + 600ms;
     while (std::chrono::steady_clock::now() < keep_deadline) {
         client->pump(now_ms());
@@ -947,8 +947,8 @@ bool test_cell_heartbeat_and_expiry() {
     TEST_ASSERT(server.world->find_cell_registration(42) != nullptr,
                 "entry kept alive by heartbeats");
 
-    // 停心跳 → 过期摘除；cell 7（阶段 1 重注册后无心跳）同样过期——
-    // 停发/未发两条路径同归过期窗裁决
+    // Heartbeats stop -> expired and removed; cell 7 (no heartbeat since the phase-1 re-registration) expires the same way --
+    // the silenced and never-sent paths both fall to the expiry-window verdict
     client->stop();
     TEST_ASSERT(wait_until([&] {
                     return server.world->registered_cell_count() == 0;
@@ -963,10 +963,10 @@ bool test_cell_heartbeat_and_expiry() {
     return true;
 }
 
-// ---------- space assignment：World 分配面（962 推送 + 认领独占 + 客户端去重）----------
-// 池 = WorldAppConfig.assignSpaces；策略 = 首个就绪 cell 独占认领全池未分配
-// Space（code 1/2 受理即推当前分配），后续注册不重分——重平衡/回收/拓扑版本
-// 随 L108。断言事实源：962 帧内容 + World 分配表观测面 + 客户端监听去重。
+// ---------- space assignment: the World assignment face (962 push + exclusive claiming + client-side dedup) ----------
+// Pool = WorldAppConfig.assignSpaces; policy = the first ready cell exclusively claims all unassigned
+// pool Spaces (code 1/2 admission pushes the current assignment); later registrations do not re-assign -- rebalancing / reclamation / topology version
+// follow L108. Source of truth for assertions: 962 frame contents + the World assignment table observation face + client listener dedup.
 
 bool test_cell_space_assignment() {
     std::cout << "Running: test_cell_space_assignment..." << std::endl;
@@ -978,7 +978,7 @@ bool test_cell_space_assignment() {
     std::map<std::uint64_t, SpaceAssignFrame> assigns;
     g_assigns = &assigns;
 
-    // 首注册：受理即推当前分配（池 7/8 → 本 cell），帧内容逐字段断言
+    // First registration: admission immediately pushes the current assignment (pool 7/8 -> this cell); frame contents asserted field by field
     CellEnd cell;
     TEST_ASSERT(dial_cell(server, cell), "cell dialed");
     RegisterReply r;
@@ -1010,9 +1010,9 @@ bool test_cell_space_assignment() {
     TEST_ASSERT(a7 != nullptr && a7->cell_id == 21 && a7->version == 1,
                 "world assignment recorded");
 
-    // 后续注册不重分（认领独占）：962 = 权威归属视图（L108 回收批精化）——
-    // 第二 cell 收到的是非归属标记（ready=0、owner 仍是 21、版本 1），而非
-    // ready=1 分配；World 侧归属不变
+    // Later registrations do not re-assign (exclusive claiming): 962 = the authoritative ownership view (refined by the L108 reclamation batch) --
+    // the second cell receives a non-ownership marker (ready=0, owner still 21, version 1), not a
+    // ready=1 assignment; World-side ownership unchanged
     CellEnd cell2;
     TEST_ASSERT(dial_cell(server, cell2, "cell-y"), "second cell dialed");
     TEST_ASSERT(register_roundtrip(cell2, 9702, 22, 1, "127.0.0.1", 9202, 1, 10, 0, true, r),
@@ -1045,7 +1045,7 @@ bool test_cell_space_assignment() {
     TEST_ASSERT(a7 != nullptr && a7->cell_id == 21 && a7->version == 1,
                 "ownership unchanged by second registration");
 
-    // 同代次刷新（心跳路径）→ 重推当前分配、版本不变（客户端按版本去重）
+    // Same-epoch refresh (heartbeat path) -> re-push of the current assignment, version unchanged (the client dedups by version)
     TEST_ASSERT(register_roundtrip(cell, 9703, 21, 1, "127.0.0.1", 9201, 1, 10, 0, true, r),
                 "refresh roundtrip");
     TEST_ASSERT(r.code == world_app::kCellRegisterAcceptedIdempotent,
@@ -1064,16 +1064,16 @@ bool test_cell_space_assignment() {
     return true;
 }
 
-// ---------- 模拟输入按空间归属路由（多 cell 批）----------
-// 池内两空间按能力位分片给两 cell（7→21、8→22）；932 信封携带路由提示
-//（space_id/cell_id）从网关探针上行，World 按权威空间归属裁决目标 cell
-//——归属优先、cell 提示次之、无提示回退首就绪。收端断言 = 转发落点
-//（cell-a / cell-b 的 932 接收计数）+ World 分配表观测面。
+// ---------- simulated input routed by space ownership (multi-cell batch) ----------
+// Two pool Spaces are sharded by capability bits across two cells (7->21, 8->22); the 932 envelope carries routing hints
+// (space_id/cell_id) uplinked from a gateway probe; World adjudicates the target cell by authoritative space ownership
+// -- ownership first, cell hint second, no hint falls back to the first ready cell. Receiver assertions = forwarding destinations
+// (the 932 receive counts of cell-a / cell-b) + the World assignment table observation face.
 
 bool test_intent_routing_by_space() {
     std::cout << "Running: test_intent_routing_by_space..." << std::endl;
     WorldEnd server;
-    // 能力位分片：space 7 需能力位 0x1（cell 21 具备），space 8 需 0x2（cell 22）
+    // Capability-bit sharding: space 7 requires capability bit 0x1 (cell 21 has it), space 8 requires 0x2 (cell 22)
     server.config.assignSpaces = {{7, 0x1}, {8, 0x2}};
     TEST_ASSERT(server.start(117), "world started with M1 port");
     std::map<std::uint64_t, RegisterReply> replies;
@@ -1083,14 +1083,14 @@ bool test_intent_routing_by_space() {
 
     RegisterReply r;
 
-    // cell 21（能力 0x1）：就绪即认领 space 7（8 需 0x2 不合格）
+    // cell 21 (capability 0x1): ready, so it claims space 7 (8 needs 0x2, not qualified)
     CellEnd cell_a;
     TEST_ASSERT(dial_cell(server, cell_a, "cell-a"), "cell a dialed");
     TEST_ASSERT(register_roundtrip(cell_a, 9801, 21, 1, "127.0.0.1", 9201,
                                    0x1, 10, 0, true, r),
                 "cell 21 registered");
     TEST_ASSERT(r.accepted, "cell 21 accepted");
-    // cell 22（能力 0x2）：认领 space 8
+    // cell 22 (capability 0x2): claims space 8
     CellEnd cell_b;
     TEST_ASSERT(dial_cell(server, cell_b, "cell-b"), "cell b dialed");
     TEST_ASSERT(register_roundtrip(cell_b, 9802, 22, 1, "127.0.0.1", 9202,
@@ -1109,12 +1109,12 @@ bool test_intent_routing_by_space() {
         TEST_ASSERT(a8 != nullptr && a8->cell_id == 22, "space 8 owned by cell 22");
     }
 
-    // 网关探针：未注册的第三连接发 932（生产形态 = gateway 经 M1 上行；
-    // 932 受理面不看来源注册态）
+    // Gateway probe: an unregistered third connection sends 932 (production form = the gateway uplinks via M1;
+    // the 932 admission face does not look at the sender's registration state)
     CellEnd gw;
     TEST_ASSERT(dial_cell(server, gw, "gw-probe"), "gateway probe dialed");
 
-    // 打包一带路由提示的意图信封（内层 = 合法 cell_entity_move）
+    // Pack an intent envelope carrying routing hints (inner layer = a valid cell_entity_move)
     const auto pack_intent = [](std::uint64_t request_id, std::uint64_t space_hint,
                                 std::uint64_t cell_hint) {
         std::vector<wire::FieldValue> f(9);
@@ -1138,7 +1138,7 @@ bool test_intent_routing_by_space() {
         return packed;
     };
 
-    // ① 空间提示路由：space 7 → cell 21（cell_b 零接收）
+    // (1) Space-hint routing: space 7 -> cell 21 (cell_b receives zero)
     cell_a.envelope_count_clear();
     cell_b.envelope_count_clear();
     TEST_ASSERT(gw.send_envelope(pack_intent(101, 7, 0)),
@@ -1152,7 +1152,7 @@ bool test_intent_routing_by_space() {
     gw.pump(); cell_a.pump(); cell_b.pump();
     TEST_ASSERT(cell_b.envelope_count() == 0, "space 7 not leaked to cell 22");
 
-    // ② 空间提示路由：space 8 → cell 22（cell_a 零接收）
+    // (2) Space-hint routing: space 8 -> cell 22 (cell_a receives zero)
     cell_a.envelope_count_clear();
     cell_b.envelope_count_clear();
     TEST_ASSERT(gw.send_envelope(pack_intent(102, 8, 0)),
@@ -1166,8 +1166,8 @@ bool test_intent_routing_by_space() {
     gw.pump(); cell_a.pump(); cell_b.pump();
     TEST_ASSERT(cell_a.envelope_count() == 0, "space 8 not leaked to cell 21");
 
-    // ③ 权威归属压倒 cell 提示：space 8 + 迟到提示 cell 21 → 仍路由 cell 22
-    //（网关投影滞后于 World 归属——迟到位置投影不致误路由）
+    // (3) Authoritative ownership beats the cell hint: space 8 + a late hint of cell 21 -> still routed to cell 22
+    // (the gateway projection lags World ownership -- a late location projection must not mis-route)
     cell_a.envelope_count_clear();
     cell_b.envelope_count_clear();
     TEST_ASSERT(gw.send_envelope(pack_intent(103, 8, 21)),
@@ -1181,7 +1181,7 @@ bool test_intent_routing_by_space() {
     gw.pump(); cell_a.pump(); cell_b.pump();
     TEST_ASSERT(cell_a.envelope_count() == 0, "stale hint not followed");
 
-    // ④ 池外空间回退 cell 提示：space 999（未分配）+ cell 22 → cell 22
+    // (4) Out-of-pool space falls back to the cell hint: space 999 (unassigned) + cell 22 -> cell 22
     cell_a.envelope_count_clear();
     cell_b.envelope_count_clear();
     TEST_ASSERT(gw.send_envelope(pack_intent(104, 999, 22)),
@@ -1195,20 +1195,20 @@ bool test_intent_routing_by_space() {
     gw.pump(); cell_a.pump(); cell_b.pump();
     TEST_ASSERT(cell_a.envelope_count() == 0, "fallback not to first cell");
 
-    // ⑤ 转发原样性：cell 端解包提示与网关发送一致（envelope 路由域不丢）
+    // (5) Forwarding fidelity: the hints the cell unpacks match what the gateway sent (envelope routing fields are not dropped)
     {
         std::uint64_t got_space = 0;
         std::uint64_t got_cell = 0;
         TEST_ASSERT(cell_b.last_envelope_hints(got_space, got_cell),
                     "cell 22 can unpack last envelope");
-        // ④ 最后到达 cell_b（space 999 / cell 22）
+        // (4) The last delivery arrived at cell_b (space 999 / cell 22)
         TEST_ASSERT(got_space == 999 && got_cell == 22,
                     "routing hints carried verbatim to cell");
     }
 
-    // ⑥ 无提示回退首就绪：space 0 + cell 0 → 任一就绪 cell（单 cell 批行为；
-    // 多 cell 下 firstReadyCellPeer 迭代无序表选第一个——两 cell 都是就绪，
-    // 断言恰一者接收，不假设具体落点）
+    // (6) No hint falls back to the first ready cell: space 0 + cell 0 -> any ready cell (single-cell batch behavior;
+    // with multiple cells, firstReadyCellPeer iterates an unordered table and picks the first -- both cells are ready,
+    // so assert exactly one of them receives, without assuming which)
     cell_a.envelope_count_clear();
     cell_b.envelope_count_clear();
     TEST_ASSERT(gw.send_envelope(pack_intent(105, 0, 0)),
@@ -1234,7 +1234,7 @@ bool test_intent_routing_by_space() {
     return true;
 }
 
-// ---------- 就绪/排空裁决：不认领新 Space，既有归属保留 ----------
+// ---------- readiness/drain adjudication: no new Space claims, existing ownership preserved ----------
 
 bool test_space_assignment_readiness() {
     std::cout << "Running: test_space_assignment_readiness..." << std::endl;
@@ -1248,21 +1248,21 @@ bool test_space_assignment_readiness() {
 
     RegisterReply r;
 
-    // 未就绪 cell：进程存活不等于可分配——不认领新 Space，也不发归属视图
+    // Unready cell: a live process is not an assignable one -- it claims no new Space and receives no ownership view
     CellEnd cell;
     TEST_ASSERT(dial_cell(server, cell, "cell-a"), "cell a dialed");
     TEST_ASSERT(
         register_roundtrip(cell, 9901, 41, 1, "127.0.0.1", 9207, 0, 5, 0, false, r),
         "unready register accepted");
     TEST_ASSERT(r.accepted, "unready cell accepted");
-    std::this_thread::sleep_for(200ms);  // 拍足：无 962 才谈不认领
+    std::this_thread::sleep_for(200ms);  // pump enough ticks: only an absent 962 can speak for "no claim"
     {
         std::lock_guard<std::mutex> lock(g_assigns_mutex);
         TEST_ASSERT(assigns.empty(), "unready cell claims nothing");
     }
     TEST_ASSERT(server.world->assigned_space_count() == 0, "no claim without ready");
 
-    // 转为就绪（同代次刷新 = 心跳面）：才首次认领
+    // Turning ready (same-epoch refresh = the heartbeat face): only then does the first claim happen
     TEST_ASSERT(
         register_roundtrip(cell, 9902, 41, 1, "127.0.0.1", 9207, 0, 5, 0, true, r),
         "ready refresh accepted");
@@ -1291,7 +1291,7 @@ bool test_space_assignment_readiness() {
                     && a7->space_id == 7,
                 "world assignment recorded");
 
-    // 排空端：不认领新 Space（既有归属仍刷新，撤空不撤权）
+    // Draining end: claims no new Space (existing ownership still refreshed; un-draining does not revoke ownership)
     TEST_ASSERT(
         register_roundtrip(cell, 9903, 41, 1, "127.0.0.1", 9207, 0, 5, 1, true, r),
         "draining refresh accepted");
@@ -1299,7 +1299,7 @@ bool test_space_assignment_readiness() {
     TEST_ASSERT(a8 != nullptr && a8->cell_id == 41 && a8->version == 1,
                 "draining keeps ownership");
 
-    // 高负载新 cell 无可认领者（池已满 = 只收撤销视图）
+    // The high-load new cell has nothing to claim (pool full = it only receives revocation views)
     CellEnd cell2;
     TEST_ASSERT(dial_cell(server, cell2, "cell-b"), "cell b dialed");
     TEST_ASSERT(
@@ -1315,12 +1315,12 @@ bool test_space_assignment_readiness() {
                 "cell b sees retraction view");
     TEST_ASSERT(server.world->assigned_space_count() == 2, "table unchanged");
 
-    // A 断线失联（停发心跳）后 B 仍无可认领者——资格以自报面为准，不以
-    // World 侧是否怀疑为准（保守面：宁可不分，不抢分给失控端）
+    // After A loses contact (stops sending heartbeats) B still has nothing to claim -- eligibility follows the self-reported face, not
+    // whether World suspects otherwise (conservative face: rather assign nothing than hand a share to an uncontrolled end)
     const auto* a8b = server.world->find_space_assignment(8);
     TEST_ASSERT(a8b != nullptr && a8b->cell_id == 41, "no reclamation after silence");
 
-    // 归属它方者只收撤销标记，不迁移不重分
+    // Spaces owned by others yield only revocation markers; no migration, no re-assignment
     CellEnd cell3;
     TEST_ASSERT(dial_cell(server, cell3, "cell-c"), "cell c dialed");
     TEST_ASSERT(
@@ -1346,16 +1346,16 @@ bool test_space_assignment_readiness() {
     return true;
 }
 
-// ---------- 负载裁决：释放面最小负载优先，高负载让位 ----------
+// ---------- load adjudication: on the release face the lowest load wins, high load yields ----------
 
 bool test_space_assignment_load_balance() {
     std::cout << "Running: test_space_assignment_load_balance..." << std::endl;
     WorldEnd server;
     server.config.assignSpaces = {{7, 0}, {8, 0}};
-    // 过期窗须远大于阶段 1 序列（A 认领 → B/C 拨号+注册+收撤销帧）：窗内
-    // A 若先过期释放，最低负载的 C 会重认领 Space 7，B 收到的视图被覆盖成
-    // owner=C/ready=1，撤销断言永不成立（ASan 下已见假红）。同时须小于下文
-    // 各 3000ms 过期等待。
+    // The expiry window must be far larger than the phase-1 sequence (A claims -> B/C dial + register + receive revocation frames): if
+    // A expires and releases first within the window, the lowest-load C would reclaim Space 7 and overwrite the view B received into
+    // owner=C/ready=1, so the revocation assertions never hold (false red seen under ASan). It must also be smaller than the
+    // 3000ms expiry waits below.
     server.config.cellExpiryMs = 1500;
     TEST_ASSERT(server.start(120), "world started with M1 port");
     std::map<std::uint64_t, RegisterReply> replies;
@@ -1365,7 +1365,7 @@ bool test_space_assignment_load_balance() {
 
     RegisterReply r;
 
-    // A 先受理 → 独占全池（无人可让位）
+    // A is admitted first -> exclusive over the whole pool (no one to yield to)
     CellEnd cell_a;
     TEST_ASSERT(dial_cell(server, cell_a, "cell-a"), "cell a dialed");
     TEST_ASSERT(
@@ -1378,7 +1378,7 @@ bool test_space_assignment_load_balance() {
                 "cell a claims space 7");
     TEST_ASSERT(server.world->assigned_space_count() == 2, "cell a claims pool");
 
-    // B / C 后到：他人已归属不迁移，只收撤销视图
+    // B / C arrive later: ownership held by others is not migrated; they only receive revocation views
     CellEnd cell_b;
     TEST_ASSERT(dial_cell(server, cell_b, "cell-b"), "cell b dialed");
     TEST_ASSERT(
@@ -1398,14 +1398,14 @@ bool test_space_assignment_load_balance() {
                 }, 3000),
                 "cell b sees retraction view");
 
-    // A 停发心跳 → 过期释放（owner 置 0，版本不变）
+    // A stops sending heartbeats -> expiry release (owner set to 0, version unchanged)
     TEST_ASSERT(wait_until([&] {
                     const auto* a7 = server.world->find_space_assignment(7);
                     return a7 != nullptr && a7->cell_id == 0;
                 }, 3000),
                 "cell a releases ownership");
 
-    // B（负载 90）刷新：同窗存在更低负载候选 C（20）→ 让位不认领
+    // B (load 90) refreshes: a lower-load candidate C (20) exists in the same window -> yields, does not claim
     TEST_ASSERT(
         register_roundtrip(cell_b, 9914, 44, 1, "127.0.0.1", 9208, 0, 90, 0, true, r),
         "cell b refresh accepted");
@@ -1416,8 +1416,8 @@ bool test_space_assignment_load_balance() {
     const auto* a8b = server.world->find_space_assignment(8);
     TEST_ASSERT(a8b != nullptr && a8b->cell_id == 0, "pool still released");
 
-    // C（负载 20）刷新：同窗无更低负载候选 → 最小负载方重认领（版本前进防
-    // 离线旧主 ABA）
+    // C (load 20) refreshes: no lower-load candidate in the same window -> the lowest-load side reclaims (version advances to guard against
+    // offline former-owner ABA)
     TEST_ASSERT(
         register_roundtrip(cell_c, 9915, 45, 1, "127.0.0.1", 9209, 0, 20, 0, true, r),
         "cell c refresh accepted");
@@ -1444,17 +1444,17 @@ bool test_space_assignment_load_balance() {
     return true;
 }
 
-// ---------- 容量申报裁决：能力位要求过滤认领资格，无合格候选留池不认领 ----------
+// ---------- capacity declaration adjudication: capability-bit requirements filter claiming eligibility; with no qualified candidate the Space stays in the pool unclaimed ----------
 
 bool test_space_assignment_capability_filter() {
     std::cout << "Running: test_space_assignment_capability_filter..." << std::endl;
     WorldEnd server;
-    // 池：Space 7 要求能力位 1、Space 8 要求位 2、Space 9 要求位 4（无任何
-    // cell 声明位 4 = 全池无合格候选，不得凑数落到不合格 cell 上）
+    // Pool: Space 7 requires capability bit 1, Space 8 bit 2, Space 9 bit 4 (no cell
+    // declares bit 4 = no qualified candidate in the whole pool; must not scrape by onto an unqualified cell)
     server.config.assignSpaces = {{7, 1}, {8, 2}, {9, 4}};
-    // 过期窗须远大于阶段 1 序列（A/B 依次认领、C 注册期间 A 必须仍持有
-    // Space 7）：窗内 A 若先过期释放，持有稳定断言永不成立（ASan 下已见
-    // 假红）。同时须小于下文 3000ms 过期等待。
+    // The expiry window must be far larger than the phase-1 sequence (A/B claim in turn, and A must still hold
+    // Space 7 while C registers): if A expires and releases first within the window, the holding-stability assertions never hold (false red
+    // seen under ASan). It must also be smaller than the 3000ms expiry waits below.
     server.config.cellExpiryMs = 1500;
     TEST_ASSERT(server.start(120), "world started with M1 port");
     std::map<std::uint64_t, RegisterReply> replies;
@@ -1462,7 +1462,7 @@ bool test_space_assignment_capability_filter() {
 
     RegisterReply r;
 
-    // A（能力 1，负载 50）先受理：只认领覆盖得了的 Space 7
+    // A (capability 1, load 50) admitted first: claims only the Space 7 it can cover
     CellEnd cell_a;
     TEST_ASSERT(dial_cell(server, cell_a, "cell-a"), "cell a dialed");
     TEST_ASSERT(
@@ -1479,7 +1479,7 @@ bool test_space_assignment_capability_filter() {
     TEST_ASSERT(server.world->find_space_assignment(9) == nullptr,
                 "space 9 unclaimed while nobody declares capability 4");
 
-    // B（能力 2，负载 10）：认领 Space 8；更低负载不构成抢 A 的 7（无重分）
+    // B (capability 2, load 10): claims Space 8; the lower load does not justify snatching A's 7 (no re-assignment)
     CellEnd cell_b;
     TEST_ASSERT(dial_cell(server, cell_b, "cell-b"), "cell b dialed");
     TEST_ASSERT(
@@ -1494,7 +1494,7 @@ bool test_space_assignment_capability_filter() {
     TEST_ASSERT(a7b != nullptr && a7b->cell_id == 51,
                 "lighter peer does not reassign an owned space");
 
-    // C（能力 0 = 未声明，负载 0）：任何非零要求都覆盖不了 → 一格不领
+    // C (capability 0 = undeclared, load 0): cannot cover any non-zero requirement -> claims not a single Space
     CellEnd cell_c;
     TEST_ASSERT(dial_cell(server, cell_c, "cell-c"), "cell c dialed");
     TEST_ASSERT(
@@ -1508,9 +1508,9 @@ bool test_space_assignment_capability_filter() {
     TEST_ASSERT(server.world->assigned_space_count() == 2,
                 "only capable spaces got table entries");
 
-    // A 停发心跳 → Space 7 过期释放；B（能力 2，负载 10）刷新：更低负载但
-    // 能力不足 → 不抢。让位目标也须合格，否则合格方把归属让给无资格方、
-    // Space 永久搁置
+    // A stops sending heartbeats -> Space 7 expires and releases; B (capability 2, load 10) refreshes: lower load but
+    // insufficient capability -> no snatch. The yield target must also be qualified, or a qualified party would hand ownership to an unqualified one and
+    // the Space would sit idle forever
     TEST_ASSERT(wait_until([&] {
                     const auto* a7r = server.world->find_space_assignment(7);
                     return a7r != nullptr && a7r->cell_id == 0;
@@ -1523,7 +1523,7 @@ bool test_space_assignment_capability_filter() {
     TEST_ASSERT(a7r2 != nullptr && a7r2->cell_id == 0,
                 "lighter but incapable peer does not steal space 7");
 
-    // D（能力 3 = 位 1|2，负载 1）：7 的唯一合格候选 → 重认领（版本前进）
+    // D (capability 3 = bits 1|2, load 1): the only qualified candidate for 7 -> reclaims (version advances)
     CellEnd cell_d;
     TEST_ASSERT(dial_cell(server, cell_d, "cell-d"), "cell d dialed");
     TEST_ASSERT(
@@ -1546,7 +1546,7 @@ bool test_space_assignment_capability_filter() {
     return true;
 }
 
-// ---------- 版本/兼容裁决：compat 投影不符或未声明（0）拒 code 5，不登记 ----------
+// ---------- version/compat adjudication: a compat projection mismatch or undeclared (0) rejects with code 5, no registration ----------
 
 bool test_cell_register_compat_adjudication() {
     std::cout << "Running: test_cell_register_compat_adjudication..." << std::endl;
@@ -1560,7 +1560,7 @@ bool test_cell_register_compat_adjudication() {
     const std::int64_t want = world_app::contract_compat_projection();
     RegisterReply r;
 
-    // 投影不符（旧/异版进程）：显式驳回 code 5，不登记
+    // Projection mismatch (older/foreign-version process): explicit rejection code 5, no registration
     TEST_ASSERT(
         register_roundtrip(cell, 9941, 61, 1, "127.0.0.1", 9215, 1, 10, 0, true, r,
                            want + 1),
@@ -1572,7 +1572,7 @@ bool test_cell_register_compat_adjudication() {
                 "incompatible detail");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "no registration");
 
-    // 未声明（0 = 不可验证）：同拒 code 5（裸帧/异实现不得凭空受理）
+    // Undeclared (0 = unverifiable): also rejected code 5 (bare frames / foreign implementations must not be admitted on faith)
     TEST_ASSERT(
         register_roundtrip(cell, 9942, 61, 1, "127.0.0.1", 9215, 1, 10, 0, true, r, 0),
         "undeclared-compat reply arrived");
@@ -1581,7 +1581,7 @@ bool test_cell_register_compat_adjudication() {
                 "undeclared compat code 5");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "still no registration");
 
-    // 投影同值：受理 + 登记保留声明值（观测面）
+    // Projection matches: admitted + the registration keeps the declared value (observation face)
     TEST_ASSERT(
         register_roundtrip(cell, 9943, 61, 1, "127.0.0.1", 9215, 1, 10, 0, true, r),
         "matching-compat reply arrived");
@@ -1591,7 +1591,7 @@ bool test_cell_register_compat_adjudication() {
     TEST_ASSERT(reg != nullptr, "registration recorded");
     TEST_ASSERT(reg != nullptr && reg->compat == want, "compat declared value kept");
 
-    // 同代次幂等刷新（同投影）：code 2，登记兼容投影不变
+    // Same-epoch idempotent refresh (same projection): code 2, the registered compat projection unchanged
     TEST_ASSERT(
         register_roundtrip(cell, 9944, 61, 1, "127.0.0.1", 9215, 1, 55, 1, false, r),
         "idempotent reply arrived");
@@ -1600,7 +1600,7 @@ bool test_cell_register_compat_adjudication() {
     reg = server.world->find_cell_registration(61);
     TEST_ASSERT(reg != nullptr && reg->compat == want, "compat unchanged on refresh");
 
-    // 代次裁决先于兼容裁决：旧代次（code 3）凭自冻结语义不被 code 5 抢答
+    // Epoch adjudication precedes compat adjudication: a stale epoch (code 3) wins over code 5 via the self-freeze semantics
     TEST_ASSERT(
         register_roundtrip(cell, 9945, 62, 5, "127.0.0.1", 9216, 1, 10, 0, true, r),
         "cell 62 first epoch accepted");
@@ -1623,9 +1623,9 @@ bool test_cell_register_compat_adjudication() {
     return true;
 }
 
-// L109 认证凭据面：World config.registerToken 非空时，cell 上报的 credential
-// 须逐字节匹配才受理（拒错凭据/未自证 = code 6）；空配置 = 认证关（任何值
-// 均可）。凭据不落可公开日志（detail 只给布尔面）。
+// L109 credential face: when World config.registerToken is non-empty, the credential a cell reports
+// must match byte-identically to be admitted (wrong credential / no proof = code 6); an empty config = auth off (any value
+// is accepted). Credentials never land in publicly readable logs (detail carries only a boolean face).
 bool test_cell_register_credential() {
     std::cout << "Running: test_cell_register_credential..." << std::endl;
     WorldEnd server;
@@ -1637,7 +1637,7 @@ bool test_cell_register_credential() {
     TEST_ASSERT(dial_cell(server, cell), "cell dialed");
     RegisterReply r;
 
-    // 未自证（credential 空，World 配置非空）：拒 code 6，不登记
+    // No proof (empty credential, non-empty World config): rejected code 6, no registration
     TEST_ASSERT(
         register_roundtrip(cell, 9951, 71, 1, "127.0.0.1", 9221, 1, 10, 0, true, r),
         "missing-credential reply arrived");
@@ -1646,7 +1646,7 @@ bool test_cell_register_credential() {
                 "missing credential code 6");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "no registration");
 
-    // 错凭据：拒 code 6，不登记
+    // Wrong credential: rejected code 6, no registration
     TEST_ASSERT(
         register_roundtrip(cell, 9952, 71, 1, "127.0.0.1", 9221, 1, 10, 0, true, r,
                            world_app::contract_compat_projection(), "wrong-secret"),
@@ -1656,7 +1656,7 @@ bool test_cell_register_credential() {
                 "wrong credential code 6");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "still no registration");
 
-    // 匹配凭据：受理 code 1，登记
+    // Matching credential: admitted code 1, registered
     TEST_ASSERT(
         register_roundtrip(cell, 9953, 71, 1, "127.0.0.1", 9221, 1, 10, 0, true, r,
                            world_app::contract_compat_projection(), "spawn-secret-1"),
@@ -1665,7 +1665,7 @@ bool test_cell_register_credential() {
                 "matching credential accepted");
     TEST_ASSERT(server.world->registered_cell_count() == 1, "registration recorded");
 
-    // 认证关（World 未配 token）：任何凭据值均可（含空）
+    // Auth off (World has no token configured): any credential value is fine (including empty)
     server.stop();
     g_replies = nullptr;
     WorldEnd server2;
@@ -1692,15 +1692,15 @@ bool test_cell_register_credential() {
     return true;
 }
 
-// 认证凭据面收口（L109）：960 线格式向后兼容 + 凭据裁决次序 + 自冻结语义。
-// 1) 旧版 10 字段帧（无 credential）在新版 World 上按旧投影受理——decode
-//    层不再静默丢弃（findings 收口：旧 cell 不因加字段被拒，兼容裁决由
-//    compatWhitelist 显式声明）。
-// 2) 凭据裁决先于代次/兼容裁决：未持/错凭据探测一律 code 6，不泄露该
-//    cell_id 是否已登记或其启动代次（audit 收口——code 3/detail oracle）。
-//    旧代次执行端凭据过期/轮换收 code 6 后仍自冻结（code 6 与 3/5 同冻结
-//    条件），隔离语义不因凭据先判丢失。
-// 3) code 6（凭据失配）触发 cell 侧自冻结（同 code 3/5 口径）。
+// Credential face close-out (L109): 960 wire-format backward compatibility + credential adjudication order + self-freeze semantics.
+// 1) A legacy 10-field frame (no credential) is admitted on a newer World under the old projection -- the decode
+// layer no longer silently drops it (findings close-out: an old cell is not rejected because a field was added; compat adjudication is declared explicitly by
+// compatWhitelist).
+// 2) Credential adjudication precedes epoch/compat adjudication: probes without or with a wrong credential always get code 6, leaking nothing about whether that
+// cell_id is registered or about its start epoch (audit close-out -- the code 3/detail oracle).
+// A stale-epoch executor whose credential expired/rotated still self-freezes after code 6 (code 6 shares the freeze
+// conditions with 3/5), so isolation semantics are not lost to the credential check running first.
+// 3) code 6 (credential mismatch) triggers cell-side self-freeze (same contract as code 3/5).
 bool test_cell_register_credential_compat_legacy() {
     std::cout << "Running: test_cell_register_credential_compat_legacy..."
               << std::endl;
@@ -1713,14 +1713,14 @@ bool test_cell_register_credential_compat_legacy() {
     TEST_ASSERT(dial_cell(server, cell), "cell dialed");
     RegisterReply r;
 
-    // 旧版 10 字段帧 + 认证关（token 未配）：受理，登记（credential 视为空）。
-    // 本测试 server 已配 token，故先验证旧帧 + 认证开 → code 6（未自证）。
+    // Legacy 10-field frame + auth off (no token configured): admitted and registered (credential treated as empty).
+    // This test's server has a token configured, so first verify legacy frame + auth on -> code 6 (no proof).
     TEST_ASSERT(
         cell.send_register_legacy_10(9960, 91, 1, "127.0.0.1", 9241, 1,
                                      world_app::contract_compat_projection(),
                                      10, 0, true),
         "legacy 10-field frame sent");
-    // 认证开：旧帧 credential 为空 → code 6（不静默丢弃，显式驳回）
+    // Auth on: the legacy frame's credential is empty -> code 6 (not silently dropped, explicitly rejected)
     {
         bool arrived = false;
         const auto deadline = std::chrono::steady_clock::now() +
@@ -1743,8 +1743,8 @@ bool test_cell_register_credential_compat_legacy() {
                 "legacy frame code 6 (missing credential)");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "no registration");
 
-    // 凭据裁决先于代次裁决：先注册（高代次），再以旧代次 + 错凭据重注册 →
-    // 一律 code 6（不泄露已登记高代次/登记状态）。
+    // Credential adjudication precedes epoch adjudication: register first (high epoch), then re-register with a stale epoch + wrong credential ->
+    // always code 6 (leaks neither the registered high epoch nor the registration state).
     TEST_ASSERT(
         register_roundtrip(cell, 9961, 92, 5, "127.0.0.1", 9242, 1, 10, 0, true, r,
                            world_app::contract_compat_projection(), "spawn-secret-1"),
@@ -1762,7 +1762,7 @@ bool test_cell_register_credential_compat_legacy() {
     const auto* reg = server.world->find_cell_registration(92);
     TEST_ASSERT(reg != nullptr && reg->start_epoch == 5, "epoch not downgraded");
 
-    // code 6 自冻结（cell 侧）：独立 client 配错凭据 → 冻结监听触发。
+    // code 6 self-freeze (cell side): a separate client with a wrong credential -> the freeze listener fires.
     server.stop();
     g_replies = nullptr;
     WorldEnd server3;
@@ -1800,9 +1800,9 @@ bool test_cell_register_credential_compat_legacy() {
     client->stop();
     server3.stop();
 
-    // 旧版 10 字段帧 + 认证关（token 未配）：受理，登记（credential 视为空）。
-    // 证明 decode 层不再静默丢弃旧帧——旧 cell 在新版 World 上可注册，
-    // 兼容裁决由 compat 投影（此处 = 本进程投影）显式把关。
+    // Legacy 10-field frame + auth off (no token configured): admitted and registered (credential treated as empty).
+    // Proves the decode layer no longer silently drops legacy frames -- an old cell can register on a newer World,
+    // with compat adjudication gated explicitly by the compat projection (here = this process's projection).
     WorldEnd server4;
     TEST_ASSERT(server4.start(135), "auth-off world started");
     std::map<std::uint64_t, RegisterReply> replies4;
@@ -1842,13 +1842,13 @@ bool test_cell_register_credential_compat_legacy() {
     return true;
 }
 
-// L109 兼容范围白名单：World config.compatWhitelist 非空时，cell 声明的
-// compat 落在「本进程投影 ∪ 白名单」内才受理；空 = 仅本进程投影（现状）。
+// L109 compat-range whitelist: when World config.compatWhitelist is non-empty, a cell's declared
+// compat is admitted only if it falls inside "this process's projection union the whitelist"; empty = this process's projection only (status quo).
 bool test_cell_register_compat_whitelist() {
     std::cout << "Running: test_cell_register_compat_whitelist..." << std::endl;
     WorldEnd server;
     const std::int64_t projection = world_app::contract_compat_projection();
-    // 白名单含一个旧版投影（非本进程投影）
+    // The whitelist holds one legacy projection (not this process's projection)
     const std::int64_t legacy = projection + 1000;
     server.config.compatWhitelist = {legacy};
     TEST_ASSERT(server.start(132), "world started with M1 port");
@@ -1858,7 +1858,7 @@ bool test_cell_register_compat_whitelist() {
     TEST_ASSERT(dial_cell(server, cell), "cell dialed");
     RegisterReply r;
 
-    // 白名单外（非本进程投影，非白名单）：拒 code 5
+    // Outside the whitelist (neither this process's projection nor whitelisted): rejected code 5
     TEST_ASSERT(
         register_roundtrip(cell, 9961, 81, 1, "127.0.0.1", 9231, 1, 10, 0, true, r,
                            projection + 2000),
@@ -1868,7 +1868,7 @@ bool test_cell_register_compat_whitelist() {
                 "outside whitelist code 5");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "no registration");
 
-    // 白名单内（旧版投影）：受理，登记保留声明值
+    // Inside the whitelist (legacy projection): admitted, registration keeps the declared value
     TEST_ASSERT(
         register_roundtrip(cell, 9962, 81, 1, "127.0.0.1", 9231, 1, 10, 0, true, r,
                            legacy),
@@ -1877,7 +1877,7 @@ bool test_cell_register_compat_whitelist() {
     const auto* reg = server.world->find_cell_registration(81);
     TEST_ASSERT(reg != nullptr && reg->compat == legacy, "legacy compat recorded");
 
-    // 本进程投影仍受理（白名单是并集，不替换）
+    // This process's projection is still admitted (the whitelist is a union, not a replacement)
     TEST_ASSERT(
         register_roundtrip(cell, 9963, 82, 1, "127.0.0.1", 9232, 1, 10, 0, true, r,
                            projection),
@@ -1891,7 +1891,7 @@ bool test_cell_register_compat_whitelist() {
     return true;
 }
 
-// ---------- 缩容编排：World 单方缩容意图停止认领并回池归属，可取消 ----------
+// ---------- retire orchestration: a World-unilateral retire intent stops claiming and returns ownership to the pool; cancellable ----------
 
 bool test_cell_retire_and_reclaim() {
     std::cout << "Running: test_cell_retire_and_reclaim..." << std::endl;
@@ -1905,7 +1905,7 @@ bool test_cell_retire_and_reclaim() {
 
     RegisterReply r;
 
-    // A（cell 51，负载 10）先受理独占全池
+    // A (cell 51, load 10) admitted first, exclusive over the whole pool
     CellEnd cell_a;
     TEST_ASSERT(dial_cell(server, cell_a, "cell-a"), "cell a dialed");
     TEST_ASSERT(
@@ -1918,10 +1918,10 @@ bool test_cell_retire_and_reclaim() {
                 "cell a claims space 7");
     TEST_ASSERT(server.world->assigned_space_count() == 2, "cell a claims pool");
 
-    // 未知 cell 缩容 = 未命中（管理面显形，不静默成功）
+    // Retiring an unknown cell = miss (surfaced on the management face, not a silent success)
     TEST_ASSERT(!server.world->beginCellRetire(999), "unknown retire refused");
 
-    // 缩容 A：置 World 单方意图 + 名下归属回池（owner 归零、版本不变）
+    // Retire A: sets the World-unilateral intent + returns its owned Spaces to the pool (owner zeroed, version unchanged)
     TEST_ASSERT(server.world->beginCellRetire(51), "retire hit");
     const auto* reg51 = server.world->find_cell_registration(51);
     TEST_ASSERT(reg51 != nullptr && reg51->retire, "retire flag recorded");
@@ -1932,8 +1932,8 @@ bool test_cell_retire_and_reclaim() {
     const auto* a8 = server.world->find_space_assignment(8);
     TEST_ASSERT(a8 != nullptr && a8->cell_id == 0, "whole pool released");
 
-    // B（cell 52，负载 50）重认领：A 负载更低但已缩容，不参与让位裁决
-    //（让位给永不安驻的缩容端会永久搁置该 Space）
+    // B (cell 52, load 50) reclaims: A has the lower load but is retired and does not join the yield adjudication
+    // (yielding to a retired end that will never settle would idle the Space forever)
     CellEnd cell_b;
     TEST_ASSERT(dial_cell(server, cell_b, "cell-b"), "cell b dialed");
     TEST_ASSERT(
@@ -1956,7 +1956,7 @@ bool test_cell_retire_and_reclaim() {
                 }, 3000),
                 "cell b receives ownership push at v2");
 
-    // A 仍在册且照常心跳：收撤销视图（owner B、版本前进），不回抢已重认领
+    // A stays registered and keeps heartbeating: it receives the revocation view (owner B, version advanced) and does not snatch back the reclaimed Space
     TEST_ASSERT(
         register_roundtrip(cell_a, 9933, 51, 1, "127.0.0.1", 9207, 0, 10, 0, true, r),
         "retired cell heartbeat accepted");
@@ -1975,7 +1975,7 @@ bool test_cell_retire_and_reclaim() {
     TEST_ASSERT(a7c != nullptr && a7c->cell_id == 52 && a7c->version == 2,
                 "retired cell did not reclaim");
 
-    // 缩容 B 后取消：归属维持释放态，意图一清即恢复资格（版本继续前进）
+    // Retire B then cancel: ownership stays released; clearing the intent restores eligibility (version keeps advancing)
     TEST_ASSERT(server.world->beginCellRetire(52), "cell b retired");
     const auto* a7d = server.world->find_space_assignment(7);
     TEST_ASSERT(a7d != nullptr && a7d->cell_id == 0, "cell b spaces released");
@@ -1990,7 +1990,7 @@ bool test_cell_retire_and_reclaim() {
                 }, 3000),
                 "cancelled cell reclaims at v3");
 
-    // A 也取消缩容恢复资格：他人已归属的不迁移不重分
+    // A cancels its retire too and regains eligibility: Spaces already owned by others are not migrated or re-assigned
     TEST_ASSERT(server.world->cancelCellRetire(51), "cell a retire cancelled");
     TEST_ASSERT(server.world->retired_cell_count() == 0, "no retired cells left");
     TEST_ASSERT(
@@ -2008,7 +2008,7 @@ bool test_cell_retire_and_reclaim() {
     return true;
 }
 
-// ---------- 缩容管理命令面（963→966）：命令受理/驳回与意图撤销 ----------
+// ---------- retire management command face (963->966): command admission/rejection and intent cancellation ----------
 
 bool test_cell_retire_management_command() {
     std::cout << "Running: test_cell_retire_management_command..." << std::endl;
@@ -2028,13 +2028,13 @@ bool test_cell_retire_management_command() {
         register_roundtrip(cell, 9951, 51, 1, "127.0.0.1", 9207, 0, 10, 0, true, reg),
         "cell registered");
 
-    // 未命中先验：目标未登记 = 显式 miss（运维据此判命令目标是否打错）
+    // Miss precondition: an unregistered target = explicit miss (ops uses this to tell whether the command target was mistyped)
     TEST_ASSERT(retire_roundtrip(cell, 9952, 1, 999, r), "miss reply delivered");
     TEST_ASSERT(!r.accepted && r.code == world_app::kCellRetireRejectedUnknownCell,
                 "miss code");
     TEST_ASSERT(r.detail.find("not registered") != std::string::npos, "miss detail");
 
-    // 请求合法性先看：cell_id = 0 与 op 未知均驳回，且不动表
+    // Request validity first: cell_id = 0 and an unknown op are both rejected, and the table is untouched
     TEST_ASSERT(retire_roundtrip(cell, 9953, 1, 0, r), "invalid cell_id reply");
     TEST_ASSERT(!r.accepted && r.code == world_app::kCellRetireRejectedInvalid,
                 "invalid cell_id code");
@@ -2045,7 +2045,7 @@ bool test_cell_retire_management_command() {
     TEST_ASSERT(server.world->retired_cell_count() == 0,
                 "no intent set by rejections");
 
-    // begin 命中：意图置 + 名下归属回池；966 回带确认事实（代次/目标）
+    // begin hit: intent set + owned Spaces returned to the pool; 966 echoes back the confirmed facts (epoch / target)
     TEST_ASSERT(retire_roundtrip(cell, 9955, 1, 51, r), "begin reply delivered");
     TEST_ASSERT(r.accepted, "begin accepted");
     TEST_ASSERT(r.code == world_app::kCellRetireBegun, "begin code");
@@ -2058,8 +2058,8 @@ bool test_cell_retire_management_command() {
     TEST_ASSERT(a7 != nullptr && a7->cell_id == 0 && a7->version == 1,
                 "begin releases ownership, version kept");
 
-    // cancel 命中：只清意图，不取回已被他人接管者——本例无人接管，恢复资格
-    // 的本人随本次推送重认领（版本 +1）；取消本身不迁移不重分。
+    // cancel hit: only clears the intent, does not take back Spaces already taken over by others -- in this example nobody took over, so the eligible
+    // owner reclaims with this push (version +1); the cancellation itself migrates and re-assigns nothing.
     TEST_ASSERT(retire_roundtrip(cell, 9956, 2, 51, r), "cancel reply delivered");
     TEST_ASSERT(r.accepted && r.code == world_app::kCellRetireCancelled, "cancel code");
     TEST_ASSERT(r.cell_id == 51, "cancel cell id echoed");
@@ -2075,7 +2075,7 @@ bool test_cell_retire_management_command() {
     TEST_ASSERT(!r.accepted && r.code == world_app::kCellRetireRejectedUnknownCell,
                 "cancel miss code");
 
-    // request_id = 0 保留：对端不关联静默不回（超时判负）
+    // request_id = 0 reserved: the peer does not correlate it and stays silent (timeout judges failure)
     TEST_ASSERT(cell.send_retire(0, 1, 51), "reserved request id sent");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -2088,7 +2088,7 @@ bool test_cell_retire_management_command() {
                     "reserved request id not echoed");
     }
 
-    // 残帧 = 拒收（不受理不算失败面，仅计数显形）
+    // Truncated frame = rejection (it is not an admission and does not count as a failure face; only the counter surfaces it)
     const auto rejected_before = server.world->m1Link().rejectedFrames();
     TEST_ASSERT(cell.send_truncated_retire(9958), "truncated sent");
     TEST_ASSERT(
@@ -2105,7 +2105,7 @@ bool test_cell_retire_management_command() {
     return true;
 }
 
-// ---------- production client：962 监听去重（版本不前进不重复触发）----------
+// ---------- production client: 962 listener dedup (no repeated fire while the version does not advance) ----------
 
 bool test_production_client_space_assign_listener() {
     std::cout << "Running: test_production_client_space_assign_listener..." << std::endl;
@@ -2148,7 +2148,7 @@ bool test_production_client_space_assign_listener() {
     }
     TEST_ASSERT(client->space_assign_count() == 2, "client assignment face");
 
-    // 心跳重推（版本不前进）→ 监听不重复触发（去重面）
+    // Heartbeat re-push (version does not advance) -> the listener does not fire again (dedup face)
     const auto keep_deadline = std::chrono::steady_clock::now() + 200ms;
     while (std::chrono::steady_clock::now() < keep_deadline) {
         client->pump(now_ms());
@@ -2166,11 +2166,11 @@ bool test_production_client_space_assign_listener() {
     return true;
 }
 
-// ---------- 失联宽限冻结 + 复核解冻（L101 失联策略切片）----------
-// cell 侧控制面失联：链路 down 超宽限窗（link_grace_ms）→ 冻结监听器触发
-// 一次（宿主停模拟 + 关闸）；重连后 World 重新受理（961 accepted）才解冻
-// ——链路恢复本身不解冻（§4：不能自行解冻，复核以 961 裁决为准）。
-// World 端固定端口重启（同址起新 World），客户端端点配置不变即可重拨。
+// ---------- link-loss grace freeze + review-based re-admission (L101 link-loss policy slice) ----------
+// Cell-side control-plane link loss: the link stays down past the grace window (link_grace_ms) -> the freeze listener fires
+// once (host stops simulation + closes the gate); after reconnection it unfreezes only when World re-admits (961 accepted)
+// -- link recovery alone does not unfreeze (§4: cannot unfreeze by itself; review follows the 961 verdict).
+// World restarts on a fixed port (a new World at the same address); unchanged client endpoint configuration suffices to redial.
 
 bool test_grace_freeze_and_readmit() {
     std::cout << "Running: test_grace_freeze_and_readmit..." << std::endl;
@@ -2187,7 +2187,7 @@ bool test_grace_freeze_and_readmit() {
     cfg.start_epoch = 9;
     cfg.route_json = kRouteJson;
     cfg.heartbeat_ms = 40;
-    cfg.link_grace_ms = 150;  // 测试窗（生产默认 15000）
+    cfg.link_grace_ms = 150;  // test window (production default 15000)
     std::atomic<int> freeze_fires = 0;
     std::atomic<int> grace_fires = 0;
     std::atomic<int> readmit_fires = 0;
@@ -2208,7 +2208,7 @@ bool test_grace_freeze_and_readmit() {
     TEST_ASSERT(client->state().accepted, "accepted before outage");
     TEST_ASSERT(freeze_fires == 0 && readmit_fires == 0, "no freeze while link up");
 
-    // 控制面失联：World 全停 → 链路 down → 宽限窗到期冻结（触发一次）
+    // Control-plane link loss: World fully stopped -> link down -> freeze at grace expiry (fires once)
     server.stop();
     TEST_ASSERT(wait_until([&] {
                     client->pump(now_ms());
@@ -2224,7 +2224,7 @@ bool test_grace_freeze_and_readmit() {
     }
     TEST_ASSERT(freeze_fires == 1, "freeze fires once per outage");
 
-    // 同址起新 World → 客户端重拨 → 新 World 重新受理（961 code 1）→ 解冻
+    // A new World at the same address -> client redials -> new World re-admits (961 code 1) -> unfreeze
     WorldEnd world2;
     world2.fixed_m1_port = 18877;
     TEST_ASSERT(world2.start(116), "world restarted on same port");
@@ -2236,8 +2236,8 @@ bool test_grace_freeze_and_readmit() {
     TEST_ASSERT(freeze_fires == 1 && grace_fires == 1, "no re-freeze on recovery");
     TEST_ASSERT(!client->state().frozen, "frozen cleared on re-admission");
     TEST_ASSERT(client->state().accepted, "re-admission accepted");
-    // 重拨首受理 code 1，随后 40ms 心跳幂等刷新 code 2——读面取末次回执，
-    // 断言受理码族（1/2 均 = World 重新认可本端）
+    // The redial's first admission is code 1, then the 40ms heartbeat's idempotent refresh is code 2 -- the read face takes the latest receipt,
+    // so assert the admission code family (1/2 both = World has re-recognized this peer)
     const auto re_code = client->state().code;
     TEST_ASSERT(re_code == world_app::kCellRegisterAccepted
                     || re_code == world_app::kCellRegisterAcceptedIdempotent,
@@ -2249,18 +2249,18 @@ bool test_grace_freeze_and_readmit() {
     return true;
 }
 
-// ---------- D24 时间线数值化：断链租约窗 → 宽限冻结 → 停推进/停下行 → 复核恢复 ----------
-// 基线（开发验证窗，非生产承诺）：心跳 5s / cell 宽限 15s / World 过期 30s
-//（06 §6；config.hpp 缺省注释同口径），本例按比例缩窗（宽限 200ms）。钉四个
-// 时刻：① 断链不立即停服——宽限窗 = 租约，意图照常受理执行、下行照发；
-// ② 宽限到期冻结——生产接线（freeze 监听器 → set_frozen）真链触发：受理
-//    闸关（新输入拒）+ 下行停发（外部副作用停在冻结时刻）；
-// ③ 恢复只随 961 复核受理——World 同址重启 → 首受理 → 解冻 → 闸重开 →
-//    下行恢复（已受理滞留意图恢复后补排由单面例 test_cell_kernel_freeze_face
-//    钉住，本例不重复）。
-// World 侧「过期才释放（后释放半）」与复活对账已随 test_revived_cell_reclaims_
-// and_reconciles 钉住；两窗安全次序（cell 先自冻结、World 后摘除）由缺省窗
-// 配置断言在此钉住。
+// ---------- D24 timeline quantified: disconnected lease window -> grace freeze -> no advance / no downstream -> review-based recovery ----------
+// Baseline (a development verification window, not a production promise): heartbeat 5s / cell grace 15s / World expiry 30s
+// (06 §6; the config.hpp default comments use the same terms). This example scales the windows down (grace 200ms). Four moments are pinned:
+// (1) A disconnect does not stop service immediately -- the grace window is a lease: intents are still admitted and executed, downstream emissions continue;
+// (2) freeze at grace expiry -- fired through the production wiring (freeze listener -> set_frozen): the admission
+// gate closes (new input rejected) and downstream emission stops (external side effects halt at the freeze moment);
+// (3) recovery follows only a 961 review-based admission -- World restarts at the same address -> first admission -> unfreeze -> gate reopens ->
+//     downstream resumes (re-queuing of accepted-but-stranded intents after recovery is pinned by the single-face example test_cell_kernel_freeze_face;
+//     not repeated here).
+// World-side "release only on expiry (the late-release half)" and revival reconciliation are pinned by test_revived_cell_reclaims_
+// and_reconciles; the safe ordering of the two windows (cell self-freezes first, World removes later) is pinned here by the default-window
+// config assertions.
 
 world_app::IntentEnvelope make_timeline_create_intent(std::uint64_t entity_id,
                                                      std::uint64_t session_id,
@@ -2297,8 +2297,8 @@ world_app::IntentEnvelope make_timeline_move_intent(std::uint64_t entity_id,
 bool test_cell_freeze_timeline_lease_and_recovery() {
     std::cout << "Running: test_cell_freeze_timeline_lease_and_recovery..."
               << std::endl;
-    // 安全次序（D24 基线，缺省窗配置断言）：cell 宽限 < World 过期——cell
-    // 先自冻结（停推进停副作用），World 后摘除释放。
+    // Safety ordering (D24 baseline, default-window config assertions): cell grace < World expiry -- the cell
+    // self-freezes first (no advance, no side effects), and World removes and releases later.
     TEST_ASSERT(world_app::WorldAppConfig{}.linkGraceMs
                     < world_app::WorldAppConfig{}.cellExpiryMs,
                 "safety ordering: cell grace shorter than world expiry");
@@ -2309,7 +2309,7 @@ bool test_cell_freeze_timeline_lease_and_recovery() {
 
     cell_test::CellHost host;
     host.config.tickRateMs = 10;
-    host.config.linkGraceMs = 200;  // 测试窗（生产默认 15000）
+    host.config.linkGraceMs = 200;  // test window (production default 15000)
     host.config.m1RouteJson = kRouteJson;
     TEST_ASSERT(host.start(server.world->m1Link().listenPort(), 21),
                 "cell host started and dialed world");
@@ -2318,7 +2318,7 @@ bool test_cell_freeze_timeline_lease_and_recovery() {
                 }, 5000),
                 "first registration accepted");
 
-    // ① 链路在位：受理 + 执行 + 下行全链活
+    // (1) Link present: the full chain of admission + execution + downstream is live
     TEST_ASSERT(host.cell->submitIntent(
                     make_timeline_create_intent(42, 3001, 7001)),
                 "create accepted while link up");
@@ -2333,7 +2333,7 @@ bool test_cell_freeze_timeline_lease_and_recovery() {
                 }, 3000),
                 "downstream emitted while link up");
 
-    // ② 断链租约窗：World 全停、宽限未到——照常受理执行（短暂断连不停服）
+    // (2) Disconnected lease window: World fully stopped, grace not yet expired -- admissions and execution continue (a brief disconnect does not stop service)
     server.stop();
     TEST_ASSERT(host.cell->submitIntent(make_timeline_move_intent(42, 3001)),
                 "lease window: intent still accepted during grace");
@@ -2343,7 +2343,7 @@ bool test_cell_freeze_timeline_lease_and_recovery() {
                 "lease window: downstream still emitted during grace");
     TEST_ASSERT(!host.cell->frozen(), "no freeze within grace window");
 
-    // ③ 宽限到期冻结（生产接线真链触发）：受理闸关 + 下行停发
+    // (3) Freeze at grace expiry (fired through the production wiring): admission gate closed + downstream emission stopped
     TEST_ASSERT(wait_until([&] { return host.cell->frozen(); }, 3000),
                 "freeze fired at grace expiry via production wiring");
     TEST_ASSERT(host.freeze_count.load() == 1, "freeze fired exactly once");
@@ -2357,7 +2357,7 @@ bool test_cell_freeze_timeline_lease_and_recovery() {
     TEST_ASSERT(host.cell->resolveIntentPlayer(3001) == 42,
                 "session binding survives freeze");
 
-    // ④ 恢复只随 961 复核受理：同址重启 → 首受理 → 解冻 → 闸重开 → 下行恢复
+    // (4) Recovery follows only a 961 review-based admission: restart at the same address -> first admission -> unfreeze -> gate reopens -> downstream resumes
     WorldEnd world2;
     world2.fixed_m1_port = 18899;
     TEST_ASSERT(world2.start(131), "world restarted on same address");
@@ -2377,7 +2377,7 @@ bool test_cell_freeze_timeline_lease_and_recovery() {
     return true;
 }
 
-// ---------- 契约不兼容自冻结：961 code 5 触发冻结监听（同 code 3 口径）----------
+// ---------- incompatible-contract self-freeze: 961 code 5 triggers the freeze listener (same contract as code 3) ----------
 
 bool test_production_client_incompat_freeze() {
     std::cout << "Running: test_production_client_incompat_freeze..." << std::endl;
@@ -2393,8 +2393,8 @@ bool test_production_client_incompat_freeze() {
     cfg.start_epoch = 11;
     cfg.route_json = kRouteJson;
     cfg.heartbeat_ms = 40;
-    // 注错缝（declared_compat e2e 注入，同 authority_epoch 惯例）：声明投影
-    // 与本进程不符 → World 判 code 5。0 = 缺省取本进程投影（正确面）。
+    // Fault injection (declared_compat e2e injection, same convention as authority_epoch): the declared projection
+    // differs from this process's -> World judges code 5. 0 = default to this process's projection (the correct face).
     cfg.declared_compat = world_app::contract_compat_projection() + 1;
 
     std::atomic<int> freeze_fires = 0;
@@ -2417,7 +2417,7 @@ bool test_production_client_incompat_freeze() {
     TEST_ASSERT(st.code == world_app::kCellRegisterRejectedIncompatible, "code 5");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "world admitted nothing");
 
-    // 心跳重发（heartbeat_ms=40）继续收 code 5 —— 冻结只触发一次（guard）
+    // Heartbeat resends (heartbeat_ms=40) keep receiving code 5 -- the freeze fires only once (guard)
     TEST_ASSERT(wait_until([&] {
                     client->pump(now_ms());
                     return freeze_fires.load() >= 1;
@@ -2427,7 +2427,7 @@ bool test_production_client_incompat_freeze() {
     TEST_ASSERT(client->state().frozen, "frozen state visible");
     TEST_ASSERT(freeze_fires == 1, "freeze fires once across repeated code 5");
 
-    // 同 ID 正确投影客户端 → 首注册受理（旧错投影从未登记，无代次冲突）
+    // A client with the same ID and a correct projection -> first registration admitted (the old wrong projection was never registered, no epoch conflict)
     client->stop();
     cfg.declared_compat = 0;
     auto client2 = world_app::makeCellRegisterClient(cfg);
@@ -2446,16 +2446,16 @@ bool test_production_client_incompat_freeze() {
     return true;
 }
 
-// ---------- 旧执行端隔离：代次水位（L101 隔离切片）----------
-// 过期摘除忘却登记，但本进程曾受理的最高代次保留（内存水位）：摘除后旧
-// 代次（< 水位）复活被拒（code 3，登记不复活）——旧执行端不能借摘除冒认
-// 首注册；同代次（= 水位，同一化身断链回拨）仍按首注册受理（批㉔ 语义保
-// 留）。持久墓碑（跨 World 重启）随管理日志批。
+// ---------- stale-executor isolation: epoch watermark (L101 isolation slice) ----------
+// Expiry removal forgets the registration, but the highest epoch this process ever admitted is kept (in-memory watermark): after removal an old
+// epoch (< watermark) resurrection is rejected (code 3, registration is not revived) -- a stale executor cannot exploit removal to impersonate a
+// first registration; the same epoch (= watermark, the same incarnation redialing after a disconnect) is still admitted as a first registration (semantics of batch 24 kept).
+// Persistent tombstones (across World restarts) follow the management journal batch.
 
 bool test_stale_epoch_watermark_isolation() {
     std::cout << "Running: test_stale_epoch_watermark_isolation..." << std::endl;
     WorldEnd server;
-    server.config.cellExpiryMs = 150;  // 测试窗（生产默认 30000）
+    server.config.cellExpiryMs = 150;  // test window (production default 30000)
     TEST_ASSERT(server.start(117), "world started with M1 port");
     std::map<std::uint64_t, RegisterReply> replies;
     g_replies = &replies;
@@ -2476,12 +2476,12 @@ bool test_stale_epoch_watermark_isolation() {
     const auto* reg = server.world->find_cell_registration(51);
     TEST_ASSERT(reg != nullptr && reg->start_epoch == 200, "registry holds new epoch");
 
-    // 双端停发 → 过期摘除（登记忘却，水位保留）
+    // Both ends go silent -> expiry removal (registration forgotten, watermark kept)
     TEST_ASSERT(wait_until([&] { return server.world->registered_cell_count() == 0; },
                            3000),
                 "entry expired and removed");
 
-    // 旧代次复活：水位 200 拒 100 → code 3，登记不复活
+    // Stale-epoch resurrection: watermark 200 rejects 100 -> code 3, registration not revived
     TEST_ASSERT(
         register_roundtrip(old_end, 7103, 51, 100, "127.0.0.1", 9205, 0, 0, 0, true, r),
         "stale resurrection roundtrip");
@@ -2489,7 +2489,7 @@ bool test_stale_epoch_watermark_isolation() {
     TEST_ASSERT(r.code == world_app::kCellRegisterRejectedStaleEpoch, "code stale epoch");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "no resurrection entry");
 
-    // 同代次（= 水位）复活：同一化身回拨 → 首注册受理（批㉔ 语义保留）
+    // Same-epoch (= watermark) resurrection: the same incarnation redials -> admitted as a first registration (batch 24 semantics kept)
     TEST_ASSERT(
         register_roundtrip(new_end, 7104, 51, 200, "127.0.0.1", 9206, 0, 0, 0, true, r),
         "same epoch resurrection roundtrip");
@@ -2504,28 +2504,28 @@ bool test_stale_epoch_watermark_isolation() {
     return true;
 }
 
-// ---------- Space 回收与重分配（L108 回收首切片）----------
-// 962 = 每 Space 权威归属视图（版本单调）：过期释放 owner→0（版本不变——
-// 无认领发生不推进），再认领版本 +1（连续——防离线旧主 ABA 回放），旧主重
-// 注册（同代次水位放行）即收全池视图（含失去 Space 的 ready=0 撤销标记）
-// ——离线期缺口靠重注册收敛，不再有永劫 stale 路由。
+// ---------- Space reclamation and re-assignment (L108 first reclamation slice) ----------
+// 962 = per-Space authoritative ownership view (monotonic version): expiry releases owner->0 (version unchanged --
+// no claim happened, so no advance), then re-claim advances the version by +1 (continuous -- guards against offline former-owner ABA replay); the former owner re-
+// registers (same-epoch watermark permits it) and immediately receives the full-pool view (including the ready=0 revocation marker for the Space it lost)
+// -- gaps during the offline period converge on re-registration; there is no eternal stale routing.
 
 bool test_space_release_and_reclaim() {
     std::cout << "Running: test_space_release_and_reclaim..." << std::endl;
     WorldEnd server;
     server.config.assignSpaces = {{7, 0}, {8, 0}};
-    server.config.cellExpiryMs = 150;  // 测试窗（生产默认 30000）
+    server.config.cellExpiryMs = 150;  // test window (production default 30000)
     TEST_ASSERT(server.start(118), "world started with M1 port");
     std::map<std::uint64_t, RegisterReply> replies;
     g_replies = &replies;
     std::map<std::uint64_t, SpaceAssignFrame> assigns;
     g_assigns = &assigns;
 
-    // 布局代次起点（L120 拓扑生产者接线）：首启未变更 = 0 未声明
+    // Starting topology version (L120 topology-producer wiring): no change at first boot = 0 undeclared
     TEST_ASSERT(server.world->topology_version() == 0,
                 "topology starts undeclared (0)");
 
-    // A（cell 31）认领 7/8 v1
+    // A (cell 31) claims 7/8 v1
     CellEnd cell_a;
     TEST_ASSERT(dial_cell(server, cell_a, "cell-a"), "cell a dialed");
     RegisterReply r;
@@ -2538,11 +2538,11 @@ bool test_space_release_and_reclaim() {
                     return it != assigns.end() && it->second.ready;
                 }, 3000),
                 "cell a claimed space 7");
-    // 两项已提交布局变更（7/8 各一次认领）→ 全局布局代次 2
+    // Two committed topology changes (one claim each for 7/8) -> global topology version 2
     TEST_ASSERT(server.world->topology_version() == 2,
                 "two claims advance topology to 2");
 
-    // A 停发（链路保持）→ 过期释放：owner→0，版本不变（无认领不推进）
+    // A goes silent (link maintained) -> expiry release: owner->0, version unchanged (no claim means no advance)
     TEST_ASSERT(wait_until([&] {
                     const auto* a7 = server.world->find_space_assignment(7);
                     return a7 != nullptr && a7->cell_id == 0;
@@ -2551,11 +2551,11 @@ bool test_space_release_and_reclaim() {
     const auto* a7 = server.world->find_space_assignment(7);
     TEST_ASSERT(a7 != nullptr && a7->version == 1, "release keeps version");
     TEST_ASSERT(server.world->registered_cell_count() == 0, "registry emptied");
-    // 释放同是已提交布局变更（7/8 各一次）→ 布局代次 2 → 4
+    // Releases are committed topology changes too (one each for 7/8) -> topology version 2 -> 4
     TEST_ASSERT(server.world->topology_version() == 4,
                 "releases advance topology to 4");
 
-    // B（cell 32）注册认领 → v2（版本连续，防离线旧主 ABA）
+    // B (cell 32) registers and claims -> v2 (continuous version, guards against offline former-owner ABA)
     CellEnd cell_b;
     TEST_ASSERT(dial_cell(server, cell_b, "cell-b"), "cell b dialed");
     TEST_ASSERT(
@@ -2566,8 +2566,8 @@ bool test_space_release_and_reclaim() {
                     return a7b != nullptr && a7b->cell_id == 32 && a7b->version == 2;
                 }, 3000),
                 "cell b reclaims at version 2");
-    // 重认领 7/8 各一次 → 布局代次 4 → 6（与每 Space 独立版本分域：
-    // assignment version 7→2、8→2，而全局布局代次连续前进）
+    // One re-claim each for 7/8 -> topology version 4 -> 6 (a separate domain from per-Space versions:
+    // assignment version 7->2 and 8->2, while the global topology version advances continuously)
     TEST_ASSERT(server.world->topology_version() == 6,
                 "two reclaims advance topology to 6");
     TEST_ASSERT(wait_until([&] {
@@ -2580,7 +2580,7 @@ bool test_space_release_and_reclaim() {
                 }, 3000),
                 "cell b receives ownership push at v2");
 
-    // A 重注册（同代次，水位放行走首注册）→ 收 7/8 撤销标记 v2（owner B）
+    // A re-registers (same epoch, watermark permits it, takes the first-registration path) -> receives revocation markers for 7/8 at v2 (owner B)
     TEST_ASSERT(
         register_roundtrip(cell_a, 9803, 31, 1, "127.0.0.1", 9207, 0, 0, 0, true, r),
         "cell a re-admitted fresh");
@@ -2602,24 +2602,24 @@ bool test_space_release_and_reclaim() {
     return true;
 }
 
-// ---------- 旧端复活（D24 场景 5 机械面）：清扫→同代次重注册→重认领→967 对账 ----------
-// 复活受理已有切片（心跳例：过期后同代次重注册=首注册；释放例：别家认领 +
-// 旧主收敛撤销标记）；此处钉住同代次旧端自己复活的全链：失联窗口期池位无人
-// 自动接管（owner=0 挂池），复活重认领版本前进（防离线旧主 ABA），967 对账
-// 双面——按重认领新版本自报=匹配恢复；按清扫前旧视图自报=版本冲突冻结
-//（旧视图不静默过闸，安全侧）。
+// ---------- old-end revival (D24 scenario 5 mechanical face): sweep -> same-epoch re-registration -> re-claim -> 967 reconciliation ----------
+// Revival admission already has slices (heartbeat example: same-epoch re-registration after expiry = first registration; release example: another cell claims +
+// the former owner converges on the revocation marker); here the full chain of a same-epoch old end reviving itself is pinned: during the link-loss window no one
+// automatically takes over the pool slot (owner=0, Space stays in the pool), revival re-claims with an advancing version (guards against offline former-owner ABA), and 967 reconciliation
+// has two faces -- self-reporting the new re-claimed version = match recovery; self-reporting the pre-sweep old view = version conflict and freeze
+// (the old view does not pass the gate silently; the safe side).
 bool test_revived_cell_reclaims_and_reconciles() {
     std::cout << "Running: test_revived_cell_reclaims_and_reconciles..." << std::endl;
     WorldEnd server;
     server.config.assignSpaces = {{503, 0}, {504, 0}};
-    server.config.cellExpiryMs = 150;  // 测试窗（生产默认 30000）
+    server.config.cellExpiryMs = 150;  // test window (production default 30000)
     TEST_ASSERT(server.start(119), "world started with M1 port");
     std::map<std::uint64_t, RegisterReply> replies;
     g_replies = &replies;
     std::map<std::uint64_t, SpaceAssignFrame> assigns;
     g_assigns = &assigns;
 
-    // 首注册认领 503/504 v1（链路保持，停发等过期）
+    // First registration claims 503/504 v1 (link maintained, silence to await expiry)
     CellEnd cell;
     TEST_ASSERT(dial_cell(server, cell, "cell-revive"), "cell dialed");
     RegisterReply r;
@@ -2635,7 +2635,7 @@ bool test_revived_cell_reclaims_and_reconciles() {
                 }, 3000),
                 "both pool spaces claimed at v1");
 
-    // 过期清扫：注册摘除、503/504 owner→0 版本不变；失联窗口期无自动接管
+    // Expiry sweep: registration removed, 503/504 owner->0 with versions unchanged; no automatic takeover during the link-loss window
     TEST_ASSERT(wait_until([&] {
                     const auto* a = server.world->find_space_assignment(503);
                     const auto* b = server.world->find_space_assignment(504);
@@ -2649,13 +2649,13 @@ bool test_revived_cell_reclaims_and_reconciles() {
         TEST_ASSERT(a != nullptr && a->version == 1, "release keeps version");
     }
 
-    // 复活：同 cell 同代次重注册 → 首注册受理（水位同代次不拦）
+    // Revival: same cell and same epoch re-registers -> admitted as a first registration (the watermark does not block a same epoch)
     TEST_ASSERT(
         register_roundtrip(cell, 9902, 21, 9, "127.0.0.1", 9209, 0, 0, 0, true, r),
         "revived cell re-admitted");
     TEST_ASSERT(r.code == world_app::kCellRegisterAccepted, "fresh admission code 1");
 
-    // 重认领：版本前进 v2（防 ABA）+ ready=1 归属视图推送复活端
+    // Re-claim: version advances to v2 (guards ABA) + the ready=1 ownership view is pushed to the revived end
     TEST_ASSERT(wait_until([&] {
                     const auto* a = server.world->find_space_assignment(503);
                     const auto* b = server.world->find_space_assignment(504);
@@ -2674,7 +2674,7 @@ bool test_revived_cell_reclaims_and_reconciles() {
                 }, 3000),
                 "revived cell receives ownership pushes at v2");
 
-    // 967 对账恢复面：503 按重认领新版本 v2 自报 → 受理记账、无冲突
+    // 967 reconciliation recovery face: 503 self-reports the new re-claimed version v2 -> admitted and booked, no conflict
     TEST_ASSERT(cell.send_space_report(9903, 21, 9, 503, 2, 77),
                 "reconcile report at reclaimed v2");
     TEST_ASSERT(wait_until([&] {
@@ -2685,7 +2685,7 @@ bool test_revived_cell_reclaims_and_reconciles() {
     TEST_ASSERT(server.world->conflicted_space_count() == 0,
                 "v2 self-report matches authority");
 
-    // 967 对账隔离面：504 按清扫前旧视图 v1 自报 → 版本冲突冻结（保 owner）
+    // 967 reconciliation isolation face: 504 self-reports the pre-sweep old view v1 -> version conflict and freeze (owner preserved)
     TEST_ASSERT(cell.send_space_report(9904, 21, 9, 504, 1, 77),
                 "stale pre-sweep view self-reported");
     TEST_ASSERT(wait_until([&] {
@@ -2706,23 +2706,23 @@ bool test_revived_cell_reclaims_and_reconciles() {
     return true;
 }
 
-// ---------- 持久墓碑（L101 管理日志切片）：代次水位跨 World 重启 ----------
-// 批㉗ 水位是内存面（重启忘却）——墓碑日志把「本进程曾受理的最高启动代次」
-// 落盘，旧执行端隔离跨 World 重启成立。同代次回拨仍放行（批㉔ 语义跨重启
-// 保留）；不配墓碑 = 现状内存水位（不假装记得重启前的事）。
+// ---------- persistent tombstone (L101 management journal slice): epoch watermark survives a World restart ----------
+// Batch 27's watermark is an in-memory face (forgotten on restart) -- the tombstone journal writes "the highest start epoch this process has ever admitted"
+// to disk, so stale-executor isolation survives a World restart. Same-epoch redials are still admitted (batch 24 semantics are preserved across
+// restarts); without a tombstone the watermark stays in memory only (does not pretend to remember anything from before the restart).
 bool test_watermark_journal_persists_across_restart() {
     std::cout << "Running: test_watermark_journal_persists_across_restart..." << std::endl;
     namespace fs = std::filesystem;
     const fs::path journal_dir = fs::temp_directory_path()
         / ("apollo-restart-e2e-" + std::to_string(::getpid()));
-    fs::create_directories(journal_dir);  // 临时目录不自动建坑账：落盘前显式建
+    fs::create_directories(journal_dir);  // The temporary directory does not create a pit ledger automatically: create it explicitly before writing to disk
     const fs::path journal = journal_dir / "tombstone-wm.txt";
     fs::remove(journal);
 
     std::map<std::uint64_t, RegisterReply> replies;
     g_replies = &replies;
 
-    // W1：受理 cell 21 epoch 5（首注册）→ 停机。水位 5 进墓碑。
+    // W1: admits cell 21 epoch 5 (first registration) -> stops. Watermark 5 goes into the tombstone.
     WorldEnd w1;
     w1.config.worldJournalPath = journal.string();
     TEST_ASSERT(w1.start(121), "w1 started with journal");
@@ -2734,8 +2734,8 @@ bool test_watermark_journal_persists_across_restart() {
     TEST_ASSERT(r.code == world_app::kCellRegisterAccepted, "accepted code 1");
     w1.stop();
 
-    // W2：同墓碑重启——epoch 4 复活拒 code 3（水位来自日志，内存已空）；
-    // epoch 5 同代次仍首注册受理；epoch 6 替换受理且水位推进 6 落盘。
+    // W2: restarts with the same tombstone -- epoch 4 resurrection is rejected code 3 (the watermark comes from the journal, memory is empty);
+    // epoch 5 is still admitted as a first registration for the same epoch; epoch 6 is admitted as a replacement and the watermark advances to 6 on disk.
     WorldEnd w2;
     w2.config.worldJournalPath = journal.string();
     TEST_ASSERT(w2.start(122), "w2 restarted with journal");
@@ -2754,7 +2754,7 @@ bool test_watermark_journal_persists_across_restart() {
     TEST_ASSERT(r.code == world_app::kCellRegisterAccepted, "epoch 6 replaced");
     w2.stop();
 
-    // W3：epoch 5 再复活仍拒（日志水位 6）；epoch 6 同代次受理。
+    // W3: epoch 5 is rejected again on resurrection (journal watermark 6); epoch 6 is admitted for the same epoch.
     WorldEnd w3;
     w3.config.worldJournalPath = journal.string();
     TEST_ASSERT(w3.start(123), "w3 restarted with journal");
@@ -2769,7 +2769,7 @@ bool test_watermark_journal_persists_across_restart() {
     TEST_ASSERT(r.code == world_app::kCellRegisterAccepted, "same epoch 6 admitted");
     w3.stop();
 
-    // 对照组：不配墓碑 = 现状内存水位——重启忘却，epoch 7 仍受理。
+    // Control group: no tombstone = in-memory watermark only -- forgotten on restart, epoch 7 is still admitted.
     WorldEnd w4;
     TEST_ASSERT(w4.start(124), "w4 started without journal");
     CellEnd c4;
@@ -2793,23 +2793,23 @@ bool test_watermark_journal_persists_across_restart() {
     return true;
 }
 
-// ---------- 管理日志 v2（断连对账批A 切片）：分配终态跨重启 ----------
-// A/R/B 行（设计稿 world-reconciliation §2）：认领转移记 A（write-ahead——
-// A 行 append+flush 成功才推 962，持久决定先于对外声明）、释放记 R（owner
-// 归零版本不变）、启动记 B（重启代次 = 最大 B + 1，先记后开受理面）。装载
-// 终态重建 = 每 space 最后一条 A/R 为归属；v1 裸行仍按 T 解析（不迁移）。
-// 重启后旧主未归队前 Space 不另端重建（设计稿 §4「过期窗不来」行）——装载
-// 主进 pending 过期窗（cellExpiryMs），窗内不归队释放回池（R 行），重认领
-// 版本 +1 依赖装载版本（池条目重建保留历史版本防 ABA 倒退）。
+// ---------- management journal v2 (disconnect-reconciliation batch A slice): assignment terminal state survives a restart ----------
+// A/R/B rows (design draft world-reconciliation §2): an ownership transfer is recorded as A (write-ahead --
+// 962 is pushed only after the A row is appended and flushed, so the durable decision precedes the external declaration), a release as R (owner
+// zeroed, version unchanged), and a boot as B (restart epoch = max B + 1, record before opening the admission face). On load,
+// terminal-state reconstruction = the last A/R row per Space is the ownership; v1 bare rows are still parsed as T (no migration).
+// After a restart, a Space is not rebuilt onto another end before its former owner returns (design draft §4 row "no-show in the expiry window") -- on load the
+// former owner enters a pending expiry window (cellExpiryMs); if it does not return in that window the Space is released to the pool (R row), and re-claiming
+// advances the version by +1 based on the loaded version (pool-entry reconstruction keeps the historical version to prevent ABA regression).
 bool test_journal_v2_assignment_state_across_restart() {
     std::cout << "Running: test_journal_v2_assignment_state_across_restart..." << std::endl;
     namespace fs = std::filesystem;
     const fs::path journal_dir = "/tmp/apollo-cell-register-tests";
-    fs::create_directories(journal_dir);  // 临时目录不自动建坑账：落盘前显式建
+    fs::create_directories(journal_dir);  // The temporary directory does not create a pit ledger automatically: create it explicitly before writing to disk
     const fs::path journal = journal_dir / "journal-v2.txt";
     fs::remove(journal);
 
-    // v1 兼容预置：裸行 `81|9` = 旧格式水位，装载后 epoch 8 复活拒 code 3。
+    // v1 compatibility seed: a bare row `81|9` = old-format watermark; after load, epoch 8's resurrection is rejected code 3.
     {
         std::ofstream seed(journal, std::ios::binary);
         seed << "81|9\n";
@@ -2821,11 +2821,11 @@ bool test_journal_v2_assignment_state_across_restart() {
     g_assigns = &assigns;
     RegisterReply r;
 
-    // W1：认领 61/62 → A 行落盘；B 行首启铸初始代次（配置 77）。
+    // W1: claim 61/62 -> A rows on disk; the B row casts the initial epoch at first boot (configured 77).
     WorldEnd w1;
     w1.config.worldJournalPath = journal.string();
     w1.config.assignSpaces = {{61, 0}, {62, 0}};
-    w1.config.cellExpiryMs = 5000;  // 本段无关过期（停机即收）
+    w1.config.cellExpiryMs = 5000;  // This section is not about expiry (it stops and is collected immediately)
     TEST_ASSERT(w1.start(121), "w1 started with journal");
     CellEnd cx;
     TEST_ASSERT(dial_cell(w1, cx, "cell-compat"), "compat cell dialed");
@@ -2843,7 +2843,7 @@ bool test_journal_v2_assignment_state_across_restart() {
                            && assigns[61].ready && assigns[62].ready;
                 }, 3000),
                 "cell 71 claimed 61/62");
-    // write-ahead 旁证：声明已发出 = A/B 行已在盘上。
+    // Write-ahead corroboration: a declaration has been sent = the A/B rows are already on disk.
     {
         std::ifstream in(journal, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(in)),
@@ -2857,11 +2857,11 @@ bool test_journal_v2_assignment_state_across_restart() {
     }
     w1.stop();
 
-    // W2 重启：装载终态 = 61/62 归 71 v1（任何登记前即重建）；B 铸代次 78。
+    // W2 restart: loaded terminal state = 61/62 owned by 71 v1 (rebuilt before any registration); B casts epoch 78.
     WorldEnd w2;
     w2.config.worldJournalPath = journal.string();
     w2.config.assignSpaces = {{61, 0}, {62, 0}};
-    w2.config.cellExpiryMs = 5000;  // 71 归队例不受 pending 过期窗干扰
+    w2.config.cellExpiryMs = 5000;  // Cell 71's return case is not disturbed by the pending expiry window
     TEST_ASSERT(w2.start(122), "w2 restarted with journal");
     const auto* s61 = w2.world->find_space_assignment(61);
     TEST_ASSERT(s61 != nullptr && s61->cell_id == 71 && s61->version == 1,
@@ -2870,8 +2870,8 @@ bool test_journal_v2_assignment_state_across_restart() {
     TEST_ASSERT(s62 != nullptr && s62->cell_id == 71 && s62->version == 1,
                 "journal replays space 62 ownership");
 
-    // 旁证 cell 72 ready 登记：不抢 61/62（不立即另端重建），收 owner 71
-    // 撤销标记；961 回带管理代次 = 重启新铸 78。
+    // Corroborating ready registration of cell 72: does not steal 61/62 (no immediate rebuild onto another end), receives the owner 71
+    // revocation marker; the 961 management epoch echoes the freshly cast 78 at restart.
     CellEnd c2;
     TEST_ASSERT(dial_cell(w2, c2, "cell-w2"), "cell 72 dialed w2");
     TEST_ASSERT(register_roundtrip(c2, 4203, 72, 1, "127.0.0.1", 9302, 1, 10, 0, true, r),
@@ -2888,7 +2888,7 @@ bool test_journal_v2_assignment_state_across_restart() {
     TEST_ASSERT(after != nullptr && after->cell_id == 71 && after->version == 1,
                 "not rebuilt on other side");
 
-    // 旧主 71 归队（同代次复核受理）→ 归属保持版本不变（刷新非转移）。
+    // Former owner 71 returns (admitted on same-epoch review) -> ownership stays and the version is unchanged (a refresh, not a transfer).
     CellEnd c1b;
     TEST_ASSERT(dial_cell(w2, c1b, "cell-w1b"), "cell 71 redialed w2");
     TEST_ASSERT(register_roundtrip(c1b, 4204, 71, 1, "127.0.0.1", 9301, 1, 10, 0, true, r),
@@ -2903,12 +2903,12 @@ bool test_journal_v2_assignment_state_across_restart() {
                 "owner retains spaces at same version after restart");
     w2.stop();
 
-    // W3：owner 71 不归队 → 一个过期窗后 pending 释放回池（R 行落盘），
-    // 随后 cell 73 首注册重认领 v2（装载版本保留 → 重认领 +1 不倒退）。
+    // W3: owner 71 does not return -> after one expiry window the pending ownership is released to the pool (R row on disk),
+    // then cell 73's first registration reclaims it at v2 (the loaded version is kept -> re-claim +1 does not regress).
     WorldEnd w3;
     w3.config.worldJournalPath = journal.string();
     w3.config.assignSpaces = {{61, 0}, {62, 0}};
-    w3.config.cellExpiryMs = 250;  // pending 过期窗（测试窗）
+    w3.config.cellExpiryMs = 250;  // pending expiry window (test window)
     TEST_ASSERT(w3.start(123), "w3 restarted with journal");
     TEST_ASSERT(wait_until([&] {
                     const auto* p = w3.world->find_space_assignment(61);
@@ -2936,7 +2936,7 @@ bool test_journal_v2_assignment_state_across_restart() {
                 "released space reclaimed at version 2");
     w3.stop();
 
-    // 损坏行拒启回归（v2 行格式）：A 行缺版本字段 = 损坏，显式拒启。
+    // Corrupt-row boot-refusal regression (v2 row format): an A row missing the version field = corrupt, boot explicitly refused.
     {
         std::ofstream out(journal, std::ios::app | std::ios::binary);
         out << "A 61|71\n";
@@ -2951,8 +2951,8 @@ bool test_journal_v2_assignment_state_across_restart() {
     return true;
 }
 
-// 重启 pending 归属窗单调基准：journal 不携带历史时间戳时以注入 bootAtMs
-// 为锚，与 registered_at_ms 共用 steady 毫秒和 cellExpiryMs 同一口径。
+// Monotonic basis for the restart pending-ownership window: when the journal carries no historical timestamp, the injected bootAtMs
+// is the anchor, sharing the same steady-millisecond terms and cellExpiryMs as registered_at_ms.
 bool test_journal_owner_boot_basis_window() {
     std::cout << "Running: test_journal_owner_boot_basis_window..." << std::endl;
     namespace fs = std::filesystem;
@@ -2966,7 +2966,7 @@ bool test_journal_owner_boot_basis_window() {
     std::map<std::uint64_t, SpaceAssignFrame> boot_assigns;
     g_assigns = &boot_assigns;
 
-    // 源世界先持有既有管理关系证据（T 行），否则启动即按缺失日志冻结分配。
+    // The source World first holds evidence of an existing management relationship (a T row), or boot freezes assignment for lack of a journal.
     {
         std::ofstream evidence(journal, std::ios::binary | std::ios::trunc);
         evidence << "80|8\n";
@@ -2984,7 +2984,7 @@ bool test_journal_owner_boot_basis_window() {
                 "evidence cell registered");
     source.stop();
 
-    // 首启生成 A 终态；v2 行只有归属/版本，重启时必须补时间基准。
+    // First boot generates the A terminal state; a v2 row holds only ownership/version, so the time basis must be supplied on restart.
     WorldEnd w1;
     w1.config.worldJournalPath = journal.string();
     w1.config.assignSpaces = {{7, 0}, {8, 0}};
@@ -3022,7 +3022,7 @@ bool test_journal_owner_boot_basis_window() {
             << "A 7|81|1\nA 8|81|1\n";
     };
 
-    // 历史锚已超窗：不依赖当前钟，W2 启动后第一拍即释放回池。
+    // Historical anchor already past the window: does not rely on the current clock; on W2 boot the first tick releases it to the pool.
     const std::uint64_t expired_boot = world_app::steady_now_ms() - 100;
     write_journal(expired_boot);
     WorldEnd w2;
@@ -3040,7 +3040,7 @@ bool test_journal_owner_boot_basis_window() {
                 "injected past boot basis releases both owners");
     w2.stop();
 
-    // 历史锚远未到期：真身重注册清除 pending，按登记语义重新认领并版本 +1。
+    // Historical anchor far from expiry: the real body's re-registration clears the pending state, reclaims by registration semantics with version +1.
     const std::uint64_t future_boot = world_app::steady_now_ms() + 1000000;
     write_journal(future_boot);
     WorldEnd w3;
@@ -3071,10 +3071,10 @@ bool test_journal_owner_boot_basis_window() {
     return true;
 }
 
-// write-ahead 声明闸（批A）：A 行 append 失败 = 不对外声明——认领内存回滚
-//（Space 留池待下次受理重试）、962 不发；受理面照常（R/B/T 行失败沿用
-// 批㉚ 告警降级，可用性优先）。锁写入失败拒启单列；A 行失败用启动后摘卷
-// 复现。
+// Write-ahead declaration gate (batch A): an A-row append failure = no external declaration -- the claim is rolled back in memory
+// (the Space stays in the pool for retry on a later admission), no 962 is sent; the admission face runs as usual (R/B/T row failures follow
+// batch 30's alert downgrade, availability first). A lock-write failure is a separate boot refusal; an A-row failure uses a post-boot volume unmount to
+// reproduce it.
 bool test_journal_v2_write_ahead_gates_declaration() {
     std::cout << "Running: test_journal_v2_write_ahead_gates_declaration..." << std::endl;
     namespace fs = std::filesystem;
@@ -3091,7 +3091,7 @@ bool test_journal_v2_write_ahead_gates_declaration() {
     server.config.worldJournalPath = (missing_dir / "journal.txt").string();
     server.config.assignSpaces = {{65, 0}, {66, 0}};
     TEST_ASSERT(server.start(126), "world started for write-ahead gate");
-    fs::remove_all(missing_dir);  // 启动后摘卷 = A 行 append 确定性失败
+    fs::remove_all(missing_dir);  // Unmounting the volume after boot = a deterministic A-row append failure
     std::map<std::uint64_t, RegisterReply> replies;
     g_replies = &replies;
     std::map<std::uint64_t, SpaceAssignFrame> assigns;
@@ -3101,7 +3101,7 @@ bool test_journal_v2_write_ahead_gates_declaration() {
     RegisterReply r;
     TEST_ASSERT(register_roundtrip(cell, 4301, 74, 1, "127.0.0.1", 9306, 1, 10, 0, true, r),
                 "registration accepted despite journal failure");
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // 数拍确认无滞后声明
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // Pump several ticks to confirm no late declaration
     TEST_ASSERT(server.world->assigned_space_count() == 0,
                 "claim reverted when A row append failed");
     {
@@ -3115,17 +3115,17 @@ bool test_journal_v2_write_ahead_gates_declaration() {
     return true;
 }
 
-// ---------- 对账自报与逐项裁决（断连对账批B 切片）----------
-// 967 cell_space_report（设计稿 world-reconciliation §3/§4）：cell 在 961 受理
-// 后逐 Space 自报本地已应用归属视图（每条目一帧——生成链无重复组）；World
-// 逐项核对权威归属表：匹配保持 / 版本冲突该 Space 冻结（不认领不释放、冲突
-// 集观测面）/ 未登记权威（池外 Space）冻结 / 释放态上报 = 收敛滞后不冲突 /
-// 未登记或旧化身上报丢弃。无专用回执——962 全池权威视图即裁决载体。
+// ---------- reconciliation self-reports and per-item adjudication (disconnect-reconciliation batch B slice) ----------
+// 967 cell_space_report (design draft world-reconciliation §3/§4): after a 961 admission the cell
+// self-reports its locally applied ownership view Space by Space (one frame per entry -- the generating chain has no duplicate groups); World
+// checks each entry against the authoritative ownership table: a match is kept / a version conflict freezes that Space (no claim, no release, the conflict
+// set observation face) / an unregistered authority (out-of-pool Space) freezes / a released-state report = convergence lag, not a conflict /
+// reports from an unregistered or stale incarnation are discarded. There is no dedicated receipt -- the 962 full-pool authoritative view is the adjudication carrier.
 bool test_cell_space_report_adjudication() {
     std::cout << "Running: test_cell_space_report_adjudication..." << std::endl;
     WorldEnd server;
     server.config.assignSpaces = {{71, 0}, {72, 0}};
-    server.config.cellExpiryMs = 2500;  // 测试窗（生产默认 30000）
+    server.config.cellExpiryMs = 2500;  // test window (production default 30000)
     TEST_ASSERT(server.start(127), "world started with M1 port");
     std::map<std::uint64_t, RegisterReply> replies;
     g_replies = &replies;
@@ -3133,7 +3133,7 @@ bool test_cell_space_report_adjudication() {
     g_assigns = &assigns;
     RegisterReply r;
 
-    // cell 81 认领 71/72 v1。
+    // cell 81 claims 71/72 v1.
     CellEnd cell_a;
     TEST_ASSERT(dial_cell(server, cell_a, "cell-report-a"), "cell a dialed");
     TEST_ASSERT(register_roundtrip(cell_a, 4401, 81, 1, "127.0.0.1", 9401, 1, 10, 0, true, r),
@@ -3145,11 +3145,11 @@ bool test_cell_space_report_adjudication() {
                 }, 3000),
                 "cell 81 claimed 71/72");
 
-    // 匹配自报：两 Space 均按权威视图上报 → 无冲突，幂等重复不重裁决。
+    // Matching self-reports: both Spaces are reported against the authoritative view -> no conflict, an idempotent repeat is not re-adjudicated.
     TEST_ASSERT(cell_a.send_space_report(1, 81, 1, 71, 1, 77), "report 71 v1");
     TEST_ASSERT(cell_a.send_space_report(2, 81, 1, 72, 1, 77), "report 72 v1");
     TEST_ASSERT(wait_until([&] {
-                    cell_a.pump();  // 出队发送（kAccepted = 入队，泵才上线）
+                    cell_a.pump();  // dequeue and send (kAccepted = enqueued; only pumping puts it on the wire)
                     return server.world->space_report_count() >= 2;
                 }, 3000),
                 "match reports adjudicated");
@@ -3162,7 +3162,7 @@ bool test_cell_space_report_adjudication() {
                 "idempotent report adjudicated");
     TEST_ASSERT(server.world->conflicted_space_count() == 0, "repeat keeps no conflict");
 
-    // 版本冲突自报：72 报 v9（权威 v1）→ 72 冻结；71 报文不变不受累。
+    // Conflicting self-report: 72 reports v9 (authority has v1) -> 72 is frozen; 71's report is unchanged and unaffected.
     TEST_ASSERT(cell_a.send_space_report(4, 81, 1, 72, 9, 77), "conflict report 72 v9");
     TEST_ASSERT(wait_until([&] {
                     cell_a.pump();
@@ -3170,9 +3170,9 @@ bool test_cell_space_report_adjudication() {
                 }, 3000),
                 "version conflict freezes space 72");
 
-    // 旁证 cell 82：71/72 均归属 81——71 收撤销标记、72 冻结完全静默（不推
-    // 新分配也不推撤销标记）。账清零重记：后续断言只看 cell 82 收到的帧
-    //（全局账含 cell 81 既有收帧，不能作旁证）。
+    // Corroborating cell 82: 71/72 are both owned by 81 -- 71 receives a revocation marker, 72 is frozen and completely silent (no new assignment
+    // and no revocation marker pushed). The ledger is cleared and rebooked: later assertions only look at frames received by cell 82
+    // (the global ledger contains cell 81's existing frames and cannot serve as corroboration).
     CellEnd cell_b;
     {
         std::lock_guard<std::mutex> lock(g_assigns_mutex);
@@ -3195,7 +3195,7 @@ bool test_cell_space_report_adjudication() {
     const auto* frozen = server.world->find_space_assignment(72);
     TEST_ASSERT(frozen != nullptr && frozen->cell_id == 81, "frozen space keeps owner");
 
-    // 未登记权威：上报池外 Space 999 → 冲突集 +1。
+    // Unregistered authority: reporting out-of-pool Space 999 -> +1 to the conflict set.
     TEST_ASSERT(cell_b.send_space_report(5, 82, 1, 999, 1, 77), "out-of-pool report");
     TEST_ASSERT(wait_until([&] {
                     cell_b.pump();
@@ -3203,7 +3203,7 @@ bool test_cell_space_report_adjudication() {
                 }, 3000),
                 "unregistered authority freezes 999");
 
-    // 过期摘除 cell 81：71 正常释放回池（owner→0），冻结的 72 不释放。
+    // Expiry removal of cell 81: 71 is released to the pool normally (owner->0), the frozen 72 is not released.
     TEST_ASSERT(wait_until([&] {
                     const auto* a71 = server.world->find_space_assignment(71);
                     return a71 != nullptr && a71->cell_id == 0;
@@ -3212,7 +3212,7 @@ bool test_cell_space_report_adjudication() {
     const auto* held = server.world->find_space_assignment(72);
     TEST_ASSERT(held != nullptr && held->cell_id == 81, "conflict freeze blocks release");
 
-    // 释放态上报 = 收敛滞后：cell 82 报 71（owner 已 0）→ 不入冲突集。
+    // A released-state report = convergence lag: cell 82 reports 71 (owner already 0) -> it does not enter the conflict set.
     TEST_ASSERT(cell_b.send_space_report(6, 82, 1, 71, 1, 77), "released-space report");
     TEST_ASSERT(wait_until([&] {
                     cell_b.pump();
@@ -3222,7 +3222,7 @@ bool test_cell_space_report_adjudication() {
     TEST_ASSERT(server.world->conflicted_space_count() == 2,
                 "released-space report is convergence lag, not conflict");
 
-    // 释放的 71 可被重认领（冻结不外溢）：cell 83 首注册 → 71 v2，72 仍冻结。
+    // Released 71 can be re-claimed (a freeze does not spill over): cell 83's first registration -> 71 v2, 72 stays frozen.
     CellEnd cell_c;
     TEST_ASSERT(dial_cell(server, cell_c, "cell-report-c"), "cell c dialed");
     TEST_ASSERT(register_roundtrip(cell_c, 4403, 83, 1, "127.0.0.1", 9403, 1, 10, 0, true, r),
@@ -3236,8 +3236,8 @@ bool test_cell_space_report_adjudication() {
     TEST_ASSERT(still != nullptr && still->cell_id == 81 && server.world->conflicted_space_count() == 2,
                 "72 stays frozen for claims and reports");
 
-    // 未登记/旧化身上报：丢弃不裁决（计数不前进、冲突集不动；泵上下行走完
-    // 发送链——确证丢弃发生在受理面裁决，而非报文滞留队列）。
+    // Reports from unregistered / stale incarnations: discarded without adjudication (the counter does not advance, the conflict set is unchanged; the pump runs the
+    // full uplink/downlink send chain -- proving the discard happens at admission-face adjudication, not as a message stranded in a queue).
     TEST_ASSERT(cell_b.send_space_report(7, 77, 1, 71, 1, 77), "unregistered report");
     TEST_ASSERT(cell_b.send_space_report(8, 82, 9999, 71, 1, 77), "stale epoch report");
     {
@@ -3258,8 +3258,8 @@ bool test_cell_space_report_adjudication() {
     return true;
 }
 
-// 生产客户端自报接线（批B）：CellRegisterClient 在 961 受理后自动逐 Space
-// 上发 967（已应用归属视图）——World 侧匹配裁决无冲突。
+// Production-client self-report wiring (batch B): after a 961 admission CellRegisterClient automatically uploads 967 per Space
+// (the applied ownership view) -- World's match adjudication finds no conflict.
 bool test_production_client_space_report() {
     std::cout << "Running: test_production_client_space_report..." << std::endl;
     WorldEnd server;
@@ -3292,10 +3292,10 @@ bool test_production_client_space_report() {
     return true;
 }
 
-// 重启 e2e（world-reconciliation §5 批C）：WorldApp 进程内真链路重启——
-// W1 认领/自报 → stop → W2 同 journal 重启铸 B 新代次；cell 重拨受理后
-// 967 匹配，无冲突时 962 闸开。真端点重启，但 World 与 cell 仍同测试进程，
-// 不引入外部监督器。
+// Restart e2e (world-reconciliation §5 batch C): in-process real-link restart of WorldApp --
+// W1 claims/self-reports -> stop -> W2 restarts with the same journal and casts a new B epoch; after the cell redials and is admitted,
+// 967 matches and the 962 gate opens when there is no conflict. Real endpoints restart, but World and the cell stay in the same test process,
+// no external supervisor is introduced.
 bool test_world_restart_e2e_and_negative_cases() {
     std::cout << "Running: test_world_restart_e2e_and_negative_cases..." << std::endl;
     namespace fs = std::filesystem;
@@ -3360,7 +3360,7 @@ bool test_world_restart_e2e_and_negative_cases() {
     cell->stop();
     w1.stop();
 
-    // W2 固定同一控制面端口，客户端断链端点不变即可真重拨。
+    // W2 uses the same control-plane port; the client needs no endpoint change to really redial.
     WorldEnd w2;
     w2.config = w1.config;
     w2.config.worldJournalPath = journal.string();
@@ -3404,7 +3404,7 @@ bool test_world_restart_e2e_and_negative_cases() {
     w2.stop();
     redial->stop();
 
-    // 陈旧锁破锁：W2 正常释放后预置他人死 pid 锁，启动重写为本进程 owner。
+    // Stale-lock breaking: after W2 releases normally, seed a foreign dead-pid lock; boot rewrites it with this process as owner.
     WorldEnd live_lock;
     live_lock.config.worldJournalPath = journal.string();
     {
@@ -3421,7 +3421,7 @@ bool test_world_restart_e2e_and_negative_cases() {
     }
     live_lock.stop();
 
-    // 活锁拒启：预置可读测试进程自身 pid 锁；当前进程确为持锁活进程。
+    // Live-lock boot refusal: seed a lock readable with the test process's own pid; the current process is indeed the live lock holder.
     {
         std::ofstream out(lock, std::ios::trunc);
         out << ::getpid() << ":2020-01-01T00:00:00Z\n";
@@ -3432,7 +3432,7 @@ bool test_world_restart_e2e_and_negative_cases() {
     fs::remove(lock);
     g_assigns = nullptr;
 
-    // 空日志负例：journal 缺失但 T 水位证明 cell 曾拨入 → 全池冻结。
+    // Empty-journal negative case: the journal is missing but a T watermark proves a cell once dialed in -> the whole pool freezes.
     fs::remove(journal);
     WorldEnd missing_journal;
     missing_journal.config.worldJournalPath = journal.string();
@@ -3466,11 +3466,11 @@ bool test_world_restart_e2e_and_negative_cases() {
     return true;
 }
 
-// 断连存疑标记（L101 断连存疑切片）：控制链路断（对端 TCP 关）→ 注册表
-// 条目置存疑（gap 表 §line71：断开后先标记存疑对账，不立即另端重建——
-// 本切片只落标记与清除，对账/重建约束随既有过期释放面）；同 ID 同代次
-// 重注册（961 复核受理）清存疑。观测面 suspect_cell_count（轮询口径同
-// registered_cell_count）。
+// Link-down suspect marking (L101 link-down suspicion slice): the control link breaks (peer TCP closed) -> the registry
+// entry is marked suspect (gap table §line71: on a break, first mark suspect for reconciliation, do not immediately rebuild onto another end --
+// this slice only lays down the mark and its clearing; reconciliation/rebuild constraints follow the existing expiry-release face); an ID-and-epoch-matching
+// re-registration (admitted on 961 review) clears the suspect flag. Observation face suspect_cell_count (polling terms follow
+// registered_cell_count).
 bool test_cell_link_down_marks_suspect() {
     std::cout << "Running: test_cell_link_down_marks_suspect..." << std::endl;
     WorldEnd server;
@@ -3478,7 +3478,7 @@ bool test_cell_link_down_marks_suspect() {
     std::map<std::uint64_t, RegisterReply> replies;
     g_replies = &replies;
 
-    // 注册：cell 31 epoch 5 受理，无存疑
+    // Registration: cell 31 epoch 5 admitted, no suspicion
     CellEnd c1;
     TEST_ASSERT(dial_cell(server, c1, "cell-suspect-1"), "cell dialed");
     RegisterReply r;
@@ -3489,7 +3489,7 @@ bool test_cell_link_down_marks_suspect() {
     TEST_ASSERT(server.world->registered_cell_count() == 1, "one registration");
     TEST_ASSERT(server.world->suspect_cell_count() == 0, "fresh entry not suspect");
 
-    // 断链：LinkManager 析构 → TCP 关 → 服务端泵读 EOF → on_down → 存疑
+    // Link break: LinkManager destructed -> TCP closed -> server pump reads EOF -> on_down -> suspect
     c1.manager.reset();
     TEST_ASSERT(wait_until([&] { return server.world->suspect_cell_count() == 1; },
                            3000),
@@ -3497,7 +3497,7 @@ bool test_cell_link_down_marks_suspect() {
     const auto* reg = server.world->find_cell_registration(31);
     TEST_ASSERT(reg != nullptr && reg->suspect, "suspect visible on entry");
 
-    // 同 ID 同代次重注册（断链重拨 walk-in）：复核受理清存疑
+    // Same ID and epoch re-registration (walk-in redial after a link break): review-based admission clears the suspect mark
     CellEnd c2;
     TEST_ASSERT(dial_cell(server, c2, "cell-suspect-2"), "cell re-dialed");
     TEST_ASSERT(register_roundtrip(c2, 6102, 31, 5, "127.0.0.1", 9311, 1, 10, 0,
@@ -3517,7 +3517,7 @@ bool test_cell_link_down_marks_suspect() {
     return true;
 }
 
-// ---------- 动态创建分配路径（L134 仍缺批；970 → 971，非静态池分配）----------
+// ---------- dynamic-create assignment path (L134 still-missing batch; 970 -> 971, not a static pool assignment) ----------
 
 bool test_cell_space_create_dynamic() {
     std::cout << "Running: test_cell_space_create_dynamic..." << std::endl;
@@ -3539,7 +3539,7 @@ bool test_cell_space_create_dynamic() {
         register_roundtrip(cell, 8001, 51, 1, "127.0.0.1", 9208, 0, 10, 0, true, reg),
         "cell registered");
 
-    // 请求合法性先看：cell_id = 0 与未登记目标均驳回（code 1，不铸造不分配）。
+    // Request validity first: cell_id = 0 and an unregistered target are both rejected (code 1, no mint, no assignment).
     TEST_ASSERT(space_create_roundtrip(cell, 8002, 0, c), "invalid cell_id reply");
     TEST_ASSERT(c.code == world_app::kSpaceCreateRejectedCellUnfit && c.space_id == 0,
                 "invalid cell_id code (no mint)");
@@ -3549,7 +3549,7 @@ bool test_cell_space_create_dynamic() {
     TEST_ASSERT(server.world->assigned_space_count() == 2,
                 "rejections mint nothing (pool 7/8 claimed only)");
 
-    // 合格目标：铸造 9（池外，单调基准 = max(7,8)+1）并归属 51；962 推送建 scene。
+    // Qualified target: mint 9 (outside the pool, monotonic basis = max(7,8)+1) and assign it to 51; the 962 push creates the scene.
     TEST_ASSERT(space_create_roundtrip(cell, 8004, 51, c), "create reply delivered");
     TEST_ASSERT(c.code == world_app::kSpaceCreateOk && c.space_id == 9
                     && c.cell_id == 51,
@@ -3564,12 +3564,12 @@ bool test_cell_space_create_dynamic() {
                 }, 3000),
                 "962 push reaches cell for minted space");
 
-    // 再次铸造：单调递增（10），不重铸已铸 9。
+    // Mint again: the monotonic id increases (10), the already minted 9 is not re-minted.
     TEST_ASSERT(space_create_roundtrip(cell, 8005, 51, c), "second create reply");
     TEST_ASSERT(c.code == world_app::kSpaceCreateOk && c.space_id == 10,
                 "second mint is next id");
 
-    // request_id = 0 保留：对端不关联静默不回（超时判负）。
+    // request_id = 0 reserved: the peer does not correlate it and stays silent (failure judged by timeout).
     TEST_ASSERT(cell.send_space_create(0, 51), "reserved request id sent");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -3590,18 +3590,18 @@ bool test_cell_space_create_dynamic() {
     return true;
 }
 
-// 动态铸造跨重启（D 行回放）：池外动态 A 行照常重建 + 铸造计数抬升不重铸 +
-// 池外无 D 标记旧行仍跳过（批B 对账语义不破）。
+// Dynamic minting across a restart (D-row replay): out-of-pool dynamic A rows are rebuilt as usual + the mint counter rises without re-minting +
+// old out-of-pool rows without a D marker are still skipped (batch B reconciliation semantics preserved).
 bool test_journal_dynamic_space_across_restart() {
     std::cout << "Running: test_journal_dynamic_space_across_restart..." << std::endl;
     namespace fs = std::filesystem;
     const fs::path journal_dir = "/tmp/apollo-cell-register-tests";
-    fs::create_directories(journal_dir);  // 临时目录不自动建坑账：落盘前显式建
+    fs::create_directories(journal_dir);  // The temporary directory does not create a pit ledger automatically: create it explicitly before writing to disk
     const fs::path journal = journal_dir / "journal-dynamic.txt";
     fs::remove(journal);
-    // 首启预置空 journal（同 journal-v2/restart-e2e 惯例）：文件缺省被裁成
-    // 「journalMissingAtBoot_」→ 首个 cell 拨入即冻结全池（证据缺失裁定），
-    // 但本段是真实首启——空文件存在即无「丢失证据」，铸造与认领照常。
+    // Seed an empty journal at first boot (same convention as journal-v2/restart-e2e): a missing file would be trimmed into
+    // "journalMissingAtBoot_" -> the first cell dialing in freezes the whole pool (missing-evidence verdict),
+    // but this is a genuine first boot -- an existing empty file means no "missing evidence", so minting and claiming proceed as usual.
     {
         std::ofstream seed(journal, std::ios::binary);
         seed << "";
@@ -3616,11 +3616,11 @@ bool test_journal_dynamic_space_across_restart() {
     RegisterReply r;
     SpaceCreateReply c;
 
-    // W1：池 {61}，cell 71 认领 61；动态铸造 62（池外，D+A 行落盘）。
+    // W1: the pool holds {61}, cell 71 claims 61; dynamic mint 62 (out of pool, D+A rows on disk).
     WorldEnd w1;
     w1.config.worldJournalPath = journal.string();
     w1.config.assignSpaces = {{61, 0}};
-    w1.config.cellExpiryMs = 5000;  // 本段无关过期（停机即收）
+    w1.config.cellExpiryMs = 5000;  // This section is not about expiry (it stops and is collected immediately)
     TEST_ASSERT(w1.start(125), "w1 started with journal");
     CellEnd c1;
     TEST_ASSERT(dial_cell(w1, c1, "cell-dynw1"), "cell 71 dialed w1");
@@ -3641,14 +3641,14 @@ bool test_journal_dynamic_space_across_restart() {
     }
     w1.stop();
 
-    // 模拟移除池的静态空间旧 A 行（无 D 标记）：装载应跳过（批B 对账语义）。
+    // Simulate an old A row for a static Space removed from the pool (no D marker): the load should skip it (batch B reconciliation semantics).
     {
         std::ofstream out(journal, std::ios::app | std::ios::binary);
         out << "A 99|71|1\n";
     }
 
-    // W2 重启：动态 62 照常重建（D 行）；99 跳过（无 D 标记）；铸造计数抬升
-    // 至 max(池 ∪ D ∪ A) + 1 = 100（含被跳过的 99，防铸撞已复用静态 id）。
+    // W2 restart: dynamic 62 rebuilt as usual (D row); 99 skipped (no D marker); the mint counter rises
+    // to max(pool union D union A) + 1 = 100 (including the skipped 99, so a mint cannot collide with a reused static id).
     WorldEnd w2;
     w2.config.worldJournalPath = journal.string();
     w2.config.assignSpaces = {{61, 0}};
@@ -3663,7 +3663,7 @@ bool test_journal_dynamic_space_across_restart() {
     TEST_ASSERT(dial_cell(w2, c2, "cell-dynw2"), "cell 71 dialed w2");
     TEST_ASSERT(register_roundtrip(c2, 8203, 71, 1, "127.0.0.1", 9301, 1, 10, 0, true, r),
                 "cell 71 re-admitted");
-    // 重注册推面：动态 62 归本 cell → 962 ready=1 刷新（池外同样推送）。
+    // Push on re-registration: dynamic 62 belongs to this cell -> 962 ready=1 refresh (out-of-pool Spaces are pushed too).
     TEST_ASSERT(wait_until([&] {
                     c2.pump();
                     std::lock_guard<std::mutex> lock(g_assigns_mutex);
@@ -3673,8 +3673,8 @@ bool test_journal_dynamic_space_across_restart() {
                 }, 3000),
                 "dynamic space refreshed to owner after restart");
     TEST_ASSERT(space_create_roundtrip(c2, 8204, 71, c), "post-restart create reply");
-    // 计数抬升 max(池 ∪ D ∪ A) + 1：A 行含被跳过的池外旧记录（99）→ 下次铸
-    // 100（> 99 防撞已复用静态 id；> 62 防重铸已铸动态 id）。
+    // Counter rise max(pool union D union A) + 1: the A rows include a skipped out-of-pool old record (99) -> the next mint is
+    // 100 (> 99 avoids colliding with a reused static id; > 62 avoids re-minting an already minted dynamic id).
     TEST_ASSERT(c.code == world_app::kSpaceCreateOk && c.space_id > 99,
                 "mint resumes above restored dynamic and removed-pool ids");
     const auto* d_mint = w2.world->find_space_assignment(c.space_id);

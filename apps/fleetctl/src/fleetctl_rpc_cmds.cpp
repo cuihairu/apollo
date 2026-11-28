@@ -4,12 +4,13 @@ namespace fleetctl {
 
 namespace {
 
-// 945 回执捕获（泵线程写 / 主线程读；eval_id 关联——stale 回执忽略）。
+// 945 reply capture (pump thread writes / main thread reads; correlated by
+// eval_id — stale replies are ignored).
 struct EvalCapture {
     std::mutex m;
     std::uint64_t eval_id = 0;
     bool ok = false;
-    std::string text;  // ok=1 → result；ok=0 → error 原文
+    std::string text;  // ok=1 → result; ok=0 → verbatim error text
     bool got = false;
 };
 } // namespace
@@ -22,8 +23,9 @@ int runAssign(const Options& opt, ControlDial& dial) {
     req.instanceId = opt.instance_id;
     req.spaceId = opt.space_id;
     req.routeVersion = opt.route_version;
-    // D12 逐 Base 结算选路：归属 Base M1 端点随落点成行（承载域；空/0 =
-    // 未声明，目录原样携带不裁决）。
+    // D12 per-Base settlement routing: the home Base M1 endpoint travels
+    // along with the placement (bearer domain; empty/0 = undeclared, carried
+    // verbatim by the directory without adjudication).
     req.baseHost = opt.base_host;
     req.basePort = opt.base_port;
 
@@ -55,7 +57,7 @@ int runAssign(const Options& opt, ControlDial& dial) {
 int runResolve(const Options& opt, ControlDial& dial) {
     protocol::PlayerResolveRouteRequest req;
     req.playerId = opt.player_id;
-    req.sessionId = 0;  // 按 playerId 反查
+    req.sessionId = 0;  // Reverse lookup by playerId
 
     const auto reply = dial.call(protocol::MessageCodec::encode(req));
     if (!reply) {
@@ -79,7 +81,7 @@ int runResolve(const Options& opt, ControlDial& dial) {
                   << " instance=" << res.instanceId
                   << " route_version=" << res.routeVersion
                   << " write_gen=" << res.writeGen;
-        // D12 归属 Base 端点（918 回带；未声明不打印）
+        // D12 home Base endpoint (returned on 918; not printed when undeclared)
         if (!res.baseHost.empty() && res.basePort != 0) {
             std::cout << " base=" << res.baseHost << ":" << res.basePort;
         }
@@ -91,13 +93,17 @@ int runResolve(const Options& opt, ControlDial& dial) {
     return 2;
 }
 
-// 编排命令（P0-2 路 2 五步①③④ 入口；同步等 943——耗时字段即 §9.8 实测
-// 出数面）。REQ/REPLY wire 面 = migration 手写族（TYPE 钉生成器 MsgId）。
+// Orchestration command (P0-2 path 2, entry for steps ①③④; blocking wait
+// on 943 — the timing fields are the §9.8 measured-data face). The REQ/REPLY
+// wire face = the migration hand-written family (TYPE pinned to the
+// generator's MsgId).
 int runMigrate(const Options& opt, ControlDial& dial) {
     migration::MigrateRequest req;
     req.player_id = opt.player_id;
-    // 迁移标识（P3-6）：进程内单调（now_ms），目录按 (player, request_id)
-    // 幂等——同标识重试回缓存回执，不重跑编排
+    // Migration identifier (P3-6): monotonic within the process (now_ms);
+    // the directory is idempotent on (player, request_id) — a retry with the
+    // same identifier returns the cached reply instead of rerunning the
+    // orchestration
     req.request_id = now_ms();
     req.source_host = opt.source_host;
     req.source_port = opt.source_port;
@@ -134,8 +140,10 @@ int runMigrate(const Options& opt, ControlDial& dial) {
     return 2;
 }
 
-// 脚本调试 eval（§7.1 attach transport 契约面）：944 裸帧直发，945 按
-// eval_id 异步回传（Scene tick 边界执行——结果晚一拍，等回执而非 rpc 同步）。
+// Script-debug eval (§7.1 attach-transport contract face): send a 944 raw
+// frame directly; the 945 reply comes back asynchronously by eval_id
+// (executed at the Scene tick boundary — the result lands one tick later,
+// so wait for the reply rather than using synchronous RPC).
 int runEval(const Options& opt, ControlDial& dial, std::uint64_t eval_id) {
     EvalCapture cap;
     dial.set_frame_handler(
@@ -165,7 +173,7 @@ int runEval(const Options& opt, ControlDial& dial, std::uint64_t eval_id) {
         return 3;
     }
 
-    const auto deadline = Clock::now() + kRpcTimeout;  // 含 Scene tick 窗口的一拍
+    const auto deadline = Clock::now() + kRpcTimeout;  // Includes one tick for the Scene tick window
     while (Clock::now() < deadline) {
         {
             std::lock_guard<std::mutex> lock(cap.m);

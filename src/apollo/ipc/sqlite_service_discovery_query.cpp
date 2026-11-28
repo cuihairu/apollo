@@ -1,6 +1,6 @@
 /**
  * @file sqlite_service_discovery_query.cpp
- * @brief SQLite 服务发现与 Watch 订阅实现
+ * @brief SQLite service discovery and Watch subscription implementation
  */
 
 #include "apollo/ipc/sqlite_service_discovery.h"
@@ -15,7 +15,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 服务发现
+// Service discovery
 //==============================================================================
 
 std::vector<ServiceEndpoint> SQLiteServiceDiscovery::discover(const std::string& serviceName) {
@@ -47,7 +47,7 @@ std::vector<ServiceEndpoint> SQLiteServiceDiscovery::discover(const std::string&
         ep.lastHeartbeat = sqlite3_column_int64(stmt, 6);
         ep.healthy = sqlite3_column_int(stmt, 7) != 0;
 
-        // 解析 metadata
+        // Parse metadata
         const char* metaJson = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
         if (metaJson) {
             ep.metadata = jsonToMetadata(metaJson);
@@ -62,8 +62,8 @@ std::vector<ServiceEndpoint> SQLiteServiceDiscovery::discover(const std::string&
 
 void SQLiteServiceDiscovery::discoverAsync(const std::string& serviceName,
                                           ServiceListCallback callback) {
-    // 简单实现：直接在当前线程执行
-    // 生产环境应使用线程池
+    // Simple implementation: run directly on the current thread
+    // Production should use a thread pool
     auto endpoints = discover(serviceName);
     if (callback) callback(endpoints);
 }
@@ -73,13 +73,13 @@ ServiceEndpoint SQLiteServiceDiscovery::selectOne(const std::string& serviceName
     auto endpoints = discover(serviceName);
     if (endpoints.empty()) return {};
 
-    // 获取或创建负载均衡器
+    // Get or create a load balancer
     std::lock_guard<std::mutex> lock(balancersMutex_);
 
     auto& state = balancers_[serviceName];
     int64_t now = currentTimeMs();
 
-    // 检查是否需要更新
+    // Check whether an update is needed
     if (!state.balancer || now - state.lastUpdate > config_.cacheTtlMs) {
         state.endpoints = endpoints;
         state.balancer = LoadBalancer::create(strategy, endpoints);
@@ -90,7 +90,7 @@ ServiceEndpoint SQLiteServiceDiscovery::selectOne(const std::string& serviceName
 }
 
 //==============================================================================
-// Watch 订阅
+// Watch subscription
 //==============================================================================
 
 bool SQLiteServiceDiscovery::watch(const std::string& serviceName,
@@ -98,7 +98,7 @@ bool SQLiteServiceDiscovery::watch(const std::string& serviceName,
     std::lock_guard<std::mutex> lock(watchersMutex_);
 
     if (watchers_.find(serviceName) != watchers_.end()) {
-        return true;  // 已经订阅
+        return true;  // Already subscribed
     }
 
     auto watcher = std::make_unique<Watcher>();
@@ -106,15 +106,15 @@ bool SQLiteServiceDiscovery::watch(const std::string& serviceName,
     watcher->active = true;
     watcher->lastEndpoints = discover(serviceName);
 
-    // 启动通知线程（轮询模式）
+    // Start the notification thread (polling mode)
     watcher->notifyThread = std::thread([this, serviceName, watcherPtr = watcher.get()]() {
         while (watcherPtr->active.load() && running_.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 
             auto currentEndpoints = discover(serviceName);
 
-            // 检测变化
-            // 简化版本：只检测数量变化
+            // Detect changes
+            // Simplified version: only detect changes in count
             if (currentEndpoints.size() != watcherPtr->lastEndpoints.size()) {
                 DiscoveryEventInfo event;
                 event.type = currentEndpoints.size() > watcherPtr->lastEndpoints.size()
@@ -151,8 +151,8 @@ void SQLiteServiceDiscovery::unwatch(const std::string& serviceName) {
 }
 
 void SQLiteServiceDiscovery::notifyWatchers(const DiscoveryEventInfo& event) {
-    // 简化实现：通过轮询，watcher 会自动检测变化
-    // 生产环境可以使用条件变量来立即通知
+    // Simplified implementation: watchers detect changes automatically via polling
+    // Production could use a condition variable for immediate notification
 }
 
 } // namespace ipc

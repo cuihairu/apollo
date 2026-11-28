@@ -1,12 +1,17 @@
 /**
  * @file contract_parser.cpp
- * @brief 契约严格解析实现。结构白名单 + 语义规则 + 聚合报错。
+ * @brief Strict contract parsing implementation: structural whitelist + semantic
+ * rules + aggregated diagnostics.
  *
- * 分层（xml-generation §5）：
- *  - 结构层（strictWalk）：元素/属性白名单——错拼即错，等价于 apollo.xsd 的无通配符
- *    内容模型（XSD 门禁在 CI；本层兜底使本地无 xmllint 也不放行，决策 #3）。
- *  - 语义层（validateAndResolve）：XSD 表达不了的跨元素规则（别名/默认值/分段/
- *    SYNC_DB 禁用/继承 DAG 环检测——§16.7.2：BigWorld/KBEngine 都没做，必须自己写）。
+ * Layering (xml-generation §5):
+ *  - Structural layer (strictWalk): element/attribute whitelist -- a misspelling
+ *    is an error, equivalent to apollo.xsd's wildcard-free content model (the
+ *    XSD gate runs in CI; this layer is the local backstop so that a machine
+ *    without xmllint still rejects, decision #3).
+ *  - Semantic layer (validateAndResolve): cross-element rules XSD cannot express
+ *    (aliases/default values/partition ranges/SYNC_DB ban/inheritance DAG cycle
+ *    detection -- §16.7.2: neither BigWorld nor KBEngine does this, so we must
+ *    write it ourselves).
  */
 
 #include "apollo/contract/contract_parser.hpp"
@@ -53,8 +58,9 @@ bool isIdentifier(const std::string& s) {
     });
 }
 
-// 实体类型名 PascalCase（BW/KBE 惯例）；生成物中只作字符串字面量与数组后缀，
-// 不作裸枚举成员，与 attr/msg/error 的小写 Identifier 分治。
+// Entity type names are PascalCase (BW/KBE convention); in generated artifacts
+// they appear only as string literals and array suffixes, never as bare enum
+// members, keeping them separate from the lowercase identifiers of attr/msg/error.
 bool isEntityName(const std::string& s) {
     if (s.empty() || s[0] < 'A' || s[0] > 'Z') return false;
     return std::all_of(s.begin() + 1, s.end(), [](char c) {
@@ -68,30 +74,30 @@ void diag(std::vector<Issue>& issues, const std::string& file, int line,
     issues.push_back(Issue{file, line, path, message});
 }
 
-/// 属性白名单条目
+/// An attribute whitelist entry
 struct AttrSpec {
     const char* name;
     bool required;
 };
 
-/// 元素白名单：属性集 + 子元素集。strictWalk 据此拒绝一切未知拼写。
+/// Element whitelist: attribute set + child element set. strictWalk uses this to reject any unknown spelling.
 struct ElemSpec {
     const char* name;
     std::initializer_list<AttrSpec> attrs;
     std::initializer_list<const char*> children;
 };
 
-/// 结构严格遍历：未知元素/属性报错，必填属性缺失报错。
+/// Strict structural walk: reports unknown elements/attributes and missing required attributes.
 void strictWalk(pugi::xml_node node, const ElemSpec& spec, const std::string& file,
                 const std::string& buffer, const std::string& path,
                 std::vector<Issue>& issues) {
     int line = lineOf(buffer, node.offset_debug());
 
-    // 属性白名单
+    // Attribute whitelist
     std::map<std::string, pugi::xml_attribute> seen;
     for (pugi::xml_attribute a : node.attributes()) {
         std::string an = a.name();
-        if (an == "xmlns" || an.rfind("xmlns:", 0) == 0) continue;  // 命名空间声明放行
+        if (an == "xmlns" || an.rfind("xmlns:", 0) == 0) continue;  // namespace declarations are allowed
         bool known = false;
         for (const auto& as : spec.attrs) {
             if (an == as.name) { known = true; break; }
@@ -111,7 +117,7 @@ void strictWalk(pugi::xml_node node, const ElemSpec& spec, const std::string& fi
         }
     }
 
-    // 子元素白名单
+    // Child element whitelist
     for (pugi::xml_node c : node.children()) {
         if (c.type() != pugi::node_element) continue;
         std::string cn = c.name();
@@ -184,7 +190,7 @@ const std::unordered_map<std::string, WireType>& primitiveMap() {
 // ------------------------------------------------------------ per-file impl
 
 struct FileParse {
-    Contract contract;  // 部分填充
+    Contract contract;  // partially filled
     std::vector<Issue> issues;
     std::string buffer;
 };
@@ -310,8 +316,9 @@ void parseAttrsDoc(pugi::xml_node root, FileParse& fp, const std::string& file) 
             }
             def.defaultValue = attrValue(n, "default").value_or("");
             def.desc = attrValue(n, "desc").value_or("");
-            // slice 容器声明面（attribute-sync §2.2 批 10）：显式 0 拒绝——0 = 非容器
-            // 与省略不可区分，语义校验按成对声明判
+            // Slice container declaration surface (attribute-sync §2.2 batch 10):
+            // an explicit 0 is rejected -- 0 = not a container is indistinguishable
+            // from omission, so semantic validation judges by paired declarations.
             if (auto sc = attrValue(n, "slice_count")) {
                 uint16_t v = 0;
                 if (!parseUint16(*sc, v) || v == 0) {
@@ -376,7 +383,7 @@ void parseMessagesDoc(pugi::xml_node root, FileParse& fp, const std::string& fil
                  "channel 非法值 '" + def.channel +
                      "'（合法：movement attributes events control）");
         }
-        // 域（sdk-contract §11.3：必填——单值声明，段约束在语义层）
+        // Domain (sdk-contract §11.3: required -- a single-valued declaration; the range constraint lives in the semantic layer)
         std::string domain = attrValue(n, "domain").value_or("");
         if (domain == "client") def.domain = MsgDomain::Client;
         else if (domain == "internal") def.domain = MsgDomain::Internal;
@@ -385,8 +392,10 @@ void parseMessagesDoc(pugi::xml_node root, FileParse& fp, const std::string& fil
                  "domain 非法值 '" + domain + "'（合法：client internal——内外分域必填，"
                  "sdk-contract §11.3）");
         }
-        // 绑定路线（§10.6 v3）：缺省按通道（movement/attributes/control=native，
-        // events=reflect）；显式声明可覆盖缺省（框架族例外评审把好关）
+        // Binding route (§10.6 v3): defaults by channel
+        // (movement/attributes/control=native, events=reflect); an explicit
+        // declaration overrides the default (framework-family exceptions must be
+        // vetted in review).
         if (auto bd = attrValue(n, "binding")) {
             if (*bd == "native") def.binding = MsgBinding::Native;
             else if (*bd == "reflect") def.binding = MsgBinding::Reflect;
@@ -461,9 +470,11 @@ void parseEntitiesDoc(pugi::xml_node root, FileParse& fp, const std::string& fil
         if (def.parent == def.name && !def.name.empty()) {
             diag(fp.issues, file, line, path, "entity 不能以自身为 parent（自环）");
         }
-        // 本体属性声明（G-6 生成期展开的输入面）：name 引用 attrs.xml 属性名，
-        // 悬垂/重复/与祖先重复的裁决在 resolveEntities 语义层（跨文件引用 XSD
-        // 单文档校验锁不住——与继承环检测同层）。
+        // Own attribute declarations (the input surface for G-6 generation-time
+        // expansion): name references an attrs.xml attribute name; dangling,
+        // duplicate and ancestor-duplicate decisions are made in the resolveEntities
+        // semantic layer (cross-file references cannot be caught by XSD's
+        // single-document validation -- same layer as inheritance cycle detection).
         for (pugi::xml_node c : n.children()) {
             if (c.type() != pugi::node_element || std::string(c.name()) != "attr") continue;
             int cline = lineOf(fp.buffer, c.offset_debug());
@@ -535,7 +546,7 @@ bool defaultFitsType(const std::string& v, WireType t) {
             }
         }
         case WireType::String:
-            return true;  // 任意非换行文本
+            return true;  // any non-newline text
         case WireType::StringList:
         case WireType::Int64List: {
             if (v.empty()) return true;
@@ -549,7 +560,7 @@ bool defaultFitsType(const std::string& v, WireType t) {
             return true;
         }
         case WireType::Bytes:
-            return false;  // bytes 不允许 default（无文本表示）
+            return false;  // bytes forbids default (no textual representation)
     }
     return false;
 }
@@ -561,9 +572,13 @@ bool inAnySegment(uint16_t id) {
     return false;
 }
 
-/// 继承 DAG：parent 解析 + 环检测 + 祖先链展开 + 属性并集展开
-/// （§16.7.2 生成期拍平——G-6 展开批补属性面：子实体属性集 = 本体声明 ∪ 祖先链，
-/// 与 BW/KBE 解析期递归展开同构；子不得重复声明祖先已带属性——继承已自动带上）
+/// Inheritance DAG: parent resolution + cycle detection + ancestor chain
+/// expansion + attribute union expansion
+/// (§16.7.2 flatten at generation time -- the G-6 expansion batch added the
+/// attribute surface: a child entity's attribute set = own declarations ∪
+/// ancestor chain, isomorphic to BW/KBE's parse-time recursive expansion; a
+/// child must not redeclare an attribute the ancestors already bring --
+/// inheritance already carries it).
 void resolveEntities(Contract& c, std::vector<Issue>& issues) {
     std::map<std::string, size_t> byName;
     for (size_t i = 0; i < c.entities.size(); ++i) {
@@ -574,12 +589,14 @@ void resolveEntities(Contract& c, std::vector<Issue>& issues) {
         }
     }
 
-    // 属性名 → id（引用面来自 attrs.xml——单文件解析路径无属性表时按悬空报错，
-    // 带属性声明的实体必须在目录级（或合并属性表后）解析）
+    // Attribute name -> id (the reference surface comes from attrs.xml -- on the
+    // single-file parse path, with no attribute table, dangling is reported;
+    // entities with attribute declarations must be resolved at directory level
+    // (or after merging an attribute table))
     std::map<std::string, uint16_t> attrIdByName;
     for (const auto& a : c.attrs) attrIdByName.emplace(a.name, a.id);
 
-    // 本体声明裁决：悬垂引用 + 实体内重复
+    // Own-declaration adjudication: dangling references + intra-entity duplicates
     std::vector<std::set<uint16_t>> ownIds(c.entities.size());
     for (size_t i = 0; i < c.entities.size(); ++i) {
         const EntityDef& e = c.entities[i];
@@ -601,8 +618,9 @@ void resolveEntities(Contract& c, std::vector<Issue>& issues) {
         }
     }
 
-    // DFS 三色标记环检测；visited 集合缓存祖先链 + 祖先属性并集（记忆化）
-    std::vector<int> state(c.entities.size(), 0);  // 0=未访 1=在栈 2=完成
+    // DFS three-color cycle detection; the visited set caches ancestor chains +
+    // ancestor attribute unions (memoization)
+    std::vector<int> state(c.entities.size(), 0);  // 0=unvisited 1=on stack 2=done
     std::vector<std::vector<std::string>> chains(c.entities.size());
     std::vector<std::vector<uint16_t>> flats(c.entities.size());
     std::function<bool(size_t)> visit = [&](size_t i) -> bool {
@@ -621,7 +639,8 @@ void resolveEntities(Contract& c, std::vector<Issue>& issues) {
                      "继承环：'" + c.entities[i].name + "' → '" + parent + "'（§16.7.2 环检测）");
             } else if (state[it->second] == 0) {
                 if (!visit(it->second)) {
-                    // 下游已报环；本链不完整但继续
+                    // The cycle was already reported downstream; this chain is
+                    // incomplete but we continue
                 }
             }
             if (it != byName.end() && state[it->second] == 2) {
@@ -630,11 +649,12 @@ void resolveEntities(Contract& c, std::vector<Issue>& issues) {
                 parentFlat = &flats[it->second];
             }
         }
-        // 子声明与祖先并集重复即报错（继承已自动带上——重声明只会制造漂移面）
+        // A child declaration duplicating the ancestor union is an error
+        // (inheritance already brings it -- redeclaration only creates a drift surface)
         if (parentFlat != nullptr) {
             for (const auto& an : c.entities[i].ownAttrs) {
                 auto idIt = attrIdByName.find(an);
-                if (idIt == attrIdByName.end()) continue;  // 悬垂已在上面点名
+                if (idIt == attrIdByName.end()) continue;  // dangling already named above
                 if (std::find(parentFlat->begin(), parentFlat->end(), idIt->second) !=
                     parentFlat->end()) {
                     diag(issues, c.entities[i].sourceFile, 0,
@@ -644,7 +664,8 @@ void resolveEntities(Contract& c, std::vector<Issue>& issues) {
                 }
             }
         }
-        // 展开并集：祖先并集 ∪ 本体，按 id 升序（ownIds 为 set，天然有序）
+        // Expanded union: ancestor union ∪ own, ascending by id (ownIds is a set,
+        // so it is naturally ordered)
         flats[i] = parentFlat ? *parentFlat : std::vector<uint16_t>{};
         flats[i].insert(flats[i].end(), ownIds[i].begin(), ownIds[i].end());
         std::sort(flats[i].begin(), flats[i].end());
@@ -719,7 +740,7 @@ uint16_t parseVersionFile(std::string_view text, std::vector<Issue>& issues,
 }
 
 Contract validateAndResolve(Contract c, std::vector<Issue>& issues) {
-    // ---- 别名：唯一、不遮蔽基元、underlying 必须是基元 ----
+    // ---- Aliases: unique, no shadowing of primitives, underlying must be a primitive ----
     std::map<std::string, WireType> typeTable;
     for (const auto& [name, wt] : primitiveMap()) typeTable.emplace(name, wt);
     std::set<std::string> seenAlias;
@@ -743,7 +764,8 @@ Contract validateAndResolve(Contract c, std::vector<Issue>& issues) {
         typeTable[alias.name] = it->second;
     }
 
-    // ---- 属性：id/name 唯一、分段、类型解析、默认值、sync/predict 组合 ----
+    // ---- Attributes: unique id/name, partition ranges, type resolution, default
+    // value, sync/predict combinations ----
     std::set<uint16_t> seenIds;
     std::set<std::string> seenNames;
     for (auto& a : c.attrs) {
@@ -772,8 +794,9 @@ Contract validateAndResolve(Contract c, std::vector<Issue>& issues) {
                      "default '" + a.defaultValue + "' 与类型 '" + a.typeName + "' 不符");
             }
         }
-        // slice 容器声明面：成对声明 + 元素类型可解析（容器 type = 长度格语义，
-        // 元素类型独立声明——attribute-sync §2.2）
+        // Slice container declaration surface: paired declarations + resolvable
+        // element type (the container type = length-slot semantics, while the
+        // element type is declared separately -- attribute-sync §2.2)
         if ((a.sliceCount != 0) != !a.sliceType.empty()) {
             diag(issues, a.sourceFile, 0, path, "slice_count 与 slice_type 必须成对声明");
         } else if (a.sliceCount != 0 && typeTable.find(a.sliceType) == typeTable.end()) {
@@ -794,7 +817,8 @@ Contract validateAndResolve(Contract c, std::vector<Issue>& issues) {
         }
     }
 
-    // ---- 消息：id/name 唯一、域分段（§11.3 ①）、字段类型解析（含跨域禁令 ④）----
+    // ---- Messages: unique id/name, domain partition ranges (§11.3 ①), field type
+    // resolution (including the cross-domain ban ④)----
     std::set<uint16_t> seenMsgIds;
     std::set<std::string> seenMsgNames;
     std::map<std::string, MsgDomain> msgDomainByName;
@@ -819,9 +843,12 @@ Contract validateAndResolve(Contract c, std::vector<Issue>& issues) {
         for (auto& f : m.fields) {
             auto it = typeTable.find(f.typeName);
             if (it == typeTable.end()) {
-                // 跨域引用禁令的先行形态（§11.3 ④）：嵌套消息类型 P2+ 才开放，
-                // 当前引用另一 msg 名即「未知类型」；client 域引用 internal 域消息
-                // 名给专属诊断——禁令先进校验器，不靠评审自觉。
+                // Early form of the cross-domain reference ban (§11.3 ④): nested
+                // message types open only in P2+; for now referencing another msg
+                // name is an "unknown type". A client-domain reference to an
+                // internal-domain message name gets a dedicated diagnostic -- the
+                // ban is enforced in the validator rather than left to reviewer
+                // vigilance.
                 auto ref = msgDomainByName.find(f.typeName);
                 if (ref != msgDomainByName.end() && ref->second == MsgDomain::Internal &&
                     m.domain == MsgDomain::Client) {
@@ -838,7 +865,8 @@ Contract validateAndResolve(Contract c, std::vector<Issue>& issues) {
         }
     }
 
-    // ---- 错误码：唯一 + 分区（docs/19 §4.3：0 成功 / 1000-1999 客户端 / 2000+ 服务器）----
+    // ---- Error codes: unique + partitioned (docs/19 §4.3: 0 success / 1000-1999
+    // client / 2000+ server)----
     std::set<int32_t> seenCodes;
     std::set<std::string> seenErrNames;
     for (const auto& e : c.errors) {
@@ -857,10 +885,10 @@ Contract validateAndResolve(Contract c, std::vector<Issue>& issues) {
         }
     }
 
-    // ---- 实体：悬垂/环/祖先链 ----
+    // ---- Entities: dangling refs / cycles / ancestor chains ----
     resolveEntities(c, issues);
 
-    // ---- 规范排序（生成物确定性的前提）----
+    // ---- Canonical sorting (a prerequisite for deterministic generated output)----
     std::sort(c.aliases.begin(), c.aliases.end(),
               [](const TypeAlias& a, const TypeAlias& b) { return a.name < b.name; });
     std::sort(c.attrs.begin(), c.attrs.end(),
@@ -874,19 +902,22 @@ Contract validateAndResolve(Contract c, std::vector<Issue>& issues) {
     return c;
 }
 
-// ------------------------------------------------------------ include 聚合（§11.4）
+// ------------------------------------------------------------ include aggregation (§11.4)
 
 namespace {
 
-/// 就地展开 root 直接子级中的 <include href="…"/>：被引文件根元素的孩子拷贝到
-/// include 位置（深度优先——被引文件自身的 include 先展开）。include 只认根
-/// 直接子级；深层 <include> 不在此展开，由 strictWalk 白名单拦（与 XSD 口径
-/// 同向：XSD 把 include 锁在根子级开头，解析层对位置的容忍度不低于 XSD）。
+/// Expand <include href="..."/> among the root's direct children in place: the
+/// children of the included file's root element are copied to the include
+/// position (depth-first -- the included file's own includes are expanded first).
+/// include is recognized only among root direct children; deeper <include>
+/// nodes are not expanded here and are blocked by the strictWalk whitelist (in
+/// line with the XSD terms: XSD pins include to the start of the root's children,
+/// and the parser layer is no more permissive about position than XSD).
 void expandInto(pugi::xml_node root, const char* rootName, const std::string& rootVersion,
                 const std::string& file, const std::string& buf, std::vector<Issue>& issues,
                 std::vector<std::string>& stack, bool& modified) {
     for (pugi::xml_node child = root.first_child(); child;) {
-        pugi::xml_node next = child.next_sibling();  // 先取后删：drop 会销毁 child
+        pugi::xml_node next = child.next_sibling();  // take next before removal: drop destroys child
         if (child.type() != pugi::node_element || std::strcmp(child.name(), "include") != 0) {
             child = next;
             continue;
@@ -963,7 +994,8 @@ void expandInto(pugi::xml_node root, const char* rootName, const std::string& ro
         stack.push_back(targetStr);
         expandInto(froot, rootName, rootVersion, targetStr, content, issues, stack, modified);
         stack.pop_back();
-        // 只搬元素孩子（注释/排版空白不进聚合树——语义载体只有元素）
+        // Move element children only (comments/formatting whitespace do not enter
+        // the aggregate tree -- only elements carry semantics)
         for (pugi::xml_node fc = froot.first_child(); fc; fc = fc.next_sibling()) {
             if (fc.type() != pugi::node_element) continue;
             root.insert_copy_before(fc, child);
@@ -979,7 +1011,7 @@ std::string expandIncludes(const std::string& xml, const std::string& filePath,
                            std::vector<Issue>& issues) {
     pugi::xml_document doc;
     pugi::xml_parse_result pr = doc.load_string(xml.c_str());
-    if (!pr) return xml;  // 结构错误交给后续 parseXxxXml 统一诊断（此处不重复报）
+    if (!pr) return xml;  // structural errors are diagnosed later by parseXxxXml (no duplicate reporting here)
     pugi::xml_node root = doc.document_element();
     if (!root) return xml;
     bool modified = false;
@@ -987,7 +1019,7 @@ std::string expandIncludes(const std::string& xml, const std::string& filePath,
         std::filesystem::path(filePath).lexically_normal().string()};
     expandInto(root, root.name(), root.attribute("version").as_string(), filePath, xml,
               issues, stack, modified);
-    if (!modified) return xml;  // 无 include：原文返回——行号诊断不受重排版影响
+    if (!modified) return xml;  // no include: return the original text so line-number diagnostics are unaffected by reformatting
     std::ostringstream os;
     doc.save(os, "  ", pugi::format_default, pugi::encoding_utf8);
     return os.str();
@@ -1069,8 +1101,9 @@ std::string Issue::toString() const {
     return os.str();
 }
 
-// 当前漏斗没有警告级：每条 Issue 都是错误（fail-fast 聚合）。将来引入警告时
-// 再加 severity 字段并在此过滤。
+// The current funnel has no warning level: every Issue is an error (fail-fast
+// aggregation). When warnings are introduced later, add a severity field and
+// filter on it here.
 size_t ParseResult::errorCount() const { return issues.size(); }
 
 std::string ParseResult::report() const {

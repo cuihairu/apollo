@@ -6,25 +6,25 @@
 
 namespace apollo::core {
 
-/// 服务器类型枚举
+/// Server type enum
 enum class ServerType : uint16_t {
-    UNKNOWN         = 0,     // 未知类型
-    LOGIN_GATE      = 1,     // 登录网关
-    LOGIN_SERVER    = 2,     // 登录服务器
-    DB_SERVER       = 3,     // 数据库服务器
-    GAME_GATE       = 4,     // 游戏网关
-    NEWM_SERVER     = 5,     // 辅助服务器 (组队/公会)
-    GAME_SERVER     = 6,     // 游戏逻辑服务器
-    LOG_SERVER      = 7,     // 日志服务器
-    WORLD_SERVER    = 8,     // 跨服世界服务器
-    CHAT_SERVER     = 9,     // 聊天服务器
-    AGENT_SERVER    = 10,    // 代理服务器
+    UNKNOWN         = 0,     // unknown type
+    LOGIN_GATE      = 1,     // login gateway
+    LOGIN_SERVER    = 2,     // login server
+    DB_SERVER       = 3,     // database server
+    GAME_GATE       = 4,     // game gateway
+    NEWM_SERVER     = 5,     // auxiliary server (party/guild)
+    GAME_SERVER     = 6,     // game logic server
+    LOG_SERVER      = 7,     // log server
+    WORLD_SERVER    = 8,     // cross-server world server
+    CHAT_SERVER     = 9,     // chat server
+    AGENT_SERVER    = 10,    // agent/proxy server
 
-    // 1000+: 用户自定义服务类型
+    // 1000+: user-defined service types
     USER_DEFINED    = 1000,
 };
 
-/// 获取服务器类型名称
+/// Get the server type name
 inline std::string_view GetServerTypeName(ServerType type) {
     switch (type) {
         case ServerType::LOGIN_GATE:    return "LoginGate";
@@ -41,17 +41,17 @@ inline std::string_view GetServerTypeName(ServerType type) {
     }
 }
 
-/// 服务器状态枚举
+/// Server status enum
 enum class ServerStatus : uint8_t {
-    OFFLINE = 0,     // 离线
-    STARTING,        // 启动中
-    RUNNING,         // 运行中
-    STOPPING,        // 停止中
-    MAINTENANCE,      // 维护中
-    ERROR            // 错误状态
+    OFFLINE = 0,     // offline
+    STARTING,        // starting up
+    RUNNING,         // running
+    STOPPING,        // stopping
+    MAINTENANCE,      // under maintenance
+    ERROR            // error state
 };
 
-/// 获取服务器状态名称
+/// Get the server status name
 inline std::string_view GetServerStatusName(ServerStatus status) {
     switch (status) {
         case ServerStatus::OFFLINE:    return "Offline";

@@ -1,30 +1,44 @@
-// 跨 World 迁移真实进程链验收（P3-5，backup-revive §9.2 五步已接线段）：
-//   真 LoginServer（目录 owner + 942 迁移编排受理面）+ 两个独立 Base 宿主
-//  （源 zone 2 / 目标 zone 5，StoreHost 替身 = store M1 面 + 全量重报面
-//   ——L19 资料归属切换后原 WorldApp 位；933/935/936/937 迁移 wire 真拨）——迁移命令走 dispatchRequest 真受理面（与
-//   fleetctl 942 同 handler），非进程内直调编排函数。
+// Cross-World migration real-process chain acceptance (P3-5; backup-revive §9.2
+// wired-step section): a real LoginServer (directory owner + 942 migration
+// orchestration intake face) plus two independent Base hosts (source zone 2 /
+// target zone 5; StoreHost stand-in = store M1 face + full re-report face — the
+// slot formerly held by WorldApp after the L19 profile-ownership switch; the
+// 933/935/936/937 migration wires are really dialed). The migration command
+// goes through the real dispatchRequest intake face (same handler as fleetctl
+// 942), not an in-process direct call to the orchestration function.
 //
-// 断言面（分别验证，日志不算证据）：
-//   1. 源端冻结：迁移后源锚点 Transferring（⑤ 未接线形态——老侧停留，
-//      写入被拒兜住，§9.9-2 如实边界）；
-//   2. 导出/目标确认：目标锚点激活（原区服 home zone 保留、会话/网关双锚
-//      恢复）+ 目标落盘档案字段与源一致（935/936 快照真拉取）；
-//   3. 路由切换：目录改指（zone 2→5、权威代次 +1）+ SessionMoved 增量与
-//      ④ 立即推快照达镜像消费侧；
-//   4. 报告刷新不回卷改指：目标周期全量重报 intake 后 zone 仍 5——两道
-//      缺一不可：报告条目 zone = 承载域（非原区服 home zone）+ 源冻结
-//      锚点（Transferring）离源端在册集，不再以源域上报回卷 ④ 改指；
-//   5. 失败恢复：源不可达 = 干净拒绝（目录不动）；目标不可达（冻结已生效）
-//      = 如实失败，源停留 Transferring（③ 前可回退、③ 后不可撤销面的
-//      §9.2 形态）、目录不改指；
-//   6. 迁移标识幂等：同 (player, request_id) 重放返回缓存成功回执，不重跑
-//      编排（目标锚/落盘档案/目录代次全不动）；
-//   7. 重复接管拒绝：目标侧权威代次高水位——new_epoch ≤ 已接代的迁移
-//      937 直拨目标 = 拒（duplicate takeover，不落快照不 adopt）；
-//   8. 迟到输入拒绝（源冻结只读）：933 后会话重绑拒、DB 存档 wire 拒、
-//      锚点进度写静默拒（防脏）、结算落账面 AvatarUnavailable 挂账不落
-//      （迟到结算不得双记——重复结算拒绝面在 SettlementLedger 幂等 +
-//      冻结拒绝两道）。
+// Assertion surface (each verified separately; logs are not evidence):
+//   1. Source freeze: after migration the source anchor stays Transferring
+//      (step ⑤ unwired form — old side stays put, writes caught by the
+//      backstop; the honest boundary of §9.9-2);
+//   2. Export/target confirmation: target anchor activated (original home zone
+//      retained, session/gateway dual anchors restored) + target persisted
+//      profile fields match the source (real 935/936 snapshot pull);
+//   3. Route switch: directory re-pointed (zone 2→5, authoritative epoch +1)
+//      plus SessionMoved delta and ④ immediate-push snapshot reaching the
+//      mirror consumer;
+//   4. Report refresh must not roll back the re-point: after the target's
+//      periodic full re-report intake the zone is still 5 — both conditions
+//      are required: report entry zone = hosting zone (not the original home
+//      zone) and the frozen source anchor (Transferring) is out of the source
+//      registered set, so it no longer reports as source zone and rolls back ④;
+//   5. Failure recovery: unreachable source = clean rejection (directory
+//      unchanged); unreachable target (freeze already in effect) = honest
+//      failure, source stays Transferring (the §9.2 form where rollback is
+//      possible before ③ and irrevocable after ③), directory not re-pointed;
+//   6. Migration-ID idempotence: replaying the same (player, request_id)
+//      returns the cached success receipt without re-running orchestration
+//      (target anchor / persisted profile / directory epoch all untouched);
+//   7. Duplicate takeover rejection: target authoritative epoch high-water
+//      mark — a 937 direct dial to the target with new_epoch <= the epoch
+//      already taken over is rejected (duplicate takeover; no snapshot landed,
+//      no adopt);
+//   8. Late input rejection (frozen source read-only): after 933, session
+//      rebind denied, DB save wire denied, anchor progress writes silently
+//      rejected (anti-dirt), settlement charges held with AvatarUnavailable
+//      instead of applied (late settlement must not double-post — duplicate
+//      settlement rejection relies on both SettlementLedger idempotence and
+//      freeze denial).
 
 #include "apollo/net/discovery/udp_transport.hpp"
 #include "apollo/protocol/messages.hpp"
@@ -58,7 +72,7 @@ void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
-// 轮询谓词（10ms 拍；报告/intake/迁移全异步）
+// Polling predicate (10 ms tick; reports/intake/migration are all async)
 template <typename Pred>
 void pump_until(Pred&& done, int timeout_ms, const char* tag) {
     const auto deadline = std::chrono::steady_clock::now() +
@@ -81,7 +95,7 @@ struct TemporaryDirectory {
     }
 };
 
-// 迁移命令（942 → 943）：dispatchRequest 真受理面进出
+// Migration command (942 → 943): in and out through the real dispatchRequest intake face
 migration::MigrateReply migrate(online_directory::OnlineDirectory& directory,
                                 std::uint64_t player_id, std::uint16_t source_port,
                                 std::uint16_t target_port, std::uint32_t target_zone) {
@@ -110,7 +124,7 @@ base::SessionBinding binding_of(std::uint64_t session_id, std::uint32_t gateway_
 void migration_chain() {
     TemporaryDirectory files;
 
-    // ---- 镜像消费端（④ 立即推 + SessionMoved 增量的观察面）----
+    // ---- Mirror consumer (observation face for ④ immediate push + SessionMoved deltas) ----
     disco::UdpFeed mirror_feed;
     require(mirror_feed.open(0, "127.0.0.1"), "mirror feed did not bind");
     session::DirectoryMirror mirror;
@@ -122,25 +136,25 @@ void migration_chain() {
         }
     };
 
-    // ---- 目录 owner：Login（恢复 intake 两报告方 + 镜像面；死亡面关）----
+    // ---- Directory owner: Login (recovery intake for two reporting parties + mirror face; death face off) ----
     login::LoginConfig login_config;
     login_config.host = "127.0.0.1";
     login_config.directoryEnabled = true;
-    login_config.directoryPort = 0;  // 内核分配（start() 以 listenPort 判装配）
+    login_config.directoryPort = 0;  // kernel-assigned (start() uses listenPort to detect assembly)
     login_config.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
     login_config.directoryEpochPath = (files.path / "epoch/online.epoch").string();
     login_config.mirrorHost = "127.0.0.1";
     login_config.mirrorPort = mirror_feed.port();
-    login_config.mirrorSnapshotMs = 30000;  // 周期面不进演练窗——镜像只收 ④ 立即推/增量
-    login_config.recoveryPort = 45913;      // 面开需显式端口
-    login_config.recoveryExpected = 2;      // 两 World 报告方
+    login_config.mirrorSnapshotMs = 30000;  // periodic face stays out of the drill window — mirror only takes ④ immediate push / deltas
+    login_config.recoveryPort = 45913;      // enabling the face needs an explicit port
+    login_config.recoveryExpected = 2;      // two World reporting parties
     login_config.recoveryTimeoutMs = 15000;
 
     login::LoginServer login(login_config);
     login.start();
     require(login.recoveryListenPort() == 45913, "recovery intake did not listen");
 
-    // ---- 源 Base 宿主（zone 2）：种子档案 42（迁移前后档案一致性事实源）----
+    // ---- Source Base host (zone 2): seeded profile 42 (source of truth for pre/post-migration profile consistency) ----
     player_store::PlayerStoreConfig old_store;
     old_store.host = "127.0.0.1";
     old_store.m1Enabled = true;
@@ -163,30 +177,35 @@ void migration_chain() {
         database.shutdown();
     }
 
-    // ---- 目标 Base 宿主（zone 5，空载承接）----
+    // ---- Target Base host (zone 5, takes over empty) ----
     player_store::PlayerStoreConfig new_store = old_store;
     new_store.m1Port = 46141;
     new_store.dataDir = (files.path / "new/players").string();
     new_store.journalPath = (files.path / "new/journal/persist.log").string();
 
-    // 目标先起（构造序决定两报告方在同一 intake 排水批内的到达序——目标
-    // 先报 = 源后报最后落笔；源冻结锚点若仍在报，目录在排水间稳定停在
-    // 源域 zone 2，采样必见——不加过滤时本测试确定失败，非相位运气）
+    // Target starts first (construction order decides the arrival order of the
+    // two reporting parties within the same intake drain batch — target reports
+    // first = source reports last, so it has the final word; if the frozen
+    // source anchor were still reporting, the directory would stably sit on the
+    // source zone 2 across drains and sampling would always see it — without a
+    // filter this test fails deterministically, not by phase luck)
     StoreHost world_new(new_store, login.recoveryListenPort(), 22, 5, 400);
     StoreHost world_old(old_store, login.recoveryListenPort(), 21, 2, 400);
     require(world_old.store->m1_listen_port() == 46131 &&
                 world_new.store->m1_listen_port() == 46141,
             "player store M1 faces did not listen");
 
-    // 恢复收敛（两报告方全报）→ 门闸开。StoreHost 报告泵同生产 base
-    // 语义（interval 到点即全量重报）——等待窗内持续泵，不让报告断流
+    // Recovery convergence (both reporting parties reported) → gate opens. The
+    // StoreHost report pump matches production base semantics (a full re-report
+    // every interval) — keep pumping during the wait window so reports never
+    // dry up
     pump_until([&] {
         world_old.pump();
         world_new.pump();
         return login.onlineDirectory()->bindSession(42, binding_of(4242, 7));
     }, 15000, "recovery convergence");
 
-    // ---- 会话登记 + 源锚点（真实接纳路径）----
+    // ---- Session registration + source anchor (real adoption path) ----
     require(login.onlineDirectory()->bindSession(43, binding_of(4343, 8)),
             "player 43 bind refused");
     require(login.onlineDirectory()->bindSession(44, binding_of(4444, 9)),
@@ -196,9 +215,10 @@ void migration_chain() {
     require(world_old.store->adoptPlayer(44, "", 4444, 9, 2),
             "player 44 adopt failed");
 
-    // 采纳后报告刷新 → intake 落目录：在册行带承载域 zone 2（后续改指/
-    // 不改指断言的基线——旧 WorldApp 宿主 gameLoop 每拍自泵，替身在此
-    // 显式等报告到位）
+    // Post-adopt report refresh → intake lands in the directory: the registered
+    // row carries hosting zone 2 (the baseline for the later re-point / no
+    // re-point assertions — the old WorldApp host pumped itself every tick in
+    // its gameLoop, so the stand-in explicitly waits for reports here)
     pump_until([&] {
         world_old.pump();
         world_new.pump();
@@ -210,7 +230,7 @@ void migration_chain() {
     const auto epoch_before =
         login.onlineDirectory()->directory().find(42)->anchor_epoch;
 
-    // ---- 失败恢复 A：源不可达 = 干净拒绝（目录不动——条目逐字段同迁移前）----
+    // ---- Failure recovery A: unreachable source = clean rejection (directory untouched — entry field-for-field identical to pre-migration) ----
     {
         const auto* before = login.onlineDirectory()->directory().find(43);
         require(before != nullptr, "player 43 entry missing before failed migrate");
@@ -227,7 +247,7 @@ void migration_chain() {
                 "failed migrate disturbed directory entry");
     }
 
-    // ---- 失败恢复 B：目标不可达（冻结已生效）= 如实失败 + 老侧停留 ----
+    // ---- Failure recovery B: unreachable target (freeze already in effect) = honest failure + old side stays put ----
     {
         const auto reply =
             migrate(*login.onlineDirectory(), 44, 46131, 46000, 5);
@@ -241,20 +261,20 @@ void migration_chain() {
                 "failed handoff must not re-point directory");
     }
 
-    // ---- 主线迁移：①冻结 → ②快照拉取 → ③交权 → ④改指 ----
+    // ---- Mainline migration: ① freeze → ② snapshot pull → ③ handover → ④ re-point ----
     const auto reply =
         migrate(*login.onlineDirectory(), 42, 46131, 46141, 5);
     require(reply.ok, "player 42 migration failed");
     require(reply.new_epoch == epoch_before + 1, "epoch did not advance by one");
 
-    // 1. 源端冻结形态（⑤ 老侧停留——如实边界：写入被拒兜住）
+    // 1. Source-side freeze form (⑤ old side stays put — honest boundary: writes caught by the backstop)
     {
         const auto avatar = world_old.store->findAvatar(42);
         require(avatar != nullptr &&
                     avatar->state() == base::AvatarState::Transferring,
                 "source avatar not frozen after migration");
     }
-    // 2. 目标确认：锚点激活 + 原区服保留 + 会话/网关双锚
+    // 2. Target confirmation: anchor activated + original home zone retained + session/gateway dual anchors
     {
         const auto avatar = world_new.store->findAvatar(42);
         require(avatar != nullptr, "target avatar missing after migration");
@@ -266,7 +286,7 @@ void migration_chain() {
                     avatar->session_binding().gateway_id == 7,
                 "target avatar session/gateway binding not restored");
     }
-    // 2b. 导出一致性：目标落盘档案字段 == 源种子档案
+    // 2b. Export consistency: target persisted profile fields == source seeded profile
     {
         std::ifstream in(new_store.dataDir + "/player_42.json",
                          std::ios::binary);
@@ -278,7 +298,7 @@ void migration_chain() {
                     landed.hp == 66 && landed.username == "mig",
                 "target profile does not match source snapshot");
     }
-    // 3. 路由切换：目录改指（zone 5 + 代次）+ ④ 立即推达镜像
+    // 3. Route switch: directory re-pointed (zone 5 + epoch) + ④ immediate push reaching the mirror
     {
         const auto* entry = login.onlineDirectory()->directory().find(42);
         require(entry && entry->zone_id == 5, "directory zone not re-pointed");
@@ -291,8 +311,10 @@ void migration_chain() {
                    mirrored->anchor_epoch == reply.new_epoch;
         }, 8000, "immediate snapshot to mirror");
     }
-    // 4. 报告刷新不回卷改指（多周期采样：源冻结锚点离在册集——只有目标
-    //    域报告 42；任一采样拍 zone≠5 = 源端 Transferring 锚点仍以上报回卷）
+    // 4. Report refresh must not roll back the re-point (multi-period sampling:
+    //    the frozen source anchor is out of the registered set — only the target
+    //    zone reports 42; any sampled tick with zone != 5 means the source
+    //    Transferring anchor is still reporting back and rolling it over)
     for (int i = 0; i < 12; ++i) {
         std::this_thread::sleep_for(150ms);
         world_old.pump();
@@ -306,8 +328,10 @@ void migration_chain() {
                 "mirror zone regressed after periodic reports");
     }
 
-    // 6. 迁移标识幂等：同 (player, request_id) 重放 = 缓存成功回执，不重跑
-    //    （目标锚点/落盘档案/目录代次全不动——重复编排不得二次接管）
+    // 6. Migration-ID idempotence: replaying the same (player, request_id) =
+    //    cached success receipt, no re-run (target anchor / persisted profile /
+    //    directory epoch all untouched — duplicate orchestration must not take
+    //    over twice)
     {
         std::string landed_json;
         {
@@ -338,12 +362,12 @@ void migration_chain() {
                     "replayed migrate rewrote target profile");
         }
     }
-    // 7. 重复接管拒绝：目标权威代次高水位（new_epoch ≤ 已接代 = 拒）
+    // 7. Duplicate takeover rejection: target authoritative epoch high-water mark (new_epoch <= already-taken-over epoch = reject)
     {
         migration::HandoffRequest stale;
         stale.player_id = 42;
         stale.request_id = 2;
-        stale.new_epoch = 1;  // 高水位已 2（主线迁移接代）——旧代次重放
+        stale.new_epoch = 1;  // high-water mark already 2 (mainline migration took over) — stale epoch replay
         stale.session_id = 4242;
         stale.gateway_id = 7;
         player_store::StoreDial dial(APOLLO_TEST_ROUTE_JSON, "login", "world",
@@ -362,9 +386,9 @@ void migration_chain() {
         require(avatar != nullptr && avatar->state() == base::AvatarState::Online,
                 "rejected takeover disturbed target avatar");
     }
-    // 8. 迟到输入拒绝（源冻结只读——Transferring 不再受理任何写面）
+    // 8. Late input rejection (frozen source read-only — Transferring accepts no write faces)
     {
-        // 8a. 会话重绑拒（绑定列不动）
+        // 8a. Session rebind denied (binding columns unchanged)
         require(!world_old.store->bindSession(42, binding_of(9999, 9)),
                 "late session bind on frozen avatar accepted");
         const auto avatar = world_old.store->findAvatar(42);
@@ -372,7 +396,7 @@ void migration_chain() {
                     avatar->state() == base::AvatarState::Transferring &&
                     avatar->session_binding().session_id == 4242,
                 "late bind disturbed frozen avatar");
-        // 8b. DB 存档 wire 拒（迟到客户端存档不得置回写态）
+        // 8b. DB save wire denied (a late client save must not restore write state)
         protocol::DbSaveRequest save;
         save.playerId = 42;
         save.jsonData = seeded.toJson();
@@ -395,14 +419,18 @@ void migration_chain() {
                     after->state() == base::AvatarState::Transferring,
                 "late db save broke frozen read-only state");
         dial.shutdown();
-        // 8c. 锚点进度写静默拒（迟到业务写不进内存账——防脏 + 防结算双记；
-        // 锚点 exp = 启动播种的档案现值——迟到写不叠加）
+        // 8c. Anchor progress writes silently rejected (late business writes do
+        // not enter the in-memory ledger — anti-dirt + no double settlement;
+        // anchor exp = the profile's startup-seeded value — no late-write stacking)
         after->add_progress("exp", 100);
         require(after->progress("exp") == seeded.exp && !after->needs_save(),
                 "frozen avatar accepted progress write");
-        // 8d. 结算落账面：冻结锚点 = 旧 Base 业务受理拒（958 Transferring
-        // 不受理）→ 账本挂账不落（迟到结算不叠在已冻结资料上，双记风险由
-        // Base 侧拒收裁决——账本不解析本地锚点，todo L84 跨界纪律）
+        // 8d. Settlement charge face: the frozen anchor means the old Base
+        // business intake refuses it (958 does not accept Transferring) → the
+        // ledger holds the charge instead of applying it (late settlement must
+        // not stack onto already-frozen data; the double-post risk is settled
+        // by the Base-side refusal — the ledger does not resolve local anchors,
+        // todo L84 cross-boundary discipline)
         squad_instance::SettlementLedger ledger;
         ledger.begin({42});
         std::uint64_t credit_seq = 1;
@@ -434,7 +462,8 @@ void migration_chain() {
     }
 
     login.stop();
-    // 宿主收口：StoreHost 析构自停（先报告面后 store，随作用域退出）。
+    // Host close out: StoreHost self-stops on destruction (report face first,
+    // then store, as scope exits).
 }
 
 } // namespace

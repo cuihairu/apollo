@@ -1,11 +1,11 @@
-// Instance 八态生命周期单测（P0-3 产物验证）。
+// Instance eight-state lifecycle unit test (P0-3 artifact verification).
 //
-// 覆盖（任务书 §9 / improvement-plan P0-3 口径）：
-//   1. 八态全序推进：Create→Initialize→Waiting→Running→Finishing→Rewarding→
-//      Draining→Destroyed 逐态可达；
-//   2. 转换校验表：回退/跳段/终态后转换全部拒绝且状态不变；
-//   3. 玩家进出：仅 Waiting/Running 放行；重复进入拒绝；离场可查；
-//   4. 玩法节奏：Running 态才累计 tick/时长。
+// Coverage (task brief §9 / improvement-plan P0-3 contract):
+//   1. full eight-state progression: Create→Initialize→Waiting→Running→Finishing→Rewarding→
+//      Draining→Destroyed, every state reachable;
+//   2. transition validation table: backward/skipped/post-terminal transitions all rejected with state unchanged;
+//   3. player enter/leave: only Waiting/Running admit; duplicate entry rejected; departures observable;
+//   4. gameplay cadence: ticks/elapsed time accumulate only in Running.
 
 #include "apollo/game/core/entity.hpp"
 #include "apollo/game/world/instance.hpp"
@@ -54,7 +54,7 @@ bool test_instance_full_lifecycle_progression() {
 }
 
 bool test_instance_transition_validation_table() {
-    // 转换校验表：合法相邻推进
+    // transition validation table: legal adjacent advances
     TEST_ASSERT(Instance::is_transition_valid(State::Create, State::Initialize),
                 "Create→Initialize 合法");
     TEST_ASSERT(Instance::is_transition_valid(State::Waiting, State::Running),
@@ -62,7 +62,7 @@ bool test_instance_transition_validation_table() {
     TEST_ASSERT(Instance::is_transition_valid(State::Draining, State::Destroyed),
                 "Draining→Destroyed 合法");
 
-    // 非法：跳段
+    // illegal: skipped state
     TEST_ASSERT(!Instance::is_transition_valid(State::Create, State::Running),
                 "Create→Running 跳段拒绝");
     TEST_ASSERT(!Instance::is_transition_valid(State::Create, State::Destroyed),
@@ -70,17 +70,17 @@ bool test_instance_transition_validation_table() {
     TEST_ASSERT(!Instance::is_transition_valid(State::Running, State::Rewarding),
                 "Running→Rewarding 跳段拒绝");
 
-    // 非法：回退（八态单向）
+    // illegal: backward step (the eight states are one-way)
     TEST_ASSERT(!Instance::is_transition_valid(State::Running, State::Waiting),
                 "Running→Waiting 回退拒绝");
     TEST_ASSERT(!Instance::is_transition_valid(State::Destroyed, State::Create),
                 "Destroyed→Create 回退拒绝");
 
-    // 非法：终态封死
+    // illegal: terminal state closed
     TEST_ASSERT(!Instance::is_transition_valid(State::Destroyed, State::Destroyed),
                 "Destroyed 自环拒绝");
 
-    // 实例行为面：非法调用不改变状态
+    // instance behavior surface: illegal calls do not change state
     Instance instance(2, 200, "run-2");
     TEST_ASSERT(!instance.start(), "Create 直接 start 拒绝");
     TEST_ASSERT(instance.state() == State::Create, "状态保持 Create");
@@ -94,35 +94,35 @@ bool test_instance_enter_windows() {
     const PlayerId p1(1);
     const PlayerId p2(2);
 
-    // Create/Initialize 态不可进
+    // entry blocked in Create/Initialize
     TEST_ASSERT(!instance.enter(p1), "Create 态拒绝进入");
 
     instance.initialize();
     TEST_ASSERT(!instance.enter(p1), "Initialize 态拒绝进入");
 
-    // Waiting（预进窗口）可进
+    // Waiting (pre-entry window) admits
     instance.ready();
     TEST_ASSERT(instance.enter(p1), "Waiting 态可预进");
     TEST_ASSERT(instance.has_player(p1), "在场可查");
     TEST_ASSERT(instance.player_count() == 1, "人数");
 
-    // Running 进行中可进
+    // Running admits during play
     instance.start();
     TEST_ASSERT(instance.enter(p2), "Running 态可进");
 
-    // 重复进入拒绝
+    // duplicate entry rejected
     TEST_ASSERT(!instance.enter(p1), "重复进入拒绝");
     TEST_ASSERT(instance.player_count() == 2, "重复进入无副作用");
 
-    // Finishing 起闭门
+    // doors close from Finishing onward
     instance.finish();
     TEST_ASSERT(!instance.enter(PlayerId(3)), "Finishing 态闭门");
 
-    // 已在场者可离场（结算期退场）
+    // already-present players may leave (exit during settling)
     TEST_ASSERT(instance.leave(p1), "Finishing 态可离场");
     TEST_ASSERT(!instance.has_player(p1), "离场可查");
 
-    // 保序玩家清单
+    // player list keeps insertion order
     TEST_ASSERT(instance.players().size() == 1 && instance.players()[0] == p2,
                 "玩家清单保序");
     return true;
@@ -141,7 +141,7 @@ bool test_instance_tick_only_when_running() {
     TEST_ASSERT(instance.elapsed_seconds() > 0.29 && instance.elapsed_seconds() < 0.31,
                 "时长累计（浮点容差）");
 
-    // 结算期不再累计玩法时长
+    // no gameplay time accrues during settling
     const auto ticks_at_finish = instance.tick_count();
     instance.finish();
     instance.tick(0.1);
@@ -162,9 +162,9 @@ bool test_instance_invalid_player_rejected() {
     return true;
 }
 
-// ---- P2-2：instance×battle 挂接闭环（create→attach→enter→battle→reward）----
+// ---- P2-2: instance x battle attachment closed loop (create→attach→enter→battle→reward) ----
 
-// 内存奖励账本（IRewardSink 骨架实现；真 Avatar 落账随 P2-4）
+// in-memory reward ledger (skeleton IRewardSink; real Avatar payouts follow in P2-4)
 struct MemoryRewardSink : apollo::game::battle::IRewardSink {
     std::vector<std::pair<std::uint64_t, std::int64_t>> payouts;
 
@@ -194,7 +194,7 @@ bool test_instance_battle_hangup_window() {
                     apollo::game::battle::BattlePhase::Battling,
                 "battle 进入 Battling");
 
-    // Running 起挂接拒绝（开局装载窗口封死）
+    // attachment rejected from Running onward (the startup load window is closed)
     Instance running(7, 700, "run-7");
     running.initialize();
     running.ready();
@@ -203,7 +203,7 @@ bool test_instance_battle_hangup_window() {
         std::make_unique<apollo::game::battle::BattleRuntime>(701, 777)),
         "Running 态挂接拒绝");
 
-    // start 前置校验：空参战者 battle.begin 失败 → instance start 失败不推进
+    // start precondition: with no participants battle.begin fails → instance start fails without advancing
     Instance empty(8, 800, "run-8");
     empty.initialize();
     empty.ready();
@@ -236,12 +236,12 @@ bool test_instance_battle_tick_loop() {
     }
     TEST_ASSERT(instance.tick_count() == 5, "instance tick 计数");
     TEST_ASSERT(instance.battle()->last_tick() == 5, "battle tick 随行");
-    // 骨架期 instance.tick 无输入通道（玩家意图协议面随 P2-3）——无事件 tick
-    // hash 链稳定不滚（事件级 hash 滚动由 battle_runtime_tests 覆盖）
+    // during the skeleton phase instance.tick has no input channel (player intent protocol surface follows in P2-3) — event-free ticks
+    // keep the hash chain stable (event-level hash rolling is covered by battle_runtime_tests)
     TEST_ASSERT(instance.battle()->hash_chain() == seed_hash,
                 "无事件 tick hash 链稳定");
 
-    // 确定性复算（四元组口径：同 seed 同 tick 数同 hash）
+    // deterministic recomputation (four-tuple contract: same seed, tick count and hash)
     Instance replay(10, 910, "run-10");
     auto replay_sink = std::make_unique<MemoryRewardSink>();
     replay.initialize();

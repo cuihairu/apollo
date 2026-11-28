@@ -1,9 +1,10 @@
 #pragma once
 //
-// RemoteEntityRef — 远程实体引用（remote-entity-call 四件套之一）。
+// RemoteEntityRef — remote entity reference (one of the remote-entity-call four-part set).
 //
-// 显式表达「调哪个实体、调的是 anchor/avatar/ghost、route 版本多少」。
-// 设计见 docs/zh/architecture/remote-entity-call-design.md §5.1。
+// Explicitly expresses "which entity is being called, whether the target is
+// an anchor/avatar/ghost, and which route version applies".
+// Design: docs/zh/architecture/remote-entity-call-design.md §5.1.
 //
 
 #include <cstdint>
@@ -30,8 +31,9 @@ struct RemoteEntityRef {
     std::string   target_app;
     AuthorityRole role          = AuthorityRole::Authoritative;
     std::uint64_t route_version = 0;
-    // 拓扑版本（D07 版本域分立）：宿主所在布局代次，与 route_version 分域
-    // ——布局演进不推路由水位，反之亦然；0 = 未声明。
+    // Topology version (D07 split version domains): layout generation of the
+    // host, a separate domain from route_version — layout evolution does not
+    // push the routing watermark and vice versa; 0 = undeclared.
     std::uint64_t topology_version = 0;
     std::uint64_t shard_key     = 0;
 };

@@ -14,9 +14,10 @@ namespace net {
 namespace adapters {
 
 /**
- * @brief SDNet 会话基类
+ * @brief SDNet session base class
  *
- * 适配 ISSSession 接口，同时提供 Apollo 抽象接口
+ * Adapts the ISSSession interface while also providing the Apollo abstract
+ * interface
  */
 class SDNetSessionBase : public SSCP::ISSSession {
 public:
@@ -30,7 +31,7 @@ public:
 
     virtual ~SDNetSessionBase() = default;
 
-    // ISSSession 接口实现 (由 SDNet 调用)
+    // ISSSession interface implementation (called by SDNet)
     void SetConnection(SSCP::ISSConnection* poConnection) override {
         nativeConnection_ = poConnection;
         if (apolloSession_) {
@@ -86,7 +87,7 @@ public:
     bool IsActiveClose() override { return activeClose_; }
     void SetActiveClose(bool bFlag) override { activeClose_ = bFlag; }
 
-    // Apollo 会话相关
+    // Apollo session accessors
     void setApolloSession(Session* session) {
         apolloSession_ = session;
     }
@@ -95,7 +96,7 @@ public:
 
     Session* getApolloSession() const { return apolloSession_; }
 
-    // 状态查询
+    // State queries
     bool isActive() const { return active_; }
     uint64_t getLastHeartbeat() const { return lastHeartbeat_; }
     bool isTimeout(uint64_t currentTime, uint64_t timeoutMs) const {
@@ -105,7 +106,7 @@ public:
 
 protected:
     /**
-     * @brief 子类重写以处理具体的业务逻辑
+     * @brief Overridden by subclasses to handle concrete business logic
      */
     virtual void handleEstablish() {}
     virtual void handleTerminate(TerminateReason reason) {}
@@ -122,9 +123,10 @@ protected:
 };
 
 /**
- * @brief SDNet 会话适配器
+ * @brief SDNet session adapter
  *
- * 实现 Apollo 的 Session 接口，内部委托给 SDNetSessionBase
+ * Implements Apollo's Session interface, delegating internally to
+ * SDNetSessionBase
  */
 class SDNetSession : public Session {
 public:
@@ -141,10 +143,10 @@ public:
     }
 
     ~SDNetSession() override {
-        // 由 SDNet 管理生命周期
+        // Lifetime is managed by SDNet
     }
 
-    // Session 接口实现
+    // Session interface implementation
     void onEstablish(Connection* connection) override {
         connection_ = connection;
         active_ = true;
@@ -159,7 +161,7 @@ public:
 
     uint32_t onRecv(const char* data, uint32_t length) override {
         updateHeartbeat();
-        return length; // 由 SDNet 调用 native session
+        return length; // SDNet calls the native session
     }
 
     void onError(int32_t errorCode, const char* errorMsg) override {
@@ -198,7 +200,7 @@ public:
         return (currentTime - lastHeartbeat_) >= timeoutMs;
     }
 
-    // SDNet 特定方法
+    // SDNet-specific methods
     SDNetSessionBase* getNativeSession() const { return nativeSession_; }
 
 private:
@@ -215,9 +217,9 @@ private:
 };
 
 /**
- * @brief SDNet 会话工厂适配器
+ * @brief SDNet session factory adapter
  *
- * 将 Apollo 的 SessionFactory 适配到 SDNet 的 ISSSessionFactory
+ * Adapts Apollo's SessionFactory to SDNet's ISSSessionFactory
  */
 class SDNetSessionFactory : public SSCP::ISSSessionFactory {
 public:
@@ -226,19 +228,19 @@ public:
 
     ~SDNetSessionFactory() override = default;
 
-    // ISSSessionFactory 接口实现
+    // ISSSessionFactory interface implementation
     SSCP::ISSSession* CreateSession(SSCP::ISSConnection* poConnection) override {
         if (!apolloFactory_) return nullptr;
 
-        // 创建 Apollo 会话
+        // Create the Apollo session
         SessionPtr apolloSession = apolloFactory_->createSession();
         if (!apolloSession) return nullptr;
 
-        // 创建 SDNet 原生会话
+        // Create the SDNet native session
         auto* nativeSession = createNativeSession(apolloSession);
         if (nativeSession) {
             nativeSession->SetConnection(poConnection);
-            // 保存会话映射
+            // Save the session mapping
             sessions_[poConnection] = apolloSession;
         }
 
@@ -262,9 +264,10 @@ private:
 };
 
 /**
- * @brief 通用 SDNet 会话工厂模板
+ * @brief Generic SDNet session factory template
  *
- * @tparam NativeSessionType SDNet 原生会话类型，必须继承自 SDNetSessionBase
+ * @tparam NativeSessionType SDNet native session type, must derive from
+ * SDNetSessionBase
  */
 template <typename NativeSessionType>
 class TemplateSDNetSessionFactory : public SDNetSessionFactory {

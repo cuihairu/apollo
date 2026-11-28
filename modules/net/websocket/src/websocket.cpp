@@ -1,6 +1,6 @@
 /**
  * @file websocket.cpp
- * @brief WebSocket 实现
+ * @brief WebSocket implementation
  */
 
 #include "apollo/net/websocket.h"
@@ -34,7 +34,7 @@
     #define closesocket close
 #endif
 
-// SHA-1 实现 (简化版)
+// SHA-1 implementation (simplified)
 #include <openssl/sha.h>
 #if defined(_MSC_VER)
 #pragma comment(lib, "libcrypto.lib")
@@ -45,7 +45,7 @@ namespace net {
 namespace websocket {
 
 //==============================================================================
-// Base64 编解码
+// Base64 encoding and decoding
 //==============================================================================
 
 static const char BASE64_CHARS[] =
@@ -77,7 +77,7 @@ std::string base64Encode(const std::vector<uint8_t>& data) {
 std::vector<uint8_t> base64Decode(const std::string& encoded) {
     std::vector<uint8_t> result;
 
-    // 构建反向查找表
+    // Build the reverse lookup table
     int8_t lookup[256] = {};
     for (int8_t i = 0; i < 64; ++i) {
         lookup[static_cast<uint8_t>(BASE64_CHARS[i])] = i;
@@ -110,7 +110,7 @@ std::vector<uint8_t> base64Decode(const std::string& encoded) {
 }
 
 //==============================================================================
-// SHA-1 哈希
+// SHA-1 hashing
 //==============================================================================
 
 std::vector<uint8_t> sha1(const std::string& data) {
@@ -120,11 +120,11 @@ std::vector<uint8_t> sha1(const std::string& data) {
 }
 
 //==============================================================================
-// WebSocket Key 生成
+// WebSocket key generation
 //==============================================================================
 
 std::string generateWebSocketKey() {
-    // 生成 16 字节随机数
+    // Generate 16 random bytes
     std::vector<uint8_t> raw(16);
     std::random_device rd;
     std::mt19937 gen(rd());
@@ -138,7 +138,7 @@ std::string generateWebSocketKey() {
 }
 
 //==============================================================================
-// URL 解析
+// URL parsing
 //==============================================================================
 
 UrlInfo parseUrl(const std::string& url) {
@@ -146,7 +146,7 @@ UrlInfo parseUrl(const std::string& url) {
     info.port = 80;
     info.path = "/";
 
-    // 解析协议
+    // Parse the protocol
     size_t pos = url.find("://");
     if (pos != std::string::npos) {
         std::string protocol = url.substr(0, pos);
@@ -156,13 +156,13 @@ UrlInfo parseUrl(const std::string& url) {
         pos = 0;
     }
 
-    // 解析主机和路径
+    // Parse the host and path
     size_t slashPos = url.find('/', pos);
     size_t colonPos = url.find(':', pos);
     size_t hostEnd = (slashPos != std::string::npos) ? slashPos : url.length();
 
     if (colonPos != std::string::npos && colonPos < hostEnd) {
-        // 有端口
+        // A port is present
         info.host = url.substr(pos, colonPos - pos);
         info.port = static_cast<uint16_t>(std::stoi(url.substr(colonPos + 1, hostEnd - colonPos - 1)));
     } else {
@@ -172,7 +172,7 @@ UrlInfo parseUrl(const std::string& url) {
         }
     }
 
-    // 解析路径
+    // Parse the path
     if (slashPos != std::string::npos) {
         size_t queryPos = url.find('?', slashPos);
         if (queryPos != std::string::npos) {
@@ -187,7 +187,7 @@ UrlInfo parseUrl(const std::string& url) {
 }
 
 //==============================================================================
-// WebSocket 握手实现
+// WebSocket handshake implementation
 //==============================================================================
 
 std::string Handshake::computeAcceptKey(const std::string& clientKey) {
@@ -257,13 +257,13 @@ bool Handshake::validateAccept(
 }
 
 std::string Handshake::extractWebSocketKey(const std::string& handshakeData) {
-    // 查找 Sec-WebSocket-Key
+    // Look for Sec-WebSocket-Key
     size_t keyPos = handshakeData.find("Sec-WebSocket-Key:");
     if (keyPos == std::string::npos) {
         return "";
     }
 
-    keyPos += 19; // "Sec-WebSocket-Key:" 长度
+    keyPos += 19; // length of the header name plus its colon
     while (keyPos < handshakeData.size() &&
            (handshakeData[keyPos] == ' ' || handshakeData[keyPos] == '\t')) {
         ++keyPos;
@@ -291,15 +291,15 @@ bool Handshake::parseClientRequest(
     protocol.clear();
     version.clear();
 
-    // 简化解析 - 逐行处理
+    // Simplified parsing - process line by line
     std::istringstream iss(request);
     std::string line;
 
-    // 请求行
+    // Request line
     if (!std::getline(iss, line)) return false;
     if (line.size() > 0 && line.back() == '\r') line.pop_back();
 
-    // 解析 "GET /path HTTP/1.1"
+    // Parse "GET /path HTTP/1.1"
     size_t pos1 = line.find(' ');
     if (pos1 == std::string::npos) return false;
     size_t pos2 = line.find(' ', pos1 + 1);
@@ -307,7 +307,7 @@ bool Handshake::parseClientRequest(
 
     uri = line.substr(pos1 + 1, pos2 - pos1 - 1);
 
-    // 头部
+    // Headers
     while (std::getline(iss, line)) {
         if (line.size() > 0 && line.back() == '\r') line.pop_back();
 
@@ -319,7 +319,7 @@ bool Handshake::parseClientRequest(
         std::string key = line.substr(0, colonPos);
         std::string value = line.substr(colonPos + 1);
 
-        // 去除首尾空白
+        // Strip leading and trailing whitespace
         size_t start = value.find_first_not_of(" \t");
         size_t end = value.find_last_not_of(" \t\r\n");
         if (start != std::string::npos && end != std::string::npos) {
@@ -341,7 +341,7 @@ bool Handshake::parseClientRequest(
 }
 
 //==============================================================================
-// 帧解析器实现
+// Frame parser implementation
 //==============================================================================
 
 class FrameParser::Impl {
@@ -350,23 +350,23 @@ public:
 
     int parse(const uint8_t* data, size_t size, Frame& frame) {
         if (size < 2) {
-            return 0; // 需要更多数据
+            return 0; // need more data
         }
 
-        // 第一个字节
+        // First byte
         uint8_t byte0 = data[0];
         frame.final = (byte0 & 0x80) != 0;
         uint8_t opcode = byte0 & 0x0F;
         frame.opcode = static_cast<OpCode>(opcode);
 
-        // 第二个字节
+        // Second byte
         uint8_t byte1 = data[1];
         frame.masked = (byte1 & 0x80) != 0;
         uint64_t payloadLen = byte1 & 0x7F;
 
         size_t headerSize = 2;
 
-        // 扩展载荷长度
+        // Extended payload length
         if (payloadLen == 126) {
             if (size < headerSize + 2) {
                 return 0;
@@ -388,7 +388,7 @@ public:
             headerSize += 8;
         }
 
-        // 掩码
+        // Masking key
         uint8_t maskingKey[4] = {};
         if (frame.masked) {
             if (size < headerSize + 4) {
@@ -398,15 +398,15 @@ public:
             headerSize += 4;
         }
 
-        // 载荷
+        // Payload
         if (size < headerSize + payloadLen) {
-            return 0; // 数据不完整
+            return 0; // incomplete data
         }
 
         frame.payload.resize(payloadLen);
         std::memcpy(frame.payload.data(), data + headerSize, payloadLen);
 
-        // 解掩码
+        // Unmask
         if (frame.masked) {
             for (size_t i = 0; i < payloadLen; ++i) {
                 frame.payload[i] ^= maskingKey[i % 4];
@@ -433,11 +433,11 @@ std::vector<uint8_t> FrameParser::encode(
 
     std::vector<uint8_t> frame;
 
-    // 第一个字节
+    // First byte
     uint8_t byte0 = (final ? 0x80 : 0x00) | static_cast<uint8_t>(opcode);
     frame.push_back(byte0);
 
-    // 第二个字节
+    // Second byte
     uint8_t maskBit = mask ? 0x80 : 0x00;
 
     if (payloadSize < 126) {
@@ -458,10 +458,10 @@ std::vector<uint8_t> FrameParser::encode(
         frame.push_back(payloadSize & 0xFF);
     }
 
-    // 掩码密钥 (客户端需要掩码)
+    // Masking key (the client must mask)
     uint8_t maskingKey[4] = {};
     if (mask) {
-        // 生成随机掩码
+        // Generate a random mask
         std::random_device rd;
         std::mt19937 gen(rd());
         std::uniform_int_distribution<unsigned int> dis(0, 255);
@@ -475,11 +475,11 @@ std::vector<uint8_t> FrameParser::encode(
         frame.push_back(maskingKey[3]);
     }
 
-    // 载荷
+    // Payload
     size_t payloadStart = frame.size();
     frame.insert(frame.end(), payload, payload + payloadSize);
 
-    // 应用掩码
+    // Apply the mask
     if (mask) {
         for (size_t i = 0; i < payloadSize; ++i) {
             frame[payloadStart + i] ^= maskingKey[i % 4];
@@ -517,7 +517,7 @@ std::vector<uint8_t> FrameParser::encodePong(const std::vector<uint8_t>& data) {
 }
 
 //==============================================================================
-// 简单 Socket (复用)
+// Simple socket (reusable)
 //==============================================================================
 
 class SimpleSocket {
@@ -551,12 +551,13 @@ public:
         return ::send(socket_, data, static_cast<int>(size), 0);
 #else
 #ifdef MSG_NOSIGNAL
-        // Linux：对端关闭后的 send 不发 SIGPIPE（默认杀进程），返回 EPIPE
+        // Linux: with the peer closed, send does not raise SIGPIPE (whose
+        // default action kills the process) and returns EPIPE instead
         return ::send(socket_, data, size, MSG_NOSIGNAL);
 #else
 #if defined(SO_NOSIGPIPE)
-        // macOS/BSD 无 MSG_NOSIGNAL：对 socket 置 SO_NOSIGPIPE，send 改返
-        // EPIPE（一次置位即可）
+        // macOS/BSD has no MSG_NOSIGNAL: set SO_NOSIGPIPE on the socket so
+        // send returns EPIPE (one-time setup is enough)
         if (!nosigpipeSet_) {
             int on = 1;
             ::setsockopt(socket_, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
@@ -599,7 +600,7 @@ private:
 };
 
 //==============================================================================
-// WebSocket 服务器连接实现
+// WebSocket server connection implementation
 //==============================================================================
 
 class WebSocketServerConnection : public ServerConnection {
@@ -627,7 +628,7 @@ public:
             message.opcode,
             message.data.data(),
             message.data.size(),
-            false,  // 服务器发送不掩码
+            false,  // server sends are not masked
             message.isFinal);
 
         int sent = socket_.send(frame.data(), frame.size());
@@ -674,15 +675,17 @@ public:
         }
     }
 
-    // 处理接收数据
+    // Handle received data
     void handleReceive(const uint8_t* data, size_t size) {
         receiveBuffer_.insert(receiveBuffer_.end(), data, data + size);
 
         FrameParser parser;
         FrameParser::Frame frame;
 
-        // 偏移消费替代逐帧 erase（原每帧 erase(begin) 首部搬移 O(n)，N 帧
-        // 即 O(n²)）：仅当前缀占比过半或已大块时压缩一次，分摊 O(1)
+        // Offset-based consumption instead of per-frame erase (the old
+        // erase(begin) per frame shifted the head at O(n), so N frames cost
+        // O(n²)): compact only once when the consumed prefix exceeds half of
+        // the buffer or has grown large — amortized O(1)
         size_t consumed = 0;
         while (true) {
             int parsed = parser.parse(receiveBuffer_.data() + consumed,
@@ -691,7 +694,7 @@ public:
 
             consumed += static_cast<size_t>(parsed);
 
-            // 处理帧
+            // Dispatch the frame
             handleMessage(frame);
         }
 
@@ -702,8 +705,9 @@ public:
             }
         }
 
-        // 帧声明长度攻击者可控，未完成的帧可无限累积（原无上限，任意客户端
-        // 可打 OOM——audit P1#6）：超限断连
+        // The declared frame length is attacker-controlled, so an unfinished
+        // frame could accumulate without bound (the old buffer had no cap and
+        // any client could trigger OOM — audit P1#6): disconnect on overflow
         if (receiveBuffer_.size() - consumed > config_.maxMessageSize) {
             close();
         }
@@ -722,7 +726,7 @@ private:
                 break;
 
             case OpCode::Close:
-                // 解析关闭状态
+                // Parse the close status
                 if (frame.payload.size() >= 2) {
                     uint16_t code = (static_cast<uint16_t>(frame.payload[0]) << 8) |
                                    static_cast<uint16_t>(frame.payload[1]);
@@ -740,7 +744,7 @@ private:
                 break;
 
             case OpCode::Ping:
-                // 自动回复 Pong
+                // Reply with Pong automatically
                 {
                     auto pongFrame = FrameParser::encodePong(frame.payload);
                     socket_.send(pongFrame.data(), pongFrame.size());
@@ -748,7 +752,7 @@ private:
                 break;
 
             case OpCode::Pong:
-                // Pong 响应 (可以用于更新心跳)
+                // Pong response (could be used to update the heartbeat)
                 break;
 
             default:
@@ -766,7 +770,7 @@ private:
 };
 
 //==============================================================================
-// WebSocket 服务器实现
+// WebSocket server implementation
 //==============================================================================
 
 class WebSocketServer : public Server {
@@ -784,7 +788,7 @@ public:
         if (running_) return false;
         (void)host;
 
-        // 创建监听 socket
+        // Create the listening socket
         listenSocket_.setSocket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         if (!listenSocket_.isValid()) {
             return false;
@@ -808,9 +812,10 @@ public:
             return false;
         }
 
-        // 监听套接字非阻塞：acceptLoop 无连接时以 10ms 周期检查 running_，
-        // stop() 置位后即可退出——原阻塞 accept 使 stop() 的 join() 永等
-        // （accept 不因 running_=false 或关闭套接字而解除阻塞）
+        // The listening socket is nonblocking: with no connections,
+        // acceptLoop checks running_ every 10ms and can exit once stop() sets
+        // it — the old blocking accept made stop()'s join() wait forever
+        // (accept wouldn't unblock on running_=false or socket closure)
 #ifdef _WIN32
         u_long nonBlocking = 1;
         ioctlsocket(listenSocket_.get(), FIONBIO, &nonBlocking);
@@ -889,14 +894,17 @@ private:
                 continue;
             }
 
-            // 获取客户端地址
+            // Get the client address
             std::string remoteAddr = ::inet_ntoa(clientAddr.sin_addr);
 
-            // macOS/BSD 的 accept() 从监听套接字继承 O_NONBLOCK（Linux 不继
-            // 承）：监听套接字为 stop() 收线设为非阻塞后，被接受的客户端套接
-            // 字在 macOS 上同样非阻塞，握手/消息循环 receive 在数据未即时到
-            // 达即返 EAGAIN，连接被提前断开（CI macOS 三用例齐红根因）。统一
-            // 清回阻塞模式，握手与消息循环按原语义阻塞等待。
+            // macOS/BSD accept() inherits O_NONBLOCK from the listening
+            // socket (Linux doesn't): once the listening socket is set
+            // nonblocking for stop() shutdown, accepted client sockets are
+            // also nonblocking on macOS, so receive in the handshake/message
+            // loop returns EAGAIN when data hasn't arrived yet and the
+            // connection is dropped early (the root cause of all three CI
+            // macOS tests failing). Clear the flag everywhere to restore
+            // blocking waits in the handshake and message loop.
 #ifdef _WIN32
             u_long blocking = 0;
             ioctlsocket(clientSock, FIONBIO, &blocking);
@@ -907,7 +915,7 @@ private:
             }
 #endif
 
-            // 启动连接处理线程
+            // Start a thread to serve the connection
             std::thread([this, clientSock, remoteAddr]() {
                 handleClient(clientSock, remoteAddr);
             }).detach();
@@ -917,8 +925,10 @@ private:
     void handleClient(socket_t sock, const std::string& remoteAddr) {
         SimpleSocket socket(sock);
 
-        // 握手阶段：循环接收直至头部结束符（\r\n\r\n）。原单次 recv 在
-        // 请求分片到达时拿到不完整头即判定无效握手直接断开——audit P1#6
+        // Handshake phase: receive in a loop until the header terminator
+        // (\r\n\r\n). The old single recv saw an incomplete header when the
+        // request arrived fragmented, treated it as an invalid handshake, and
+        // dropped the connection — audit P1#6
         char buffer[4096];
         std::string handshakeData;
         size_t headerEnd = std::string::npos;
@@ -932,29 +942,29 @@ private:
             headerEnd = handshakeData.find("\r\n\r\n");
         }
         if (headerEnd == std::string::npos) {
-            return; // 头部未完整或缓冲满：无效握手
+            return; // header incomplete or buffer full: invalid handshake
         }
 
         std::string uri, host, clientKey, protocol, version;
         if (!Handshake::parseClientRequest(
             handshakeData, uri, host, clientKey, protocol, version)) {
-            return; // 无效握手
+            return; // invalid handshake
         }
 
-        // 检查路由
+        // Check the route
         if (!routes_.empty()) {
             auto it = routes_.find(uri);
             if (it == routes_.end() && !routes_.empty()) {
-                // 尝试通配符匹配
+                // Try wildcard matching
                 it = routes_.find("*");
             }
             if (it != routes_.end()) {
-                // 路由处理
-                // 这里简化处理，实际可能需要自定义握手逻辑
+                // Route handling
+                // Simplified here; real usage may want custom handshake logic
             }
         }
 
-        // 生成握手响应
+        // Generate the handshake response
         std::string acceptKey = Handshake::computeAcceptKey(clientKey);
         std::string response = Handshake::generateServerResponse(acceptKey, protocol);
 
@@ -963,7 +973,7 @@ private:
             return;
         }
 
-        // 创建连接对象
+        // Create the connection object
         uint64_t connId = nextConnId_++;
         auto conn = std::make_shared<WebSocketServerConnection>(
             sock, connId, remoteAddr, callbacks_, config_);
@@ -977,7 +987,7 @@ private:
             callbacks_.onOpen();
         }
 
-        // 消息循环
+        // Message loop
         std::vector<uint8_t> recvBuf(4096);
         while (conn->isConnected()) {
             int received = socket.receive(
@@ -988,7 +998,7 @@ private:
             conn->handleReceive(recvBuf.data(), received);
         }
 
-        // 连接关闭
+        // Connection closed
         if (callbacks_.onClose) {
             callbacks_.onClose(CloseStatus::Normal, "");
         }
@@ -1016,7 +1026,7 @@ private:
 };
 
 //==============================================================================
-// WebSocket 客户端连接实现
+// WebSocket client connection implementation
 //==============================================================================
 
 class WebSocketClientConnection : public ClientConnection {
@@ -1032,10 +1042,10 @@ public:
         callbacks_ = callbacks;
         config_ = config;
 
-        // 解析 URL
+        // Parse the URL
         UrlInfo info = parseUrl(url);
 
-        // 创建 socket
+        // Create the socket
         socket_.setSocket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         if (!socket_.isValid()) {
             if (callbacks_.onError) {
@@ -1044,16 +1054,16 @@ public:
             return false;
         }
 
-        // 连接
+        // Connect
         struct sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(info.port);
 
-        // 简化: 仅支持 IP 地址
+        // Simplified: only IP addresses are supported
 #ifdef _WIN32
         addr.sin_addr.s_addr = ::inet_addr(info.host.c_str());
         if (addr.sin_addr.s_addr == INADDR_NONE) {
-            // TODO: DNS 解析
+            // TODO: DNS resolution
             if (callbacks_.onError) {
                 callbacks_.onError("DNS resolution not implemented");
             }
@@ -1079,7 +1089,7 @@ public:
             return false;
         }
 
-        // 发送握手请求
+        // Send the handshake request
         std::string handshake = Handshake::generateClientRequest(
             info.path + (info.query.empty() ? "" : "?" + info.query),
             info.host);
@@ -1093,7 +1103,7 @@ public:
             return false;
         }
 
-        // 接收握手响应
+        // Receive the handshake response
         char responseBuffer[4096];
         int received = socket_.receive(responseBuffer, sizeof(responseBuffer) - 1);
         if (received <= 0) {
@@ -1107,7 +1117,7 @@ public:
 
         std::string response(responseBuffer, received);
 
-        // 验证响应
+        // Validate the response
         if (response.find("101") == std::string::npos) {
             if (callbacks_.onError) {
                 callbacks_.onError("Handshake failed: not 101");
@@ -1138,7 +1148,7 @@ public:
             message.opcode,
             message.data.data(),
             message.data.size(),
-            true,  // 客户端发送需要掩码
+            true,  // client sends must be masked
             message.isFinal);
 
         int sent = socket_.send(frame.data(), frame.size());
@@ -1193,7 +1203,8 @@ public:
         FrameParser parser;
         FrameParser::Frame frame;
 
-        // 偏移消费替代逐帧 erase（O(n²) → 分摊 O(1)），同服务端 handleReceive
+        // Offset-based consumption instead of per-frame erase (O(n²) →
+        // amortized O(1)), same as the server's handleReceive
         size_t consumed = 0;
         while (true) {
             int parsed = parser.parse(receiveBuffer_.data() + consumed,
@@ -1212,7 +1223,8 @@ public:
             }
         }
 
-        // 帧装配未完成而缓冲超上限：断连（声明超长帧的 OOM 面——audit P1#6）
+        // Frame reassembly unfinished and the buffer is over the cap:
+        // disconnect (OOM surface from oversized declared frames — audit P1#6)
         if (receiveBuffer_.size() - consumed > config_.maxMessageSize) {
             connected_ = false;
             socket_.close();
@@ -1259,7 +1271,7 @@ private:
 };
 
 //==============================================================================
-// 工厂函数
+// Factory functions
 //==============================================================================
 
 std::unique_ptr<Server> createServer() {

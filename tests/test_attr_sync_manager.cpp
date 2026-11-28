@@ -230,7 +230,7 @@ TEST(AttrSyncManager, UnregisteredEntity) {
     EXPECT_FALSE(mgr.has_entity(99));
 }
 
-// ── 域投影（§2.2 机制层）─────────────────────────────────────────
+// ── domain projection (§2.2 mechanism layer) ──────────────────────
 
 TEST(AttrSyncManager, CollectHidesSelfDomainFromOtherViewer) {
     AttrSyncManager mgr;
@@ -239,13 +239,13 @@ TEST(AttrSyncManager, CollectHidesSelfDomainFromOtherViewer) {
     mgr.set_attribute(42, 9, 777);
     mgr.set_attr_domain(42, 9, AttrDomain::kSelf);
 
-    // 其他 viewer 首见快照：SELF 域被裁剪
+    // Another viewer's first-sight snapshot: the SELF domain is clipped
     auto snap = mgr.on_viewer_enter_collect(999, 42);
     ASSERT_EQ(snap.size(), 1u);
-    ASSERT_EQ(snap[0].deltas.size(), 1u);  // 只剩 attr 1
+    ASSERT_EQ(snap[0].deltas.size(), 1u);  // only attr 1 remains
     EXPECT_EQ(snap[0].deltas[0].attr_id, 1u);
 
-    // 首见后新变更同样裁剪：delta 只发 public
+    // Changes after first sight are clipped the same way: deltas only carry public attrs
     mgr.set_attribute(42, 2, 200);
     mgr.set_attribute(42, 9, 888);
     auto frames = mgr.collect(999, 42);
@@ -261,16 +261,16 @@ TEST(AttrSyncManager, GroupGateControlsTeamVisibility) {
     mgr.set_attr_domain(42, 5, AttrDomain::kTeam);
     mgr.set_group_gate([](std::uint64_t viewer, std::uint64_t /*entity*/,
                           AttrDomain domain) {
-        return domain == AttrDomain::kTeam && viewer == 888;  // 888 同队
+        return domain == AttrDomain::kTeam && viewer == 888;  // 888 is a teammate
     });
 
-    mgr.on_viewer_enter_collect(999, 42);  // 非队友
-    mgr.on_viewer_enter_collect(888, 42);  // 同队
+    mgr.on_viewer_enter_collect(999, 42);  // not a teammate
+    mgr.on_viewer_enter_collect(888, 42);  // teammate
 
     mgr.set_attribute(42, 5, 600);
     auto f999 = mgr.collect(999, 42);
     ASSERT_EQ(f999.size(), 1u);
-    EXPECT_TRUE(f999[0].deltas.empty());  // gate 拒 → 裁剪
+    EXPECT_TRUE(f999[0].deltas.empty());  // gate denies → clipped
 
     auto f888 = mgr.collect(888, 42);
     ASSERT_EQ(f888.size(), 1u);

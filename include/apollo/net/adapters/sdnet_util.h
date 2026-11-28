@@ -10,12 +10,12 @@ namespace net {
 namespace adapters {
 
 /**
- * @brief SDNet 网络后端标识
+ * @brief SDNet network backend identifier
  */
 constexpr const char* SDNET_BACKEND = "sdnet";
 
 /**
- * @brief 获取当前时间戳(毫秒)
+ * @brief Get the current timestamp (milliseconds)
  */
 inline uint64_t getCurrentTimeMs() {
     auto now = std::chrono::steady_clock::now();
@@ -24,12 +24,12 @@ inline uint64_t getCurrentTimeMs() {
 }
 
 /**
- * @brief IP 地址转换工具
+ * @brief IP address conversion utilities
  */
 class IpAddressConverter {
 public:
     /**
-     * @brief UINT32 IP 转字符串
+     * @brief UINT32 IP to string
      */
     static std::string ipToString(uint32_t ip) {
         char buffer[64];
@@ -42,7 +42,7 @@ public:
     }
 
     /**
-     * @brief 字符串转 UINT32 IP
+     * @brief String to UINT32 IP
      */
     static uint32_t ipFromString(const std::string& ip) {
         unsigned int a = 0, b = 0, c = 0, d = 0;

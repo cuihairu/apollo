@@ -1,14 +1,21 @@
-// Base→World M1 小队准入链路客户端 e2e（D11 issuer=Base 批①；契约 972-976
-// 拨号侧 wire 面——World 侧受理/预留面属批②，本卷用裸被动 LinkManager
-// 自扮 "world" 对端（self_name 同 m1_link_server，握手身份即按名）：
-//   config_guards：host/port/base_id/路由表缺位 start false；死端口链路
-//   永不 up 且出向全拒（哑管道不自动重试）；
-//   roundtrip：974 出向（世界端逐字段解）/ 972 入向（回调字段全口径）/
-//   975 入向（granted+预留号）/ 973+976 出向（5/11 字段世界端原样解）；
-//   计数账面收支对齐；
-//   bad_frame：残帧不回调，bad_frames_in 计数。
-// 断言事实源：客户端账面 state() + 世界端解码落账（日志不算）。
-// Windows 下 link TCP 底座不进本批，用例本体空转。
+// Base→World M1 squad admission link client e2e (D11 issuer=Base batch 1;
+// contracts 972-976 dial-side wire face — the World-side acceptance/reservation
+// face belongs to batch 2; this volume uses a bare passive LinkManager to
+// play the "world" peer itself (self_name same as m1_link_server; handshake
+// identity is by name)):
+//   config_guards: missing host/port/base_id/route-table → start fails; a
+//   dead-port link never comes up and all outbound traffic is rejected (a
+//   dumb pipe does not auto-retry);
+//   roundtrip: 974 outbound (world side decodes field by field) / 972 inbound
+//   (callback fields, full fidelity) / 975 inbound (granted + reservation
+//   number) / 973+976 outbound (5/11 fields decoded as-is by the world side);
+//   counter ledger balances;
+//   bad_frame: truncated frames trigger no callback and increment
+//   bad_frames_in.
+// Source of truth for assertions: the client ledger state() plus world-side
+// decoded records (logs do not count).
+// On Windows the link TCP base is out of scope for this batch; the case body
+// idles.
 #include "base/world_squad_client.hpp"
 
 #include "apollo/net/link/link_manager.hpp"
@@ -75,7 +82,7 @@ std::uint64_t now_ms() {
             .count());
 }
 
-// 世界端解码落账（观测面）。
+// World-side decoded record (observation face).
 struct CapacityRequestRecord {
     std::uint64_t request_id = 0;
     std::uint64_t party_id = 0;
@@ -114,8 +121,10 @@ struct WorldSideState {
     std::vector<CredentialRecord> credentials;
 };
 
-// 裸被动 LinkManager 自扮 world（self_name 同 m1_link_server；握手身份按
-// 名——批② World 侧受理面接前后，本壳只验 wire 面双向）。
+// Bare passive LinkManager playing world itself (self_name same as
+// m1_link_server; handshake identity by name — before and after batch 2's
+// World-side acceptance face lands, this shell only verifies the wire face in
+// both directions).
 struct RawWorldEnd {
     std::unique_ptr<link::RouteTable> table;
     std::shared_ptr<link::LinkManager> manager;
@@ -139,9 +148,9 @@ struct RawWorldEnd {
         manager = std::make_shared<link::LinkManager>(mc);
 
         link::EndpointConfig ep;
-        ep.name = "gateway";  // 本壳端点名无寻路义（被动端按对端自报名回链）
+        ep.name = "gateway";  // this shell's endpoint name carries no routing meaning (passive side returns via the peer's self-reported name)
         ep.host = "127.0.0.1";
-        ep.port = 0;  // 内核分配，endpoint_port 读回
+        ep.port = 0;  // kernel-assigned, read back via endpoint_port
         ep.role = link::EndpointRole::kPassive;
         if (!manager->add_endpoint(ep)) {
             return false;
@@ -176,8 +185,9 @@ struct RawWorldEnd {
         }
     }
 
-    // 客户端侧 linkUp 先于世界端快照显 up（握手收尾不对称）——世界端发帧
-    // 前等自己的快照出现 up 对端。
+    // Client-side linkUp precedes the world-side snapshot showing up
+    // (asymmetric handshake close) — before sending frames, the world end
+    // waits for its own snapshot to show an up peer.
     bool wait_peer_up() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline) {
@@ -194,7 +204,8 @@ struct RawWorldEnd {
 
     bool send_to_client(std::uint16_t msg_id,
                         const std::vector<wire::FieldValue>& fields) {
-        // 遍历在线对端（passive 侧 snapshot.peer = 对端自报名），按名取链。
+        // Walk online peers (passive-side snapshot.peer = the peer's
+        // self-reported name) and take the link by name.
         for (const auto& snapshot : manager->snapshot_links()) {
             if (snapshot.state != "up") {
                 continue;
@@ -279,7 +290,7 @@ bool wait_link_up(WorldSquadClient& client, RawWorldEnd* world = nullptr) {
         }
         client.pump(now_ms());
         if (world != nullptr) {
-            world->pump();  // 被动端壳无自泵线程（m1_link_server 内置，裸壳须宿主拍）
+            world->pump();  // the passive-end shell has no self-pump thread (built into m1_link_server; a bare shell needs host ticks)
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -294,10 +305,10 @@ bool wait_true(const std::function<bool()>& predicate, WorldSquadClient* client 
             return false;
         }
         if (client != nullptr) {
-            client->pump(now_ms());  // 入向分派在泵内回调
+            client->pump(now_ms());  // inbound dispatch calls back inside the pump
         }
         if (world != nullptr) {
-            world->pump();  // 被动端收发同需泵拍
+            world->pump();  // the passive end needs pump ticks for send and receive alike
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -308,12 +319,12 @@ bool test_config_guards() {
     WorldSquadClientConfig config;
     config.route_json = kRouteJson;
     config.base_id = 7;
-    // host 缺位拒起。
+    // Missing host refuses to start.
     {
         auto client = base::makeWorldSquadClient(config);
         TEST_ASSERT(!client->start(), "host 缺位 start 须 false");
     }
-    // port 缺位拒起。
+    // Missing port refuses to start.
     {
         WorldSquadClientConfig c = config;
         c.world_host = "127.0.0.1";
@@ -321,16 +332,16 @@ bool test_config_guards() {
         auto client = base::makeWorldSquadClient(c);
         TEST_ASSERT(!client->start(), "port 缺位 start 须 false");
     }
-    // base_id 缺位拒起（无身份不拨）。
+    // Missing base_id refuses to start (no identity, no dial).
     {
         WorldSquadClientConfig c = config;
         c.world_host = "127.0.0.1";
-        c.world_port = 1;  // 回环 port 1 恒拒连（死端口）
+        c.world_port = 1;  // loopback port 1 always refuses connections (dead port)
         c.base_id = 0;
         auto client = base::makeWorldSquadClient(c);
         TEST_ASSERT(!client->start(), "base_id 缺位 start 须 false");
     }
-    // 路由表不可读拒起。
+    // Unreadable route table refuses to start.
     {
         WorldSquadClientConfig c = config;
         c.world_host = "127.0.0.1";
@@ -340,7 +351,8 @@ bool test_config_guards() {
         auto client = base::makeWorldSquadClient(c);
         TEST_ASSERT(!client->start(), "路由表不可读 start 须 false");
     }
-    // 死端口：start true 但链路永不 up；出向全拒、账面零收支。
+    // Dead port: start succeeds but the link never comes up; all outbound
+// traffic rejected, ledger has zero activity.
     {
         WorldSquadClientConfig c = config;
         c.world_host = "127.0.0.1";
@@ -394,7 +406,7 @@ bool test_roundtrip() {
     TEST_ASSERT(client->start(), "合法配置 start 须 true");
     TEST_ASSERT(wait_link_up(*client, &world), "回环拨装须 up");
 
-    // 出向 974：世界端逐字段解。
+    // Outbound 974: the world side decodes field by field.
     TEST_ASSERT(client->send_capacity_request(11, 500, 9001, 21,
                                               "roster-hash-abc", 3),
                 "链路 up 后 974 须受理");
@@ -413,7 +425,7 @@ bool test_roundtrip() {
         TEST_ASSERT(record.slots == 3, "974 slots 保真");
     }
 
-    // 入向 972：回调字段全口径。
+    // Inbound 972: callback fields, full fidelity.
     {
         std::vector<wire::FieldValue> fields(5);
         fields[0].integer = 77;
@@ -431,7 +443,7 @@ bool test_roundtrip() {
     TEST_ASSERT(seen_request.cell_id == 21, "972 cell_id 保真");
     TEST_ASSERT(seen_request.members == "1001,1002,1003", "972 members 保真");
 
-    // 入向 975：granted + 预留号 + 过期窗。
+    // Inbound 975: granted + reservation number + expiry window.
     {
         std::vector<wire::FieldValue> fields(5);
         fields[0].integer = 11;
@@ -447,7 +459,7 @@ bool test_roundtrip() {
     TEST_ASSERT(seen_grant.reservation_id == 4242, "975 reservation_id 保真");
     TEST_ASSERT(seen_grant.expires_at == 123456, "975 expires_at 保真");
 
-    // 出向 973 + 976：世界端原样解。
+    // Outbound 973 + 976: decoded as-is by the world side.
     TEST_ASSERT(client->send_validation_reply(77, true, "roster-hash-abc", "", 0),
                 "973 须受理");
     TEST_ASSERT(wait_true([&] {
@@ -485,7 +497,7 @@ bool test_roundtrip() {
         TEST_ASSERT(record.issuer == "base:42", "976 issuer 保真");
     }
 
-    // 账面收支对齐。
+    // Ledger send/receive balances.
     const auto state = client->state();
     TEST_ASSERT(state.validation_requests_in == 1, "972 收支记账 1");
     TEST_ASSERT(state.capacity_grants_in == 1, "975 收支记账 1");
@@ -515,8 +527,10 @@ bool test_bad_frame() {
     TEST_ASSERT(client->start(), "start 须 true");
     TEST_ASSERT(wait_link_up(*client, &world), "回环拨装须 up");
 
-    // 残帧（975 截去尾字段）不回调、计残帧——encode 按契约 schema 校验
-    // 字段数，残帧须先合法编码再手工截尾。
+    // Truncated frame (975 with its trailing field cut off) triggers no
+    // callback and counts as a bad frame — encode validates the field count
+    // against the contract schema, so the truncated frame must be encoded
+    // legally first and then truncated by hand.
     {
         TEST_ASSERT(world.wait_peer_up(), "世界端快照须显 up 对端");
         std::vector<wire::FieldValue> fields(5);
@@ -531,13 +545,14 @@ bool test_bad_frame() {
         TEST_ASSERT(wire::encode_payload(kCapacityGrantId, fields, payload),
                     "完整 975 编码须过");
         TEST_ASSERT(payload.size() > 4, "载荷须有可截余量");
-        payload.resize(payload.size() - 4);  // 截去尾字段字节（合法帧 → 残帧）
+        payload.resize(payload.size() - 4);  // cut trailing field bytes (legal frame → truncated frame)
         TEST_ASSERT(l->send(kCapacityGrantId, payload.data(), payload.size(),
                             link::SendClass::kReliable)
                         == link::SendCode::kAccepted,
                     "残帧下发须受理");
     }
-    // 泵几拍让残帧到端（两侧同泵：世界端出队、客户端入向分派）。
+    // Pump a few ticks to deliver the truncated frame (both sides pump:
+    // world side dequeues, client side dispatches inbound).
     for (int i = 0; i < 20 && !grant_seen; ++i) {
         client->pump(now_ms());
         world.pump();
@@ -568,8 +583,9 @@ int main() {
 }
 
 #else // _WIN32
-// 匿名空间开在守卫外（41 行）、闭在 POSIX 分支内——MSVC 裁掉 POSIX 区后
-// namespace 未闭（CI C1075），Windows 侧按态补闭。
+// The anonymous namespace opens outside the guard (line 41) and closes inside
+// the POSIX branch — when MSVC cuts the POSIX region the namespace is left
+// unclosed (CI C1075), so it is conditionally closed on the Windows side.
 } // namespace
 
 int main() {

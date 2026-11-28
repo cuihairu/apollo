@@ -1,22 +1,28 @@
-// WebSocket 编解码测试（WsTests；net M1 内核之上的纯编解码件——零 socket
-// 零线程，传输与生命周期归宿主泵）。
+// WebSocket codec tests (WsTests; a pure codec component on top of the net M1
+// kernel — zero sockets, zero threads; transport and lifecycle live in the host pump).
 //
-// 覆盖（RFC 6455 已知向量 + 增量语义 + 协议负例）：
-//   1. Sec-WebSocket-Accept 已知向量（§1.3 样例 key → s3pPLMBiTxaQ9kYGzzhZRbK+xOo=）；
-//   2. 升级请求解析：完整 GET + 头部（method/path/key/version/Upgrade/
-//      Connection token）；逐字节/任意切分增量喂入等价；头部超上限判坏；
-//   3. 升级校验负例：POST/缺 key/key 非 24 位 base64/版本非 13/缺
-//      Upgrade 头/Connection 无 upgrade token → 非法升级请求；
-//   4. 101 应答形态（含算出的 Accept、头部终止）与拒绝应答形态；
-//   5. 帧编码：无掩码文本帧逐字节对 RFC §5.7 向量；掩码向量解析回
-//      "Hello"；服务端出帧不掩码；
-//   6. 分片消息拼装（continuation，控制帧可穿插且不被分片）；
-//   7. ping → pong 回执、close → peer_closed + close 回执字节；
-//   8. 扩展长度路径：ext16（300B）与 ext64（70000B）掩码帧 round-trip；
-//   9. 协议负例：RSV 位/客户端无掩码/控制帧分片/保留 opcode/声明超限
-//      → fatal（语义：断连，无重同步）；
-//  10. 增量喂入等价：任意切分与一次整喂同果；
-//  11. 头部同 chunk 粘帧：就绪后残余完整移交帧层（快客户端粘发态）。
+// Coverage (RFC 6455 known vectors + incremental semantics + protocol negatives):
+//   1. Sec-WebSocket-Accept known vector (§1.3 sample key → s3pPLMBiTxaQ9kYGzzhZRbK+xOo=);
+//   2. Upgrade request parsing: full GET + headers (method/path/key/version/Upgrade/
+//      Connection tokens); byte-at-a-time and arbitrary-split incremental feeds agree;
+//      header over the cap is judged bad;
+//   3. Upgrade validation negatives: POST / missing key / key not 24-char base64 /
+//      version not 13 / missing Upgrade header / Connection without an upgrade token
+//      → invalid upgrade request;
+//   4. 101 response shape (with the computed Accept, header terminator) and the reject
+//      response shape;
+//   5. Frame encoding: unmasked text frame byte-for-byte against the RFC §5.7 vector;
+//      masked vector decodes back to "Hello"; server-emitted frames are unmasked;
+//   6. Fragmented message reassembly (continuation; control frames may interleave and
+//      are never fragmented);
+//   7. ping → pong receipt; close → peer_closed + close receipt bytes;
+//   8. Extended length paths: ext16 (300B) and ext64 (70000B) masked frames round-trip;
+//   9. Protocol negatives: RSV bits / unmasked client frame / fragmented control frame /
+//      reserved opcode / declared length over the cap → fatal (semantics: drop the
+//      connection, no resync);
+//  10. Incremental feed equivalence: arbitrary splits match a single whole feed;
+//  11. Frames glued to the header in one chunk: after readiness the remainder is handed
+//      to the frame layer whole (fast clients send both at once).
 
 #include "apollo/net/ws/frame.hpp"
 #include "apollo/net/ws/handshake.hpp"
@@ -42,7 +48,7 @@ namespace {
 
 namespace ws = apollo::net::ws;
 
-// ---- 1. Accept 已知向量 ----
+// ---- 1. Accept known vectors ----
 
 bool test_accept_key_vector() {
     const std::string accept = ws::compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
@@ -51,7 +57,7 @@ bool test_accept_key_vector() {
     return true;
 }
 
-// ---- 2. 升级请求解析 ----
+// ---- 2. Upgrade request parsing ----
 
 const char* kGoodUpgrade =
     "GET /game HTTP/1.1\r\n"
@@ -75,7 +81,8 @@ bool test_handshake_parse() {
     TEST_ASSERT(req.upgrade_websocket, "Upgrade: websocket 命中（大小写不敏感）");
     TEST_ASSERT(req.connection_upgrade, "Connection 含 upgrade token");
 
-    // 增量：逐字节喂到倒数第二字节仍 NeedMore，最后一字节才 Ready。
+    // Incremental: feeding byte-by-byte stays NeedMore through the second-to-last byte;
+    // only the final byte yields Ready.
     ws::HandshakeParser inc;
     const std::size_t len = std::strlen(kGoodUpgrade);
     for (std::size_t i = 0; i + 1 < len; ++i) {
@@ -87,14 +94,14 @@ bool test_handshake_parse() {
                 "末字节就绪");
     TEST_ASSERT(inc.request().path == "/game", "增量与整喂同果");
 
-    // 头部超上限（8 KiB 无终止）→ 判坏。
+    // Header over the cap (8 KiB with no terminator) → judged bad.
     ws::HandshakeParser cap;
     std::string big(9000, 'x');
     const auto* b = reinterpret_cast<const std::uint8_t*>(big.data());
     TEST_ASSERT(cap.feed(b, big.size()) == ws::HandshakeParser::State::kBad,
                 "头部超上限判坏");
 
-    // 大小写不敏感：头名与 token 值都换大小写。
+    // Case-insensitive: header names and token values both change case.
     const char* cased =
         "GET /g HTTP/1.1\r\n"
         "UPGRADE: WebSocket\r\n"
@@ -110,7 +117,7 @@ bool test_handshake_parse() {
     return true;
 }
 
-// ---- 3. 升级校验负例 ----
+// ---- 3. Upgrade validation negatives ----
 
 bool test_handshake_validation() {
     auto validate = [](const std::string& raw) {
@@ -118,7 +125,7 @@ bool test_handshake_validation() {
         const auto* p = reinterpret_cast<const std::uint8_t*>(raw.data());
         const auto state = parser.feed(p, raw.size());
         if (state != ws::HandshakeParser::State::kReady) {
-            return false;  // 解析层已判坏
+            return false;  // parse layer already flagged it bad
         }
         return ws::is_valid_upgrade(parser.request());
     };
@@ -157,7 +164,7 @@ bool test_handshake_validation() {
     return true;
 }
 
-// ---- 4. 应答形态 ----
+// ---- 4. Response shapes ----
 
 bool test_responses() {
     const auto ok = ws::make_accept_response("dGhlIHNhbXBsZSBub25jZQ==");
@@ -176,7 +183,7 @@ bool test_responses() {
     return true;
 }
 
-// ---- 测试侧掩码编码器（客户端→服务端帧必须掩码）----
+// ---- Test-side mask encoder (client→server frames must be masked) ----
 
 void append_masked_frame(std::vector<std::uint8_t>& out, ws::OpCode opcode, bool fin,
                          const std::uint8_t* payload, std::size_t size, std::uint8_t mask_key) {
@@ -204,10 +211,10 @@ void append_masked_frame(std::vector<std::uint8_t>& out, ws::OpCode opcode, bool
     }
 }
 
-// ---- 5. 帧编码与掩码解析 ----
+// ---- 5. Frame encoding and mask decoding ----
 
 bool test_frame_codec_vectors() {
-    // RFC §5.7：无掩码单帧文本 "Hello" = 81 05 48 65 6c 6c 6f（服务端出帧）。
+    // RFC §5.7: single unmasked text frame "Hello" = 81 05 48 65 6c 6c 6f (server frame).
     std::vector<std::uint8_t> out;
     const std::uint8_t hello[] = "Hello";
     ws::append_frame(out, ws::OpCode::kText, hello, 5);
@@ -215,7 +222,7 @@ bool test_frame_codec_vectors() {
     TEST_ASSERT(out.size() == sizeof expected && std::memcmp(out.data(), expected, sizeof expected) == 0,
                 "无掩码文本帧逐字节对 RFC 向量");
 
-    // RFC §5.7：掩码文本 "Hello" = 81 85 37 fa 21 3d 7f 9f 4d 51 58。
+    // RFC §5.7: masked text "Hello" = 81 85 37 fa 21 3d 7f 9f 4d 51 58.
     const std::uint8_t masked[] = {0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d,
                                    0x7f, 0x9f, 0x4d, 0x51, 0x58};
     ws::FrameParser parser;
@@ -229,10 +236,11 @@ bool test_frame_codec_vectors() {
     return true;
 }
 
-// ---- 6. 分片拼装 ----
+// ---- 6. Fragment reassembly ----
 
 bool test_fragmentation() {
-    // RFC §5.7 分片形态：text 分片 + 穿插 ping + continuation 收尾。
+    // RFC §5.7 fragmented form: a text fragment + an interleaved ping + a closing
+    // continuation.
     std::vector<std::uint8_t> raw;
     const std::uint8_t part1[] = "Hel";
     const std::uint8_t part2[] = "lo";
@@ -251,13 +259,15 @@ bool test_fragmentation() {
                 "分片拼装字节正确");
     TEST_ASSERT(!outcome.pending_control.empty(), "ping 已有 pong 回执排队");
 
-    // 新数据帧前无未完分片约束：continuation 无前置分片 → fatal。
+    // A new data frame requires no unfinished fragment: continuation without a
+    // preceding fragment → fatal.
     ws::FrameParser stray;
     std::vector<std::uint8_t> cont;
     append_masked_frame(cont, ws::OpCode::kContinuation, true, part2, 2, 0x5a);
     TEST_ASSERT(stray.feed(cont).fatal, "孤立 continuation fatal");
 
-    // 数据帧后期待 continuation，来新 text 片 → fatal。
+    // After a data frame a continuation is expected; a new text fragment instead →
+    // fatal.
     ws::FrameParser badseq;
     std::vector<std::uint8_t> seq;
     append_masked_frame(seq, ws::OpCode::kText, false, part1, 3, 0x37);
@@ -266,8 +276,9 @@ bool test_fragmentation() {
     append_masked_frame(seq2, ws::OpCode::kText, true, part2, 2, 0x5a);
     TEST_ASSERT(badseq.feed(seq2).fatal, "分片中途换新 text 帧 fatal");
 
-    // 分片聚合上限：逐帧各自 ≤ max_message_，但聚合超限 → fatal（禁止无界
-    // 重组——每片 60B、上限 100B，两片聚合 120B > 100B）。
+    // Fragment aggregation cap: each frame alone is ≤ max_message_, but the aggregate
+    // over the cap → fatal (no unbounded reassembly — 60B per fragment, 100B cap, two
+    // fragments aggregate to 120B > 100B).
     ws::FrameParser capped(100);
     std::vector<std::uint8_t> agg;
     const std::uint8_t big[60] = {0};
@@ -277,7 +288,7 @@ bool test_fragmentation() {
     append_masked_frame(agg2, ws::OpCode::kContinuation, true, big, 60, 0x5a);
     TEST_ASSERT(capped.feed(agg2).fatal, "聚合 120B 超上限 fatal");
 
-    // 聚合恰在边界内合法：两片 50B + 50B = 100B ≤ 上限。
+    // Aggregation exactly at the boundary is legal: two 50B fragments = 100B ≤ cap.
     ws::FrameParser okcap(100);
     std::vector<std::uint8_t> okraw;
     const std::uint8_t half[50] = {0};
@@ -292,7 +303,7 @@ bool test_fragmentation() {
     return true;
 }
 
-// ---- 7. ping/pong 与 close ----
+// ---- 7. ping/pong and close ----
 
 bool test_control_frames() {
     ws::FrameParser parser;
@@ -304,14 +315,14 @@ bool test_control_frames() {
     TEST_ASSERT(outcome.messages.empty(), "控制帧不进业务消息");
     TEST_ASSERT(!outcome.peer_closed, "ping 不是关闭");
     TEST_ASSERT(!outcome.pending_control.empty(), "ping 排队 pong 回执");
-    // pong 回执形态：0x8a 0x05 'H''e''l''l''o'（无掩码、原载荷回）。
+    // Pong receipt shape: 0x8a 0x05 'H''e''l''l''o' (unmasked, payload echoed back).
     const std::uint8_t want_pong[] = {0x8a, 0x05, 'H', 'e', 'l', 'l', 'o'};
     TEST_ASSERT(outcome.pending_control.size() == sizeof want_pong &&
                     std::memcmp(outcome.pending_control.data(), want_pong,
                                 sizeof want_pong) == 0,
                 "pong 回执逐字节正确");
 
-    // pong（对端应我方 ping）：静默受理。
+    // pong (the peer answering our ping): accepted silently.
     ws::FrameParser pong_parser;
     std::vector<std::uint8_t> pong;
     append_masked_frame(pong, ws::OpCode::kPong, true, pingp, 5, 0x5a);
@@ -320,7 +331,7 @@ bool test_control_frames() {
                     pong_outcome.pending_control.empty(),
                 "pong 静默受理");
 
-    // close：peer_closed + close 回执（echo code）。
+    // close: peer_closed + close receipt (echo code).
     ws::FrameParser closer;
     std::vector<std::uint8_t> close;
     const std::uint8_t close_payload[] = {0x03, 0xe8};  // 1000
@@ -337,10 +348,10 @@ bool test_control_frames() {
     return true;
 }
 
-// ---- 8. 扩展长度 ----
+// ---- 8. Extended lengths ----
 
 bool test_extended_lengths() {
-    // ext16 路径：300 字节。
+    // ext16 path: 300 bytes.
     std::vector<std::uint8_t> payload300(300);
     for (std::size_t i = 0; i < payload300.size(); ++i) {
         payload300[i] = static_cast<std::uint8_t>(i * 7);
@@ -353,7 +364,7 @@ bool test_extended_lengths() {
     TEST_ASSERT(!o16.fatal && o16.messages.size() == 1, "ext16 帧产出一条消息");
     TEST_ASSERT(o16.messages[0].payload == payload300, "ext16 载荷一致");
 
-    // ext64 路径：70000 字节。
+    // ext64 path: 70000 bytes.
     std::vector<std::uint8_t> payload70k(70000);
     for (std::size_t i = 0; i < payload70k.size(); ++i) {
         payload70k[i] = static_cast<std::uint8_t>(i * 13);
@@ -368,22 +379,22 @@ bool test_extended_lengths() {
     return true;
 }
 
-// ---- 9. 协议负例 ----
+// ---- 9. Protocol negatives ----
 
 bool test_protocol_errors() {
-    // RSV 位。
+    // RSV bits.
     {
         ws::FrameParser parser;
         std::vector<std::uint8_t> raw = {0xC1, 0x80, 0x00, 0x00, 0x00, 0x00};
         TEST_ASSERT(parser.feed(raw).fatal, "RSV 位 fatal");
     }
-    // 客户端→服务端无掩码。
+    // Unmasked client→server frame.
     {
         ws::FrameParser parser;
         std::vector<std::uint8_t> raw = {0x81, 0x01, 'x'};
         TEST_ASSERT(parser.feed(raw).fatal, "客户端帧无掩码 fatal");
     }
-    // 控制帧分片（FIN=0 的 ping）。
+    // Fragmented control frame (ping with FIN=0).
     {
         ws::FrameParser parser;
         std::vector<std::uint8_t> raw;
@@ -391,7 +402,7 @@ bool test_protocol_errors() {
         append_masked_frame(raw, ws::OpCode::kPing, false, one, 1, 0x33);
         TEST_ASSERT(parser.feed(raw).fatal, "控制帧分片 fatal");
     }
-    // 保留 opcode（3）。
+    // Reserved opcode (3).
     {
         ws::FrameParser parser;
         std::vector<std::uint8_t> raw;
@@ -399,7 +410,7 @@ bool test_protocol_errors() {
         append_masked_frame(raw, static_cast<ws::OpCode>(3), true, one, 1, 0x33);
         TEST_ASSERT(parser.feed(raw).fatal, "保留 opcode fatal");
     }
-    // 声明长度超上限。
+    // Declared length over the cap.
     {
         ws::FrameParser parser(1024);
         std::vector<std::uint8_t> raw = {0x82, 0xFF, 0x00, 0x00, 0x00, 0x00,
@@ -407,7 +418,7 @@ bool test_protocol_errors() {
                                          0x00, 0x00, 0x11, 0x11};
         TEST_ASSERT(parser.feed(raw).fatal, "声明超限 fatal");
     }
-    // 控制帧载荷超 125。
+    // Control frame payload over 125.
     {
         ws::FrameParser parser;
         std::vector<std::uint8_t> raw;
@@ -418,7 +429,7 @@ bool test_protocol_errors() {
     return true;
 }
 
-// ---- 10. 增量喂入等价 ----
+// ---- 10. Incremental feed equivalence ----
 
 bool test_incremental_equivalence() {
     std::vector<std::uint8_t> stream;
@@ -442,7 +453,7 @@ bool test_incremental_equivalence() {
     const auto ref_msg = ref.messages[0].payload;
     const auto ref_ctrl = ref.pending_control;
 
-    // 任意切分：每 7 字节一喂。
+    // Arbitrary split: feed 7 bytes at a time.
     ws::FrameParser chopped;
     ws::FrameParser::Outcome got{};
     for (std::size_t i = 0; i < stream.size(); i += 7) {
@@ -462,11 +473,12 @@ bool test_incremental_equivalence() {
     return true;
 }
 
-// ---- 11. 头部同 chunk 粘帧残余 ----
+// ---- 11. Frames glued to the header in one chunk: the remainder ----
 
 bool test_handshake_remainder() {
-    // 升级请求与首帧粘在一个 chunk：头部就绪后残余必须完整移交帧层，
-    // 不得丢弃（快客户端一并把帧发上来的实态）。
+    // Upgrade request and first frame glued into one chunk: once the header is ready the
+    // remainder must reach the frame layer whole, never dropped (the real state of a
+    // fast client sending the frame along with it).
     std::vector<std::uint8_t> stream(kGoodUpgrade, kGoodUpgrade + std::strlen(kGoodUpgrade));
     const std::uint8_t hello[] = "hello";
     append_masked_frame(stream, ws::OpCode::kBinary, true, hello, 5, 0x5a);
@@ -478,14 +490,16 @@ bool test_handshake_remainder() {
     TEST_ASSERT(remainder.size() == 11, "残余 = 首帧 11 字节（2 头 + 4 掩码 + 5 载荷）");
     TEST_ASSERT(parser.take_remainder().empty(), "取走即清");
 
-    // 后续 chunk 继续入残余（掩码空 binary 帧：2 头 + 4 掩码，零载荷）。
+    // Later chunks keep appending to the remainder (masked empty binary frame: 2 header
+    // + 4 mask bytes, zero payload).
     const std::uint8_t tail[] = {0x82, 0x80, 0x01, 0x02, 0x03, 0x04};
     TEST_ASSERT(parser.feed(tail, sizeof tail) == ws::HandshakeParser::State::kReady,
                 "头部就绪后再喂不判坏");
     const auto more = parser.take_remainder();
     TEST_ASSERT(more.size() == 6 && more[0] == 0x82, "后续字节续入残余");
 
-    // 残余直喂帧层即可解出消息（粘的字节完整）。
+    // Feeding the remainder straight to the frame layer decodes the messages (the glued
+    // bytes are intact).
     ws::FrameParser frames;
     const auto out1 = frames.feed(remainder);
     const auto out2 = frames.feed(more);

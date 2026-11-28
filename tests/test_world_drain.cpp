@@ -1,15 +1,15 @@
-// World 排空端到端（P4 更新排空批；契约 956/957）：
-//   956 控制面（裸帧，真 TCP LinkManager 拨 WorldApp M1 端点）+ 真实小队
-//   上行（gateway M1Egress 意图族 → SquadInstanceService）——排空语义：
-//   lifecycle：begin 闭排空闸（新 launch 拒 1118）→ 既有副本照常 enter/
-//   start/结算/销毁 → active 归零落 drained（自然线，detail「all instances
-//   settled」）→ 终态仍拒新（drained 不反闸）；双对端同面（gateway 意图
-//   链 + fleetctl 控制链同拨 9101——fan-out 按名回执消歧回归面）。
-//   deadline_force：期限到未清强停（abort 取消线收尾——detail「force-
-//   aborted」，容量归还）；
-//   unknown_op：显式拒点名（state 不被触碰，begin 后续照常）。
-// 断言事实源：957 回执内容 + 客户端投递口收到的协议帧（日志不算）。
-// 无 GTest，plain-assert + main 汇总。
+// World drain e2e (P4 update-drain batch; contract 956/957):
+//   956 control face (raw frames, real TCP LinkManager dials the WorldApp M1 endpoint) + real squad
+//   uplink (gateway M1Egress intent family -> SquadInstanceService) -- drain semantics:
+//   lifecycle: begin closes the drain gate (new launches rejected 1118) -> existing instances enter/
+//   start/settle/destroy as usual -> active reaching zero lands drained (natural line, detail "all instances
+//   settled") -> terminal state still rejects new (drained does not reopen the gate); dual endpoints on the same face (gateway intent
+//   chain + fleetctl control chain both dial 9101 -- fan-out regression surface where disambiguation is by reply name).
+//   deadline_force: deadline reached with backlog, forced stop (abort cancellation line closes out -- detail "force-
+//   aborted", capacity returned);
+//   unknown_op: explicit rejection of the named op (state untouched, subsequent begin proceeds as usual).
+// Assertion source of truth: 957 reply contents + the protocol frames received at the client delivery port (logs don't count).
+// No GTest, plain-assert + main summary.
 #include "world_app/world_app.hpp"
 #include "world_app/m1_link_server.hpp"
 #include "cell_host.hpp"
@@ -78,7 +78,7 @@ struct TemporaryDirectory {
     }
 };
 
-// 收到的客户端帧（会话号 + 协议类型 + 原始 body），下行断言事实源。
+// Received client frames (session id + protocol type + raw body), the downlink assertion source of truth.
 struct DeliveredFrame {
     std::uint64_t session_id;
     std::uint16_t type;
@@ -107,7 +107,7 @@ private:
     std::vector<DeliveredFrame> frames_;
 };
 
-// pump_until：泵 egress 一拍 + 轮询谓词（tag 只为超时定位）。
+// pump_until: pump egress one tick + poll the predicate (tag is only for timeout localization).
 template <typename Pred>
 void pump_until(gateway::M1Egress& egress, Pred&& done, int timeout_ms,
                 const char* tag) {
@@ -124,7 +124,7 @@ void pump_until(gateway::M1Egress& egress, Pred&& done, int timeout_ms,
     egress.pump(now_ms());
 }
 
-// 取指定会话指定 op 的最近一条 SQUAD_RESULT code（未见过 = -1）。
+// Latest SQUAD_RESULT code for the given session and op (-1 = never seen).
 std::int32_t last_squad_result_code(ClientFace& clients, std::uint64_t session_id,
                                     std::int32_t op) {
     std::int32_t code = -1;
@@ -140,13 +140,13 @@ std::int32_t last_squad_result_code(ClientFace& clients, std::uint64_t session_i
 
 protocol::CellCreateEntity make_player_spawn(std::uint64_t player_id) {
     protocol::CellCreateEntity msg;
-    msg.entityId = player_id;  // P0-2：player 身份 = 创建请求实体号
+    msg.entityId = player_id;  // P0-2: player identity = entity id from the create request
     msg.entityType = protocol::EntityType::PLAYER;
-    msg.spaceId = 0;  // 默认 scene
+    msg.spaceId = 0;  // Default scene
     return msg;
 }
 
-// 会话建图 + 建队 + 入队 + 开副本（队长 = roster 首位）；返回 party_id。
+// Build session map + create party + join party + open instance (leader = first in roster); returns party_id.
 std::uint64_t spawn_and_launch(
     gateway::M1Egress& egress, ClientFace& clients,
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& roster) {
@@ -196,7 +196,7 @@ std::uint64_t spawn_and_launch(
     return created.partyId;
 }
 
-// 副本推进到 Running（roster 三连号全员 enter + 队长 start），返回怪表。
+// Advance the instance to Running (all three consecutive roster ids enter + leader start), returns the monster table.
 std::vector<std::uint64_t> start_and_collect_monsters(gateway::M1Egress& egress,
                                                       ClientFace& clients,
                                                       std::uint64_t party_id,
@@ -237,7 +237,7 @@ std::vector<std::uint64_t> start_and_collect_monsters(gateway::M1Egress& egress,
         .monsters;
 }
 
-// 击杀一怪并等 SQUAD_KILL code 0 回执。
+// Kill a monster and wait for the SQUAD_KILL code 0 reply.
 void kill_monster(gateway::M1Egress& egress, ClientFace& clients,
                   std::uint64_t party_id, std::uint64_t leader_session,
                   std::uint64_t monster_id) {
@@ -266,7 +266,7 @@ void kill_monster(gateway::M1Egress& egress, ClientFace& clients,
                5000, "kill-ack");
 }
 
-// 957 回执账（ops dispatcher 写；drain_roundtrip 读取；测试串行，指针注入）。
+// 957 reply ledger (written by the ops dispatcher; read by drain_roundtrip; tests run serially, injected by pointer).
 struct DrainReply {
     bool ok = false;
     std::int32_t state = -1;
@@ -277,7 +277,7 @@ struct DrainReply {
 std::mutex g_replies_mutex;
 std::map<std::uint64_t, DrainReply>* g_replies = nullptr;
 
-// ops 客户端（fleetctl 投影）：裸 956 上行，957 按 request_id 收账。
+// ops client (fleetctl projection): raw 956 uplink, 957 replies accounted by request_id.
 struct OpsEnd {
     std::unique_ptr<link::RouteTable> table;
     std::unique_ptr<link::LinkManager> manager;
@@ -355,7 +355,7 @@ struct OpsEnd {
     }
 };
 
-// 956 单发 + 957 等（request_id 关联；服务端 gameLoop 自泵，本线程泵客户端）。
+// Single 956 send + wait for 957 (correlated by request_id; server gameLoop self-pumps, this thread pumps the client).
 bool drain_roundtrip(OpsEnd& ops, std::uint64_t request_id, std::int32_t op,
                      std::int64_t deadline_s, DrainReply& out, int timeout_ms = 5000) {
     if (!ops.send_drain(request_id, op, deadline_s)) {
@@ -378,7 +378,7 @@ bool drain_roundtrip(OpsEnd& ops, std::uint64_t request_id, std::int32_t op,
     return false;
 }
 
-// 轮询 status 到 drained（2）终态。
+// Poll status to the drained (2) terminal state.
 bool poll_drained(OpsEnd& ops, std::uint64_t request_id, DrainReply& out,
                   int timeout_ms = 8000) {
     const auto deadline = std::chrono::steady_clock::now() +
@@ -395,7 +395,7 @@ bool poll_drained(OpsEnd& ops, std::uint64_t request_id, DrainReply& out,
     return false;
 }
 
-// 服务端壳：WorldApp（m1Port 0 内核分配；档案宿主已迁 base）。
+// Server shell: WorldApp (m1Port 0 kernel-assigned; archive host migrated to base).
 struct WorldEnd {
     TemporaryDirectory files;
     WorldAppConfig config;
@@ -425,8 +425,8 @@ struct WorldEnd {
     }
 };
 
-// 拨装：ops（956 控制面）拨 WorldApp M1 端点并等待链路 up（egress 由调用方
-// 先行拨装——控制链与意图链同面双对端，fan-out 消歧回归面）。
+// Dial-up: ops (956 control face) dials the WorldApp M1 endpoint and waits for link up (egress was dialed up first by the caller
+// -- control chain and intent chain are dual endpoints on the same face, fan-out disambiguation regression surface).
 bool dial_ops(WorldEnd& server, OpsEnd& ops) {
     if (!ops.start(server.world->m1Link().listenPort())) {
         return false;
@@ -442,7 +442,7 @@ bool dial_ops(WorldEnd& server, OpsEnd& ops) {
     return true;
 }
 
-// ---------- lifecycle：闭闸停分新副本，既有副本服务至结算销毁 ----------
+// ---------- lifecycle: gate closed, no new instances; existing instances serve until settle/destroy ----------
 
 bool test_world_drain_lifecycle() {
     std::cout << "Running: test_world_drain_lifecycle..." << std::endl;
@@ -471,13 +471,13 @@ bool test_world_drain_lifecycle() {
     OpsEnd ops;
     TEST_ASSERT(dial_ops(server, ops), "ops dialed");
 
-    // serving 快照：state 0 / active 0 / detail serving
+    // serving snapshot: state 0 / active 0 / detail serving
     DrainReply r;
     TEST_ASSERT(drain_roundtrip(ops, 101, 2, 0, r), "status reply arrived");
     TEST_ASSERT(r.ok && r.state == 0 && r.active == 0 && r.detail == "serving",
                 "serving snapshot");
 
-    // A 队（9001-9003）开启副本到 Running（控制链已在线——意图链回执照常）
+    // Party A (9001-9003) opens an instance up to Running (control chain already online -- intent chain replies as usual)
     auto* squads = cell.squads();
     TEST_ASSERT(squads != nullptr, "squad service hosted");
     const auto party_a = spawn_and_launch(*egress, clients,
@@ -486,13 +486,13 @@ bool test_world_drain_lifecycle() {
     TEST_ASSERT(monsters.size() == 3, "host goal wave spawned");
     TEST_ASSERT(squads->active_count() == 1, "one active binding");
 
-    // begin（无期限）：闭排空闸 → draining
+    // begin (no deadline): drain gate closes -> draining
     TEST_ASSERT(drain_roundtrip(ops, 102, 1, 0, r), "begin reply arrived");
     TEST_ASSERT(r.ok && r.state == 1 && r.active == 1, "begin draining with active 1");
     TEST_ASSERT(r.detail.find("draining") != std::string::npos, "draining detail");
     TEST_ASSERT(squads->draining(), "service drain gate closed");
 
-    // 闭闸期新分配被拒（错误码 1118 契约显形）：B 队（9101/200 单人）launch
+    // New allocations rejected during the closed gate (error code 1118 contract visible): Party B (9101/200 single) launch
     const auto party_b = spawn_and_launch(*egress, clients, {{9101, 200}});
     protocol::SquadLaunch launch_b;
     launch_b.partyId = party_b;
@@ -512,7 +512,7 @@ bool test_world_drain_lifecycle() {
                                            protocol::SquadOp::SQUAD_LAUNCH)) == 1118,
                 "launch rejected 1118 while draining");
 
-    // 既有副本照常服务：击杀三怪 → 结算 → Destroyed 回执到全员
+    // Existing instance serves as usual: kill three monsters -> settle -> Destroyed reply to everyone
     for (const auto monster : monsters) {
         kill_monster(*egress, clients, party_a, 9001, monster);
     }
@@ -532,14 +532,14 @@ bool test_world_drain_lifecycle() {
                },
                5000, "destroyed-broadcast");
 
-    // active 归零 → drained（自然线）
+    // active reaching zero -> drained (natural line)
     TEST_ASSERT(poll_drained(ops, 103, r), "drained terminal reached");
     TEST_ASSERT(r.active == 0, "no active bindings at drained");
     TEST_ASSERT(r.detail.find("all instances settled") != std::string::npos,
                 "natural drained detail");
     TEST_ASSERT(squads->used_capacity(44) == 0, "capacity returned");
 
-    // 终态不反闸：drained 后新分配仍拒（两次 launch 均被同一闸拒，取末次）
+    // Terminal state does not reopen the gate: new allocations still rejected after drained (both launches rejected by the same gate, taking the last)
     protocol::SquadLaunch relaunch;
     relaunch.partyId = party_b;
     TEST_ASSERT(egress->forwardIntent(9101,
@@ -566,7 +566,7 @@ bool test_world_drain_lifecycle() {
     return true;
 }
 
-// ---------- deadline_force：期限到未清强停（abort 取消线） ----------
+// ---------- deadline_force: deadline reached with backlog, forced stop (abort cancellation line) ----------
 
 bool test_world_drain_deadline_force() {
     std::cout << "Running: test_world_drain_deadline_force..." << std::endl;
@@ -595,7 +595,7 @@ bool test_world_drain_deadline_force() {
     OpsEnd ops;
     TEST_ASSERT(dial_ops(server, ops), "ops dialed");
 
-    // C 队（9201/300 单人）开副本但无人进入（Create 相位悬挂——永不自然结算）
+    // Party C (9201/300 single) opens an instance but nobody enters (stuck in Create phase -- never settles naturally)
     const auto party_c = spawn_and_launch(*egress, clients, {{9201, 300}});
     pump_until(*egress,
                [&] {
@@ -607,7 +607,7 @@ bool test_world_drain_deadline_force() {
     auto* squads = cell.squads();
     TEST_ASSERT(squads->active_count() == 1, "one active binding");
 
-    // begin deadline_s = 1 → 期限到强停
+    // begin deadline_s = 1 -> forced stop at deadline
     DrainReply r;
     TEST_ASSERT(drain_roundtrip(ops, 201, 1, 1, r), "begin reply arrived");
     TEST_ASSERT(r.ok && r.state == 1 && r.active == 1, "draining with active 1");
@@ -627,7 +627,7 @@ bool test_world_drain_deadline_force() {
     return true;
 }
 
-// ---------- unknown_op：显式拒点名，状态机不被触碰 ----------
+// ---------- unknown_op: explicit rejection of the named op, state machine untouched ----------
 
 bool test_world_drain_unknown_op() {
     std::cout << "Running: test_world_drain_unknown_op..." << std::endl;
@@ -660,7 +660,7 @@ bool test_world_drain_unknown_op() {
                 "rejection names the op");
     TEST_ASSERT(r.state == 0, "state machine untouched");
 
-    // 后续 begin 照常（空世界 → 下拍即 drained）
+    // Subsequent begin proceeds as usual (empty world -> drained on the next tick)
     TEST_ASSERT(drain_roundtrip(ops, 302, 1, 0, r), "begin after bogus op");
     TEST_ASSERT(r.ok && r.state == 1, "begin accepted");
     TEST_ASSERT(poll_drained(ops, 303, r), "empty world drains next tick");

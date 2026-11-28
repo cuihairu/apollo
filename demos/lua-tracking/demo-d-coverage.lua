@@ -1,40 +1,43 @@
--- Demo D (Sidecar Observer) 最小验证：不改 Lua 源码，用 Lua 5.5 内置机制观察
--- table 写入，实测每条写入路径能否被捕获。
--- 关键语义：__newindex 只在 key **不存在于该表**时触发；对已存在 key 赋值
--- 直接改表，不经过元方法。这决定了「不改源码方案」的覆盖上限。
+-- Demo D (Sidecar Observer) minimal verification: without touching the Lua source,
+-- use Lua 5.5 built-in mechanisms to observe table writes and measure whether each
+-- write path can actually be captured.
+-- Key semantics: __newindex only fires when the key **does not exist in that table**;
+-- assigning to an existing key mutates the table directly, bypassing metamethods.
+-- This determines the coverage ceiling of the "no source modification" approach.
 
 print("===== Demo D: 写入路径覆盖度验证 =====")
 print("验证问题：不改 Lua 源码，能捕获全部写入吗？\n")
 
--- 观察器：在目标表本身挂 __newindex（让 key 真实存在于同一表，才能测出差异）
+-- Observer: attach __newindex on the target table itself (keys must genuinely live
+-- in the same table, otherwise the difference cannot be measured)
 local function track(name)
   local log = {}
   local t = setmetatable({}, {
     __newindex = function(tbl, k, v)
-      rawset(tbl, k, v)   -- 真正写入表（key 从此存在）
+      rawset(tbl, k, v)   -- actually writes the table (the key exists from now on)
       log[#log+1] = ("%s[%s]=%s"):format(name, tostring(k), tostring(v))
     end,
   })
   return t, log
 end
 
--- 路径1：新 key 赋值 → __newindex 触发 ✅
+-- Path 1: assigning a new key -> __newindex fires (OK)
 print("--- 路径1: 新 key 赋值 ---")
 local t1, log1 = track("t1")
 t1.hp = 100
 print("  捕获: " .. (#log1 > 0 and table.concat(log1, ", ") or "无"))
 print("  结论: ✅ 捕获（key 不存在，__newindex 生效）\n")
 
--- 路径2：已存在 key 再赋值 → __newindex 不触发 ❌（最致命）
+-- Path 2: reassigning an existing key -> __newindex does NOT fire (the most fatal case)
 print("--- 路径2: 已存在 key 再赋值 ---")
 local t2, log2 = track("t2")
-t2.hp = 100                       -- 首次：__newindex 触发
+t2.hp = 100                       -- first time: __newindex fires
 local n1 = #log2
-t2.hp = 500                       -- 二次：key 已存在，直接改，不经过 __newindex
+t2.hp = 500                       -- second time: key exists, direct mutation, bypasses __newindex
 print("  首次后捕获数: " .. n1 .. "，二次赋值后捕获数: " .. #log2 .. "（未增）")
 print("  结论: ❌ 未捕获（已存在 key 直改表，绕过元方法）—— 不改源码方案的致命盲区\n")
 
--- 路径3：rawset 绕过 → ❌
+-- Path 3: rawset bypass
 print("--- 路径3: rawset(t, k, v) ---")
 local t3, log3 = track("t3")
 t3.hp = 100
@@ -43,13 +46,13 @@ rawset(t3, "mp", 200)
 print("  rawset 前后捕获数: " .. n3 .. " → " .. #log3)
 print("  结论: ❌ 未捕获（rawset 是明确的绕过语义）\n")
 
--- 路径4：C API 直写 → ❌
+-- Path 4: direct writes through the C API
 print("--- 路径4: C API 直写（lua_setfield / lua_rawset）---")
 print("  宿主 C++ 代码 lua_setfield(L, idx, \"gold\", 999) 直改表，")
 print("  __newindex 不参与。apollo 的 pyhost/C++ 侧写入正属此类")
 print("  结论: ❌ 未捕获\n")
 
--- 路径5：debug.sethook 快照兜底（能兜但慢）
+-- Path 5: debug.sethook snapshot backstop (works, but slow)
 print("--- 路径5: debug.sethook 快照比对兜底 ---")
 local t5 = {hp = 100}
 local snap = {hp = "100"}

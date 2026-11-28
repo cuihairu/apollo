@@ -1,21 +1,29 @@
 #pragma once
 //
-// 结构化行解析（logger 检索面 v1，logging.md §5.1 的读侧镜像）。
+// Structured line parsing (logger retrieval face v1; the read-side mirror of
+// logging.md §5.1).
 //
-// 契约真相源 = modules/core/log/include/apollo/core/log/structured.h（写侧，
-// 六键固定序 + kv 扩展段 + 引号规则）。本件为读侧：写侧如何编码，读侧就如何
-// 还原——两件不允许各自漂移，改契约先改 structured.h 头注与 logging.md §5.1。
+// Contract source of truth =
+// modules/core/log/include/apollo/core/log/structured.h (write side: six keys
+// in a fixed order + kv extension section + quoting rules). This file is the
+// read side: whatever the write side encodes, the read side restores -- the two
+// must not drift apart; change the structured.h header comment and
+// logging.md §5.1 first when changing the contract.
 //
-// 行格式：
+// Line format:
 //   ts=<wall_ms> level=<LEVEL> proc=<proc> tick=<n> cat=<logger> msg=<msg>
-//   [<空格 kv 对>...]
+//   [<space-separated kv pairs>...]
 //
-// 解析规则（写侧引号规则的逆）：
-//   - 空白切 kv 对；key 至 '='；值为空串 → `key=`（长度零）；
-//   - 值带双引号 → 内部 \" → "、\\ → \、\n/\r/\t → 控制符还原，
-//     其余 \x → x（宽容读：写侧只会产上述五种）；
-//   - 未闭合引号 / 悬空转义 / 缺 '=' / 六键不齐 → 非结构化行，判 false
-//    （tail 半行、人读行、foreign 行都走这条路）。
+// Parsing rules (inverse of the write-side quoting rules):
+//   - whitespace splits kv pairs; a key runs up to '='; an empty value gives
+//     `key=` (zero length);
+//   - a double-quoted value resolves inner \" to ", \\ to \, and \n/\r/\t to
+//     their control characters; any other \x becomes x (lenient read: the write
+//     side only ever produces those five escapes);
+//   - unterminated quote / dangling escape / missing '=' / six keys not all
+//     present -> not a structured line, return false
+//    (a partial tail line, a human-readable line, and a foreign line all take
+//    this path).
 
 #include <cstdint>
 #include <string>
@@ -25,19 +33,21 @@
 namespace logger {
 
 struct StructuredLine {
-    std::uint64_t ts = 0;   // 墙钟毫秒（epoch ms）
+    std::uint64_t ts = 0;   // wall-clock milliseconds (epoch ms)
     std::string level;      // DEBUG/INFO/WARN/ERROR/CRITICAL
-    std::string proc;       // 进程标识（未设为 "-"，保真不归一）
+    std::string proc;       // process identity (unset means "-", kept faithful, never normalized)
     std::uint64_t tick = 0;
-    std::string cat;        // 日志器名（空为 "-"）
+    std::string cat;        // logger name (empty means "-")
     std::string msg;
-    std::vector<std::pair<std::string, std::string>> kv;  // 扩展段（含 src）
+    std::vector<std::pair<std::string, std::string>> kv;  // extension section (includes src)
 
-    // 溯源便捷视图：src= 扩展值（无则空串）
+    // Convenience traceability view: the value of the src= extension (empty
+    // string when absent)
     std::string src() const;
 };
 
-// 解析一行结构化行；out 必非空。失败时 *out 内容无意义。
+// Parse one structured line; out must not be null. On failure the contents of
+// *out are meaningless.
 bool parse_structured_line(const std::string& line, StructuredLine* out);
 
 } // namespace logger

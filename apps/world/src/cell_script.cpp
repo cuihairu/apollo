@@ -23,13 +23,13 @@ namespace protocol = apollo::protocol;
 
 namespace {
 
-// 本 TU 沿用的日志出口别名（LAY-001 拆分面；单一定义见 cell_app.cpp）
+// Log outlet alias kept in this TU (LAY-001 split surface; single definition in cell_app.cpp)
 apollo::core::log::Logger& worldLog() {
     return cell_detail::world_log();
 }
 
-// 消息型 → 契约意图 id（gateway m1_egress contract_id_for 同表镜像；
-// 0 = 不在 Lua 分发面）。
+// Message type → contract intent id (mirrors the same table as gateway m1_egress
+// contract_id_for; 0 = not on the Lua dispatch surface).
 std::uint16_t contract_id_for(apollo::protocol::MessageType type) {
     using MT = apollo::protocol::MessageType;
     using apollo::contract::gen::MsgId;
@@ -84,8 +84,9 @@ int CellApp::lua_world_broadcast_viewers(lua_State* L) {
     std::size_t body_size = 0;
     const char* body = luaL_checklstring(L, 3, &body_size);
 
-    // 脚本源帧：头按编码器默认面组装，sessionId 置 0——真实寻址随
-    // broadcastToViewers 逐 viewer 会话号重编（批⑩ 下行管线复用）。
+    // Script-supplied frame: build the header with the encoder's defaults and set
+    // sessionId to 0 — real addressing is re-encoded per viewer session id in
+    // broadcastToViewers (batch 10 downstream pipeline reuse).
     protocol::MessageHeader header;
     header.magic = protocol::MessageHeader::MAGIC;
     header.version = protocol::MessageHeader::CURRENT_VERSION;
@@ -123,8 +124,9 @@ int CellApp::lua_world_push_session(lua_State* L) {
 }
 
 void CellApp::dispatch_script_intent(const IntentEnvelope& intent) {
-    // 客户端消息 → Lua（L51 消费端面）：C++ handler 已先行（权威状态变更），
-    // 这里按契约路由带参分发；脚本未挂 / 契约未覆盖 = 静默跳过。
+    // Client message → Lua (L51 consumer surface): the C++ handler has already run
+    // (authoritative state change); dispatch here by contract route with arguments.
+    // No script attached / contract not covered = silently skipped.
     if (!script_) {
         return;
     }
@@ -139,8 +141,8 @@ void CellApp::dispatch_script_intent(const IntentEnvelope& intent) {
     std::vector<ls::LuaValue> args;
     const auto body = std::vector<std::uint8_t>(
         intent.frame.begin() + sizeof(protocol::MessageHeader), intent.frame.end());
-    // 字段序 = gateway m1_egress translate_and_send 同序镜像（real = double 面
-    // 经 LuaValue 数字通道；Lua 侧按位取参）。
+    // Field order mirrors gateway m1_egress translate_and_send (real = double surface
+    // carried through the LuaValue number channel; the Lua side reads arguments by position).
     switch (intent.type) {
         case protocol::MessageType::CELL_CREATE_ENTITY: {
             const auto m = protocol::MessageCodec::decodeBody<protocol::CellCreateEntity>(body);
@@ -185,7 +187,8 @@ void CellApp::dispatch_script_intent(const IntentEnvelope& intent) {
                     ls::LuaValue::of_double(m.targetPos.y), ls::LuaValue::of_double(m.targetPos.z)};
             break;
         }
-        // 队伍/小队族：带源会话号单参（帧体族语义在 C++ 受理面，Lua 只观测）。
+        // Party/squad family: single argument carrying the source session id
+        // (frame-body family semantics live on the C++ acceptance side; Lua only observes).
         case protocol::MessageType::PARTY_CREATE_REQUEST:
         case protocol::MessageType::PARTY_JOIN_REQUEST:
         case protocol::MessageType::SQUAD_LAUNCH:
@@ -198,8 +201,9 @@ void CellApp::dispatch_script_intent(const IntentEnvelope& intent) {
             return;
     }
     if (!script_->call_route_args(route_id, args)) {
-        // call_route_args 已发 runtime fault 事件面（handler 缺失/执行错）；
-        // 这里补运维对账行，拍不停（同 boot 源纪律）。
+        // call_route_args already emitted a runtime fault event (missing handler /
+        // execution error); add an operations reconciliation line here and do not
+        // stop on it (same discipline as the boot path).
         worldLog().warning("script route dispatch failed: route=" + std::to_string(route_id));
     }
 }

@@ -10,27 +10,27 @@ namespace apollo {
 namespace utils {
 
 /**
- * @brief 环形缓冲区
+ * @brief Ring buffer
  *
- * 固定大小的循环队列，支持连续读写
+ * Fixed-size circular queue supporting contiguous read/write
  */
 template<typename T>
 class LoopBuffer {
 public:
     /**
-     * @brief 构造函数
+     * @brief Constructor
      *
-     * @param capacity 容量
+     * @param capacity capacity
      */
     explicit LoopBuffer(size_t capacity)
         : capacity_(capacity), data_(capacity) {
     }
 
     /**
-     * @brief 构造函数
+     * @brief Constructor
      *
-     * @param capacity 容量
-     * @param initialValue 初始值
+     * @param capacity capacity
+     * @param initialValue initial value
      */
     LoopBuffer(size_t capacity, const T& initialValue)
         : capacity_(capacity), data_(capacity, initialValue) {
@@ -38,20 +38,20 @@ public:
 
     ~LoopBuffer() = default;
 
-    // 禁止拷贝
+    // Copying forbidden
     LoopBuffer(const LoopBuffer&) = delete;
     LoopBuffer& operator=(const LoopBuffer&) = delete;
 
-    // 支持移动
+    // Movable
     LoopBuffer(LoopBuffer&&) = default;
     LoopBuffer& operator=(LoopBuffer&&) = default;
 
     /**
-     * @brief 写入数据
+     * @brief Write data
      *
-     * @param data 数据指针
-     * @param size 数据数量
-     * @return 实际写入的数量
+     * @param data data pointer
+     * @param size element count
+     * @return number of elements actually written
      */
     size_t write(const T* data, size_t size) {
         if (data == nullptr || size == 0) {
@@ -69,10 +69,10 @@ public:
         size_t contiguous = capacity_ - writePos;
         size_t firstChunk = (toWrite < contiguous) ? toWrite : contiguous;
 
-        // 第一段
+        // First segment
         std::copy(data, data + firstChunk, data_.begin() + writePos);
 
-        // 第二段（环绕）
+        // Second segment (wraps around)
         if (toWrite > firstChunk) {
             std::copy(data + firstChunk, data + toWrite, data_.begin());
         }
@@ -82,7 +82,7 @@ public:
     }
 
     /**
-     * @brief 写入单个元素
+     * @brief Write a single element
      */
     bool push(const T& item) {
         if (availableWrite() == 0) {
@@ -94,7 +94,7 @@ public:
     }
 
     /**
-     * @brief 移动写入单个元素
+     * @brief Write a single element by move
      */
     bool push(T&& item) {
         if (availableWrite() == 0) {
@@ -106,11 +106,11 @@ public:
     }
 
     /**
-     * @brief 读取数据
+     * @brief Read data
      *
-     * @param buffer 输出缓冲区
-     * @param size 要读取的数量
-     * @return 实际读取的数量
+     * @param buffer output buffer
+     * @param size element count to read
+     * @return number of elements actually read
      */
     size_t read(T* buffer, size_t size) {
         if (buffer == nullptr || size == 0) {
@@ -128,10 +128,10 @@ public:
         size_t contiguous = capacity_ - readPos;
         size_t firstChunk = (toRead < contiguous) ? toRead : contiguous;
 
-        // 第一段
+        // First segment
         std::copy(data_.begin() + readPos, data_.begin() + readPos + firstChunk, buffer);
 
-        // 第二段（环绕）
+        // Second segment (wraps around)
         if (toRead > firstChunk) {
             std::copy(data_.begin(), data_.begin() + (toRead - firstChunk), buffer + firstChunk);
         }
@@ -141,7 +141,7 @@ public:
     }
 
     /**
-     * @brief 读取单个元素
+     * @brief Read a single element
      */
     bool pop(T& item) {
         if (availableRead() == 0) {
@@ -153,7 +153,7 @@ public:
     }
 
     /**
-     * @brief 查看首个元素（不移除）
+     * @brief Peek the first element (without removing it)
      */
     T* front() {
         if (availableRead() == 0) {
@@ -163,7 +163,7 @@ public:
     }
 
     /**
-     * @brief 查看首个元素（不移除）
+     * @brief Peek the first element (without removing it)
      */
     const T* front() const {
         if (availableRead() == 0) {
@@ -173,42 +173,42 @@ public:
     }
 
     /**
-     * @brief 获取可读数量
+     * @brief Readable element count
      */
     size_t availableRead() const {
         return writePos_ - readPos_;
     }
 
     /**
-     * @brief 获取可写数量
+     * @brief Writable element count
      */
     size_t availableWrite() const {
         return capacity_ - (writePos_ - readPos_);
     }
 
     /**
-     * @brief 检查是否为空
+     * @brief Whether the buffer is empty
      */
     bool isEmpty() const {
         return writePos_ == readPos_;
     }
 
     /**
-     * @brief 检查是否已满
+     * @brief Whether the buffer is full
      */
     bool isFull() const {
         return (writePos_ - readPos_) == capacity_;
     }
 
     /**
-     * @brief 获取容量
+     * @brief Capacity
      */
     size_t capacity() const {
         return capacity_;
     }
 
     /**
-     * @brief 清空缓冲区
+     * @brief Clear the buffer
      */
     void clear() {
         readPos_ = 0;
@@ -216,10 +216,10 @@ public:
     }
 
     /**
-     * @brief 直接访问连续可读区域
+     * @brief Access the contiguous readable region directly
      *
-     * @param start 起始位置指针
-     * @param size 可读大小
+     * @param start pointer to the region start
+     * @param size readable size
      */
     void getReadRegion(const T** start, size_t& size) const {
         size_t avail = availableRead();
@@ -236,7 +236,7 @@ public:
     }
 
     /**
-     * @brief 跳过指定数量的数据
+     * @brief Skip the given number of elements
      */
     void skip(size_t size) {
         size_t avail = availableRead();
@@ -245,7 +245,7 @@ public:
     }
 
     /**
-     * @brief 提交已写入的数据（用于直接写入）
+     * @brief Commit written data (for direct writes)
      */
     void commitWrite(size_t size) {
         size_t avail = availableWrite();
@@ -254,7 +254,7 @@ public:
     }
 
     /**
-     * @brief 获取写入区域
+     * @brief Writable region
      */
     void getWriteRegion(T** start, size_t& size) {
         size_t avail = availableWrite();
@@ -278,13 +278,13 @@ private:
 };
 
 //==============================================================================
-// ByteLoopBuffer - 字节环形缓冲区特化
+// ByteLoopBuffer - byte ring-buffer specialization
 //==============================================================================
 
 /**
- * @brief 字节环形缓冲区
+ * @brief Byte ring buffer
  *
- * 优化的字节操作版本
+ * Byte-optimized variant
  */
 class ByteLoopBuffer {
 public:

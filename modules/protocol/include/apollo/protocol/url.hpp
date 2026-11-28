@@ -1,14 +1,15 @@
 #pragma once
 
-// 地址字符串 helper（P4-4 批⑤：nng 退役后从 nng_wrapper.hpp 抽出的纯
-// 字符串面——无传输语义，编址格式两处消费面共用）。
+// Address-string helper (P4-4 batch 5: extracted from nng_wrapper.hpp after nng
+// retirement — a pure string face with no transport semantics; the addressing
+// format is shared by both consumer sides).
 
 #include <cstdint>
 #include <string>
 
 namespace apollo::protocol {
 
-// 创建地址字符串
+// Create an address string
 inline std::string make_url(const std::string& scheme, const std::string& host, uint16_t port) {
     return scheme + "://" + host + ":" + std::to_string(port);
 }

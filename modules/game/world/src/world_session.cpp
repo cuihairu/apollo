@@ -65,7 +65,7 @@ std::uint64_t WorldSession::route_version() const {
 
 bool WorldSession::suspend() {
     if (state_ != WorldSessionState::Active) {
-        return false;  // 仅 Active 可挂起
+        return false;  // only Active may suspend
     }
     state_ = WorldSessionState::Suspended;
     return true;
@@ -73,7 +73,7 @@ bool WorldSession::suspend() {
 
 bool WorldSession::resume() {
     if (state_ != WorldSessionState::Suspended && state_ != WorldSessionState::Entering) {
-        return false;  // Suspended 恢复 / Entering 激活；Closed/Leaving 拒绝
+        return false;  // Suspended resumes / Entering activates; Closed/Leaving rejected
     }
     state_ = WorldSessionState::Active;
     resume_deadline_tick_ = 0;
@@ -96,10 +96,10 @@ bool WorldSession::resume(std::uint64_t resume_token, std::uint64_t now_tick) {
         return false;
     }
     if (resume_token_ == 0 || resume_token != resume_token_) {
-        return false;  // token 死/不匹配（双键失配即拒）
+        return false;  // token dead/mismatched (mismatch of the double-key pair rejects)
     }
     if (resume_window_expired(now_tick)) {
-        return false;  // 窗口满（终结由 sweep 收口）
+        return false;  // window full (termination closed out by sweep)
     }
     return resume();
 }
@@ -123,7 +123,7 @@ bool WorldSession::begin_transfer(
     bool inbound
 ) {
     if (state_ != WorldSessionState::Active) {
-        return false;  // 准入：仅 Active 可发起转移
+        return false;  // admission: only Active may initiate a transfer
     }
     pending_world_id_ = target_world_id;
     pending_map_instance_id_ = target_map_instance_id;
@@ -136,9 +136,10 @@ bool WorldSession::begin_transfer(
 bool WorldSession::suspend_from_transfer() {
     if (state_ != WorldSessionState::TransferringOut &&
         state_ != WorldSessionState::TransferringIn) {
-        return false;  // 仅转移中可断线挂起（普通断线走 suspend）
+        return false;  // only mid-transfer may suspend on disconnect (ordinary
+                       // disconnects go through suspend)
     }
-    state_ = WorldSessionState::Suspended;  // pending 保留：重连后收口
+    state_ = WorldSessionState::Suspended;  // pending kept: resolved on reconnect
     return true;
 }
 
@@ -150,7 +151,8 @@ bool WorldSession::can_resolve_pending_transfer() const noexcept {
 
 bool WorldSession::complete_transfer() {
     if (!can_resolve_pending_transfer()) {
-        return false;  // 仅转移中（含断线挂机带 pending）可确认
+        return false;  // only mid-transfer (including disconnected suspension with
+                       // pending) may confirm
     }
     if (pending_world_id_ != 0) {
         world_id_ = pending_world_id_;
@@ -171,7 +173,8 @@ bool WorldSession::complete_transfer() {
 
 bool WorldSession::abort_transfer() {
     if (!can_resolve_pending_transfer()) {
-        return false;  // 仅转移中（含断线挂机带 pending）可回滚
+        return false;  // only mid-transfer (including disconnected suspension
+                       // with pending) may roll back
     }
     pending_world_id_ = 0;
     pending_map_instance_id_ = 0;
@@ -182,7 +185,7 @@ bool WorldSession::abort_transfer() {
 
 bool WorldSession::begin_leave() {
     if (state_ == WorldSessionState::Leaving || state_ == WorldSessionState::Closed) {
-        return false;  // 离场不重入、Closed 终态封死
+        return false;  // leaving is not re-entrant; Closed is a sealed terminal state
     }
     state_ = WorldSessionState::Leaving;
     return true;

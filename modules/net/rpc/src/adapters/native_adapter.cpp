@@ -23,7 +23,7 @@ NativeConnection::NativeConnection(socket_t sock, uint64_t connId,
     , shouldClose_(false)
     , state_(ConnectionState::Connected) {
 
-    // 获取本地地址信息
+    // Fetch local address information
     struct sockaddr_in localAddr;
     socklen_t addrLen = sizeof(localAddr);
     getsockname(socket_, (struct sockaddr*)&localAddr, &addrLen);
@@ -56,7 +56,7 @@ int32_t NativeConnection::send(const char* data, uint32_t length) {
 #ifdef _WIN32
     int err = WSAGetLastError();
     if (err == WSAEWOULDBLOCK) {
-        return 0; // 需要稍后重试
+        return 0; // Retry later
     }
 #else
     if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -71,7 +71,7 @@ int32_t NativeConnection::send(const char* data, uint32_t length) {
 bool NativeConnection::sendAsync(const char* data, uint32_t length) {
     std::lock_guard<std::mutex> lock(sendMutex_);
 
-    // 尝试直接发送
+    // Try to send directly
     ssize_t sent = syscalls::sys_send(socket_, data, length, 0);
     if (sent == length) {
         sentBytes_ += sent;
@@ -92,7 +92,7 @@ bool NativeConnection::sendAsync(const char* data, uint32_t length) {
     }
 #endif
 
-    // 部分发送或需要缓冲，加入队列
+    // Partial send or buffering needed; enqueue
     size_t offset = (sent > 0) ? static_cast<size_t>(sent) : 0;
     std::vector<char> packet(data + offset, data + length);
     sendQueue_.push(std::move(packet));
@@ -171,14 +171,14 @@ bool NativeConnection::handleRecv() {
         lastActiveTime_ = getCurrentTimeMs();
         recvBuffer_.write(tempBuffer, recvLen);
 
-        // 解析并处理数据包
+        // Parse and process packets
         if (packetHandler_) {
             while (recvBuffer_.readableBytes() >= sizeof(uint32_t)) {
                 char peekBuf[4];
                 recvBuffer_.peek(peekBuf, 4);
-                // 长度头逐字节按大端组装（与 SessionHelper::sendPacket 编码一
-                // 致）：原 reinterpret_cast 原生序读取既是对齐/别名 UB，又在
-                // 小端机上与发送侧大端字节序互不兼容
+                // Assemble the length header byte by byte in big-endian order (matching
+                // SessionHelper::sendPacket encoding): the original native-order
+                // reinterpret_cast read was alignment/aliasing UB and incompatible with the sender's big-endian byte order on little-endian machines
                 const unsigned char* headerBytes =
                     reinterpret_cast<const unsigned char*>(peekBuf);
                 const uint32_t packetLen =
@@ -188,20 +188,20 @@ bool NativeConnection::handleRecv() {
                     static_cast<uint32_t>(headerBytes[3]);
 
                 if (packetLen > 64 * 1024) {
-                    // 包太大，错误
+                    // Packet too large; error
                     markForClose();
                     return false;
                 }
 
                 if (recvBuffer_.readableBytes() < sizeof(uint32_t) + packetLen) {
-                    // 数据不完整
+                    // Incomplete data
                     break;
                 }
 
-                // 跳过长度头
+                // Skip the length header
                 recvBuffer_.skip(sizeof(uint32_t));
 
-                // 读取包数据
+                // Read packet data
                 std::vector<char> packetData(packetLen);
                 recvBuffer_.read(packetData.data(), packetLen);
 
@@ -214,7 +214,7 @@ bool NativeConnection::handleRecv() {
 #ifdef _WIN32
     int err = WSAGetLastError();
     if (recvLen < 0 && (err == WSAEWOULDBLOCK || err == WSAEINTR)) {
-        return true; // 继续等待
+        return true; // Keep waiting
     }
 #else
     if (recvLen < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
@@ -222,7 +222,7 @@ bool NativeConnection::handleRecv() {
     }
 #endif
 
-    // 连接关闭或错误
+    // Connection closed or error
     markForClose();
     return false;
 }
@@ -240,7 +240,7 @@ bool NativeConnection::handleSend() {
             if (static_cast<size_t>(sent) == packet.size()) {
                 sendQueue_.pop();
             } else {
-                // 部分发送，移除已发送部分
+                // Partial send; remove the already-sent part
                 packet.erase(packet.begin(), packet.begin() + sent);
                 break;
             }
@@ -248,7 +248,7 @@ bool NativeConnection::handleSend() {
 #ifdef _WIN32
             int err = WSAGetLastError();
             if (err == WSAEWOULDBLOCK) {
-                break; // 稍后重试
+                break; // Retry later
             }
 #else
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -358,12 +358,12 @@ bool NativeListener::start(const std::string& ip, uint16_t port) {
         return false;
     }
 
-    // 设置套接字选项
+    // Set socket options
     int reuseAddr = 1;
     setsockopt(listenSocket_, SOL_SOCKET, SO_REUSEADDR,
                (char*)&reuseAddr, sizeof(reuseAddr));
 
-    // 绑定地址
+    // Bind address
     struct sockaddr_in addr;
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -380,7 +380,7 @@ syscalls::sys_close(listenSocket_);
         return false;
     }
 
-    // 开始监听
+    // Start listening
     if (listen(listenSocket_, SOMAXCONN) == SOCKET_ERROR_VALUE) {
 syscalls::sys_close(listenSocket_);
         listenSocket_ = INVALID_SOCKET_VALUE;
@@ -404,7 +404,7 @@ syscalls::sys_close(listenSocket_);
         listenSocket_ = INVALID_SOCKET_VALUE;
     }
 
-    // 关闭所有连接
+    // Close all connections
     std::lock_guard<std::mutex> lock(connectionsMutex_);
     for (auto& kv : connections_) {
         kv.second->close();
@@ -419,7 +419,7 @@ uint32_t NativeListener::getConnectionCount() const {
     return currentConnections_.load();
 }
 
-// 头内仅声明无定义（休眠代码从未被实例化，vtable 悬空引用在链接期才显形）
+// Declared in the header only, no definition (dormant code was never instantiated; the dangling vtable reference only surfaces at link time)
 bool NativeListener::isRunning() const {
     return running_;
 }
@@ -486,13 +486,13 @@ bool NativeListener::handleAccept() {
         return false;
     }
 
-    // 检查连接数限制
+    // Check the connection count limit
     if (currentConnections_.load() >= maxConnections_) {
 syscalls::sys_close(clientSocket);
         return true;
     }
 
-    // 设置非阻塞
+    // Set non-blocking mode
 #ifdef _WIN32
     u_long mode = 1;
     ioctlsocket(clientSocket, FIONBIO, &mode);
@@ -501,7 +501,7 @@ syscalls::sys_close(clientSocket);
     fcntl(clientSocket, F_SETFL, flags | O_NONBLOCK);
 #endif
 
-    // 设置套接字选项
+    // Set socket options
     if (noDelay_) {
         int flag = 1;
         setsockopt(clientSocket, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(flag));
@@ -517,34 +517,34 @@ syscalls::sys_close(clientSocket);
                    (char*)&sendBufferSize_, sizeof(sendBufferSize_));
     }
 
-    // 获取客户端信息
+    // Get client information
     std::string clientIP = inet_ntoa(clientAddr.sin_addr);
     uint16_t clientPort = ntohs(clientAddr.sin_port);
 
-    // 创建连接对象
+    // Create the connection object
     uint64_t connId = nextConnectionId_++;
     auto conn = std::make_shared<NativeConnection>(
         clientSocket, connId, clientIP, clientPort
     );
 
-    // 设置数据包处理器
+    // Set the packet handler
     conn->setPacketHandler([this](NativeConnection* nc, const char* data, uint32_t len) {
         (void)nc;
         (void)data;
         (void)len;
         if (callbacks_.onAccept) {
-            // 这里可以触发数据回调
+            // A data callback could be triggered here
         }
     });
 
-    // 添加到连接列表
+    // Add to the connection list
     {
         std::lock_guard<std::mutex> lock(connectionsMutex_);
         connections_[connId] = conn;
         currentConnections_++;
     }
 
-    // 创建会话
+    // Create the session
     if (nativeSessionFactory_) {
         auto* session = nativeSessionFactory_->createSession(conn.get());
         if (session) {
@@ -589,13 +589,13 @@ int32_t NativeConnector::connect(const ConnectConfig& config) {
 int32_t NativeConnector::connect(const std::string& host, uint16_t port) {
     if (state_ == ConnectorState::Connected) return 0;
 
-    // 创建套接字
+    // Create the socket
     socket_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (socket_ == INVALID_SOCKET_VALUE) {
         return -1;
     }
 
-    // 设置非阻塞
+    // Set non-blocking mode
 #ifdef _WIN32
     u_long mode = 1;
     ioctlsocket(socket_, FIONBIO, &mode);
@@ -604,13 +604,13 @@ int32_t NativeConnector::connect(const std::string& host, uint16_t port) {
     fcntl(socket_, F_SETFL, flags | O_NONBLOCK);
 #endif
 
-    // 连接服务器
+    // Connect to the server
     struct sockaddr_in addr;
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
 
     if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) <= 0) {
-        // 需要域名解析
+        // Hostname resolution required
 syscalls::sys_close(socket_);
         socket_ = INVALID_SOCKET_VALUE;
         return -1;
@@ -636,7 +636,7 @@ syscalls::sys_close(socket_);
 #endif
 
     state_ = ConnectorState::Connecting;
-    return 0; // 非阻塞连接已发起
+    return 0; // Non-blocking connect initiated
 }
 
 int32_t NativeConnector::reconnect() {
@@ -680,9 +680,9 @@ bool NativeConnector::isConnecting() const {
 bool NativeConnector::handleConnect() {
     if (state_ != ConnectorState::Connecting) return false;
 
-    // 检查连接状态
+    // Check the connection status
 #ifdef _WIN32
-    // Windows 使用 select 检查可写状态
+    // Windows uses select to check writability
     fd_set writeSet;
     FD_ZERO(&writeSet);
     FD_SET(socket_, &writeSet);
@@ -699,10 +699,10 @@ bool NativeConnector::handleConnect() {
         getsockopt(socket_, SOL_SOCKET, SO_ERROR, (char*)&error, &len);
 
         if (error == 0) {
-            // 连接成功
+            // Connection succeeded
             state_ = ConnectorState::Connected;
 
-            // 获取服务器地址
+            // Get the server address
             struct sockaddr_in addr;
             socklen_t addrLen = sizeof(addr);
             getpeername(socket_, (struct sockaddr*)&addr, &addrLen);
@@ -710,7 +710,7 @@ bool NativeConnector::handleConnect() {
             std::string serverIP = inet_ntoa(addr.sin_addr);
             uint16_t serverPort = ntohs(addr.sin_port);
 
-            // 创建连接对象
+            // Create the connection object
             uint64_t connId = nextConnectionId_++;
             connection_ = std::make_shared<NativeConnection>(
                 socket_, connId, serverIP, serverPort
@@ -723,7 +723,7 @@ bool NativeConnector::handleConnect() {
         }
     }
 #else
-    // Linux 版本
+    // Linux version
     int error = 0;
     socklen_t len = sizeof(error);
     getsockopt(socket_, SOL_SOCKET, SO_ERROR, &error, &len);
@@ -750,7 +750,7 @@ bool NativeConnector::handleConnect() {
     }
 #endif
 
-    // 连接失败
+    // Connection failed
     state_ = ConnectorState::Failed;
     if (callbacks_.onConnectFailed) {
         callbacks_.onConnectFailed(-1, "Connection failed");
@@ -770,7 +770,7 @@ NativeNetworkManager::NativeNetworkManager()
     epollFd_ = -1;
 #endif
 
-    // 默认使用 CPU 核心数的线程
+    // Use one thread per CPU core by default
     threadCount_ = std::thread::hardware_concurrency();
     if (threadCount_ == 0) threadCount_ = 4;
 }
@@ -782,13 +782,13 @@ NativeNetworkManager::~NativeNetworkManager() {
 bool NativeNetworkManager::initialize(const NetworkConfig& config) {
     config_ = config;
 
-    // 初始化网络库
+    // Initialize the network library
     if (!initNetwork()) {
         return false;
     }
 
 #ifdef _WIN32
-    // Windows: 创建 I/O 完成端口
+    // Windows: create an I/O completion port
     ioPort_ = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
     if (ioPort_ == nullptr) {
         cleanupNetwork();
@@ -796,7 +796,7 @@ bool NativeNetworkManager::initialize(const NetworkConfig& config) {
     }
 #else
 #if defined(__linux__)
-    // Linux: 创建 epoll
+    // Linux: create epoll
     epollFd_ = epoll_create1(EPOLL_CLOEXEC);
     if (epollFd_ < 0) {
         cleanupNetwork();
@@ -813,7 +813,7 @@ bool NativeNetworkManager::start() {
 
     running_ = true;
 
-    // 启动 IO 线程
+    // Launch the IO threads
     for (uint32_t i = 0; i < threadCount_; ++i) {
         ioThreads_.emplace_back([this]() { ioThreadProc(); });
     }
@@ -826,8 +826,9 @@ void NativeNetworkManager::stop() {
 
     running_ = false;
 
-    // 停止所有监听器与连接器（持锁：与 IO 线程 processEvents 的快照互斥，
-    // 原无锁迭代与仍在运行的 IO 线程构成数据竞争；stop 不重入 manager）
+    // Stop all listeners and connectors (lock held: mutually exclusive with the IO
+    // threads' processEvents snapshot; the original unlocked iteration raced with
+    // still-running IO threads; stop does not re-enter the manager)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& kv : listeners_) {
@@ -839,7 +840,7 @@ void NativeNetworkManager::stop() {
         }
     }
 
-    // 关闭所有连接
+    // Close all connections
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& kv : connections_) {
@@ -849,7 +850,7 @@ void NativeNetworkManager::stop() {
     }
 
 #ifdef _WIN32
-    // 通知 IO 线程退出
+    // Signal the IO threads to exit
     if (ioPort_) {
         for (size_t i = 0; i < ioThreads_.size(); ++i) {
             PostQueuedCompletionStatus(ioPort_, 0, 0, nullptr);
@@ -864,7 +865,7 @@ void NativeNetworkManager::stop() {
 #endif
 #endif
 
-    // 等待 IO 线程结束
+    // Wait for the IO threads to finish
     for (auto& thread : ioThreads_) {
         if (thread.joinable()) {
             thread.join();
@@ -993,7 +994,7 @@ uint32_t NativeNetworkManager::broadcast(const char* data, uint32_t length,
     for (auto& kv : connections_) {
         uint64_t connId = kv.first;
 
-        // 检查是否需要排除
+        // Check whether exclusion is needed
         bool excluded = false;
         for (uint64_t excludeId : excludeIds) {
             if (connId == excludeId) {
@@ -1049,10 +1050,12 @@ void NativeNetworkManager::ioThreadProc() {
 
 bool NativeNetworkManager::processEvents(int timeoutMs) {
     (void)timeoutMs;
-    // listeners_/connectors_ 持锁快照、出锁处理：默认按 CPU 核数开多个 IO
-    // 线程并发进入本函数，原实现无锁迭代 map，与 createListener/
-    // removeListener 等持锁变更方构成数据竞争；出锁调用亦避免
-    // handleAccept/handleConnect 的用户回调重入 manager 持锁接口时自死锁
+    // Snapshot listeners_/connectors_ under the lock, process outside it: by
+    // default multiple IO threads (one per CPU core) enter this function
+    // concurrently; the original unlocked map iteration raced with locked
+    // mutators such as createListener/removeListener; calling outside the
+    // lock also avoids self-deadlock when handleAccept/handleConnect user
+    // callbacks re-enter the manager's locked APIs
     std::vector<std::shared_ptr<NativeListener>> activeListeners;
     std::vector<std::shared_ptr<NativeConnector>> activeConnectors;
     {
@@ -1067,21 +1070,21 @@ bool NativeNetworkManager::processEvents(int timeoutMs) {
         }
     }
 
-    // 处理监听器的接受事件
+    // Process listener accept events
     for (auto& listener : activeListeners) {
         if (listener->isRunning()) {
             listener->handleAccept();
         }
     }
 
-    // 处理连接器的连接事件
+    // Process connector connect events
     for (auto& connector : activeConnectors) {
         if (connector->isConnecting()) {
             connector->handleConnect();
         }
     }
 
-    // 处理连接的收发事件
+    // Process connection send/receive events
     std::vector<std::shared_ptr<NativeConnection>> activeConnections;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1099,19 +1102,19 @@ bool NativeNetworkManager::processEvents(int timeoutMs) {
             continue;
         }
 
-        // 处理接收
+        // Process receive
         if (!conn->handleRecv()) {
             toRemove.push_back(conn->getConnectionId());
             continue;
         }
 
-        // 处理发送
+        // Process send
         if (!conn->handleSend()) {
             toRemove.push_back(conn->getConnectionId());
         }
     }
 
-    // 移除关闭的连接
+    // Remove closed connections
     for (uint64_t connId : toRemove) {
         removeConnection(connId);
     }

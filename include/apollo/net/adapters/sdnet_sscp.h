@@ -1,10 +1,11 @@
 #pragma once
 
-// SSEngine 命名空间和类型定义
-// 注意: 实际使用时需要包含 SSEngine 头文件并配置正确的 include 路径
+// SSEngine namespace and type definitions
+// NOTE: the SSEngine headers and the correct include paths must be configured
+//       for actual use
 namespace SSCP {
 
-// 基本类型定义 (与 SSEngine 兼容)
+// Basic type definitions (compatible with SSEngine)
 using INT8 = signed char;
 using UINT8 = unsigned char;
 using INT16 = signed short;
@@ -14,7 +15,7 @@ using UINT32 = unsigned int;
 using INT64 = long long;
 using UINT64 = unsigned long long;
 
-// 版本结构
+// Version structure
 struct SSSVersion {
     UINT16 wMajorVersion;
     UINT16 wMinorVersion;
@@ -22,7 +23,7 @@ struct SSSVersion {
     UINT16 wBuildNumber;
 };
 
-// 基础接口
+// Base interface
 class ISSBase {
 public:
     virtual ~ISSBase() {}
@@ -33,12 +34,12 @@ public:
     virtual const char* GetModuleName() = 0;
 };
 
-// 前向声明
+// Forward declarations
 class ISSConnection;
 class ISSPacketParser;
 class ISSSessionFactory;
 
-// 网络错误码
+// Network error codes
 enum ESDNetErrCode {
     NET_BIND_FAIL = -7,
     NET_CONNECT_FAIL = -6,
@@ -50,7 +51,7 @@ enum ESDNetErrCode {
     NET_SUCCESS = 0
 };
 
-// I/O 类型
+// I/O types
 constexpr UINT32 NETIO_COMPLETIONPORT = 1;
 constexpr UINT32 NETIO_COMPLETIONPORT_GATE = 11;
 constexpr UINT32 NETIO_ASYNCSELECT = 2;
@@ -58,7 +59,7 @@ constexpr UINT32 NETIO_EPOLL = 10;
 constexpr UINT32 NETIO_EPOLL_GATE = 101;
 
 /**
- * @brief SSEngine 连接接口
+ * @brief SSEngine connection interface
  */
 class ISSConnection {
 public:
@@ -78,7 +79,7 @@ public:
 };
 
 /**
- * @brief SSEngine 会话接口
+ * @brief SSEngine session interface
  */
 class ISSSession {
 public:
@@ -95,7 +96,7 @@ public:
 };
 
 /**
- * @brief SSEngine 数据包解析器接口
+ * @brief SSEngine packet parser interface
  */
 class ISSPacketParser {
 public:
@@ -107,7 +108,7 @@ public:
 };
 
 /**
- * @brief SSEngine 会话工厂接口
+ * @brief SSEngine session factory interface
  */
 class ISSSessionFactory {
 public:
@@ -116,7 +117,7 @@ public:
 };
 
 /**
- * @brief SSEngine 监听器接口
+ * @brief SSEngine listener interface
  */
 class ISSListener {
 public:
@@ -131,7 +132,7 @@ public:
 };
 
 /**
- * @brief SSEngine 连接器接口
+ * @brief SSEngine connector interface
  */
 class ISSConnector {
 public:
@@ -147,7 +148,7 @@ public:
 };
 
 /**
- * @brief SSEngine 网络模块接口
+ * @brief SSEngine network module interface
  */
 class ISSNet : public ISSBase {
 public:
@@ -157,7 +158,7 @@ public:
     virtual bool Run(INT32 nCount = -1) = 0;
 };
 
-// SDNet 模块获取函数 (需要在实际链接时提供)
+// SDNet module access function (must be provided at link time)
 // ISSNet* SSNetGetModule(const SSSVersion* pstVersion);
 
 } // namespace SSCP

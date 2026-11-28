@@ -8,14 +8,18 @@
 
 namespace apollo::game::base {
 
-// AvatarRewardSink：battle 结算奖励 → Avatar 长期态的真实落账（P2-4「奖励
-// 单向落 Avatar」接线，player-object-model §3）。P2-2 骨架期 Instance 闭环
-// 用的是测试态 MemoryRewardSink；本类是生产语义的第一实现——score 累计入
-// Progress「exp」键并 mark_dirty（随 SaveQueue/write-behind 落档）。
+// AvatarRewardSink: real accounting of battle settlement rewards into Avatar
+// long-lived state (P2-4 "rewards land one-way on the Avatar" wiring,
+// player-object-model §3). The P2-2 skeleton-phase Instance closed loop used the
+// test-side MemoryRewardSink; this class is the first production-semantics
+// implementation — score accumulates into the Progress "exp" key and calls
+// mark_dirty (persisted via SaveQueue/write-behind).
 //
-// battle 只出不进（IRewardSink 单向口）：本 sink 不回写 battle 任何状态。
-// 逐玩家落账：score 记到 owner 之外的 player_id 时忽略（骨架期 sink 与单
-// Avatar 一一绑定；多玩家结算分账随 P2 battle 结算面扩展）。
+// battle only emits, never ingests (the one-way IRewardSink outlet): this sink
+// writes back no battle state. Per-player accounting: a score recorded for a
+// player_id other than the owner's is ignored (during the skeleton phase the sink
+// is bound one-to-one with a single Avatar; multi-player settlement splitting
+// expands with the P2 battle settlement surface).
 class AvatarRewardSink : public apollo::game::battle::IRewardSink {
 public:
     static constexpr std::string_view kExpKey = "exp";

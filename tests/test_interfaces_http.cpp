@@ -1,33 +1,33 @@
-// interfaces HTTP/HTTPS 入口真接线测试（L45 批④；localhost 实 socket）。
+// interfaces HTTP/HTTPS ingress real-wiring test (L45 batch 4; real sockets on localhost).
 //
-// 覆盖：
-//   1. GET /health → 200（Content-Length + Connection: close，应答尽即拆）；
-//   2. POST /echo → 体原样回显；
-//   3. handler 抛异常 → 500（入口不随 handler 崩）；
-//   4. ws 升级 round-trip：GET /ws → 101（含算出的 Accept）→ masked
-//      binary echo、ping→pong、close→echo + WsClosed 事件；
-//   5. 升级路由上的普通 GET → 400（不降级）+ 断连 + 零 ws 事件；
-//   6. HTTP 路由上的合法升级 → 400（http 路由不受理升级）；
-//   7. 未注册路径 → 404；
-//   8. 垃圾字节流（无头部终止，超 8KiB 上限）→ 431；
-//   9. 体超 1 MiB 预算 → 413（头齐即拒，不等体到齐）；
-//  10. HTTPS round-trip：TLS 底座上同一套请求语义（自签夹具）；
-//  11. 并行监听 = 独立实例 + 互斥号段（基址 0 / 1<<40）；
-//  12. 端口冲突 → start() 抛（绑定失败显形，不静默）；
-//  13. 平台回调受理链（L62 批⑮）：cap 顶格拒收、告警线滞回、单拍消费
-//      预算、FIFO 序、业务抛异常不断链、滞留过期丢弃计数；
-//  14. 回调路由真接线：入队 202 / 顶格 429，drain 业务恰见受理的请求、
-//      体逐字节保真；
-//  15. 原始帧保留（验签保真面）：raw_request = 请求行 + 原始大小写头 +
-//      恰取声明体长（管道尾字节不吞），body 含多字节/NUL 逐字节保真；
-//  16. 请求超时预算：首字节起 T 内未完成 → 408 + 断连，完整请求不受误伤。
-//  17. 回调验签 gate：HMAC-SHA256 绑定 raw_request；正例入链 202，
-//      缺签/坏签/改体拒绝且链不受理（声明体长不符到不了 handler，见 18）。
-//  18. 验签 Reason 矩阵：8 个拒绝原因各归因一次（SignatureHeaderMissing
-//      由 17 覆盖），含 Content-Length 溢出防护、方案前缀大小写不敏感、
-//      签名头行剥离口径、密钥未配置。
+// Coverage:
+//   1. GET /health → 200 (Content-Length + Connection: close; teardown once the response is fully sent);
+//   2. POST /echo → body echoed back byte-identically;
+//   3. handler throws → 500 (ingress stays up when a handler crashes);
+//   4. ws upgrade round-trip: GET /ws → 101 (with computed Accept) → masked
+//      binary echo, ping→pong, close→echo + WsClosed event;
+//   5. plain GET on the upgrade route → 400 (no downgrade) + disconnect + zero ws events;
+//   6. valid upgrade on an HTTP route → 400 (http routes do not accept upgrades);
+//   7. unregistered path → 404;
+//   8. garbage byte stream (no header terminator, over the 8 KiB cap) → 431;
+//   9. body over the 1 MiB budget → 413 (reject as soon as headers are complete, without waiting for the body);
+//  10. HTTPS round-trip: same request semantics over the TLS transport (self-signed fixture);
+//  11. parallel listeners = independent instances + disjoint ID ranges (base 0 / 1<<40);
+//  12. port conflict → start() throws (bind failures surface, never silent);
+//  13. platform callback acceptance chain (L62 batch 15): reject at cap, warning-line hysteresis, per-tick consumption
+//      budget, FIFO order, handler exceptions do not break the chain, stale backlog expiry with drop counts;
+//  14. callback route real wiring: enqueue 202 / at cap 429, drained handler sees exactly the accepted requests,
+//      bodies byte-identical;
+//  15. raw frame preservation (signature fidelity): raw_request = request line + headers with original casing +
+//      exactly the declared body length (no swallowing of pipelined trailing bytes); body with multibyte UTF-8/NUL preserved byte-identically;
+//  16. request timeout budget: not complete within T of the first byte → 408 + disconnect; complete requests are unaffected.
+//  17. callback signature gate: HMAC-SHA256 bound to raw_request; positive case enters the chain with 202,
+//      missing/bad signature or modified body rejected without acceptance (declared-length mismatch never reaches the handler, see 18).
+//  18. signature Reason matrix: each of 8 rejection reasons attributed once (SignatureHeaderMissing
+//      covered by 17), including Content-Length overflow protection, case-insensitive scheme prefix,
+//      signature header line stripping contract, unconfigured secret.
 //
-// Windows：link TCP/TLS 底座不进 M1 批（POSIX only）——用例本体空转。
+// Windows: the link TCP/TLS transport is not part of the M1 batch (POSIX only) — the test body is a no-op there.
 
 #include "interfaces/callback_chain.hpp"
 #include "interfaces/callback_verifier.hpp"
@@ -162,7 +162,7 @@ private:
 
 #if !defined(_WIN32)
 
-// macOS CI 裸自旋必 flake：重试循环每拍 sleep ≥2ms。
+// Bare spinning flakes on macOS CI: the retry loop sleeps ≥2ms per tick.
 const auto kTick = std::chrono::milliseconds(2);
 
 template <typename Pred>
@@ -184,7 +184,7 @@ void pump_rounds(HttpIngressServer& ingress, int durationMs) {
     pump_until(ingress, [] { return false; }, durationMs);
 }
 
-// 演示路由装配（与 apps/interfaces main 同面；专用升级路由 /ws）。
+// Demo route setup (same surface as apps/interfaces main; dedicated upgrade route /ws).
 void install_demo_routes(HttpIngressServer& server) {
     server.setHttpRoute("/health", [](const HttpRequest&) {
         HttpResponse response;
@@ -208,7 +208,7 @@ std::unique_ptr<HttpIngressServer> make_ingress(
     std::uint64_t connection_id_base = 0) {
     HttpIngressConfig config;
     config.host = "127.0.0.1";
-    config.port = 0;  // 内核分配；listenPort() 读实际端口
+    config.port = 0;  // kernel-assigned; listenPort() reads the actual port
     config.tls = tls;
     config.connectionIdBase = connection_id_base;
     auto ingress = interfaces::makeHttpIngressServer(config);
@@ -218,7 +218,7 @@ std::unique_ptr<HttpIngressServer> make_ingress(
     return ingress;
 }
 
-// ---- HTTP/ws 测试客户端（阻塞 socket；独立实现，不复用被测收发路径）----
+// ---- HTTP/ws test client (blocking sockets; standalone implementation, does not reuse the code under test send/recv path) ----
 
 const char* kClientKey = "dGhlIHNhbXBsZSBub25jZQ==";
 
@@ -245,8 +245,8 @@ std::vector<std::uint8_t> plain_request(const std::string& method, const std::st
 }
 
 std::string unsigned_callback_frame(const std::string& body) {
-    // 不给「声明体长 ≠ 实际体长」留口：入口按声明体长恰读该字节数才派发，
-    // 线上造不出体长不符的完整请求（偏大则挂到超时，偏小则体被截断）。
+    // No opening for "declared length != actual length": the ingress reads exactly the declared byte count before dispatch,
+    // so a complete request with mismatched length cannot be produced in practice (too large hangs until timeout, too small truncates the body).
     return "POST /callbacks HTTP/1.1\r\n"
            "Host: localhost\r\n"
            "Content-Length: " +
@@ -290,11 +290,11 @@ void install_callback_route(HttpIngressServer& server, CallbackChain& chain,
     });
 }
 
-// 单元级验签矩阵夹具：raw_request / body / headers 三面与入口解析产物同形，
-// 每个负例只动一面，结论即归因到那一处。
+// Unit-level signature matrix fixture: raw_request / body / headers mirror the ingress parser output,
+// each negative case changes exactly one facet, so the outcome attributes to that facet.
 struct CallbackFixture {
     HttpRequest request;
-    std::string digest;  // 过验签 gate 的正确摘要（对无签名头行的帧算得）
+    std::string digest;  // correct digest that passes the signature gate (computed over the frame without the signature header line)
 };
 
 CallbackFixture callback_fixture(const std::string& body, const std::string& secret) {
@@ -319,15 +319,15 @@ CallbackFixture callback_fixture(const std::string& body, const std::string& sec
     return {request, digest};
 }
 
-// 显式字节构造：字面量从 const char* 初始化会在首个 NUL 处截断成空体，
-// 而验签用例要的是含 NUL 的二进制体（空体让 body.back() 越界成 UB）。
+// Explicit byte construction: initializing from a const char* literal truncates at the first NUL into an empty body,
+// while the signature case needs a binary body containing NUL (an empty body makes body.back() out of bounds, UB).
 std::string binary_callback_body() {
     return std::string{'\x00', static_cast<char>(0xff), '-', 'b', 'i', 'n',
                        'a', 'r', 'y', ' ', 'c', 'a', 'l', 'l', 'b', 'a',
                        'c', 'k'};
 }
 
-// 客户端 → 服务端帧（必须掩码）。
+// Client → server frame (must be masked).
 void append_masked_frame(std::vector<std::uint8_t>& out, ws::OpCode opcode,
                          const std::vector<std::uint8_t>& payload, std::uint8_t mask_key) {
     out.push_back(0x80 | static_cast<std::uint8_t>(opcode));
@@ -364,7 +364,7 @@ public:
             return false;
         }
         timeval tv{};
-        tv.tv_sec = 10;  // 单收上限：CI 挂死守门
+        tv.tv_sec = 10;  // per-recv cap: guards against CI hangs
         ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ::sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -392,7 +392,7 @@ public:
         }
     }
 
-    // 读 HTTP 应答（头至 \r\n\r\n + Content-Length 指定的 body）。
+    // Read an HTTP response (headers up to \r\n\r\n plus the body specified by Content-Length).
     bool recvHttpResponse(std::string& response) {
         while (buf_.size() < 16 * 1024) {
             const auto terminator = std::search(buf_.begin(), buf_.end(),
@@ -429,14 +429,14 @@ public:
         return true;
     }
 
-    // 读一个服务端帧（无掩码）。
+    // Read one server frame (unmasked).
     bool recvWsFrame(std::uint8_t& opcode, std::vector<std::uint8_t>& payload) {
         for (;;) {
             if (buf_.size() >= 2) {
                 const std::uint8_t b0 = buf_[0];
                 const std::uint8_t b1 = buf_[1];
                 if ((b1 & 0x80) != 0) {
-                    return false;  // 服务端帧不掩码——掩码位即坏
+                    return false;  // server frames are unmasked — a set mask bit is invalid
                 }
                 const std::size_t len7 = b1 & 0x7F;
                 if ((len7 == 126 && buf_.size() < 4) ||
@@ -541,7 +541,7 @@ bool test_http_get_health() {
     return true;
 }
 
-// ---- 2. POST /echo → 体回显 ----
+// ---- 2. POST /echo → body echo ----
 
 bool test_http_post_echo() {
     std::cout << "Running: test_http_post_echo..." << std::endl;
@@ -566,7 +566,7 @@ bool test_http_post_echo() {
     return true;
 }
 
-// ---- 3. handler 抛异常 → 500 ----
+// ---- 3. handler throws → 500 ----
 
 bool test_handler_throw_500() {
     std::cout << "Running: test_handler_throw_500..." << std::endl;
@@ -596,7 +596,7 @@ bool test_handler_throw_500() {
     return true;
 }
 
-// ---- 4. ws 升级 round-trip（echo 生命周期 + 控制帧回执）----
+// ---- 4. ws upgrade round-trip (echo lifecycle + control-frame acknowledgements) ----
 
 bool test_ws_upgrade_on_ws_route() {
     std::cout << "Running: test_ws_upgrade_on_ws_route..." << std::endl;
@@ -619,7 +619,7 @@ bool test_ws_upgrade_on_ws_route() {
                 "accept key computed");
     TEST_ASSERT(observer.snapshot()[0].connectionId == 1, "id from base 0");
 
-    // binary echo：专用路由生命周期不进 HTTP handler。
+    // binary echo: the dedicated route lifecycle does not go through the HTTP handler.
     const std::vector<std::uint8_t> payload{'h', 'e', 'l', 'l', 'o'};
     std::vector<std::uint8_t> frame;
     append_masked_frame(frame, ws::OpCode::kBinary, payload, 0x3c);
@@ -634,12 +634,12 @@ bool test_ws_upgrade_on_ws_route() {
                 "echo is binary");
     TEST_ASSERT(echoed == payload, "echo payload intact");
 
-    // ping → pong 回执（原载荷）。
+    // ping → pong acknowledgement (unchanged payload).
     const std::vector<std::uint8_t> ping_data{'a', 'b'};
     std::vector<std::uint8_t> ping_frame;
     append_masked_frame(ping_frame, ws::OpCode::kPing, ping_data, 0x11);
     client.sendAll(ping_frame);
-    pump_rounds(*ingress, 100);  // 回执在泵内写出（本进程无独立发送线程）
+    pump_rounds(*ingress, 100);  // acknowledgements are written inside the pump (no separate send thread in this process)
     TEST_ASSERT(client.recvWsFrame(opcode, echoed), "pong received");
     TEST_ASSERT(opcode == static_cast<std::uint8_t>(ws::OpCode::kPong), "pong opcode");
     TEST_ASSERT(echoed == ping_data, "pong payload intact");
@@ -664,7 +664,7 @@ bool test_ws_upgrade_on_ws_route() {
     return true;
 }
 
-// ---- 5. 升级路由上的普通 GET → 400（不降级）----
+// ---- 5. plain GET on the upgrade route → 400 (no downgrade) ----
 
 bool test_plain_get_on_ws_route_rejected() {
     std::cout << "Running: test_plain_get_on_ws_route_rejected..." << std::endl;
@@ -694,7 +694,7 @@ bool test_plain_get_on_ws_route_rejected() {
     return true;
 }
 
-// ---- 6. HTTP 路由上的合法升级 → 400 ----
+// ---- 6. valid upgrade on an HTTP route → 400 ----
 
 bool test_ws_upgrade_on_http_route_rejected() {
     std::cout << "Running: test_ws_upgrade_on_http_route_rejected..." << std::endl;
@@ -720,7 +720,7 @@ bool test_ws_upgrade_on_http_route_rejected() {
     return true;
 }
 
-// ---- 7. 未注册路径 → 404 ----
+// ---- 7. unregistered path → 404 ----
 
 bool test_unknown_path_404() {
     std::cout << "Running: test_unknown_path_404..." << std::endl;
@@ -743,7 +743,7 @@ bool test_unknown_path_404() {
     return true;
 }
 
-// ---- 8. 垃圾字节流（超头部上限）→ 431 ----
+// ---- 8. garbage byte stream (over the header cap) → 431 ----
 
 bool test_header_too_large_431() {
     std::cout << "Running: test_header_too_large_431..." << std::endl;
@@ -753,7 +753,7 @@ bool test_header_too_large_431() {
 
     HttpTestClient client;
     TEST_ASSERT(client.connect("127.0.0.1", ingress->listenPort()), "client connected");
-    std::vector<std::uint8_t> garbage(9 * 1024, 'x');  // 超 8KiB 头部预算
+    std::vector<std::uint8_t> garbage(9 * 1024, 'x');  // over the 8 KiB header budget
     client.sendAll(garbage);
 
     pump_rounds(*ingress, 300);
@@ -766,7 +766,7 @@ bool test_header_too_large_431() {
     return true;
 }
 
-// ---- 9. 体超 1 MiB 预算 → 413（头齐即拒）----
+// ---- 9. body over the 1 MiB budget → 413 (reject on complete headers) ----
 
 bool test_body_too_large_413() {
     std::cout << "Running: test_body_too_large_413..." << std::endl;
@@ -776,7 +776,7 @@ bool test_body_too_large_413() {
 
     HttpTestClient client;
     TEST_ASSERT(client.connect("127.0.0.1", ingress->listenPort()), "client connected");
-    // 只声明超预算体长（不实发 1MiB+1 字节——拒收在头齐时即应发生）。
+    // Only declare an over-budget body length (do not actually send 1 MiB + 1 byte — rejection should occur as soon as headers complete).
     const std::string req = "POST /echo HTTP/1.1\r\n"
                             "Host: localhost\r\n"
                             "Content-Length: 1048577\r\n"
@@ -794,7 +794,7 @@ bool test_body_too_large_413() {
     return true;
 }
 
-// ---- 10. HTTPS round-trip（TLS 底座同一套语义）----
+// ---- 10. HTTPS round-trip (same semantics over the TLS transport) ----
 
 bool test_https_roundtrip() {
     std::cout << "Running: test_https_roundtrip..." << std::endl;
@@ -828,7 +828,7 @@ bool test_https_roundtrip() {
         }
     };
 
-    // 双侧步进至 TLS 握手完成（服务端 SSL_accept 在入口泵内隐式步进）。
+    // Step both sides until the TLS handshake completes (server-side SSL_accept advances implicitly inside the ingress pump).
     const auto connected = pump_until(*ingress, [&] {
         return client.step() == tls_test_support::TlsClient::Step::kConnected;
     }, 5000);
@@ -855,8 +855,8 @@ bool test_https_roundtrip() {
         return observer.count(EventKind::HttpHandled) == 1;
     }, 5000);
     TEST_ASSERT(handled, "handled over https");
-    // 响应晚 HttpHandled 一拍到端（同 wss 101 竞态）：泵到响应体真正可见再
-    // 断言——校验不弱化，只除掉同拍竞态。
+    // The response arrives one tick after HttpHandled (same race as the wss 101): keep pumping until the response body is truly visible, then
+    // assert — the check is not weakened, only the same-tick race is removed.
     TEST_ASSERT(pump_until(*ingress,
                            [&] {
                                drain_tls(stream);
@@ -879,7 +879,7 @@ bool test_https_roundtrip() {
     return true;
 }
 
-// ---- 11. 并行监听 = 独立实例 + 互斥号段 ----
+// ---- 11. parallel listeners = independent instances + disjoint ID ranges ----
 
 bool test_parallel_listeners_disjoint_ids() {
     std::cout << "Running: test_parallel_listeners_disjoint_ids..." << std::endl;
@@ -918,7 +918,7 @@ bool test_parallel_listeners_disjoint_ids() {
     return true;
 }
 
-// ---- 12. 端口冲突 → start() 抛 ----
+// ---- 12. port conflict → start() throws ----
 
 bool test_port_conflict_start_throws() {
     std::cout << "Running: test_port_conflict_start_throws..." << std::endl;
@@ -940,7 +940,7 @@ bool test_port_conflict_start_throws() {
     }
     TEST_ASSERT(threw, "bind conflict throws");
 
-    // 首实例不受冲突影响，继续正常服务。
+    // The first instance is unaffected by the conflict and keeps serving normally.
     HttpTestClient client;
     TEST_ASSERT(client.connect("127.0.0.1", port), "first still accepting");
     client.sendAll(plain_request("GET", "/health"));
@@ -953,7 +953,7 @@ bool test_port_conflict_start_throws() {
     return true;
 }
 
-// ---- 13. 有界单写者回调链（单元：cap/滞回/拒收/单拍预算/抛异常/过期）----
+// ---- 13. bounded single-writer callback chain (unit: cap/hysteresis/rejection/per-tick budget/exceptions/expiry) ----
 
 bool test_callback_chain_bounded_single_writer() {
     std::cout << "Running: test_callback_chain_bounded_single_writer..." << std::endl;
@@ -974,7 +974,7 @@ bool test_callback_chain_bounded_single_writer() {
         return interfaces::snapshot(request);
     };
 
-    // cap 4 / 告警线 3：第三条越线告警一次，第四条不重复（滞回）。
+    // cap 4 / warning line 3: the third entry crosses the line and warns once, the fourth does not repeat (hysteresis).
     TEST_ASSERT(chain.push(make("/a")).accepted, "first accepted");
     const auto second = chain.push(make("/b"));
     TEST_ASSERT(second.accepted && !second.high_watermark, "below line no alarm");
@@ -988,7 +988,7 @@ bool test_callback_chain_bounded_single_writer() {
     TEST_ASSERT(chain.rejected_count() == 1, "rejection counted");
     TEST_ASSERT(chain.size() == 4, "four queued");
 
-    // 单拍消费预算 2：两拍各消费 2 条，FIFO 序 + 受理号递增。
+    // per-tick consumption budget 2: two ticks consume two entries each, FIFO order + increasing acceptance IDs.
     std::vector<std::string> order;
     std::vector<std::uint64_t> ids;
     const auto business = [&](const CallbackRequest& callback) {
@@ -1004,12 +1004,12 @@ bool test_callback_chain_bounded_single_writer() {
     TEST_ASSERT(ids == std::vector<std::uint64_t>({1, 2, 3, 4}), "ids ascending");
     TEST_ASSERT(chain.executed_count() == 4, "executed counter");
 
-    // 滞回：排空回落告警线以下后，重新越线再告警一次。
+    // hysteresis: after draining below the warning line, crossing it again warns once more.
     chain.push(make("/x"));
     chain.push(make("/y"));
     TEST_ASSERT(chain.push(make("/z")).high_watermark, "alarm re-arms after fall");
 
-    // 业务抛异常：计 failed，链不断（同拍余量继续，余项下拍补）。
+    // handler throws: counted as failed, chain stays live (remaining budget continues this tick, leftovers next tick).
     const auto fail_on_x = [&](const CallbackRequest& callback) {
         if (callback.path == "/x") {
             throw std::runtime_error("boom on x");
@@ -1024,7 +1024,7 @@ bool test_callback_chain_bounded_single_writer() {
     const auto tail = chain.drain(business);
     TEST_ASSERT(tail.executed == 1 && tail.failed == 0, "tail drained cleanly");
 
-    // 滞留过期：迟到的回调不执行，丢弃并计数（渠道侧重试补齐）。
+    // backlog expiry: late callbacks are not executed, but dropped and counted (the channel side retries to fill the gap).
     chain.push(make("/stale"));
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     const auto stale_stats = chain.drain(business);
@@ -1037,7 +1037,7 @@ bool test_callback_chain_bounded_single_writer() {
     return true;
 }
 
-// ---- 14. 回调路由真接线：入队 202 / 顶格 429 / drain 体保真 ----
+// ---- 14. callback route real wiring: enqueue 202 / at cap 429 / body fidelity on drain ----
 
 bool test_http_callback_route_202_and_429() {
     std::cout << "Running: test_http_callback_route_202_and_429..." << std::endl;
@@ -1059,7 +1059,7 @@ bool test_http_callback_route_202_and_429() {
     ingress->start();
     TEST_ASSERT(ingress->listenPort() != 0, "port assigned");
 
-    // 入口每应答一连接（Connection: close）——一请求一连接三连发。
+    // The ingress answers once per connection (Connection: close) — three back-to-back requests, one connection each.
     std::string response;
     auto post = [&](const std::string& body) {
         response.clear();
@@ -1082,7 +1082,7 @@ bool test_http_callback_route_202_and_429() {
     TEST_ASSERT(chain.size() == 2, "two queued");
     TEST_ASSERT(chain.rejected_count() == 1, "one rejected");
 
-    // drain：业务恰见受理的两条，FIFO 序 + 体逐字节（验签输入保真）。
+    // drain: the handler sees exactly the two accepted entries, FIFO order + byte-identical bodies (signature input preserved).
     std::vector<std::vector<std::uint8_t>> bodies;
     const auto stats = chain.drain(
         [&](const CallbackRequest& callback) { bodies.push_back(callback.body); });
@@ -1097,8 +1097,8 @@ bool test_http_callback_route_202_and_429() {
     return true;
 }
 
-// ---- 15. 原始帧保留（验签保真面）：raw_request 逐字节、头名原大小写、
-//          体恰取声明长度（管道尾字节不吞）----
+// ---- 15. raw frame preservation (signature fidelity): raw_request byte-identical, header names in original casing,
+//          body exactly the declared length (no pipelined trailing bytes swallowed) ----
 
 bool test_raw_request_retained_verbatim() {
     std::cout << "Running: test_raw_request_retained_verbatim..." << std::endl;
@@ -1124,8 +1124,8 @@ bool test_raw_request_retained_verbatim() {
     ingress->start();
     TEST_ASSERT(ingress->listenPort() != 0, "port assigned");
 
-    // 二进制体（含多字节 UTF-8 与 NUL，6 字节声明）；同一次 write 附带
-    // 管道尾字节——raw/body 均不得吞入（验签按声明体长算哈希）。
+    // binary body (multibyte UTF-8 and NUL, 6-byte declared length); the same write appends
+    // pipelined trailing bytes — neither raw nor body may swallow them (the hash is computed over the declared body length).
     const std::vector<std::uint8_t> payload{0x70, 0x61, 0xC3, 0xA9, 0x79, 0x00};
     std::vector<std::uint8_t> wire;
     const auto push_str = [&wire](const std::string& text) {
@@ -1137,7 +1137,7 @@ bool test_raw_request_retained_verbatim() {
              "Content-Length: 6\r\n"
              "\r\n");
     wire.insert(wire.end(), payload.begin(), payload.end());
-    const std::vector<std::uint8_t> expected_raw = wire;  // 请求行+头+体（原大小写）
+    const std::vector<std::uint8_t> expected_raw = wire;  // request line + headers + body (original casing)
     const std::vector<std::uint8_t> trailing{'T', 'R', 'A', 'I', 'L'};
     wire.insert(wire.end(), trailing.begin(), trailing.end());
 
@@ -1171,7 +1171,7 @@ bool test_raw_request_retained_verbatim() {
     return true;
 }
 
-// ---- 17. 回调验签 gate：正例入链，缺签/坏签/体长不符不入链 ----
+// ---- 17. callback signature gate: positive case enters the chain; missing/bad signature or length mismatch does not ----
 
 bool test_callback_signature_gate() {
     std::cout << "Running: test_callback_signature_gate..." << std::endl;
@@ -1225,16 +1225,16 @@ bool test_callback_signature_gate() {
     TEST_ASSERT(post(malformed), "malformed response received");
     TEST_ASSERT(response.find("403") != std::string::npos, "malformed rejected");
 
-    // 体字节被改、Content-Length 与签名头原样 → 401：验签哈希覆盖声明体长。
+    // body bytes modified, Content-Length and signature header untouched → 401: the verification hash covers the declared body length.
     std::string body_tampered = valid;
     body_tampered.back() = static_cast<char>(body_tampered.back() ^ 0x01);
     TEST_ASSERT(post(body_tampered), "body-tamper response received");
     TEST_ASSERT(response.find("401") != std::string::npos, "body tamper rejected");
 
-    // 声明体长 ≠ 实际体长的负例只能走单测面（见 18）：入口按声明体长恰读该
-    // 字节数才派发给 handler——声明偏大则请求永不完成（挂到 requestTimeout →
-    // 408，见 16），声明偏小则体被截到声明长度，两种线上形态都到不了验签的
-    // Content-Length 比对（旧例在这里挂死等一个不会来的字节，故移除）。
+    // The declared != actual length negative case can only be covered at unit level (see 18): the ingress reads exactly the declared
+    // byte count before dispatch — too large and the request never completes (hangs until requestTimeout →
+    // 408, see 16); too small and the body is truncated to the declared length. Neither form reaches the verifier
+    // Content-Length comparison (the old case hung waiting for a byte that never came, so it was removed).
 
     TEST_ASSERT(chain.size() == 1, "only valid callback accepted");
     TEST_ASSERT(chain.rejected_count() == 0, "security rejects bypass the chain");
@@ -1250,8 +1250,8 @@ bool test_callback_signature_gate() {
     return true;
 }
 
-// ---- 18. 验签 Reason 矩阵：8 个拒绝原因各归因一次，不混判
-//      （SignatureHeaderMissing 走真链路，见 17）----
+// ---- 18. signature Reason matrix: each of 8 rejection reasons attributed once, no conflation
+//      (SignatureHeaderMissing goes through the real chain, see 17) ----
 
 bool test_callback_verifier_reason_matrix() {
     std::cout << "Running: test_callback_verifier_reason_matrix..." << std::endl;
@@ -1261,11 +1261,11 @@ bool test_callback_verifier_reason_matrix() {
     const auto fx = callback_fixture(body, "channel-secret");
     TEST_ASSERT(verifier.verify(fx.request).valid, "fixture self-consistent");
 
-    // 摘要定长 + 定长比较：合法摘要过 gate。
+    // fixed-length digest + constant-time comparison: a valid digest passes the gate.
     const auto ok = verifier.verify(fx.request);
     TEST_ASSERT(ok.valid && ok.status == 202, "valid accepted 202");
 
-    // 摘要与体不同步（body 与 raw 同字节翻转 = 线上改包）→ SignatureMismatch 401。
+    // digest out of sync with the body (flipping the same byte in body and raw = tampering in flight) → SignatureMismatch 401.
     HttpRequest body_tampered = fx.request;
     body_tampered.body.back() = static_cast<std::uint8_t>(body_tampered.body.back() ^ 0x01);
     body_tampered.raw_request.back() =
@@ -1275,15 +1275,15 @@ bool test_callback_verifier_reason_matrix() {
                     tampered.reason == CallbackVerifier::Reason::SignatureMismatch,
                 "body tamper -> SignatureMismatch 401");
 
-    // 密钥不对（同一请求给别的 secret）→ SignatureMismatch 401。
+    // wrong secret (same request signed with a different secret) → SignatureMismatch 401.
     const CallbackVerifier wrong_secret("other-secret");
     const auto wrong = wrong_secret.verify(fx.request);
     TEST_ASSERT(!wrong.valid && wrong.status == 401 &&
                     wrong.reason == CallbackVerifier::Reason::SignatureMismatch,
                 "wrong secret -> SignatureMismatch 401");
 
-    // 按「含签名头行的整帧」算摘要（渠道未按去签名头行口径）→ SignatureMismatch
-    // 401：证明验签输入确实是剥离 x-signature 行的帧。
+    // digest computed over the whole frame including the signature header line (channel ignored the strip contract) → SignatureMismatch
+    // 401: proves the verification input is really the frame with the x-signature line stripped.
     const std::string frame_no_sig("POST /callbacks HTTP/1.1\r\n"
                                    "Host: localhost\r\n"
                                    "Content-Length: " + std::to_string(body.size()) +
@@ -1310,7 +1310,7 @@ bool test_callback_verifier_reason_matrix() {
                         CallbackVerifier::Reason::SignatureMismatch,
                 "signature over header-bearing frame rejected");
 
-    // 方案前缀大小写不敏感（渠道客户端常见写法）→ 仍受理。
+    // scheme prefix is case-insensitive (common in channel clients) → still accepted.
     HttpRequest upper_scheme = fx.request;
     for (auto& [name, value] : upper_scheme.headers) {
         if (name == "x-signature") {
@@ -1324,7 +1324,7 @@ bool test_callback_verifier_reason_matrix() {
     TEST_ASSERT(verifier.verify(upper_scheme).valid,
                 "uppercase scheme prefix accepted");
 
-    // 重复签名头（歧义签名面）→ SignatureHeaderAmbiguous 403。
+    // duplicate signature header (ambiguous signature surface) → SignatureHeaderAmbiguous 403.
     HttpRequest ambiguous = fx.request;
     ambiguous.headers.emplace_back("x-signature", "hmac-sha256=" + fx.digest);
     const auto ambiguous_result = verifier.verify(ambiguous);
@@ -1333,7 +1333,7 @@ bool test_callback_verifier_reason_matrix() {
                         CallbackVerifier::Reason::SignatureHeaderAmbiguous,
                 "duplicate signature header -> ambiguous 403");
 
-    // 摘要非 64 位十六进制 → SignatureMalformed 403。
+    // digest not 64 hex digits → SignatureMalformed 403.
     HttpRequest short_digest = fx.request;
     for (auto& [name, value] : short_digest.headers) {
         if (name == "x-signature") {
@@ -1345,7 +1345,7 @@ bool test_callback_verifier_reason_matrix() {
                     short_result.reason == CallbackVerifier::Reason::SignatureMalformed,
                 "63-char digest -> SignatureMalformed 403");
 
-    // 方案前缀不对 → SignatureHeaderMalformed 403。
+    // wrong scheme prefix → SignatureHeaderMalformed 403.
     HttpRequest bad_scheme = fx.request;
     for (auto& [name, value] : bad_scheme.headers) {
         if (name == "x-signature") {
@@ -1358,7 +1358,7 @@ bool test_callback_verifier_reason_matrix() {
                         CallbackVerifier::Reason::SignatureHeaderMalformed,
                 "wrong scheme -> SignatureHeaderMalformed 403");
 
-    // Content-Length 缺失 → ContentLengthMissing 403。
+    // missing Content-Length → ContentLengthMissing 403.
     HttpRequest no_length = fx.request;
     for (auto it = no_length.headers.begin(); it != no_length.headers.end(); ++it) {
         if (it->first == "content-length") {
@@ -1371,8 +1371,8 @@ bool test_callback_verifier_reason_matrix() {
                     no_length_result.reason == CallbackVerifier::Reason::ContentLengthMissing,
                 "missing content-length -> ContentLengthMissing 403");
 
-    // 声明体长超 size_t 表示域（30 位）→ 判 malformed 而非回绕命中 →
-    // ContentLengthMismatch 403（溢出防护，见 exact_size）。
+    // declared body length beyond the size_t range (30 bits) → judged malformed rather than a wraparound match →
+    // ContentLengthMismatch 403 (overflow protection, see exact_size).
     HttpRequest huge_length = fx.request;
     for (auto& [name, value] : huge_length.headers) {
         if (name == "content-length") {
@@ -1384,7 +1384,7 @@ bool test_callback_verifier_reason_matrix() {
                     huge_result.reason == CallbackVerifier::Reason::ContentLengthMismatch,
                 "oversized content-length -> ContentLengthMismatch 403");
 
-    // raw 面与 body 面不一致（尾字节不是 body）→ RawFrameMismatch 403。
+    // raw and body facets disagree (trailing byte is not part of the body) → RawFrameMismatch 403.
     HttpRequest raw_diverged = fx.request;
     raw_diverged.raw_request.back() =
         static_cast<std::uint8_t>(raw_diverged.raw_request.back() ^ 0x01);
@@ -1393,7 +1393,7 @@ bool test_callback_verifier_reason_matrix() {
                     raw_result.reason == CallbackVerifier::Reason::RawFrameMismatch,
                 "raw/body divergence -> RawFrameMismatch 403");
 
-    // raw 面为空 → RawFrameMismatch 403（无原始帧即无验签输入）。
+    // empty raw facet → RawFrameMismatch 403 (no raw frame means no verification input).
     HttpRequest no_raw = fx.request;
     no_raw.raw_request.clear();
     const auto no_raw_result = verifier.verify(no_raw);
@@ -1401,7 +1401,7 @@ bool test_callback_verifier_reason_matrix() {
                     no_raw_result.reason == CallbackVerifier::Reason::RawFrameMismatch,
                 "empty raw frame -> RawFrameMismatch 403");
 
-    // 密钥未配置 → SecretNotConfigured 403（不受理任何回调）。
+    // secret not configured → SecretNotConfigured 403 (no callback accepted).
     const CallbackVerifier no_secret("");
     const auto no_secret_result = no_secret.verify(fx.request);
     TEST_ASSERT(!no_secret_result.valid && no_secret_result.status == 403 &&
@@ -1413,7 +1413,7 @@ bool test_callback_verifier_reason_matrix() {
     return true;
 }
 
-// ---- 16. 请求超时预算：首字节起 T 内未完成 → 408 + 断连；完整请求不受误伤 ----
+// ---- 16. request timeout budget: not complete within T of the first byte → 408 + disconnect; complete requests unaffected ----
 
 bool test_request_timeout_408() {
     std::cout << "Running: test_request_timeout_408..." << std::endl;
@@ -1434,7 +1434,7 @@ bool test_request_timeout_408() {
     ingress->start();
     TEST_ASSERT(ingress->listenPort() != 0, "port assigned");
 
-    // 慢客户端：头齐 + 声明体长 5，体不续传 → 300ms 截止 408 + 断连。
+    // slow client: headers complete + declared body length 5, body never sent → 408 + disconnect at the 300ms deadline.
     HttpTestClient slow;
     TEST_ASSERT(slow.connect("127.0.0.1", ingress->listenPort()), "slow connected");
     const std::string partial = "POST /health HTTP/1.1\r\n"
@@ -1442,7 +1442,7 @@ bool test_request_timeout_408() {
                                 "Content-Length: 5\r\n"
                                 "\r\n";
     slow.sendAll({partial.begin(), partial.end()});
-    pump_rounds(*ingress, 700);  // 超 300ms 截止：408 生成并写出（拍间隔 ≥2ms）
+    pump_rounds(*ingress, 700);  // past the 300ms deadline: 408 generated and written out (tick interval ≥2ms)
     std::string response;
     TEST_ASSERT(slow.recvHttpResponse(response), "408 response received");
     TEST_ASSERT(response.find("408") != std::string::npos, "408 status");
@@ -1450,7 +1450,7 @@ bool test_request_timeout_408() {
                 "reason body");
     TEST_ASSERT(slow.waitEof(2000), "connection closed after timeout");
 
-    // 同一入口的完整请求不受预算误伤（快客户端照常 200，零假阳性）。
+    // a complete request on the same ingress is not harmed by the budget (fast client still gets 200, zero false positives).
     HttpTestClient fast;
     TEST_ASSERT(fast.connect("127.0.0.1", ingress->listenPort()), "fast connected");
     fast.sendAll(plain_request("GET", "/health"));

@@ -43,9 +43,11 @@ void SceneAoi::enter(apollo::game::core::EntityId id, const Vec3& position) {
     entity_grid_[id.value()] = gid;
     positions_[id.value()] = position;
 
-    // 事件分发（Enter/Sync/LEAVE 三面，见类注）：id 的初始视野铺底——
-    // 半径内既有实体逐个 Sync 给 id；对称地，各既有实体收 id 的 Enter。
-    // 水位先记账再分发（观察面 visible 与事件序列一致）。
+    // Event dispatch (three faces: Enter/Sync/Leave, see class comment): lay
+    // the initial view floor for id — every existing entity within the radius
+    // gets a Sync delivered to id; symmetrically, each existing entity
+    // receives an Enter for id. Book the water level before dispatching (so
+    // the visible observation face stays consistent with the event order).
     viewer_state_.reset(id);
     for (const auto other : viewers_at(position)) {
         if (other == id) {
@@ -75,10 +77,11 @@ void SceneAoi::move(apollo::game::core::EntityId id, const Vec3& new_position) {
     positions_[id.value()] = new_position;
 
     if (!viewer_state_.tracked(id)) {
-        return;  // 无水位（未经 enter 登记的条目）——纯网格维护
+        return;  // no water level (entry never registered via enter) — grid maintenance only
     }
 
-    // 差集分发（半径对称：o ∈ 新邻居集 ⇔ id ∈ o 的新邻居集）
+    // Diff dispatch (radius symmetry: o is in id's new neighbor set iff id is
+    // in o's new neighbor set)
     std::vector<apollo::game::core::EntityId> others;
     for (const auto other : viewers_at(new_position)) {
         if (other != id) {
@@ -86,7 +89,8 @@ void SceneAoi::move(apollo::game::core::EntityId id, const Vec3& new_position) {
         }
     }
 
-    // observer=id 面：出视野 Leave → 新进 Enter → 仍在视野 Sync
+    // observer=id face: left view -> Leave, newly entered -> Enter,
+    // still in view -> Sync
     const auto before = viewer_state_.visible_set(id);
     for (const auto subject : before) {
         if (std::find(others.begin(), others.end(), subject) == others.end()) {
@@ -107,8 +111,9 @@ void SceneAoi::move(apollo::game::core::EntityId id, const Vec3& new_position) {
         }
     }
 
-    // observer=other 面（对称）：受影响观察者 = 新邻居 ∪ 旧视野
-    // （旧视野里不在新邻居集的：id 已走出其半径 → Leave）
+    // observer=other face (symmetric): affected observers = new neighbors
+    // union old view (those in the old view but not in the new neighbor set:
+    // id has left their radius -> Leave)
     std::vector<apollo::game::core::EntityId> affected = others;
     for (const auto subject : before) {
         if (std::find(affected.begin(), affected.end(), subject) == affected.end()) {
@@ -144,8 +149,10 @@ void SceneAoi::leave(apollo::game::core::EntityId id) {
     entity_grid_.erase(it);
     positions_.erase(id.value());
 
-    // 事件分发：id 视野内的主体收 id 的 Leave（观察者侧），注销 id 自身
-    // 视野；再扫全局水位把 id 从一切观察者视野里摘除（各自收 Leave）。
+    // Event dispatch: subjects within id's view receive a Leave for id
+    // (observer side), then id's own view is unregistered; afterwards sweep
+    // the global water level to remove id from every observer's view (each
+    // of them receives a Leave).
     if (sink_) {
         for (const auto subject : viewer_state_.visible_set(id)) {
             sink_(Event{Event::Kind::Leave, id, subject});
@@ -168,7 +175,8 @@ std::vector<apollo::game::core::EntityId> SceneAoi::viewers_of(
         return {};
     }
     auto result = viewers_at(pos_it->second);
-    // viewers_at 含自身；语义「视野内实体」保留自身（调用方可自行过滤）
+    // viewers_at includes the entity itself; "entities in view" semantics
+    // keep it (callers may filter it out themselves)
     return result;
 }
 

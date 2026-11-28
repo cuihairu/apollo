@@ -9,15 +9,17 @@
 #include <vector>
 
 //==============================================================================
-// 客户端帧受理面（gateway_server 拆分单元：帧分发/准入受理/Base 激活绑定/
-// 下行出口与路由快照解析）
+// Client frame admission plane (gateway_server split unit: frame dispatch /
+// admission handling / Base activation binding / downlink egress and route
+// snapshot resolution)
 //==============================================================================
 
 namespace gateway {
 
 namespace {
 
-// 库面日志出口（server_detail 单定义，本单元转发——定义在 gateway_server.cpp）
+// Library-side log outlet (single definition in server_detail, forwarded here
+// -- defined in gateway_server.cpp)
 apollo::core::log::Logger& glog() {
     return server_detail::glog();
 }
@@ -36,7 +38,7 @@ std::string routeLabel(const RouteSnapshot& routeSnapshot) {
            << ", url=" << routeSnapshot.worldServerUrl;
     return stream.str();
 }
-constexpr std::uint32_t kM1RouteTimeoutMs = 500;  // 路由解析同步等待上限
+constexpr std::uint32_t kM1RouteTimeoutMs = 500;  // upper bound for synchronous route resolution wait
 } // namespace
 
 void GatewayServer::handleClientMessage(SessionID sessionId, const std::vector<uint8_t>& message) {
@@ -53,8 +55,10 @@ void GatewayServer::handleClientMessage(SessionID sessionId, const std::vector<u
         return;
     }
 
-    // audit P1#11：客户端残帧/坏 JSON 在 decodeBody 裸抛（原未被 try 包裹），
-    // 冒泡出宿主泵线程即进程崩溃——dispatch 入口统一兜底：断连会话
+    // audit P1#11: partial client frames / bad JSON throw raw from decodeBody
+    // (previously outside the try block) and, on escaping the host pump thread,
+    // crash the process -- the dispatch entry point now provides a blanket
+    // backstop: drop the session
     try {
     switch (dispatch.kind) {
         case ClientPacketKind::Heartbeat: {
@@ -71,15 +75,18 @@ void GatewayServer::handleClientMessage(SessionID sessionId, const std::vector<u
         }
 
         case ClientPacketKind::Login:
-            // 客户端准入（登录串联入口帧）：凭票据换会话绑定。GATEWAY_ASSIGN
-            // 是 login-flow 里 gateway 端的唯一客户端准入词汇——LOGIN_REQUEST
-            // 归 login 进程，不经 gateway。
+            // Client admission (login flow entry frame): exchange ticket for a
+            // session binding. GATEWAY_ASSIGN is the only client-admission word
+            // on the gateway side of the login flow -- LOGIN_REQUEST belongs to
+            // the login app and never goes through the gateway.
             handleClientAuth(sessionId, dispatch, message);
             return;
 
         case ClientPacketKind::Chat:
-            // ChatApp 摘除（P3-4 处方③）：fleet 无 chat 进程，聊天包显式落地
-            // 不再挂幽灵后端连接（chat 下游随聊天玩法批重建）
+            // ChatApp removal (P3-4 prescription 3): the fleet has no chat
+            // process; chat packets are explicitly dropped instead of hanging
+            // off a ghost backend connection (chat downstream to be rebuilt
+            // with the chat gameplay batch)
             if (sessionManager_->hasSession(sessionId)) {
                 glog().warning("Gateway dropped chat message for session "
                                + std::to_string(sessionId)
@@ -128,11 +135,13 @@ void GatewayServer::handleClientMessage(SessionID sessionId, const std::vector<u
     }
 }
 
-// 客户端准入受理（登录串联入口帧；宿主泵线程调用点）。GATEWAY_ASSIGN_
-// REQUEST{playerId, sessionId, loginTicket} → 准入面裁决（login M1 准入或
-// 容忍面）→ Base 激活链（面在场时）→ bindPlayer。回执 GATEWAY_ASSIGN_
-// RESPONSE 按本会话号寻址下发；准入口径与 authenticateSession 完全一致，
-// 本帧只是把进程内调用点换成线缆可见面。
+// Client admission handling (login flow entry frame; called from the host pump
+// thread). GATEWAY_ASSIGN_REQUEST{playerId, sessionId, loginTicket} -> admission
+// plane ruling (login M1 admission or tolerance plane) -> Base activation chain
+// (when the plane is present) -> bindPlayer. The GATEWAY_ASSIGN_RESPONSE reply is
+// addressed by this session id; the admission contract is identical to
+// authenticateSession's -- this frame merely moves the in-process call site to
+// a wire-visible plane.
 void GatewayServer::handleClientAuth(SessionID sessionId,
                                      const ClientPacketDispatchResult& dispatch,
                                      const std::vector<uint8_t>& message) {
@@ -141,12 +150,13 @@ void GatewayServer::handleClientAuth(SessionID sessionId,
     const auto session = sessionManager_->getSession(sessionId);
     if (!session) {
         ++authRejected_;
-        return;  // 会话已销毁：无处寻址，静默落地
+        return;  // session already destroyed: nowhere to address, silently dropped
     }
     if (dispatch.messageType != apollo::protocol::MessageType::GATEWAY_ASSIGN_REQUEST) {
         ++authRejected_;
-        // LOGIN_REQUEST 等登录族帧归 login 进程；gateway 端不受理（回执
-        // success=false 携原因，客户端不得误以为已准入）。
+        // LOGIN_REQUEST and other login-family frames belong to the login app;
+        // the gateway does not accept them (reply success=false with a reason so
+        // the client cannot mistake this for admission).
         apollo::protocol::GatewayAssignResponse decline;
         decline.success = false;
         decline.gatewayHost = config_.host;
@@ -186,8 +196,9 @@ void GatewayServer::handleClientAuth(SessionID sessionId,
         return;
     }
 
-    // 准入裁决（login M1 准入面或容忍面）+ Base 激活链（面在场时）+
-    // bindPlayer——口径与 authenticateSession 单点一致。
+    // Admission ruling (login M1 admission plane or tolerance plane) + Base
+    // activation chain (when the plane is present) + bindPlayer -- contract kept
+    // single-sourced with authenticateSession.
     const bool accepted = authenticateSession(sessionId, request.playerId, request.loginTicket);
 
     apollo::protocol::GatewayAssignResponse response;
@@ -243,9 +254,11 @@ bool GatewayServer::authenticateSession(
         return false;
     }
 
-    // 登录串联第三环（L53）：Base 经 database 激活——面在场（baseM1Port
-    // ≠ 0 且装配成）= 激活/绑定不成即拒绝（无权威确认不放行）；面缺席 =
-    // 退容忍（准入过即绑玩家，旧语义）。
+    // Third link of the login chain (L53): Base activation via database -- when
+    // the plane is present (baseM1Port != 0 and wired up) = activate/bind failure
+    // rejects the login (no authoritative confirmation, no admission); when the
+    // plane is absent = fall back to tolerance (admission passes, player bound;
+    // legacy semantics).
     if (baseClient_ && !activateAndBindAtBase(sessionId, playerId)) {
         return false;
     }
@@ -256,9 +269,9 @@ bool GatewayServer::authenticateSession(
 
 bool GatewayServer::activateAndBindAtBase(SessionID sessionId, PlayerID playerId) {
     namespace protocol = apollo::protocol;
-    const std::chrono::milliseconds kTimeoutMs(500);  // 同步等待上限（准入面同值）
+    const std::chrono::milliseconds kTimeoutMs(500);  // synchronous wait cap (same as admission plane)
 
-    // ① 激活：database 装载 Anchor（PlayerStore activatePlayer）。
+    // 1. Activation: database loads the Anchor (PlayerStore activatePlayer).
     protocol::PlayerActivateRequest activate;
     activate.playerId = playerId;
     auto reply = baseClient_->call(protocol::MessageCodec::encode(activate, sessionId),
@@ -287,12 +300,14 @@ bool GatewayServer::activateAndBindAtBase(SessionID sessionId, PlayerID playerId
             return false;
         }
     } catch (const std::exception&) {
-        return false;  // 畸形回执 = 无权威确认
+        return false;  // malformed reply = no authoritative confirmation
     }
 
-    // ② 绑定：会话号 + 网关身份写入 SessionBinding（下行通道落点）。
-    // session_version = 本会话绑定代次（L116：保留会话重连重绑 +1，
-    // 新会话首绑 1；未知会话 0 = 旧端未声明口径）。
+    // 2. Binding: write the session id + gateway identity into SessionBinding
+    //    (the downlink channel's landing point).
+    // session_version = binding generation for this session (L116: kept for
+    // reconnect/rebind with +1, first bind of a new session is 1; 0 for unknown
+    // sessions = the legacy undeclared-contract case).
     protocol::PlayerBindSessionRequest bind;
     bind.playerId = playerId;
     bind.sessionId = sessionId;
@@ -335,8 +350,9 @@ bool GatewayServer::activateAndBindAtBase(SessionID sessionId, PlayerID playerId
 void GatewayServer::sendToClient(SessionID sessionId, const std::vector<uint8_t>& message) {
     auto session = sessionManager_->getSession(sessionId);
     if (!session || session->connectionId == 0 || !ingressServer_) {
-        // 下行绑定真实会话闸：目标会话不在或留存无连接——不投任何 socket
-        // （迟到/异会话 939 不得串线），计数供观测（staleDownlinkDrops）。
+        // Downlink binding gate: target session missing or has no retained
+        // connection -- do not deliver to any socket (late / foreign-session 939
+        // must not cross wires), count for observability (staleDownlinkDrops).
         staleDownlinkDrops_.fetch_add(1, std::memory_order_relaxed);
         glog().info("Gateway sendToClient placeholder for session "
                     + std::to_string(sessionId));
@@ -378,9 +394,10 @@ std::optional<RouteSnapshot> GatewayServer::fetchRouteSnapshot(SessionID session
         return std::nullopt;
     }
 
-    // 路由解析 = manager 控制面 M1 RPC（P4-4 批④接线；批⑤桩路径退役）。
-    // 传输缺席/信封残缺 = 路由解析缺席（nullopt → buildDefaultRoute 兜底，
-    // 桩时代同缝）。
+    // Route resolution = manager control-plane M1 RPC (P4-4 batch 4 wiring;
+    // batch 5 stub path retired). Missing transport / malformed envelope =
+    // route resolution absent (nullopt -> buildDefaultRoute backstop, same seam
+    // as the stub era).
     if (m1RouteClient_) {
         try {
             apollo::protocol::PlayerResolveRouteRequest request;
@@ -405,28 +422,30 @@ std::optional<RouteSnapshot> GatewayServer::fetchRouteSnapshot(SessionID session
                         routeSnapshot.instanceId = parsed.instanceId;
                         routeSnapshot.spaceId = parsed.spaceId;
                         routeSnapshot.routeVersion = parsed.routeVersion;
-                        routeSnapshot.topologyVersion = parsed.topologyVersion;  // L117 域分立映射
-                        routeSnapshot.cellId = parsed.cellId;  // L116 分型域映射
+                        routeSnapshot.topologyVersion = parsed.topologyVersion;  // L117 separate-domain mapping
+                        routeSnapshot.cellId = parsed.cellId;  // L116 subtype-domain mapping
                         routeSnapshot.simulationEpoch = parsed.simulationEpoch;
                         routeSnapshot.sessionVersion = parsed.sessionVersion;
-                        routeSnapshot.writeGen = parsed.writeGen;  // L118 归属域映射
-                        // L122 网关直连端点发现面：归属 cell M1 端点映射——
-                        // 出口经 932 直连归属 cell（不经 World 管理端物理中继）。
+                        routeSnapshot.writeGen = parsed.writeGen;  // L118 ownership-domain mapping
+                        // L122 gateway direct-endpoint discovery plane: owning cell M1
+                        // endpoint mapping -- egress goes directly to the owning cell via
+                        // 932 (no physical relay through the World manager).
                         routeSnapshot.cellHost = parsed.cellHost;
                         routeSnapshot.cellPort = static_cast<std::uint16_t>(parsed.cellPort);
-                        // L122 基础业务直连端点发现面：归属 Base M1 端点映射——
-                        // 前递经 918 落点直连归属 Base（不经激活面静态链路）。
+                        // L122 base business direct-endpoint discovery plane: owning Base M1
+                        // endpoint mapping -- forwarding goes directly to the owning Base at
+                        // the 918 landing point (no static link through the activation plane).
                         routeSnapshot.baseHost = parsed.baseHost;
                         routeSnapshot.basePort = static_cast<std::uint16_t>(parsed.basePort);
                         routeSnapshot.worldServerUrl = config_.worldUrl;
                         return routeSnapshot;
                     }
-                    return std::nullopt;  // success=false = 路由未备
+                    return std::nullopt;  // success=false = route not ready
                 }
-                // 帧型错位 = 信封残缺 → 兜底
+                // frame type mismatch = malformed envelope -> backstop
             }
         } catch (const std::exception&) {
-            // 响应体残缺 → 兜底
+            // malformed response body -> backstop
         }
     }
     return std::nullopt;

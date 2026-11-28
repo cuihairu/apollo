@@ -8,24 +8,24 @@
 #include <stdexcept>
 #include "apollo/utils/loop_buffer.h"
 
-// Protobuf 前向声明（全局命名空间）
+// Protobuf forward declaration (global namespace)
 namespace google { namespace protobuf { class Message; } }
 
 namespace apollo {
 namespace net {
 
-/// 消息异常
+/// Message exception
 class MessageException : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
 
-/// 消息头
+/// Message header
 struct MessageHeader {
-    uint32_t length;      // 消息长度（不含头）
-    uint16_t msgId;       // 消息 ID
-    uint32_t seq;         // 序列号
-    uint16_t flags;       // 标志位
+    uint32_t length;      // payload length (excluding the header)
+    uint16_t msgId;       // message ID
+    uint32_t seq;         // sequence number
+    uint16_t flags;       // flag bits
 
     enum Flags {
         None = 0,
@@ -43,13 +43,13 @@ struct MessageHeader {
     MessageHeader(uint16_t id, uint32_t s = 0, uint16_t f = None)
         : length(0), msgId(id), seq(s), flags(f) {}
 
-    /// 序列化到缓冲区
+    /// Serialize into the buffer
     bool encode(uint8_t* buffer, size_t size) const {
         if (size < SIZE) {
             return false;
         }
 
-        // 大端序写入
+        // Big-endian write
         buffer[0] = (length >> 24) & 0xFF;
         buffer[1] = (length >> 16) & 0xFF;
         buffer[2] = (length >> 8) & 0xFF;
@@ -69,7 +69,7 @@ struct MessageHeader {
         return true;
     }
 
-    /// 从缓冲区解码
+    /// Decode from the buffer
     bool decode(const uint8_t* buffer, size_t size) {
         if (size < SIZE) {
             return false;
@@ -95,25 +95,25 @@ struct MessageHeader {
     }
 };
 
-/// 消息接口
+/// Message interface
 class IMessage {
 public:
     virtual ~IMessage() = default;
 
-    /// 获取消息 ID
+    /// Get the message ID
     virtual uint16_t getMessageId() const = 0;
 
-    /// 序列化
+    /// Serialize
     virtual bool encode(std::vector<uint8_t>& buffer) const = 0;
 
-    /// 反序列化
+    /// Deserialize
     virtual bool decode(const uint8_t* buffer, size_t length) = 0;
 
-    /// 获取消息名称（用于调试）
+    /// Get the message name (for debugging)
     virtual const char* getMessageName() const = 0;
 };
 
-/// 消息包装器
+/// Message wrapper
 template<typename T>
 class MessageWrapper : public IMessage {
 public:
@@ -126,7 +126,7 @@ private:
     T message_;
 };
 
-/// Protobuf 消息包装器
+/// Protobuf message wrapper
 class ProtobufMessage : public IMessage {
 public:
     explicit ProtobufMessage(std::unique_ptr<::google::protobuf::Message> message,
@@ -145,7 +145,7 @@ private:
     uint16_t msgId_;
 };
 
-/// 原始字节消息
+/// Raw byte message
 class RawMessage : public IMessage {
 public:
     RawMessage(uint16_t msgId, const void* data = nullptr, size_t length = 0);
@@ -163,55 +163,55 @@ private:
     std::vector<uint8_t> data_;
 };
 
-/// 消息处理器
+/// Message handler
 using MessageHandler = std::function<void(std::shared_ptr<IMessage>)>;
 
-/// 消息编解码器
+/// Message codec
 class MessageCodec {
 public:
     MessageCodec();
     ~MessageCodec() = default;
 
-    /// 注册消息处理器
+    /// Register a message handler
     void registerHandler(uint16_t msgId, MessageHandler handler);
 
-    /// 取消注册
+    /// Unregister a handler
     void unregisterHandler(uint16_t msgId);
 
-    /// 编码消息（添加消息头）
+    /// Encode a message (prepends the message header)
     bool encodeMessage(const IMessage& message, std::vector<uint8_t>& output,
                        uint32_t seq = 0, uint16_t flags = MessageHeader::None);
 
-    /// 编码原始数据（添加消息头）
+    /// Encode raw data (prepends the message header)
     bool encode(uint16_t msgId, const void* data, size_t length,
                 std::vector<uint8_t>& output, uint32_t seq = 0,
                 uint16_t flags = MessageHeader::None);
 
-    /// 解码数据流
+    /// Decode a data stream
     bool decode(const uint8_t* data, size_t length,
                 std::vector<std::shared_ptr<IMessage>>& outMessages);
 
-    /// 处理接收到的数据
+    /// Handle received data
     size_t handleReceivedData(const uint8_t* data, size_t length);
 
-    /// 设置默认消息处理器
+    /// Set the default message handler
     void setDefaultHandler(MessageHandler handler) {
         defaultHandler_ = handler;
     }
 
-    /// 获取接收缓冲区
+    /// Get the receive buffer
     utils::ByteLoopBuffer& getRecvBuffer() { return recvBuffer_; }
 
-    /// 清空接收缓冲区
+    /// Clear the receive buffer
     void clear() { recvBuffer_.clear(); }
 
-    /// 设置下一个序列号
+    /// Set the next sequence number
     void setNextSequence(uint32_t seq) { nextSeq_ = seq; }
 
-    /// 获取下一个序列号
+    /// Get the next sequence number
     uint32_t getNextSequence() const { return nextSeq_; }
 
-    /// 分配序列号
+    /// Allocate a sequence number
     uint32_t allocateSequence() { return nextSeq_++; }
 
 private:
@@ -220,24 +220,24 @@ private:
     utils::ByteLoopBuffer recvBuffer_;
     uint32_t nextSeq_;
 
-    // 处理单个完整消息
+    // Process a single complete message
     bool processCompleteMessage(const MessageHeader& header);
 };
 
-/// 消息工厂
+/// Message factory
 class MessageFactory {
 public:
     using Creator = std::function<std::shared_ptr<IMessage>()>;
 
     static MessageFactory& instance();
 
-    /// 注册消息创建器
+    /// Register a message creator
     void registerMessage(uint16_t msgId, Creator creator);
 
-    /// 创建消息
+    /// Create a message
     std::shared_ptr<IMessage> createMessage(uint16_t msgId);
 
-    /// 注册 Protobuf 消息
+    /// Register a Protobuf message
     template<typename T>
     void registerProtobufMessage(uint16_t msgId) {
         registerMessage(msgId, [msgId]() {

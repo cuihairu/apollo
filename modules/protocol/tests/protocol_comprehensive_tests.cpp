@@ -9,7 +9,8 @@
 using namespace apollo::protocol;
 
 //==============================================================================
-// Url helper 测试（P4-4 批⑤：nng 退役，编址 helper 转纯字符串面）
+// Url helper tests (P4-4 batch 5: nng retired; addressing helpers became a pure
+// string face)
 //==============================================================================
 
 TEST(UrlHelperTest, UrlCreation) {
@@ -19,7 +20,7 @@ TEST(UrlHelperTest, UrlCreation) {
 }
 
 //==============================================================================
-// MessageHeader 测试
+// MessageHeader tests
 //==============================================================================
 
 TEST(MessageHeaderTest, SizeCheck) {
@@ -42,7 +43,7 @@ TEST(MessageHeaderTest, DefaultValues) {
 }
 
 //==============================================================================
-// MessageCodec 测试
+// MessageCodec tests
 //==============================================================================
 
 TEST(MessageCodecTest, EncodeDecodePing) {
@@ -209,7 +210,7 @@ TEST(MessageCodecTest, EncodeDecodeChatMessage) {
 }
 
 //==============================================================================
-// 辅助函数测试
+// Helper function tests
 //==============================================================================
 
 TEST(MessageHelperTest, MessageTypeToString) {
@@ -232,7 +233,7 @@ TEST(MessageHelperTest, ChatChannelToString) {
 }
 
 //==============================================================================
-// 主函数
+// Main function
 //==============================================================================
 
 int main(int argc, char** argv) {

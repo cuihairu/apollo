@@ -8,80 +8,80 @@ namespace apollo {
 namespace net {
 
 /**
- * @brief 会话生命周期事件
+ * @brief Session lifecycle events
  */
 enum class SessionEvent : int32_t {
-    Established = 0,    ///< 连接建立
-    Terminated = 1,     ///< 连接断开
-    Error = 2           ///< 发生错误
+    Established = 0,    ///< Connection established
+    Terminated = 1,     ///< Connection dropped
+    Error = 2           ///< An error occurred
 };
 
 /**
- * @brief 会话终止原因
+ * @brief Session termination reasons
  */
 enum class TerminateReason : int32_t {
-    None = 0,           ///< 无原因
-    UserClose = 1,      ///< 用户主动关闭
-    RemoteClose = 2,    ///< 远程关闭
-    Timeout = 3,        ///< 超时
-    Error = 4,          /// 错误导致
-    Shutdown = 5        ///< 服务器关闭
+    None = 0,           ///< No reason
+    UserClose = 1,      ///< Closed by the user
+    RemoteClose = 2,    ///< Closed by the remote end
+    Timeout = 3,        ///< Timed out
+    Error = 4,          /// Caused by an error
+    Shutdown = 5        ///< Server shutting down
 };
 
 /**
- * @brief 抽象会话接口
+ * @brief Abstract session interface
  *
- * 会话代表一个客户端与服务器之间的逻辑连接
- * 负责处理应用层协议逻辑
+ * A session represents one logical connection between a client and the
+ * server, and carries the application-layer protocol logic.
  */
 class Session {
 public:
     virtual ~Session() = default;
 
     /**
-     * @brief 连接建立时回调
-     * @param connection 网络连接
+     * @brief Callback when the connection is established
+     * @param connection Network connection
      */
     virtual void onEstablish(Connection* connection) = 0;
 
     /**
-     * @brief 连接断开时回调
-     * @param reason 断开原因
+     * @brief Callback when the connection drops
+     * @param reason Termination reason
      */
     virtual void onTerminate(TerminateReason reason) = 0;
 
     /**
-     * @brief 收到数据时回调
-     * @param data 数据缓冲区
-     * @param length 数据长度
-     * @return 处理结果的字节数，返回0表示数据不完整需要更多数据
+     * @brief Callback when data arrives
+     * @param data Data buffer
+     * @param length Data length
+     * @return Number of bytes consumed; 0 means the data is incomplete and more is needed
      */
     virtual uint32_t onRecv(const char* data, uint32_t length) = 0;
 
     /**
-     * @brief 发生错误时回调
-     * @param errorCode 错误码
-     * @param errorMsg 错误消息
+     * @brief Callback when an error occurs
+     * @param errorCode Error code
+     * @param errorMsg Error message
      */
     virtual void onError(int32_t errorCode, const char* errorMsg) = 0;
 
     /**
-     * @brief 获取会话ID
+     * @brief Get the session ID
      */
     virtual uint64_t getSessionId() const = 0;
 
     /**
-     * @brief 获取关联的连接
+     * @brief Get the associated connection
      */
     virtual Connection* getConnection() const = 0;
 
     /**
-     * @brief 设置关联的连接
+     * @brief Set the associated connection
      */
     virtual void setConnection(Connection* connection) = 0;
 
     /**
-     * @brief 发送数据
+     * @brief Send data
      */
     virtual int32_t send(const char* data, uint32_t length) {
         Connection* conn = getConnection();
@@ -89,7 +89,7 @@ public:
     }
 
     /**
-     * @brief 异步发送数据
+     * @brief Send data asynchronously
      */
     virtual bool sendAsync(const char* data, uint32_t length) {
         Connection* conn = getConnection();
@@ -97,7 +97,7 @@ public:
     }
 
     /**
-     * @brief 断开连接
+     * @brief Disconnect
      */
     virtual void disconnect(const char* reason = nullptr) {
         Connection* conn = getConnection();
@@ -107,28 +107,28 @@ public:
     }
 
     /**
-     * @brief 检查会话是否活跃
+     * @brief Check whether the session is active
      */
     virtual bool isActive() const = 0;
 
     /**
-     * @brief 更新会话心跳
+     * @brief Update the session heartbeat
      */
     virtual void updateHeartbeat() = 0;
 
     /**
-     * @brief 获取最后心跳时间
+     * @brief Get the last heartbeat time
      */
     virtual uint64_t getLastHeartbeat() const = 0;
 
     /**
-     * @brief 检查会话是否超时
+     * @brief Check whether the session has timed out
      */
     virtual bool isTimeout(uint64_t currentTime, uint64_t timeoutMs) const = 0;
 };
 
 /**
- * @brief 会话智能指针类型
+ * @brief Session smart-pointer type
  */
 using SessionPtr = std::shared_ptr<Session>;
 

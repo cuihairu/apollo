@@ -10,7 +10,7 @@ namespace wire = apollo::net::wire;
 
 } // namespace
 
-// ---- 服务端受理面 ----
+// ---- Server receive face ----
 
 void RpcServer::install(apollo::net::link::InterServerLink& peer, RpcHandler handler) {
     handler_ = std::move(handler);
@@ -43,11 +43,12 @@ void RpcServer::on_request(apollo::net::link::InterServerLink& peer,
         ++stats_.decode_failures;
         return;
     }
-    // 响应不挑链路态：kDown 排队待补投（kReliable 恰一次语义兜底）。
+    // Response send ignores link state: kDown queues pending redelivery (the
+    // kReliable exactly-once contract is the backstop).
     peer.send(kRpcResponseMsg, payload, apollo::net::link::SendClass::kReliable);
 }
 
-// ---- 客户端关联面 ----
+// ---- Client correlation face ----
 
 RpcClient::RpcClient(apollo::net::link::InterServerLink& peer) : peer_(peer) {
     peer_.dispatcher().set_handler(
@@ -58,13 +59,14 @@ RpcClient::RpcClient(apollo::net::link::InterServerLink& peer) : peer_(peer) {
 }
 
 RpcClient::~RpcClient() {
-    // 摘响应 handler（宿主保证先停泵——best effort 防悬垂）。
+    // Detach the response handler (the host guarantees the pump is stopped
+    // first — best-effort protection against dangling references).
     peer_.dispatcher().set_handler(kRpcResponseMsg, nullptr);
 }
 
 std::uint64_t RpcClient::call_async(const std::vector<std::uint8_t>& body) {
     if (peer_.state() != apollo::net::link::LinkState::kUp) {
-        return 0;  // 断连 = 立即失败（调用方降级），不占表不排队
+        return 0;  // Disconnected = immediate failure (the caller degrades); no table entry, no queueing
     }
 
     std::vector<wire::FieldValue> fields(2);
@@ -106,7 +108,7 @@ std::optional<std::vector<std::uint8_t>> RpcClient::wait(std::uint64_t corr_id,
     while (true) {
         auto it = pending_.find(corr_id);
         if (it == pending_.end()) {
-            return std::nullopt;  // 已被他处取走/摘除
+            return std::nullopt;  // Already taken/removed elsewhere
         }
         if (it->second.has_value()) {
             std::vector<std::uint8_t> body = std::move(*it->second);
@@ -141,7 +143,8 @@ void RpcClient::on_response(const std::uint8_t* data, std::size_t size) {
         std::lock_guard<std::mutex> guard(mutex_);
         auto it = pending_.find(corr);
         if (it == pending_.end() || it->second.has_value()) {
-            // 无等待者（已超时摘表）或重复响应——迟到弃。
+            // No waiter (entry already removed on timeout) or duplicate
+            // response — dropped as late.
             ++stats_.late_replies;
             return;
         }

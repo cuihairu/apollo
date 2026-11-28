@@ -12,45 +12,45 @@ namespace core {
 namespace log {
 
 /**
- * @brief 日志器抽象接口
+ * @brief Abstract logger interface
  *
- * 定义所有日志器必须实现的基本功能
+ * Defines the essential functionality every logger must implement
  */
 class ILogger {
 public:
     virtual ~ILogger() = default;
 
     /**
-     * @brief 写入日志记录
+     * @brief Write a log record
      */
     virtual void log(const LogRecord& record) = 0;
 
     /**
-     * @brief 刷新缓冲区
+     * @brief Flush buffers
      */
     virtual void flush() = 0;
 
     /**
-     * @brief 获取日志器名称
+     * @brief Get the logger name
      */
     virtual const std::string& getName() const = 0;
 
     /**
-     * @brief 设置日志级别
+     * @brief Set the log level
      */
     virtual void setLevel(LogLevel level) = 0;
 
     /**
-     * @brief 获取日志级别
+     * @brief Get the log level
      */
     virtual LogLevel getLevel() const = 0;
 
     /**
-     * @brief 检查是否启用指定级别
+     * @brief Check whether a given level is enabled
      */
     virtual bool isEnabled(LogLevel level) const = 0;
 
-    // 便捷日志方法
+    // Convenience logging methods
     void debug(const std::string& msg,
                std::source_location loc = std::source_location::current()) {
         log(LogLevel::Debug, msg, loc);
@@ -87,7 +87,7 @@ protected:
 };
 
 /**
- * @brief 日志器智能指针类型
+ * @brief Logger smart pointer type
  */
 using ILoggerPtr = std::shared_ptr<ILogger>;
 

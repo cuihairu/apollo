@@ -11,23 +11,23 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// Time - 时间工具类
+// Time - time utilities
 //==============================================================================
 
 /**
- * @brief 时间工具类
+ * @brief Time utilities
  *
- * 提供高精度时间测量、时间格式化等功能
+ * High-precision time measurement, time formatting, etc.
  */
 class Time {
 public:
     /**
-     * @brief 时间戳类型（毫秒）
+     * @brief Timestamp type (milliseconds)
      */
     using Timestamp = int64_t;
 
     /**
-     * @brief 获取当前时间戳（毫秒）
+     * @brief Current timestamp in milliseconds
      */
     static Timestamp now() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -36,7 +36,7 @@ public:
     }
 
     /**
-     * @brief 获取当前时间戳（微秒）
+     * @brief Current timestamp in microseconds
      */
     static int64_t nowMicroseconds() {
         return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -45,7 +45,7 @@ public:
     }
 
     /**
-     * @brief 获取当前时间戳（纳秒）
+     * @brief Current timestamp in nanoseconds
      */
     static int64_t nowNanoseconds() {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -54,18 +54,18 @@ public:
     }
 
     /**
-     * @brief 获取系统时间（Unix时间戳，秒）
+     * @brief System time (Unix timestamp, seconds)
      */
     static time_t unixTime() {
         return std::time(nullptr);
     }
 
     /**
-     * @brief 格式化时间
+     * @brief Format a time point
      *
-     * @param timestamp 时间戳（毫秒）
-     * @param format 格式字符串
-     * @return 格式化后的时间字符串
+     * @param timestamp Unix timestamp (seconds)
+     * @param format format string
+     * @return formatted time string
      */
     static std::string format(time_t timestamp, const char* format = "%Y-%m-%d %H:%M:%S") {
         std::tm tm;
@@ -80,39 +80,39 @@ public:
     }
 
     /**
-     * @brief 格式化当前时间
+     * @brief Format the current time
      */
     static std::string formatNow(const char* format = "%Y-%m-%d %H:%M:%S") {
         return Time::format(unixTime(), format);
     }
 
     /**
-     * @brief 获取日期字符串
+     * @brief Date string
      */
     static std::string dateStr(time_t timestamp) {
         return format(timestamp, "%Y-%m-%d");
     }
 
     /**
-     * @brief 获取时间字符串
+     * @brief Time-of-day string
      */
     static std::string timeStr(time_t timestamp) {
         return format(timestamp, "%H:%M:%S");
     }
 
     /**
-     * @brief 获取日期时间字符串（文件名安全）
+     * @brief Date-time string (filename-safe)
      */
     static std::string dateTimeStr(time_t timestamp) {
         return format(timestamp, "%Y%m%d_%H%M%S");
     }
 
     /**
-     * @brief 解析时间字符串
+     * @brief Parse a time string
      *
-     * @param str 时间字符串
-     * @param format 格式字符串
-     * @return Unix 时间戳
+     * @param str time string
+     * @param format format string
+     * @return Unix timestamp
      */
     static time_t parse(const std::string& str, const char* format = "%Y-%m-%d %H:%M:%S") {
         std::tm tm = {};
@@ -129,7 +129,7 @@ public:
     }
 
     /**
-     * @brief 时间戳转可读字符串
+     * @brief Timestamp to human-readable string
      */
     static std::string toString(Timestamp ms) {
         time_t sec = static_cast<time_t>(ms / 1000);
@@ -142,13 +142,13 @@ public:
 };
 
 //==============================================================================
-// Timer - 高精度计时器
+// Timer - high-precision stopwatch
 //==============================================================================
 
 /**
- * @brief 高精度计时器
+ * @brief High-precision stopwatch
  *
- * 用于测量代码执行时间
+ * Measures code execution time
  */
 class Timer {
 public:
@@ -157,33 +157,33 @@ public:
     using Duration = std::chrono::duration<double>;
 
     /**
-     * @brief 构造函数，自动开始计时
+     * @brief Constructor; timing starts immediately
      */
     Timer() : start_(Clock::now()) {}
 
     /**
-     * @brief 重置计时器
+     * @brief Reset the stopwatch
      */
     void reset() {
         start_ = Clock::now();
     }
 
     /**
-     * @brief 获取经过的时间（秒）
+     * @brief Elapsed time (seconds)
      */
     double elapsed() const {
         return std::chrono::duration_cast<Duration>(Clock::now() - start_).count();
     }
 
     /**
-     * @brief 获取经过的时间（毫秒）
+     * @brief Elapsed time (milliseconds)
      */
     double elapsedMillis() const {
         return elapsed() * 1000.0;
     }
 
     /**
-     * @brief 获取经过的时间（微秒）
+     * @brief Elapsed time (microseconds)
      */
     double elapsedMicros() const {
         return elapsed() * 1000000.0;
@@ -194,29 +194,29 @@ private:
 };
 
 //==============================================================================
-// ScopeTimer - 作用域计时器
+// ScopeTimer - scoped stopwatch
 //==============================================================================
 
 /**
- * @brief 作用域计时器
+ * @brief Scoped stopwatch
  *
- * 析构时自动输出耗时
+ * Automatically reports elapsed time on destruction
  */
 class ScopeTimer {
 public:
     using Callback = std::function<void(double)>;
 
     /**
-     * @brief 构造函数
+     * @brief Constructor
      *
-     * @param name 计时器名称
-     * @param output 是否输出到标准输出
+     * @param name stopwatch name
+     * @param output whether to print to stdout
      */
     explicit ScopeTimer(const std::string& name, bool output = true)
         : name_(name), output_(output) {}
 
     /**
-     * @brief 构造函数（自定义回调）
+     * @brief Constructor (custom callback)
      */
     explicit ScopeTimer(Callback callback)
         : callback_(std::move(callback)) {}
@@ -238,20 +238,20 @@ private:
 };
 
 //==============================================================================
-// FpsCalculator - FPS 计算器
+// FpsCalculator - FPS calculator
 //==============================================================================
 
 /**
- * @brief FPS 计算器
+ * @brief FPS calculator
  *
- * 用于游戏渲染等场景的帧率计算
+ * Frame-rate computation for game rendering and similar scenarios
  */
 class FpsCalculator {
 public:
     /**
-     * @brief 构造函数
+     * @brief Constructor
      *
-     * @param updateInterval 更新间隔（毫秒）
+     * @param updateInterval update interval (milliseconds)
      */
     explicit FpsCalculator(Time::Timestamp updateInterval = 500)
         : updateInterval_(updateInterval)
@@ -260,7 +260,7 @@ public:
         , fps_(0.0f) {}
 
     /**
-     * @brief 更新帧计数
+     * @brief Update the frame counter
      */
     void update() {
         ++frameCount_;
@@ -275,14 +275,14 @@ public:
     }
 
     /**
-     * @brief 获取 FPS
+     * @brief Current FPS
      */
     float getFps() const {
         return fps_;
     }
 
     /**
-     * @brief 获取帧时间（毫秒）
+     * @brief Frame time (milliseconds)
      */
     float getFrameTime() const {
         return (fps_ > 0.0f) ? (1000.0f / fps_) : 0.0f;

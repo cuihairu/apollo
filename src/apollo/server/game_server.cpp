@@ -1,6 +1,6 @@
 /**
  * @file game_server.cpp
- * @brief 游戏服务器启动器实现
+ * @brief Game server launcher implementation
  */
 
 #include "apollo/server/game_server.h"
@@ -13,7 +13,7 @@ namespace apollo {
 namespace server {
 
 //==============================================================================
-// GameServer 实现
+// GameServer implementation
 //==============================================================================
 
 GameServer::GameServer()
@@ -51,7 +51,7 @@ bool GameServer::initialize() {
 
     state_ = ServerState::Starting;
 
-    // 预初始化阶段
+    // Pre-initialization phase
     if (lifecycleListener_) {
         lifecycleListener_->onConfigLoaded(config_);
         lifecycleListener_->onInitializeStart();
@@ -59,7 +59,7 @@ bool GameServer::initialize() {
 
     notifyPhaseChanged(StartupPhase::PreInit);
 
-    // 初始化组件
+    // Initialize components
     notifyPhaseChanged(StartupPhase::InitComponents);
     if (!initializeComponents()) {
         state_ = ServerState::Error;
@@ -69,7 +69,7 @@ bool GameServer::initialize() {
         return false;
     }
 
-    // 自定义初始化
+    // Custom initialization
     notifyPhaseChanged(StartupPhase::PostInit);
     if (!onInitialize()) {
         state_ = ServerState::Error;
@@ -101,7 +101,7 @@ bool GameServer::start() {
         lifecycleListener_->onStartupStart();
     }
 
-    // 启动网络
+    // Start networking
     notifyPhaseChanged(StartupPhase::StartNetworking);
     if (!startComponents()) {
         state_ = ServerState::Error;
@@ -111,7 +111,7 @@ bool GameServer::start() {
         return false;
     }
 
-    // 自定义启动
+    // Custom startup
     if (!onStart()) {
         state_ = ServerState::Error;
         if (lifecycleListener_) {
@@ -123,10 +123,10 @@ bool GameServer::start() {
     state_ = ServerState::Running;
     running_ = true;
 
-    // 启动主循环
+    // Start the main loop
     mainThread_ = std::thread(&GameServer::mainLoop, this);
 
-    // 启动统计线程
+    // Start the statistics thread
     statsThread_ = std::thread([this]() {
         while (running_) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -158,13 +158,13 @@ void GameServer::stop() {
         lifecycleListener_->onShutdownStart();
     }
 
-    // 自定义停止
+    // Custom shutdown
     onStop();
 
-    // 停止组件
+    // Stop components
     stopComponents();
 
-    // 等待主线程结束
+    // Wait for the main thread to finish
     if (mainThread_.joinable()) {
         mainThread_.join();
     }
@@ -188,7 +188,7 @@ void GameServer::run() {
         }
     }
 
-    // 主循环
+    // Main loop
     while (running_) {
         onUpdate();
         std::this_thread::sleep_for(std::chrono::milliseconds(16));  // ~60 FPS
@@ -242,8 +242,8 @@ void GameServer::updateStats() {
     uint64_t now = utils::Time::now();
     stats_.uptime = now - stats_.startTime;
 
-    // 更新其他统计信息
-    // 实际实现中会从各个组件收集数据
+    // Update other statistics
+    // A real implementation would collect data from each component
 }
 
 void GameServer::notifyPhaseChanged(StartupPhase phase) {
@@ -261,7 +261,7 @@ void GameServer::mainLoop() {
 }
 
 //==============================================================================
-// ServerBuilder 实现
+// ServerBuilder implementation
 //==============================================================================
 
 ServerBuilder::ServerBuilder()
@@ -325,7 +325,7 @@ std::unique_ptr<GameServer> ServerBuilder::build() {
 }
 
 //==============================================================================
-// 预定义组件实现
+// Predefined component implementations
 //==============================================================================
 
 LoggingComponent::LoggingComponent(const std::string& logPath)
@@ -334,7 +334,7 @@ LoggingComponent::LoggingComponent(const std::string& logPath)
 
 bool LoggingComponent::initialize(const ServerConfig& config) {
     (void)config;
-    // 实际实现会初始化日志系统
+    // A real implementation would initialize the logging system
     std::cout << "[LoggingComponent] Path: " << logPath_ << std::endl;
     running_ = true;
     return true;

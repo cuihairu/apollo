@@ -28,7 +28,7 @@ GametestClient::GametestClient()
     , state_(ClientState::DISCONNECTED)
     , running_(false) {
 
-    // 设置默认日志处理器
+    // Set the default log handler
     logHandler_ = [](const std::string& msg) {
         std::cout << "[LOG] " << msg << std::endl;
     };
@@ -58,7 +58,7 @@ bool GametestClient::connect(const std::string& host, int port) {
 
     log("Connecting to " + host + ":" + std::to_string(port));
 
-    // 创建socket
+    // Create the socket
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET) {
         logError("Failed to create socket");
@@ -66,7 +66,7 @@ bool GametestClient::connect(const std::string& host, int port) {
         return false;
     }
 
-    // 设置服务器地址
+    // Set the server address
     sockaddr_in serverAddr;
     memset(&serverAddr, 0, sizeof(serverAddr));
     serverAddr.sin_family = AF_INET;
@@ -79,7 +79,7 @@ bool GametestClient::connect(const std::string& host, int port) {
         return false;
     }
 
-    // 连接到服务器
+    // Connect to the server
     if (::connect(sock, (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
         logError("Failed to connect to server");
         closesocket(sock);
@@ -90,7 +90,7 @@ bool GametestClient::connect(const std::string& host, int port) {
     state_ = ClientState::CONNECTED;
     log("Connected to server successfully");
 
-    // 启动网络线程
+    // Start the network thread
     running_ = true;
     networkThread_ = std::make_unique<std::thread>(&GametestClient::networkThread, this);
 
@@ -121,21 +121,22 @@ bool GametestClient::login(const std::string& username, const std::string& passw
 
     username_ = username;
 
-    // 创建登录消息
+    // Build the login message
     json loginMsg = {
         {"type", "login"},
         {"username", username},
         {"password", password}
     };
 
-    // 发送登录请求
+    // Send the login request
     sendMessage(loginMsg);
 
-    // 等待响应（简化实现，实际应该使用更复杂的异步处理）
+    // Wait for the response (simplified implementation; a real one would use
+    // more sophisticated async handling)
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 
-    // 这里应该解析服务器响应
-    // 暂时假设登录成功
+    // The server response should be parsed here
+    // For now, assume login succeeded
     state_ = ClientState::AUTHENTICATED;
     log("Login successful");
 
@@ -158,7 +159,7 @@ bool GametestClient::autoLogin(const std::string& configFile) {
         std::string username = config["username"];
         std::string password = config["password"];
 
-        // 连接并登录
+        // Connect and log in
         if (connect(host, port)) {
             return login(username, password);
         }
@@ -201,7 +202,7 @@ void GametestClient::sendMessage(const json& message) {
 }
 
 void GametestClient::run() {
-    // 主运行循环
+    // Main run loop
     while (running_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -213,7 +214,7 @@ void GametestClient::stop() {
 }
 
 void GametestClient::networkThread() {
-    // 简化的网络线程实现
+    // Simplified network thread implementation
     while (running_) {
         std::unique_lock<std::mutex> lock(queueMutex_);
         queueCondition_.wait(lock, [this] { return !messageQueue_.empty() || !running_; });
@@ -223,8 +224,8 @@ void GametestClient::networkThread() {
             messageQueue_.pop();
             lock.unlock();
 
-            // 这里应该实际发送消息到服务器
-            // 暂时只是模拟接收响应
+            // The message should actually be sent to the server here
+            // For now, just simulate receiving a response
             processMessage(message.dump());
 
             lock.lock();
@@ -236,17 +237,17 @@ void GametestClient::processMessage(const std::string& message) {
     try {
         json msg = json::parse(message);
 
-        // 更新服务器信息
+        // Update server info
         if (msg.contains("type") && msg["type"] == "server_info") {
             serverInfo_ = msg;
         }
 
-        // 调用消息处理器
+        // Invoke the message handler
         if (messageHandler_) {
             messageHandler_(msg);
         }
 
-        // 记录到日志
+        // Log it
         log("Received message: " + msg.dump(2));
     } catch (const json::exception& e) {
         logError("Failed to parse message: " + std::string(e.what()));

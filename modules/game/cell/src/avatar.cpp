@@ -34,7 +34,7 @@ std::uint64_t Avatar::scene_id() const noexcept {
 
 void Avatar::attach_scene(std::uint64_t scene_id) noexcept {
     scene_id_ = scene_id;
-    state_ = AvatarState::Active;  // 进 scene 即生
+    state_ = AvatarState::Active;  // entering a scene means alive
 }
 
 void Avatar::detach_scene() noexcept {
@@ -66,13 +66,13 @@ void Avatar::begin_leave() noexcept {
 
 void Avatar::freeze() noexcept {
     if (state_ == AvatarState::Active) {
-        state_ = AvatarState::Frozen;  // 迁移源冻结：确认前不收输入/伤害
+        state_ = AvatarState::Frozen;  // migration source freeze: no input/damage until confirmed
     }
 }
 
 void Avatar::unfreeze() noexcept {
     if (state_ == AvatarState::Frozen) {
-        state_ = AvatarState::Active;  // 取消路径源解冻：对象未离场，原态恢复
+        state_ = AvatarState::Active;  // cancel-path source unfreeze: object never left, restore original state
     }
 }
 
@@ -85,11 +85,13 @@ void Avatar::set_position(const Position& position) noexcept {
 }
 
 bool Avatar::reconcile(std::uint64_t view_seq, const Position& target) noexcept {
-    // 移动权威：序号单调门禁。乱序（小于/等于已应用）输入直接拒绝——
-    // 防止客户端回滚包重放；server 权威位置的唯一写路径是 set_position/
-    // reconcile（两者都记序）。
+    // Movement authority: monotonic sequence gate. Out-of-order input (less
+    // than or equal to an applied sequence) is rejected outright to prevent
+    // replay of client rollback packets; the only write paths for the
+    // server-authoritative position are set_position/reconcile (both record
+    // the sequence).
     if (state_ != AvatarState::Active) {
-        return false;  // 挂起/出场景态不接收移动输入
+        return false;  // suspended / leaving-scene states do not accept movement input
     }
     if (view_seq <= last_reconciled_seq_) {
         return false;
@@ -118,7 +120,7 @@ void Avatar::set_hp(int hp, int max_hp) noexcept {
 
 bool Avatar::apply_damage(int amount) noexcept {
     if (state_ == AvatarState::Leaving || state_ == AvatarState::Frozen) {
-        return false;  // 出场景/迁移冻结态不再结算
+        return false;  // leaving-scene / migration-frozen states no longer settle damage
     }
     hp_ = std::clamp(hp_ - std::max(amount, 0), 0, max_hp_);
     return hp_ <= 0;
@@ -156,9 +158,11 @@ std::uint64_t Avatar::broadcast_count() const noexcept {
 }
 
 void Avatar::project_from(const apollo::game::base::GameplaySnapshot& snapshot) noexcept {
-    // player-object-model §3：换幕时长期属性从只读玩法快照单向拷贝（值投影，
-    // 不持档案指针——todo L84 跨界纪律）。挂起保活窗口由会话/scene 侧驱动
-    // （scene.cpp suspend），不再耦合档案宿主的运行态。
+    // player-object-model §3: on act changes, long-lived attributes are copied
+    // one-way from the read-only gameplay snapshot (value projection; no
+    // profile pointer held — todo L84 cross-boundary discipline). The suspend
+    // keep-alive window is driven on the session/scene side (scene.cpp suspend)
+    // and is no longer coupled to the profile host's runtime state.
     home_zone_id_ = snapshot.home_zone_id;
     max_hp_ = std::max(snapshot.max_hp, 1);
     hp_ = std::clamp(snapshot.hp, 0, max_hp_);
@@ -184,7 +188,7 @@ AvatarRuntimeState Avatar::capture_runtime() const noexcept {
 
 bool Avatar::restore_runtime(const AvatarRuntimeState& state) noexcept {
     if (state.entity_id != entity_id_) {
-        return false;  // 实体 ID 稳定跨迁移不变（D16）：错体播种拒收不改状态
+        return false;  // entity ID stays stable across migration (D16): reject seeding with a mismatched entity, leave state unchanged
     }
     max_hp_ = std::max(state.max_hp, 1);
     hp_ = std::clamp(state.hp, 0, max_hp_);

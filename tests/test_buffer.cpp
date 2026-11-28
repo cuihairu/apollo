@@ -1,6 +1,6 @@
 /**
  * @file test_buffer.cpp
- * @brief NetBuffer 单元测试
+ * @brief NetBuffer unit tests
  */
 
 #include "apollo/net/adapters/native_adapter.h"
@@ -11,7 +11,7 @@
 
 using namespace apollo::net::adapters;
 
-// 测试辅助宏
+// Test helper macro
 #define TEST_ASSERT(cond, msg) \
     do { \
         if (!(cond)) { \
@@ -20,10 +20,10 @@ using namespace apollo::net::adapters;
         } \
     } while (0)
 
-// ========== 测试用例 ==========
+// ========== Test cases ==========
 
 /**
- * @brief 测试缓冲区初始化
+ * @brief Test buffer initialization
  */
 bool test_buffer_init() {
     NetBuffer buffer;
@@ -35,18 +35,18 @@ bool test_buffer_init() {
 }
 
 /**
- * @brief 测试基本读写操作
+ * @brief Test basic read and write operations
  */
 bool test_buffer_read_write() {
     NetBuffer buffer;
     const char* data = "Hello, World!";
     size_t length = strlen(data);
 
-    // 写入数据
+    // Write data
     buffer.write(data, length);
     TEST_ASSERT(buffer.readableBytes() == length, "Readable after write");
 
-    // 读取数据
+    // Read data
     char readBuf[128];
     size_t readLen = buffer.read(readBuf, length);
     TEST_ASSERT(readLen == length, "Read length");
@@ -58,18 +58,18 @@ bool test_buffer_read_write() {
 }
 
 /**
- * @brief 测试环形缓冲区特性
+ * @brief Test ring-buffer behavior
  */
 bool test_buffer_wrap_around() {
-    NetBuffer buffer(32); // 小缓冲区
+    NetBuffer buffer(32); // Small buffer
 
     char readBuf[32];
 
-    // 第一次写入并读取
+    // First write and read
     buffer.write("AAAA", 4);
     buffer.read(readBuf, 4);
 
-    // 第二次写入，可能绕回
+    // Second write, possibly wrapping around
     buffer.write("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", 30);
 
     TEST_ASSERT(buffer.readableBytes() == 30, "Readable after wrap");
@@ -82,7 +82,7 @@ bool test_buffer_wrap_around() {
 }
 
 /**
- * @brief 测试 peek 操作
+ * @brief Test peek operation
  */
 bool test_buffer_peek() {
     NetBuffer buffer;
@@ -94,9 +94,9 @@ bool test_buffer_peek() {
     size_t peekLen = buffer.peek(peekBuf, 9);
     TEST_ASSERT(peekLen == 9, "Peek length");
     TEST_ASSERT(memcmp(peekBuf, data, 9) == 0, "Peek content");
-    TEST_ASSERT(buffer.readableBytes() == 9, "Readable after peek"); // peek 不移动指针
+    TEST_ASSERT(buffer.readableBytes() == 9, "Readable after peek"); // peek does not move the pointer
 
-    // 清空
+    // Clear
     buffer.skip(9);
     TEST_ASSERT(buffer.readableBytes() == 0, "Readable after skip");
 
@@ -105,7 +105,7 @@ bool test_buffer_peek() {
 }
 
 /**
- * @brief 测试 skip 操作
+ * @brief Test skip operation
  */
 bool test_buffer_skip() {
     NetBuffer buffer;
@@ -123,19 +123,19 @@ bool test_buffer_skip() {
 }
 
 /**
- * @brief 测试缓冲区扩容
+ * @brief Test buffer expansion
  */
 bool test_buffer_expand() {
     NetBuffer buffer(16);
 
-    // 写入超过初始大小
+    // Write more than the initial size
     std::string largeData(100, 'X');
     buffer.write(largeData.data(), 100);
 
     TEST_ASSERT(buffer.readableBytes() == 100, "Readable after expand");
     TEST_ASSERT(buffer.capacity() >= 100, "Capacity after expand");
 
-    // 验证内容
+    // Verify content
     std::vector<char> readBuf(100);
     buffer.read(readBuf.data(), 100);
     TEST_ASSERT(memcmp(readBuf.data(), largeData.data(), 100) == 0, "Expanded content");
@@ -145,16 +145,16 @@ bool test_buffer_expand() {
 }
 
 /**
- * @brief 测试最大大小限制
+ * @brief Test maximum size limit
  */
 bool test_buffer_max_size() {
     NetBuffer buffer;
 
-    // 尝试写入超过最大限制的数据
+    // Try to write more data than the maximum limit
     std::string largeData(NetBuffer::MAX_SIZE * 2, 'X');
     buffer.write(largeData.data(), largeData.size());
 
-    // 应该被限制在最大大小附近
+    // Should be capped near the maximum size
     size_t readable = buffer.readableBytes();
     TEST_ASSERT(readable <= NetBuffer::MAX_SIZE, "Max size limit");
 
@@ -163,13 +163,13 @@ bool test_buffer_max_size() {
 }
 
 /**
- * @brief 测试 reset 操作
+ * @brief Test reset operation
  */
 bool test_buffer_reset() {
     NetBuffer buffer;
 
     buffer.write("data", 4);
-    buffer.skip(2); // 移动读指针
+    buffer.skip(2); // Move the read pointer
     buffer.reset();
 
     TEST_ASSERT(buffer.readableBytes() == 0, "Readable after reset");
@@ -180,19 +180,19 @@ bool test_buffer_reset() {
 }
 
 /**
- * @brief 测试多次写入和读取
+ * @brief Test multiple writes and reads
  */
 bool test_buffer_multiple_operations() {
     NetBuffer buffer;
 
-    // 多次写入
+    // Multiple writes
     buffer.write("Hello", 5);
     buffer.write(" ", 1);
     buffer.write("World", 5);
 
     TEST_ASSERT(buffer.readableBytes() == 11, "Total readable");
 
-    // 多次读取
+    // Multiple reads
     char buf[16];
     buffer.read(buf, 5);
     TEST_ASSERT(memcmp(buf, "Hello", 5) == 0, "First read");
@@ -210,21 +210,21 @@ bool test_buffer_multiple_operations() {
 }
 
 /**
- * @brief 测试边界条件
+ * @brief Test boundary conditions
  */
 bool test_buffer_edge_cases() {
     NetBuffer buffer;
 
-    // 空读取
+    // Empty read
     char buf[16];
     size_t readLen = buffer.read(buf, 16);
     TEST_ASSERT(readLen == 0, "Read from empty");
 
-    // 写入空数据
+    // Write empty data
     buffer.write("", 0);
     TEST_ASSERT(buffer.readableBytes() == 0, "Write empty");
 
-    // 单字节
+    // Single byte
     buffer.write("X", 1);
     TEST_ASSERT(buffer.readableBytes() == 1, "Single byte write");
     buffer.read(buf, 1);
@@ -234,7 +234,7 @@ bool test_buffer_edge_cases() {
     return true;
 }
 
-// ========== 测试运行器 ==========
+// ========== Test runner ==========
 
 int main() {
     std::cout << "=== NetBuffer Unit Tests ===" << std::endl;
@@ -249,7 +249,7 @@ int main() {
         if (test()) passed++;
     };
 
-    // 运行所有测试
+    // Run all tests
     run("test_buffer_init", test_buffer_init);
     run("test_buffer_read_write", test_buffer_read_write);
     run("test_buffer_wrap_around", test_buffer_wrap_around);

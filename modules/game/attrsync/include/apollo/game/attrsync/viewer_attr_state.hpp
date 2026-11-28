@@ -1,11 +1,12 @@
 #pragma once
 //
-// ViewerAttrState — per-viewer 属性同步水位（attribute-sync §3.1）。
+// ViewerAttrState — per-viewer attribute-sync watermark (attribute-sync §3.1).
 //
-// 每个 (viewer, entity) 二元组维护 acked_seq：客户端已确认收到的实体 seq。
-// delta = history[(acked_seq, world_seq]]，快照切换判定依据。
+// Each (viewer, entity) pair maintains acked_seq: the entity seq the client has
+// confirmed receiving. delta = history[(acked_seq, world_seq]] — the basis for
+// deciding snapshot switchover.
 //
-// 单写者约定：归 scene 线程，无内锁。
+// Single-writer contract: owned by the scene thread, no internal locking.
 //
 
 #include <cstdint>
@@ -15,19 +16,19 @@ namespace apollo::game::attrsync {
 
 class ViewerAttrState {
 public:
-    // 设置某 viewer 对某实体的 acked_seq
+    // Set a viewer's acked_seq for an entity
     void set_acked(std::uint64_t entity_id, std::uint64_t seq);
 
-    // 获取 acked_seq（未设置返回 0）
+    // Get acked_seq (returns 0 if unset)
     [[nodiscard]] std::uint64_t acked_seq(std::uint64_t entity_id) const;
 
-    // 移除某实体的记录
+    // Remove an entity's record
     void remove(std::uint64_t entity_id);
 
-    // 该实体是否已登记（在册即视为在视野，set_acked(0) 也算登记）
+    // Whether the entity is registered (registered counts as in view; set_acked(0) also registers)
     [[nodiscard]] bool tracked(std::uint64_t entity_id) const;
 
-    // 在册实体数
+    // Number of registered entities
     [[nodiscard]] std::size_t size() const noexcept { return acked_.size(); }
 
 private:

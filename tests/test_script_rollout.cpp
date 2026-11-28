@@ -1,9 +1,12 @@
-// §3.2 Phase A 工程面投递编排：一次预备（独立预备沙盒）→ 多目标（per 场景
-// 线程 Scene×ScriptRuntime）分步投递 → Phase C 观察判定 → 全量推广/回滚。
-// pending_* 队列即宿主拆投面（把每步投进对应目标场景线程任务队列，§7.1
-// attach 同型）；本测试单线程直驱 = 该路径的同步形态。
+// §3.2 Phase A engineering-face delivery orchestration: one prepare (in a
+// separate prepare sandbox) → staged delivery to multiple targets (one
+// Scene×ScriptRuntime per scene thread) → Phase C observation and verdict →
+// full rollout or rollback. The pending_* queues are the host's staged
+// delivery face (each step is queued onto the matching target scene thread,
+// same shape as §7.1 attach); this test drives them directly on one thread,
+// i.e. the synchronous form of that path.
 
-#include "apollo/script/lua_bytecode_cache.hpp"  // fnv1a64 / to_hex（e2e manifest）
+#include "apollo/script/lua_bytecode_cache.hpp"  // fnv1a64 / to_hex (e2e manifest)
 #include "apollo/script/module_canary.hpp"
 #include "apollo/script/module_rollout.hpp"
 #include "apollo/script/patch_loader.hpp"
@@ -44,8 +47,10 @@ const char* kGood =
 const char* kBadOnTick =
     "return { onTick = function() error('boom') end, smoke = function() return true end }";
 
-// 目标集群：N 个独立 runtime（Scene×ScriptRuntime 桥后形态——一场景线程一状态）。
-// 各 runtime 同配置批量建（target 指针指向这些实例，禁建后替换）。
+// Target fleet: N independent runtimes (post-Scene×ScriptRuntime bridge
+// shape — one state per scene thread). All runtimes are built in bulk with
+// the same config (target pointers refer to these instances; replacing them
+// after construction is forbidden).
 struct Fleet {
     std::vector<std::unique_ptr<ScriptRuntime>> rt;
     std::vector<RolloutTarget> targets;
@@ -61,8 +66,9 @@ struct Fleet {
     }
 };
 
-// 驱动一帧观察：仅灰度目标推 tick + 驱 handler（owning 线程动作，宿主喂
-// runtime tick 的同型镜像），随后逐灰度目标推进观察窗。
+// Drive one frame of observation: only canary targets get a tick advance +
+// handler drive (an owning-thread action, mirroring how the host feeds a
+// runtime tick), then advance the observation window for each canary target.
 void frame(ModuleRollout& r, Fleet& f, const std::string& module) {
     for (const auto& s : r.statuses()) {
         if (!s.canary) continue;
@@ -87,10 +93,10 @@ protected:
 
 }  // namespace
 
-// ── 主回路 ──────────────────────────────────────────────
+// ── Main loop ───────────────────────────────────────────
 
 TEST_F(Rollout, HealthyCanaryPromotesRest) {
-    Fleet f(4);  // s0/s1 灰度；s2/s3 待推广
+    Fleet f(4);  // s0/s1 canary; s2/s3 awaiting promotion
     for (auto& rt : f.rt) ASSERT_TRUE(rt->swap_module({"math", 1, {}}, kGood));
     ModuleRollout r(f.targets, rollout_config());
     EXPECT_TRUE(r.prepare({mod("math", 2, {}, kGood)}, {"s0", "s1"},
@@ -99,15 +105,15 @@ TEST_F(Rollout, HealthyCanaryPromotesRest) {
     EXPECT_EQ(r.pending_canary().size(), 2u);
 
     r.commit_target("s0");
-    EXPECT_EQ(r.state(), RolloutState::kCanaryPending);  // 余灰度目标未投
+    EXPECT_EQ(r.state(), RolloutState::kCanaryPending);  // remaining canary targets not yet delivered
     for (const auto& k : r.pending_canary()) r.commit_target(k);
     EXPECT_EQ(r.state(), RolloutState::kObserving);
     EXPECT_EQ(f.at(0).module_version("math"), 2u);
     EXPECT_EQ(f.at(1).module_version("math"), 2u);
-    EXPECT_EQ(f.at(2).module_version("math"), 1u);  // 判定前全量目标不动
+    EXPECT_EQ(f.at(2).module_version("math"), 1u);  // full-traffic targets untouched before the verdict
 
     for (int i = 0; i < 4; ++i) frame(r, f, "math");
-    EXPECT_EQ(r.state(), RolloutState::kObserving);  // 窗 5 拍未满
+    EXPECT_EQ(r.state(), RolloutState::kObserving);  // 5-beat window not yet full
     frame(r, f, "math");
     EXPECT_EQ(r.state(), RolloutState::kPromoting);
     EXPECT_EQ(r.pending_promote().size(), 2u);
@@ -120,7 +126,7 @@ TEST_F(Rollout, HealthyCanaryPromotesRest) {
 }
 
 TEST_F(Rollout, UnhealthyCanaryFailsFastAndRollsBack) {
-    Fleet f(2);  // s0 灰度；s1 全量（判坏后不得被触碰）
+    Fleet f(2);  // s0 canary; s1 full traffic (must not be touched if the verdict is bad)
     for (auto& rt : f.rt) ASSERT_TRUE(rt->swap_module({"math", 1, {}}, kGood));
     ModuleRollout r(f.targets, rollout_config());
     ASSERT_TRUE(r.prepare({mod("math", 2, {}, kBadOnTick)}, {"s0"},
@@ -129,25 +135,26 @@ TEST_F(Rollout, UnhealthyCanaryFailsFastAndRollsBack) {
     ASSERT_EQ(r.state(), RolloutState::kObserving);
     ASSERT_EQ(f.at(0).module_version("math"), 2u);
 
-    frame(r, f, "math");  // v2 onTick error → 归因 fault → 超阈（0）早失败
+    frame(r, f, "math");  // v2 onTick error → attributed fault → early failure past the threshold (0)
     EXPECT_EQ(r.state(), RolloutState::kRollingBack);
     EXPECT_EQ(r.pending_rollback(), std::vector<std::string>({"s0"}));
     for (const auto& k : r.pending_rollback()) r.rollback_target(k);
 
     EXPECT_EQ(r.state(), RolloutState::kRolledBack);
-    EXPECT_EQ(f.at(0).module_version("math"), 1u);  // 灰度目标回灰度前
-    EXPECT_EQ(f.at(1).module_version("math"), 1u);  // 全量目标未被触碰
+    EXPECT_EQ(f.at(0).module_version("math"), 1u);  // canary target back to its pre-canary version
+    EXPECT_EQ(f.at(1).module_version("math"), 1u);  // full-traffic target never touched
     const auto st = r.statuses();
     ASSERT_EQ(st.size(), 2u);
     EXPECT_EQ(st[0].rolled_back, true);
-    EXPECT_GE(st[0].window_faults, 1u);  // 观察面：窗内归因 fault 入账
+    EXPECT_GE(st[0].window_faults, 1u);  // observation face: in-window attributed fault recorded
     EXPECT_FALSE(st[1].committed);
-    EXPECT_TRUE(st[1].errors.empty());  // 未投递目标无错误行
+    EXPECT_TRUE(st[1].errors.empty());  // no error line for undelivered targets
 }
 
 TEST_F(Rollout, DepsCommittedInTopologicalOrder) {
     Fleet f(2);
-    // 输入序故意逆拓扑：app（依赖 base）在前——编排须先备后投依赖方。
+    // Input order is deliberately reverse-topological: app (depends on base)
+// comes first — orchestration must prepare and deliver dependencies first.
     const std::vector<RolloutModule> set = {
         mod("app", 2, {"base"}, kGood),
         mod("base", 2, {}, kGood),
@@ -155,7 +162,8 @@ TEST_F(Rollout, DepsCommittedInTopologicalOrder) {
     ModuleRollout r(f.targets, rollout_config());
     EXPECT_TRUE(r.prepare(set, {"s0"}, CanaryParams{2, 0}));
     for (const auto& k : r.pending_canary()) r.commit_target(k);
-    // 逆序 commit 会让 app 因缺 base 拒载 → 判坏回滚；此处须观察相位存活。
+    // Committing in reverse order would make app fail to load for want of base →
+// bad verdict and rollback; the phase must still be alive here.
     ASSERT_EQ(r.state(), RolloutState::kObserving);
     EXPECT_EQ(f.at(0).module_version("base"), 2u);
     EXPECT_EQ(f.at(0).module_version("app"), 2u);
@@ -169,7 +177,7 @@ TEST_F(Rollout, DepsCommittedInTopologicalOrder) {
     EXPECT_TRUE(r.errors().empty());
 }
 
-// ── 预备/装载失败面 ─────────────────────────────────────
+// ── Prepare/load failure face ───────────────────────────
 
 TEST_F(Rollout, PrepareFailureDeliversNothing) {
     Fleet f(2);
@@ -185,14 +193,14 @@ TEST_F(Rollout, PrepareFailureDeliversNothing) {
 TEST_F(Rollout, InvalidArgumentsRefusedWithoutDelivery) {
     Fleet f(2);
     ModuleRollout r(f.targets, rollout_config());
-    EXPECT_FALSE(r.prepare({}, {"s0"}, CanaryParams{5, 0}));  // 空模块集
-    EXPECT_FALSE(r.prepare({mod("m", 1, {}, kGood)}, {}, CanaryParams{5, 0}));  // 空灰度集
+    EXPECT_FALSE(r.prepare({}, {"s0"}, CanaryParams{5, 0}));  // empty module set
+    EXPECT_FALSE(r.prepare({mod("m", 1, {}, kGood)}, {}, CanaryParams{5, 0}));  // empty canary set
     EXPECT_FALSE(r.prepare({mod("m", 1, {}, kGood)}, {"ghost"},
-                           CanaryParams{5, 0}));  // 未知灰度键
+                           CanaryParams{5, 0}));  // unknown canary key
     EXPECT_FALSE(r.prepare({mod("m", 1, {}, kGood), mod("m", 2, {}, kGood)},
-                           {"s0"}, CanaryParams{5, 0}));  // 重名
+                           {"s0"}, CanaryParams{5, 0}));  // duplicate name
     EXPECT_FALSE(r.prepare({mod("a", 1, {"b"}, kGood), mod("b", 1, {"a"}, kGood)},
-                           {"s0"}, CanaryParams{5, 0}));  // 依赖环
+                           {"s0"}, CanaryParams{5, 0}));  // dependency cycle
     EXPECT_EQ(r.state(), RolloutState::kFailed);
     EXPECT_FALSE(r.errors().empty());
     for (auto& rt : f.rt) EXPECT_TRUE(rt->active_modules().empty());
@@ -205,20 +213,21 @@ TEST_F(Rollout, NullRuntimeTargetRefused) {
     EXPECT_EQ(r.state(), RolloutState::kFailed);
 }
 
-// ── 多模块集与复用 ──────────────────────────────────────
+// ── Multi-module sets and reuse ─────────────────────────
 
 TEST_F(Rollout, FaultInAnySetModuleRollsBackWholeSet) {
-    Fleet f(1);  // 整集单灰度目标
+    Fleet f(1);  // whole set on a single canary target
     ASSERT_TRUE(f.at(0).swap_module({"base", 1, {}}, kGood));
     ASSERT_TRUE(f.at(0).swap_module({"app", 1, {"base"}}, kGood));
     ModuleRollout r(f.targets, rollout_config());
-    // 整集换 v2：base 健康、app 的 onTick 判坏——任一模块 fault 即整集回滚。
+    // Move the whole set to v2: base healthy, app's onTick judged bad — a fault
+// in any module rolls back the whole set.
     ASSERT_TRUE(r.prepare({mod("base", 2, {}, kGood),
                            mod("app", 2, {"base"}, kBadOnTick)},
                           {"s0"}, CanaryParams{600, 0}));
     for (const auto& k : r.pending_canary()) r.commit_target(k);
     ASSERT_EQ(r.state(), RolloutState::kObserving);
-    frame(r, f, "app");  // app 归因 fault → 早失败
+    frame(r, f, "app");  // attributed fault on app → early failure
     EXPECT_EQ(r.state(), RolloutState::kRollingBack);
     for (const auto& k : r.pending_rollback()) r.rollback_target(k);
     EXPECT_EQ(r.state(), RolloutState::kRolledBack);
@@ -229,8 +238,10 @@ TEST_F(Rollout, FaultInAnySetModuleRollsBackWholeSet) {
 TEST_F(Rollout, CanaryCommitFailureFailsRollout) {
     Fleet f(2);
     ModuleRollout r(f.targets, rollout_config());
-    // 第 1 轮：base 判坏回滚。预备面保留 base；两目标最终无活跃 base
-    // （s0 新装无冷冻区，rollback_module 拒动并记错误——既有面语义）。
+    // Round 1: base judged bad and rolled back. The prepare face keeps base;
+    // neither target ends up with an active base (s0 was freshly installed
+    // with no frozen zone, so rollback_module refuses and logs an error —
+    // established-face semantics).
     ASSERT_TRUE(r.prepare({mod("base", 1, {}, kBadOnTick)}, {"s0"},
                            CanaryParams{600, 0}));
     for (const auto& k : r.pending_canary()) r.commit_target(k);
@@ -240,9 +251,11 @@ TEST_F(Rollout, CanaryCommitFailureFailsRollout) {
     for (const auto& k : r.pending_rollback()) r.rollback_target(k);
     ASSERT_EQ(r.state(), RolloutState::kRolledBack);
 
-    // 第 2 轮（同编排器复用；预备面已有 base）：app 依赖 base，灰度选 s1
-    // ——s1 无 base → commit 拒载（missing dependency）→ 灰度面装载失败
-    // = 判坏，转回滚相位（无可回滚面亦须走完相位）。
+    // Round 2 (same orchestrator reused; the prepare face already has base):
+    // app depends on base, canary target s1 — s1 has no base → commit refuses
+    // to load (missing dependency) → canary-face load failure = bad verdict,
+    // moving to the rollback phase (the phase must run to completion even
+    // with nothing to roll back).
     EXPECT_TRUE(r.prepare({mod("app", 1, {"base"}, kGood)}, {"s1"},
                           CanaryParams{5, 0}));
     EXPECT_EQ(r.state(), RolloutState::kCanaryPending);
@@ -254,13 +267,14 @@ TEST_F(Rollout, CanaryCommitFailureFailsRollout) {
     EXPECT_EQ(f.at(1).module_version("app"), 0u);
     const auto st = r.statuses();
     ASSERT_EQ(st.size(), 2u);
-    EXPECT_FALSE(st[1].errors.empty());  // 缺依赖错误行进 statuses 面
+    EXPECT_FALSE(st[1].errors.empty());  // missing-dependency error line reaches the statuses face
 }
 
 TEST_F(Rollout, PromoteFailureRecordedPerTarget) {
     Fleet f(2);
     ModuleRollout r(f.targets, rollout_config());
-    // 第 1 轮：base 判坏回滚 → s0 留 base（新装无冷冻区），s1 从未装。
+    // Round 1: base judged bad and rolled back → s0 keeps base (fresh install,
+// no frozen zone), s1 never installed it.
     ASSERT_TRUE(r.prepare({mod("base", 1, {}, kBadOnTick)}, {"s0"},
                            CanaryParams{600, 0}));
     for (const auto& k : r.pending_canary()) r.commit_target(k);
@@ -270,8 +284,9 @@ TEST_F(Rollout, PromoteFailureRecordedPerTarget) {
     for (const auto& k : r.pending_rollback()) r.rollback_target(k);
     ASSERT_EQ(r.state(), RolloutState::kRolledBack);
 
-    // 第 2 轮：app 依赖 base，灰度 s0（有 base）健康 → 判好进入推广相位；
-    // s1 无 base → 推广 commit 拒载（per-target 错误，不改 verdict）。
+    // Round 2: app depends on base; canary s0 (has base) is healthy → good
+    // verdict, entering the promotion phase; s1 has no base → promotion
+    // commit refuses to load (per-target error, verdict unchanged).
     ASSERT_TRUE(r.prepare({mod("app", 1, {"base"}, kGood)}, {"s0"},
                            CanaryParams{3, 0}));
     for (const auto& k : r.pending_canary()) r.commit_target(k);
@@ -279,23 +294,23 @@ TEST_F(Rollout, PromoteFailureRecordedPerTarget) {
     for (int i = 0; i < 3; ++i) frame(r, f, "app");
     ASSERT_EQ(r.state(), RolloutState::kPromoting);
     for (const auto& k : r.pending_promote()) r.commit_target(k);
-    EXPECT_EQ(r.state(), RolloutState::kPromoted);  // 判好结论不改
+    EXPECT_EQ(r.state(), RolloutState::kPromoted);  // good verdict unchanged
     EXPECT_EQ(f.at(0).module_version("app"), 1u);
     EXPECT_EQ(f.at(1).module_version("app"), 0u);
     const auto st = r.statuses();
     ASSERT_EQ(st.size(), 2u);
     EXPECT_TRUE(st[0].errors.empty());
-    EXPECT_FALSE(st[1].errors.empty());  // s1 缺依赖，重试面交宿主
+    EXPECT_FALSE(st[1].errors.empty());  // s1 lacks a dependency; retry face handed to the host
 }
 
-// ── 持久化纪律（§3.2 回滚要持久化 current 版本指针） ────────
+// ── Persistence discipline (§3.2: rollback must persist the current version pointer) ──
 
 TEST_F(Rollout, RollbackRewindsPersistedCurrentPointer) {
     const std::string store = (dir_ / "current_versions").string();
     ScriptConfig cfg = rollout_config();
     cfg.version_store_path = store;
     Fleet f(1, cfg);
-    ASSERT_TRUE(f.at(0).swap_module({"math", 1, {}}, kGood));  // 指针落 v1
+    ASSERT_TRUE(f.at(0).swap_module({"math", 1, {}}, kGood));  // pointer lands on v1
     ModuleRollout r(f.targets, rollout_config());
     ASSERT_TRUE(r.prepare({mod("math", 2, {}, kBadOnTick)}, {"s0"},
                            CanaryParams{600, 0}));
@@ -305,11 +320,12 @@ TEST_F(Rollout, RollbackRewindsPersistedCurrentPointer) {
     ASSERT_EQ(r.state(), RolloutState::kRollingBack);
     for (const auto& k : r.pending_rollback()) r.rollback_target(k);
     ASSERT_EQ(r.state(), RolloutState::kRolledBack);
-    // 回滚即把「最新已知健康版本」改回 v1——崩溃循环防护纪律在投递编排层落点。
+    // Rollback rewinds the "latest known healthy version" to v1 — the
+// crash-loop protection discipline lands at the delivery-orchestration layer.
     EXPECT_EQ(f.at(0).current_version_manifest().at("math"), 1u);
 }
 
-// ── 端到端：patch 目录 → 编排（Phase A 工程面 1+2 步合成） ──
+// ── End to end: patch directory → orchestration (Phase A engineering steps 1+2 combined) ──
 
 TEST_F(Rollout, EndToEndFromPatchDirectory) {
     const std::string src =
@@ -329,7 +345,7 @@ TEST_F(Rollout, EndToEndFromPatchDirectory) {
     ASSERT_TRUE(loaded.errors.empty())
         << (loaded.errors.empty() ? "" : loaded.errors.front());
     ASSERT_EQ(loaded.modules.size(), 1u);
-    EXPECT_TRUE(loaded.modules[0].bytecode.empty());  // 无 luac = 纯源码回退
+    EXPECT_TRUE(loaded.modules[0].bytecode.empty());  // no luac = source-only fallback
 
     Fleet f(2);
     ModuleRollout r(f.targets, rollout_config());
@@ -346,13 +362,13 @@ TEST_F(Rollout, EndToEndFromPatchDirectory) {
     for (std::size_t i = 0; i < 2; ++i) EXPECT_EQ(f.at(i).module_version("math"), 2u);
 }
 
-// ── 相位纪律 ───────────────────────────────────────────
+// ── Phase discipline ───────────────────────────────────
 
 TEST_F(Rollout, StepsOutOfPhaseAreInert) {
     Fleet f(2);
     ModuleRollout r(f.targets, rollout_config());
     EXPECT_EQ(r.state(), RolloutState::kIdle);
-    r.observe_target("s0");  // 未预备：观察空转
+    r.observe_target("s0");  // not prepared: observation is a no-op
     EXPECT_EQ(r.state(), RolloutState::kIdle);
     r.commit_target("s0");
     r.rollback_target("s0");
@@ -360,17 +376,17 @@ TEST_F(Rollout, StepsOutOfPhaseAreInert) {
 
     ASSERT_TRUE(r.prepare({mod("math", 1, {}, kGood)}, {"s0"},
                           CanaryParams{1, 0}));
-    r.observe_target("s1");  // 非灰度目标：空转
+    r.observe_target("s1");  // non-canary target: no-op
     for (const auto& k : r.pending_canary()) r.commit_target(k);
     ASSERT_EQ(r.state(), RolloutState::kObserving);
     frame(r, f, "math");
     EXPECT_EQ(r.state(), RolloutState::kPromoting);
-    r.observe_target("s0");  // 推广相位：观察空转
-    r.commit_target("s0");   // 非推广目标：空转
+    r.observe_target("s0");  // promotion phase: observation is a no-op
+    r.commit_target("s0");   // non-promotion target: no-op
     for (const auto& k : r.pending_promote()) r.commit_target(k);
     ASSERT_EQ(r.state(), RolloutState::kPromoted);
-    frame(r, f, "math");           // 终态后驱动：空转
-    r.rollback_target("s0");      // 终态后回滚：空转
+    frame(r, f, "math");           // drive after terminal state: no-op
+    r.rollback_target("s0");      // rollback after terminal state: no-op
     EXPECT_EQ(r.state(), RolloutState::kPromoted);
     for (std::size_t i = 0; i < 2; ++i) EXPECT_EQ(f.at(i).module_version("math"), 1u);
 }

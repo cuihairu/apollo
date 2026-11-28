@@ -7,8 +7,9 @@ namespace apollo::game::session {
 
 namespace {
 
-// 定长小端序读写原语（与 net/discovery wire 同纪律：逐字段编码不 memcpy
-// 结构体，防对齐/端序漂移）
+// Fixed-width little-endian read/write primitives (same discipline as the
+// net/discovery wire: encode field by field, never memcpy a struct, to
+// prevent alignment/endian drift)
 void put_u16(std::uint8_t* p, std::uint16_t v) noexcept {
     p[0] = static_cast<std::uint8_t>(v & 0xFF);
     p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
@@ -101,7 +102,7 @@ constexpr std::size_t kDeltaSize = kDirectoryWireHeaderSize + kDeltaBodySize;  /
 
 } // namespace
 
-// ---- 编解码 ----
+// ---- encode/decode ----
 
 std::size_t encode_delta(const DirectoryDeltaBody& body, std::uint8_t* buf,
                          std::size_t cap) {
@@ -125,7 +126,7 @@ bool decode_delta(const std::uint8_t* data, std::size_t len,
     out.seq = get_u32(data + 8);
     const auto raw_kind = data[12];
     if (raw_kind > static_cast<std::uint8_t>(PlayerDirectory::Event::Kind::SessionKicked)) {
-        return false;  // event_kind 越界整包丢
+        return false;  // event_kind out of range: drop the whole packet
     }
     out.event_kind = static_cast<PlayerDirectory::Event::Kind>(raw_kind);
     out.reason = get_u32(data + 13);
@@ -180,7 +181,8 @@ bool decode_snapshot_part(const std::uint8_t* data, std::size_t len,
     if (count > kMaxSnapshotPartEntries ||
         len != kDirectoryWireHeaderSize + 14 +
                    static_cast<std::size_t>(count) * kDirectoryEntryWireSize) {
-        return false;  // 条目数越界 / 长度与声明不符整包丢
+        return false;  // entry count over the cap / length disagrees with the
+                       // declaration: drop the whole packet
     }
     out.snapshot_id = get_u32(data + 8);
     out.total_parts = get_u16(data + 12);
@@ -217,8 +219,9 @@ void DirectoryPublisher::publish(const PlayerDirectory::Event& event) {
     e.session_id = event.binding.session_id;
     e.gateway_id = event.binding.gateway_id;
     e.zone_id = event.zone_id;
-    e.state = PlayerDirectory::EntryState::Online;  // Up 即 Online；Down/Kicked
-                                                    // 走 erase，状态列不入增量
+    e.state = PlayerDirectory::EntryState::Online;  // Up means Online; Down/Kicked
+                                                    // go through erase, so state
+                                                    // columns are not in deltas
     e.assignment = event.assignment;
     std::uint8_t buf[kDeltaSize];
     const std::size_t len = encode_delta(body, buf, sizeof(buf));
@@ -236,7 +239,8 @@ std::size_t DirectoryPublisher::publish_snapshot(
     std::size_t total_parts =
         (authoritative.size() + kMaxSnapshotPartEntries - 1) / kMaxSnapshotPartEntries;
     if (total_parts == 0) {
-        total_parts = 1;  // 空表 = 一片空快照（镜像清空 + seq 基线同步）
+        total_parts = 1;  // empty table = one empty snapshot part (mirror
+                          // cleared + seq baseline synchronized)
     }
     std::size_t sent = 0;
     for (std::size_t part = 0; part < total_parts; ++part) {
@@ -274,7 +278,8 @@ void DirectoryMirror::enter_stale() {
         if (!request_inflight_) {
             request_inflight_ = true;
             if (requester_) {
-                requester_();  // 每轮断档请求一次（快照到货复位）
+                requester_();  // one request per gap episode (reset on
+                               // snapshot arrival)
             }
         }
     }
@@ -285,7 +290,8 @@ void DirectoryMirror::on_datagram(const std::uint8_t* data, std::size_t len) {
         return;
     }
     if (is_snapshot_request(data, len)) {
-        return;  // 请求面只对 owner 有意义，消费侧静默丢
+        return;  // the request face only matters to the owner; silently
+                 // dropped on the consumer side
     }
     if (data[6] == static_cast<std::uint8_t>(DirectoryWireKind::Delta)) {
         DirectoryDeltaBody body;
@@ -303,13 +309,15 @@ void DirectoryMirror::on_datagram(const std::uint8_t* data, std::size_t len) {
 }
 
 void DirectoryMirror::apply_delta(const DirectoryDeltaBody& body) {
-    // seq 续传纪律（§7）：连续即应用；重复/迟到丢；断档 stale 等快照。
-    // 首包以到包 seq 为基线（晚加入投影由周期快照收敛——骨架口径）。
+    // seq continuation discipline (§7): contiguous -> apply; duplicate/late
+    // -> drop; gap -> stale and wait for a snapshot. The first packet sets
+    // its seq as the baseline (a late-join projection converges by periodic
+    // snapshot -- the skeleton contract).
     if (!has_seq_) {
         last_seq_ = body.seq;
         has_seq_ = true;
     } else if (body.seq <= last_seq_) {
-        return;  // 重复/迟到（set 语义天然幂等，直接丢）
+        return;  // duplicate/late (set semantics are naturally idempotent: drop)
     } else if (body.seq != last_seq_ + 1) {
         enter_stale();
         return;
@@ -318,8 +326,10 @@ void DirectoryMirror::apply_delta(const DirectoryDeltaBody& body) {
 
     switch (body.event_kind) {
     case PlayerDirectory::Event::Kind::SessionUp:
-        entries_[body.entry.player_id] = body.entry;  // 权威行覆盖（顶号流 =
-                                                      // Kicked erase + Up 写入）
+        entries_[body.entry.player_id] = body.entry;  // authoritative row
+                                                      // overwrite (takeover
+                                                      // stream = Kicked erase
+                                                      // + Up write)
         break;
     case PlayerDirectory::Event::Kind::SessionDown:
     case PlayerDirectory::Event::Kind::SessionKicked:
@@ -328,7 +338,7 @@ void DirectoryMirror::apply_delta(const DirectoryDeltaBody& body) {
     case PlayerDirectory::Event::Kind::SessionMoved: {
         auto it = entries_.find(body.entry.player_id);
         if (it != entries_.end()) {
-            it->second.assignment = body.entry.assignment;  // 只动定位列
+            it->second.assignment = body.entry.assignment;  // location columns only
         }
         break;
     }
@@ -336,8 +346,10 @@ void DirectoryMirror::apply_delta(const DirectoryDeltaBody& body) {
 }
 
 void DirectoryMirror::apply_snapshot_part(const DirectorySnapshotPart& part) {
-    // 分片重组：严格按 part_index 升序收（同 snapshot_id）；乱序/换 id 即
-    // 重启重组（丢完整个快照——下一周期快照再来，不拼半套）
+    // Fragment reassembly: accept strictly ascending part_index for the same
+    // snapshot_id; out-of-order / id change restarts reassembly (drop the
+    // whole snapshot -- the next periodic snapshot arrives; never splice a
+    // half set)
     if (part.total_parts == 0 || part.part_index >= part.total_parts) {
         return;
     }
@@ -350,7 +362,8 @@ void DirectoryMirror::apply_snapshot_part(const DirectorySnapshotPart& part) {
         }
     } else if (assembling_snapshot_id_ != part.snapshot_id ||
                next_part_index_ != part.part_index) {
-        return;  // 乱序/换 id：非起始片无处挂靠，丢弃
+        return;  // out-of-order / id change: a non-initial part has nowhere
+                 // to attach, drop
     }
     assembled_entries_.insert(assembled_entries_.end(), part.entries.begin(),
                               part.entries.end());
@@ -360,7 +373,8 @@ void DirectoryMirror::apply_snapshot_part(const DirectorySnapshotPart& part) {
         return;
     }
 
-    // 重组完成：快照为权威态全量重置（§2 对账失配走快照重置的标准路径）
+    // Reassembly complete: the snapshot fully resets authoritative state
+    // (§2 discrepancy handling takes the standard snapshot-reset path)
     entries_.clear();
     for (const auto& e : assembled_entries_) {
         entries_[e.player_id] = e;

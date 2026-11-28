@@ -1,12 +1,12 @@
-// world 管理端角色解析单测（L104 收口片一）：
-//   1. 缺省/无参数 = manager（管理端缺省）；
-//   2. --role manager 与 --role=manager 两形态受理；
-//   3. --role cell / --role=cell 显式拒绝并指引 cellServer（不再双角色委托）；
-//   4. 未知角色显式拒绝（不静默回退）；
-//   5. 缺值（末位 --role / 后随选项）显式拒绝；
-//   6. 重复指定不叠加——cell 先到即失败，manager 重复仍受理；其余选项共存不干扰。
+// World management-role parsing unit test (L104 close-out slice 1):
+//   1. default/no args = manager (management-side default);
+//   2. both --role manager and --role=manager forms accepted;
+//   3. --role cell / --role=cell explicitly rejected with pointer to cellServer (no dual-role delegation anymore);
+//   4. unknown role explicitly rejected (no silent fallback);
+//   5. missing value (trailing --role / followed by another option) explicitly rejected;
+//   6. repeated specification doesn't stack -- cell first means immediate failure, repeated manager still accepted; coexistence with other options unaffected.
 //
-// 纯解析头直测，无网络无定时器。
+// Direct test of the pure parsing header, no network or timers.
 
 #include "world_app/role_options.hpp"
 

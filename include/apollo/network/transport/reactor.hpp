@@ -13,41 +13,41 @@
 
 namespace apollo::net {
 
-/// 事件回调函数
+/// Event callback function
 using EventCallback = std::function<void(socket_t sockfd, NetEventType events)>;
 
-/// 事件反应器 - 跨平台的IO多路复用封装
+/// Reactor - cross-platform IO multiplexing wrapper
 class Reactor {
 public:
     Reactor();
     virtual ~Reactor();
 
-    // 禁止拷贝
+    // No copy
     Reactor(const Reactor&) = delete;
     Reactor& operator=(const Reactor&) = delete;
 
-    /// 初始化反应器
+    /// Initialize the reactor
     virtual bool Initialize();
 
-    /// 关闭反应器
+    /// Shut down the reactor
     virtual void Shutdown();
 
-    /// 添加Socket监听
+    /// Add socket monitoring
     bool AddSocket(socket_t sockfd, NetEventType events, EventCallback callback);
 
-    /// 修改Socket监听事件
+    /// Modify socket monitoring events
     bool ModifySocket(socket_t sockfd, NetEventType events);
 
-    /// 移除Socket监听
+    /// Remove socket monitoring
     bool RemoveSocket(socket_t sockfd);
 
-    /// 事件循环（在独立线程中运行）
+    /// Event loop (runs on a dedicated thread)
     virtual bool EventLoop();
 
-    /// 停止事件循环
+    /// Stop the event loop
     virtual void Stop();
 
-    /// 是否运行中
+    /// Whether running
     bool IsRunning() const { return running_; }
 
 private:

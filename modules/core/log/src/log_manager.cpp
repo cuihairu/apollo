@@ -1,6 +1,6 @@
 /**
  * @file log_manager.cpp
- * @brief 日志管理器实现 (基于 spdlog)
+ * @brief Log manager implementation (based on spdlog)
  */
 
 #include "apollo/core/log/log_manager.h"
@@ -8,7 +8,7 @@
 
 #include <iostream>
 
-// 检测是否使用 spdlog
+// Detect whether spdlog is in use
 #ifdef SPDLOG_HEADER_ONLY
     #define APOLLO_USE_SPDLOG 1
 #elif defined(SPDLOG_COMPILED_LIB)
@@ -27,7 +27,7 @@ namespace core {
 namespace log {
 
 //==============================================================================
-// spdlog 日志级别转换
+// spdlog log level conversion
 //==============================================================================
 
 namespace {
@@ -45,7 +45,7 @@ namespace {
 }
 
 //==============================================================================
-// LogManager 实现 (spdlog 版本)
+// LogManager implementation (spdlog flavor)
 //==============================================================================
 
 LogManager& LogManager::instance() {
@@ -54,7 +54,8 @@ LogManager& LogManager::instance() {
 }
 
 void LogManager::initialize(const LogManagerConfig& config) {
-    // 进程标识注入（§5.1 proc= 键；与 initialized_ 无关，可在停机重入时更新）
+    // Process identity injection (§5.1 proc= key; independent of initialized_,
+    // and updatable on shutdown re-entry)
     if (!config.processIdentity.empty()) {
         LogContext::set_process(config.processIdentity);
     }
@@ -68,11 +69,11 @@ void LogManager::initialize(const LogManagerConfig& config) {
     defaultLevel_ = config.defaultLevel;
     defaultLoggerName_ = config.defaultLoggerName;
 
-    // 设置 spdlog 全局格式
+    // Set the spdlog global format
     spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [%s:%#] %v");
     spdlog::set_level(toSpdlogLevel(config.defaultLevel));
 
-    // 创建 sinks
+    // Create sinks
     std::vector<spdlog::sink_ptr> sinks;
 
     if (config.consoleEnabled) {
@@ -101,7 +102,7 @@ void LogManager::initialize(const LogManagerConfig& config) {
         spdlog::set_default_logger(default_logger);
     }
 
-    // 自动刷新（如果启用）
+    // Auto flush (when enabled)
     if (config.fileConfig.autoFlush) {
         spdlog::flush_on(spdlog::level::warn);
     }
@@ -177,12 +178,12 @@ void LogManager::flushAll() {
 }
 
 std::shared_ptr<IAppender> LogManager::createConsoleAppender(const ConsoleAppenderConfig& config) {
-    // spdlog 没有 Appender 概念，返回 nullptr
+    // spdlog has no Appender concept; return nullptr
     return nullptr;
 }
 
 std::shared_ptr<IAppender> LogManager::createFileAppender(const FileAppenderConfig& config) {
-    // spdlog 没有 Appender 概念，返回 nullptr
+    // spdlog has no Appender concept; return nullptr
     return nullptr;
 }
 
@@ -203,7 +204,7 @@ void LogManager::write(LogLevel level, std::string logger, std::string message) 
 
 #else // !APOLLO_USE_SPDLOG
 
-// 使用内置 Logger/Appender 实现
+// Use the built-in Logger/Appender implementation
 #include "apollo/core/log/logger.hpp"
 #include "apollo/core/log/console_appender.h"
 #include "apollo/core/log/file_appender.h"
@@ -219,7 +220,8 @@ LogManager& LogManager::instance() {
 }
 
 void LogManager::initialize(const LogManagerConfig& config) {
-    // 进程标识注入（§5.1 proc= 键；与 initialized_ 无关，可在停机重入时更新）
+    // Process identity injection (§5.1 proc= key; independent of initialized_,
+    // and updatable on shutdown re-entry)
     if (!config.processIdentity.empty()) {
         LogContext::set_process(config.processIdentity);
     }
@@ -241,8 +243,8 @@ void LogManager::initialize(const LogManagerConfig& config) {
         defaultLogger->addAppender(createFileAppender(config.fileConfig));
     }
     if (config.pushSink) {
-        // push 出口（L4）：后建 logger 经 createLogger 复制默认 appender 链，
-        // 推面随之全覆盖
+        // Push outlet (L4): loggers created later via createLogger copy the
+        // default appender chain, so the push surface is fully covered
         defaultLogger->addAppender(std::make_shared<PushAppender>(config.pushSink));
     }
 
@@ -369,7 +371,8 @@ namespace apollo {
 namespace core {
 namespace log {
 
-// ---- 收敛面（P0-6）：旧内存版四方法并入活实现 ----
+// ---- Convergence surface (P0-6): the four legacy in-memory methods folded
+// ---- into the live implementation ----
 void LogManager::set_console_enabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     console_mirror_ = enabled;

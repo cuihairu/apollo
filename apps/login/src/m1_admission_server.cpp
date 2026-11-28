@@ -16,10 +16,10 @@ namespace login {
 
 #if !defined(_WIN32)
 
-// 准入受理面真实现（POSIX）：InterServerLink passive 端点 + linkrpc
-// RpcServer。泵线程单写者——受理/应答全在泵拍（handler 链内），宿主
-// （LoginServer）只管 start/stop 生命周期。
-// 命名空间开在平台分支外——Windows 桩分支同属 login（m1_egress 同款）。
+// Admission intake face, real implementation (POSIX): InterServerLink passive endpoint + linkrpc
+// RpcServer. Single writer on the pump thread -- intake/reply all happen on the pump tick (inside the handler chain); the host
+// (LoginServer) only manages the start/stop lifecycle.
+// The namespace opens outside the platform branch -- the Windows stub branch is also under login (same as m1_egress).
 
 namespace {
 
@@ -42,7 +42,7 @@ public:
         route_table_ = std::make_unique<link::RouteTable>();
         if (!load_route_table(*route_table_)) {
             route_table_.reset();
-            return false;  // 装配错误显形（空路径/坏 JSON = 拒起，不带隐式回退）
+            return false;  // Assembly errors surface explicitly (empty path/bad JSON = refuse to start, no implicit fallback)
         }
 
         link::LinkManagerConfig mc;
@@ -52,7 +52,7 @@ public:
         manager_ = std::make_unique<link::LinkManager>(mc);
 
         link::EndpointConfig ep;
-        ep.name = "gateway";  // 对端 G-1 组件名（握手身份 = 其 Link self_name）
+        ep.name = "gateway";  // Peer G-1 component name (handshake identity = its Link self_name)
         ep.host = config_.host;
         ep.port = config_.port;
         ep.role = link::EndpointRole::kPassive;
@@ -62,16 +62,16 @@ public:
             return false;
         }
 
-        // 受理装配随 peer 上线（fan-out 面；重连 = 同名新链重新过此装配）。
+        // Intake assembly follows peer bring-up (fan-out face; reconnect = same-name new link re-runs this assembly).
         rpc_server_ = std::make_unique<apollo::net::linkrpc::RpcServer>();
         peer_up_.store(false, std::memory_order_release);
         manager_->on_down([this](const std::string&, link::LinkDownReason) {
-            peer_up_.store(false, std::memory_order_release);  // 泵线程单写者
+            peer_up_.store(false, std::memory_order_release);  // Single writer on the pump thread
         });
         manager_->set_peer_listener([this](link::InterServerLink& peer) {
-            peer_up_.store(true, std::memory_order_release);  // 链路 kUp（泵线程）
+            peer_up_.store(true, std::memory_order_release);  // Link kUp (pump thread)
             peer.dispatcher().set_route_table(route_table_.get());
-            peer.dispatcher().allow_domain("internal");  // RPC 信封族入闸
+            peer.dispatcher().allow_domain("internal");  // Admit the RPC envelope family through the gate
             rpc_server_->install(
                 peer, [this](const std::uint8_t* frame, std::size_t size) {
                     return handler_ ? handler_(frame, size) : std::vector<std::uint8_t>{};
@@ -95,8 +95,8 @@ public:
         if (pump_thread_.joinable()) {
             pump_thread_.join();
         }
-        // 先摘泵线程再拆链路（RpcServer/RpcClient 的 handler 悬垂面随
-        // 管理器析构一并消失）。
+        // Detach the pump thread before tearing down links (the dangling handler faces of RpcServer/RpcClient
+        // disappear along with the manager destructor).
         manager_.reset();
         rpc_server_.reset();
         route_table_.reset();
@@ -107,8 +107,8 @@ public:
     }
 
     bool peerConnected() const override {
-        // 泵线程经 on_up/on_down 维护的快照——跨线程直查 manager 链路表与
-        // 泵拍迁移/替换并发是无同步 UB（macOS Debug CI SEGFAULT 根因）。
+        // Snapshot maintained by the pump thread via on_up/on_down -- directly inspecting the manager link table across threads
+        // concurrent with pump-tick migration/replacement is unsynchronized UB (root cause of the macOS Debug CI SEGFAULT).
         return peer_up_.load(std::memory_order_acquire);
     }
 
@@ -145,7 +145,7 @@ private:
     std::unique_ptr<apollo::net::linkrpc::RpcServer> rpc_server_;
     std::thread pump_thread_;
     std::atomic<bool> running_{false};
-    std::atomic<bool> peer_up_{false};  // 泵线程单写者（on_up/on_down 快照）
+    std::atomic<bool> peer_up_{false};  // Single writer on the pump thread (on_up/on_down snapshot)
 };
 
 } // namespace
@@ -159,8 +159,8 @@ std::unique_ptr<M1AdmissionServer> makeM1AdmissionServer(M1AdmissionConfig confi
 
 std::unique_ptr<M1AdmissionServer> makeM1AdmissionServer(M1AdmissionConfig /*config*/,
                                                          M1AdmissionServer::Handler /*handler*/) {
-    // link TCP 底座不进本批（POSIX only）：Windows 退 null 桩（start false
-    // = 准入面关，LoginServer 装配面无 #if）。
+    // The link TCP substrate is not in this batch (POSIX only): Windows falls back to a null stub (start false
+    // = admission face off; LoginServer assembly face has no #if).
     class NullAdmissionServer final : public M1AdmissionServer {
     public:
         bool start() override { return false; }

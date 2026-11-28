@@ -18,11 +18,11 @@ using apollo::utils::PasswordHash;
 namespace login {
 namespace {
 
-// P4-4 批③换装缝（批⑤ nng 桩路径退役）：M1 面 = 唯一传输（全帧进出 +
-// corr 关联归 linkrpc）。面装配缺位/失败一律 throw → preparePlayerOnline
-// catch → 降级缝（桩时代同位：传输缺席/信封残缺 ≠ 会话事实）；仅响应
-// success=false 才真拒。
-constexpr std::uint32_t kM1BaseTimeoutMs = 500;  // 单调用同步等待上限
+// P4-4 batch-3 retrofit seam (batch-5 retires the nng stub path): the M1 face = the only transport (all frames in/out +
+// corr correlation belongs to linkrpc). Missing/failed face assembly always throws -> preparePlayerOnline
+// catches -> degradation seam (same spot as the stub era: transport absent / envelope incomplete != session fact); only a response with
+// success=false is a real rejection.
+constexpr std::uint32_t kM1BaseTimeoutMs = 500;  // Per-call synchronous wait upper bound
 
 template <typename Req, typename Resp>
 Resp callBaseRpc(M1BaseClient* m1, const Req& request, SessionID sessionId,
@@ -56,10 +56,10 @@ bool LoginServer::preparePlayerOnline(
     std::string& errorMessage
 ) {
     try {
-        // 布局代次 stamp（L120 拓扑生产者接线）：目录登记表持有 World 已提交
-        // 的 968 位置投影——按初始 (world, space) 查布局代次；无投影 = 0 未声明
-        //（首启/首次布局变更前，不幻值）。跨线程只读（registry 同 WorldApp
-        // 注册表口径：M1 泵线程写、查址线程读）。
+        // Layout generation stamp (L120 topology producer wiring): the directory registry holds World's committed
+        // 968 position projection -- look up the layout generation by the initial (world, space); no projection = 0 undeclared
+        // (before first start / first layout change; do not fabricate a value). Cross-thread read-only (registry same as the WorldApp
+        // registry contract: written by the M1 pump thread, read by the address-lookup thread).
         const auto topology_from_projection = [this]() -> std::uint64_t {
             if (positionProjectionRegistry_ == nullptr) {
                 return 0;
@@ -68,10 +68,10 @@ bool LoginServer::preparePlayerOnline(
                 config_.initialWorldId, config_.initialSpaceId);
             return proj != nullptr ? proj->topology_version : 0;
         };
-        // 位置路由水位 stamp（L120 路由版本生产者接线）：route_version = 968
-        // 投影的 assignment_version（归属版本水位，与 962 同源，World 分配者
-        // 产出）——旧投影拒已由 968 水位裁决承担，本域只携带水位（网关路由
-        // 缓存按此判陈旧）。无投影 = 0 未声明（不幻值；不沿用旧硬编码 1）。
+        // Position routing watermark stamp (L120 route-version producer wiring): route_version = 968
+        // projection's assignment_version (ownership version watermark, same source as 962, produced by the World allocator)
+        // -- rejecting stale projections is already handled by the 968 watermark verdict; this field only carries the watermark (the gateway route
+        // cache judges staleness by it). No projection = 0 undeclared (do not fabricate; do not reuse the old hardcoded 1).
         const auto route_version_from_projection = [this]() -> std::uint64_t {
             if (positionProjectionRegistry_ == nullptr) {
                 return 0;
@@ -80,10 +80,10 @@ bool LoginServer::preparePlayerOnline(
                 config_.initialWorldId, config_.initialSpaceId);
             return proj != nullptr ? proj->assignment_version : 0;
         };
-        // 归属 cell 的 M1 端点 stamp（L122 网关直连端点发现面）：目录登记表
-        // 持有 968 投影的归属 cell M1 监听端点（与 960 host/port 同源）——随
-        // 落点成行入 915，网关经 918 直连归属 cell。无投影 / cell 未声明监听
-        // = 空/0 未声明（不幻值；网关侧回落 World 中继）。
+        // Owning cell M1 endpoint stamp (L122 gateway direct-connect endpoint discovery face): the directory registry
+        // holds the owning cell M1 listen endpoint from the 968 projection (same source as 960 host/port) -- carried along
+        // with the landing row into 915, and the gateway connects directly to the owning cell via 918. No projection / cell has not declared a listen
+        // = empty/0 undeclared (do not fabricate; the gateway side falls back to the World relay).
         const auto cell_endpoint_from_projection =
             [this]() -> std::pair<std::string, std::uint32_t> {
                 if (positionProjectionRegistry_ == nullptr) {
@@ -116,7 +116,7 @@ bool LoginServer::preparePlayerOnline(
         bindReq.sessionId = sessionId;
         bindReq.gatewayId = 1;
         bindReq.gatewayAddr = gatewayUrl;
-        bindReq.sessionVersion = 1;  // 登录即新会话首绑（重绑代次随网关重连面）
+        bindReq.sessionVersion = 1;  // Login = first bind of a new session (rebind generation follows the gateway reconnect face)
 
         const auto bindResp =
             callBaseRpc<protocol::PlayerBindSessionRequest, protocol::PlayerBindSessionResponse>(
@@ -145,11 +145,11 @@ bool LoginServer::preparePlayerOnline(
             assignment.route_version = route_version_from_projection();
             assignment.topology_version = topology_from_projection();
             const auto cell_endpoint = cell_endpoint_from_projection();
-            assignment.cell_host = cell_endpoint.first;  // L122：端点域随落点成行
+            assignment.cell_host = cell_endpoint.first;  // L122: endpoint fields carried along with the landing row
             assignment.cell_port = cell_endpoint.second;
-            // D12 逐 Base 结算选路：登录实拨归属 Base 的 M1 端点随落点成行——
-            // cell 结算面据此逐玩家拨 958。面关（port 0）= 未声明（空/0 不幻
-            // 值），结算面按单 Base 配置兜底。
+            // D12 per-Base settlement routing: login actually dials the owning Base's M1 endpoint carried along with the landing row --
+            // the cell settlement face dials 958 per player based on this. Face off (port 0) = undeclared (empty/0 does not fabricate
+            // a value); the settlement face falls back to the single-Base config).
             assignment.base_host = config_.worldStoreM1Port != 0
                                        ? config_.worldStoreM1Host
                                        : std::string();
@@ -171,10 +171,10 @@ bool LoginServer::preparePlayerOnline(
         assignReq.routeVersion = route_version_from_projection();
         assignReq.topologyVersion = topology_from_projection();
         const auto cell_endpoint = cell_endpoint_from_projection();
-        assignReq.cellHost = cell_endpoint.first;  // L122：端点域随落点成行
+        assignReq.cellHost = cell_endpoint.first;  // L122: endpoint fields carried along with the landing row
         assignReq.cellPort = cell_endpoint.second;
-        // D12 逐 Base 结算选路：登录实拨归属 Base 的 M1 端点随落点成行（面关
-        // = 空/0 未声明，不幻值）。
+        // D12 per-Base settlement routing: login actually dials the owning Base's M1 endpoint carried along with the landing row (face off
+        // = empty/0 undeclared, do not fabricate).
         assignReq.baseHost = config_.worldStoreM1Port != 0
                                  ? config_.worldStoreM1Host
                                  : std::string();
@@ -196,7 +196,7 @@ bool LoginServer::preparePlayerOnline(
 
         return true;
     } catch (const std::exception& ex) {
-        // 未取得玩家数据和路由权威确认时，禁止签发可用的登录票据。
+        // Do not issue a usable login ticket until player data and routing are authoritatively confirmed.
         apollo::core::log::global_log_manager()
             .createLogger("login_server")
             ->warning("Player admission failed for player "

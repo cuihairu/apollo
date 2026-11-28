@@ -14,7 +14,7 @@ void append_varint(std::vector<std::uint8_t>& out, std::uint64_t value) {
     out.insert(out.end(), bytes.begin(), bytes.end());
 }
 
-// 单帧解码（游标式）；成功返回消耗字节数
+// Single-frame decode (cursor style); on success returns the number of bytes consumed
 std::optional<std::size_t> decode_frame_into(const std::vector<std::uint8_t>& data,
                                               std::size_t offset,
                                               AttrSyncFrame& out) {

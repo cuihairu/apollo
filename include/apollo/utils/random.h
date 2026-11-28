@@ -16,32 +16,32 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// Random - 随机数生成器
+// Random - random number generator
 //==============================================================================
 
 /**
- * @brief 随机数生成器
+ * @brief Random number generator
  *
- * 使用 PCG-XSH-RR 算法的高质量随机数生成器
- * 比 std::rand() 更快且质量更高
+ * High-quality generator using the PCG-XSH-RR algorithm.
+ * Faster and higher quality than std::rand()
  */
 class Random {
 public:
     /**
-     * @brief 构造函数
+     * @brief Constructor
      *
-     * @param seed 种子，0表示使用当前时间
+     * @param seed seed value; 0 means use the current time
      */
     explicit Random(uint64_t seed = 0) {
         state_ = (seed == 0) ? std::time(nullptr) : seed;
     }
 
-    // 禁止拷贝
+    // Copying forbidden
     Random(const Random&) = delete;
     Random& operator=(const Random&) = delete;
 
     /**
-     * @brief 生成随机数 [0, UINT64_MAX]
+     * @brief Random value in [0, UINT64_MAX]
      */
     uint64_t next() {
         uint64_t x = state_;
@@ -57,7 +57,7 @@ public:
     }
 
     /**
-     * @brief 生成随机数 [0, max)
+     * @brief Random value in [0, max)
      */
     uint64_t next(uint64_t max) {
         if (max == 0) {
@@ -67,7 +67,7 @@ public:
     }
 
     /**
-     * @brief 生成随机数 [min, max]
+     * @brief Random value in [min, max]
      */
     uint64_t next(uint64_t min, uint64_t max) {
         if (max <= min) {
@@ -77,42 +77,42 @@ public:
     }
 
     /**
-     * @brief 生成 32 位随机数
+     * @brief 32-bit random value
      */
     uint32_t nextUint32() {
         return static_cast<uint32_t>(next());
     }
 
     /**
-     * @brief 生成 16 位随机数
+     * @brief 16-bit random value
      */
     uint16_t nextUint16() {
         return static_cast<uint16_t>(next());
     }
 
     /**
-     * @brief 生成 8 位随机数
+     * @brief 8-bit random value
      */
     uint8_t nextUint8() {
         return static_cast<uint8_t>(next());
     }
 
     /**
-     * @brief 生成随机浮点数 [0, 1)
+     * @brief Random float in [0, 1)
      */
     double nextDouble() {
         return (next() >> 11) * (1.0 / 9007199254740992.0);
     }
 
     /**
-     * @brief 生成随机浮点数 [0, 1]
+     * @brief Random float in [0, 1]
      */
     double nextDoubleClosed() {
         return (next() >> 11) * (1.0 / 9007199254740991.0);
     }
 
     /**
-     * @brief 生成随机浮点数 [min, max]
+     * @brief Random float in [min, max]
      */
     double nextDouble(double min, double max) {
         if (max <= min) {
@@ -122,30 +122,30 @@ public:
     }
 
     /**
-     * @brief 生成随机浮点数 [0, 1)
+     * @brief Random float in [0, 1)
      */
     float nextFloat() {
         return static_cast<float>(nextDouble());
     }
 
     /**
-     * @brief 生成随机布尔值
+     * @brief Random boolean
      */
     bool nextBool() {
         return (next() & 1) == 0;
     }
 
     /**
-     * @brief 以概率 p 返回 true
+     * @brief Returns true with probability p
      *
-     * @param p 概率 [0, 1]
+     * @param p probability [0, 1]
      */
     bool chance(double p) {
         return nextDouble() < p;
     }
 
     /**
-     * @brief 填充缓冲区
+     * @brief Fill a buffer
      */
     void fill(void* buffer, size_t size) {
         uint8_t* ptr = static_cast<uint8_t*>(buffer);
@@ -155,25 +155,25 @@ public:
     }
 
     /**
-     * @brief 重新设置种子
+     * @brief Reset the seed
      */
     void setSeed(uint64_t seed) {
         state_ = seed;
     }
 
     //==========================================================================
-    // 静态辅助函数（使用默认生成器）
+    // Static helpers (using the default generator)
     //==========================================================================
 
     /**
-     * @brief 生成随机整数 [0, max)
+     * @brief Random integer in [0, max)
      */
     static int32_t randInt(int32_t max) {
         return static_cast<int32_t>(getDefault().next(static_cast<uint64_t>(max)));
     }
 
     /**
-     * @brief 生成随机整数 [min, max]
+     * @brief Random integer in [min, max]
      */
     static int32_t randInt(int32_t min, int32_t max) {
         if (max <= min) {
@@ -183,21 +183,21 @@ public:
     }
 
     /**
-     * @brief 生成随机浮点数 [0, 1)
+     * @brief Random float in [0, 1)
      */
     static double randDouble() {
         return getDefault().nextDouble();
     }
 
     /**
-     * @brief 生成随机浮点数 [min, max]
+     * @brief Random float in [min, max]
      */
     static double randDouble(double min, double max) {
         return getDefault().nextDouble(min, max);
     }
 
     /**
-     * @brief 随机布尔值
+     * @brief Random boolean
      */
     static bool randBool() {
         return getDefault().nextBool();
@@ -213,13 +213,13 @@ private:
 };
 
 //==============================================================================
-// UniformIntDistribution - 均匀整数分布
+// UniformIntDistribution - uniform integer distribution
 //==============================================================================
 
 /**
- * @brief 均匀整数分布
+ * @brief Uniform integer distribution
  *
- * 类似 std::uniform_int_distribution，但使用我们的 Random
+ * Similar to std::uniform_int_distribution but built on our Random
  */
 template<typename IntType = int32_t>
 class UniformIntDistribution {
@@ -245,11 +245,11 @@ private:
 };
 
 //==============================================================================
-// UniformRealDistribution - 均匀实数分布
+// UniformRealDistribution - uniform real distribution
 //==============================================================================
 
 /**
- * @brief 均匀实数分布
+ * @brief Uniform real distribution
  */
 template<typename RealType = double>
 class UniformRealDistribution {
@@ -276,21 +276,21 @@ private:
 };
 
 //==============================================================================
-// NormalDistribution - 正态分布（Box-Muller 变换）
+// NormalDistribution - normal distribution (Box-Muller transform)
 //==============================================================================
 
 /**
- * @brief 正态分布（高斯分布）
+ * @brief Normal (Gaussian) distribution
  *
- * 使用 Box-Muller 变换实现
+ * Implemented via the Box-Muller transform
  */
 class NormalDistribution {
 public:
     /**
-     * @brief 构造函数
+     * @brief Constructor
      *
-     * @param mean 均值
-     * @param stddev 标准差
+     * @param mean mean value
+     * @param stddev standard deviation
      */
     explicit NormalDistribution(double mean = 0.0, double stddev = 1.0)
         : mean_(mean)
@@ -299,7 +299,7 @@ public:
         , spare_(0.0) {}
 
     /**
-     * @brief 生成随机数
+     * @brief Generate a random value
      */
     template<typename URNG>
     double operator()(URNG& g) {
@@ -310,7 +310,7 @@ public:
 
         hasSpare_ = true;
 
-        // Box-Muller 变换
+        // Box-Muller transform
         double u1, u2;
         do {
             u1 = static_cast<double>(g()) / (std::numeric_limits<uint64_t>::max() + 1.0);
@@ -339,15 +339,15 @@ private:
 };
 
 //==============================================================================
-// Shuffle - 随机打乱
+// Shuffle - random shuffling
 //==============================================================================
 
 /**
- * @brief Fisher-Yates 洗牌算法
+ * @brief Fisher-Yates shuffle
  *
- * @param begin 起始迭代器
- * @param end 结束迭代器
- * @param rng 随机数生成器
+ * @param begin start iterator
+ * @param end end iterator
+ * @param rng random number generator
  */
 template<typename RandomIt, typename URNG>
 void shuffle(RandomIt begin, RandomIt end, URNG& rng) {
@@ -366,7 +366,7 @@ void shuffle(RandomIt begin, RandomIt end, URNG& rng) {
 }
 
 /**
- * @brief 使用默认随机数生成器洗牌
+ * @brief Shuffle using the default random generator
  */
 template<typename RandomIt>
 inline void shuffle(RandomIt begin, RandomIt end) {
@@ -375,16 +375,16 @@ inline void shuffle(RandomIt begin, RandomIt end) {
 }
 
 //==============================================================================
-// RandomSample - 随机采样
+// RandomSample - random sampling
 //==============================================================================
 
 /**
- * @brief 随机采样
+ * @brief Random sample
  *
- * @param population 总体范围
- * @param sample 输出迭代器
- * @param n 采样数量
- * @param rng 随机数生成器
+ * @param population population range
+ * @param sample output iterator
+ * @param n sample count
+ * @param rng random number generator
  */
 template<typename PopulationIterator, typename SampleIterator, typename URNG>
 void randomSample(PopulationIterator begin, PopulationIterator end,

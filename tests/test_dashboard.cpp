@@ -1,8 +1,8 @@
-// 内部状态 Dashboard responder 测试（DASH-1，用户令 2026-11-02）。
-// DashboardResponder 真端口往返：GET / → 200 text/html、GET /api/state →
-// 200 application/json（回调产出）、其余路径 404、token 面（未设放行/设置
-// 后 401）、连接超时弃连、应答后连接表清空。Windows 只跑空件面（link TCP
-// 底座 POSIX only，同 metricspush_tests 口径）。
+// Internal-state Dashboard responder test (DASH-1, user directive 2026-11-02).
+// DashboardResponder real-port round trip: GET / -> 200 text/html, GET /api/state ->
+// 200 application/json (produced by the callback), other paths 404, token face (unset = allow / set
+// = 401), connection timeout abandons the connection, connection table cleared after replies. On Windows only the empty-fixture face runs (the link TCP
+// base is POSIX only, same contract as metricspush_tests).
 
 #include "world_app/dashboard.hpp"
 #include "world_app/dashboard_data.hpp"
@@ -47,9 +47,9 @@ struct HttpReply {
     std::string body;
 };
 
-// 拨号（宿主泵驱动）+ 全量写出 + 读到 EOF（服务端 Connection: close）。
-// 与 test_metrics_push.cpp http_fetch 同型——dashboard 与 metrics 同为
-// 宿主泵驱动的单拍 responder。
+// Dial (host pump driven) + write everything out + read to EOF (server sends Connection: close).
+// Same shape as http_fetch in test_metrics_push.cpp -- dashboard and metrics are both
+// single-shot responders driven by the host pump.
 HttpReply http_fetch(wapp::DashboardResponder& http, std::uint16_t port,
                      const std::string& request) {
     HttpReply reply;
@@ -99,7 +99,7 @@ HttpReply http_fetch(wapp::DashboardResponder& http, std::uint16_t port,
         http.pump(now_ms());
         const int n = transport->read(buf, sizeof buf);
         if (n < 0) {
-            break;  // 对端关闭（Connection: close 后 EOF）
+            break;  // Peer closed (EOF after Connection: close)
         }
         if (n > 0) {
             reply.body.append(reinterpret_cast<const char*>(buf),
@@ -112,8 +112,8 @@ HttpReply http_fetch(wapp::DashboardResponder& http, std::uint16_t port,
 }
 
 bool test_routes() {
-    // GET / → 200 text/html 内嵌单页；GET /api/state → 200 application/json
-    // 回调产出；其余路径 404。
+    // GET / -> 200 text/html with the embedded single page; GET /api/state -> 200 application/json
+    // produced by the callback; other paths 404.
     wapp::DashboardConfig cfg;
     cfg.port = 0;
     wapp::DashboardResponder http(
@@ -145,7 +145,7 @@ bool test_routes() {
     TEST_ASSERT(nf.body.rfind("HTTP/1.1 404 Not Found\r\n", 0) == 0,
                 "404 on other path");
 
-    // 应答完成后连接表清空
+    // Connection table cleared once replies are done
     for (int i = 0; i < 5; ++i) {
         http.pump(now_ms());
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -160,8 +160,8 @@ bool test_routes() {
 }
 
 bool test_token() {
-    // token 设置后：无 Authorization / 错 token → 401；正确 → 200。未设 →
-    // 直接放行（上面 test_routes 已证）。
+    // With token set: missing Authorization / wrong token -> 401; correct -> 200. Unset ->
+    // straight pass-through (already proven by test_routes above).
     wapp::DashboardConfig cfg;
     cfg.port = 0;
     cfg.token = "s3cret";
@@ -189,7 +189,7 @@ bool test_token() {
     TEST_ASSERT(ok.body.rfind("HTTP/1.1 200 OK\r\n", 0) == 0,
                 "correct token → 200");
 
-    // 未带 token 的 GET / 也 401（全路由生效）
+    // GET / without a token also gets 401 (applies to every route)
     const HttpReply root_401 =
         http_fetch(http, port, "GET / HTTP/1.1\r\n\r\n");
     TEST_ASSERT(root_401.connected, "root_401 connected");
@@ -202,7 +202,7 @@ bool test_token() {
 }
 
 bool test_abort() {
-    // 连接占用超时：只发半个请求头不关 → 超时弃连。
+    // Connection occupancy timeout: send half a request header and do not close -> connection abandoned on timeout.
     wapp::DashboardConfig cfg;
     cfg.port = 0;
     cfg.write_timeout_ms = 100;
@@ -226,11 +226,11 @@ bool test_abort() {
     TEST_ASSERT(connector.state() == link::ConnectState::kConnected, "connected");
     auto transport = connector.take_transport();
     TEST_ASSERT(transport != nullptr, "transport taken");
-    const char partial[] = "GET /api/state HTTP/1.1\r\nHost: x\r\n";  // 无空行
+    const char partial[] = "GET /api/state HTTP/1.1\r\nHost: x\r\n";  // No blank line
     transport->write(reinterpret_cast<const std::uint8_t*>(partial),
                      sizeof(partial) - 1);
 
-    // 驱动超过超时窗（连接在表内未排空）
+    // Pump past the timeout window (connection still in the table, not drained)
     for (int i = 0; i < 30; ++i) {
         http.pump(now_ms());
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -243,14 +243,14 @@ bool test_abort() {
 
 bool test_data_collector() {
     // DashboardDataCollector：collect_links/collect_script/collect_metrics →
-    // render JSON 形状（process/links/script/load/orders/fleet 六键），空态
-    // 与填充态。
+    // render JSON shape (six keys: process/links/script/load/orders/fleet), empty state
+    // and populated state.
     wapp::DashboardProcessInfo info;
     info.role = "world";
     info.started_ms = 1000;
     wapp::DashboardDataCollector collector(info);
 
-    // 空态：六键都在，fleet 空（fleet_dir 空 = 不读文件）
+    // Empty state: all six keys present, fleet empty (empty fleet_dir = no file read)
     {
         const auto text = collector.render();
         TEST_ASSERT(text.find("\"process\"") != std::string::npos, "process key");
@@ -263,7 +263,7 @@ bool test_data_collector() {
         TEST_ASSERT(text.find("\"role\":\"world\"") != std::string::npos, "role");
     }
 
-    // 填充态：links + script + metrics
+    // Populated state: links + script + metrics
     std::vector<apollo::net::link::LinkSnapshot> links;
     apollo::net::link::LinkSnapshot l;
     l.peer = "cell-21";
@@ -301,8 +301,8 @@ bool test_data_collector() {
 }  // namespace
 
 bool test_html_override() {
-    // 首页 HTML 覆写（gateway 维度页复用面）：config.html 非空 = GET /
-    // 服覆写页；空 = 内建 world 页（test_routes 已证）。
+    // Homepage HTML override (reuse face for the gateway-dimension page): non-empty config.html = GET /
+    // serves the override page; empty = builtin world page (proven by test_routes).
     wapp::DashboardConfig cfg;
     cfg.port = 0;
     cfg.html = "<!DOCTYPE html><html><body>gateway-page</body></html>";
@@ -327,8 +327,8 @@ bool test_html_override() {
 }
 
 bool test_recv_cap() {
-    // read_and_maybe_answer recv 无上限：发送超过 kMaxRequestBytes 的请求
-    // 头应被拒弃（aborted++），不无界增长。
+    // read_and_maybe_answer recv has no upper bound: a request header longer than kMaxRequestBytes
+    // must be rejected and dropped (aborted++), not grown without bound.
     wapp::DashboardConfig cfg;
     cfg.port = 0;
     cfg.write_timeout_ms = 500;
@@ -353,7 +353,7 @@ bool test_recv_cap() {
     auto transport = connector.take_transport();
     TEST_ASSERT(transport != nullptr, "transport taken");
 
-    // 发送超过上限的请求（不含空行），无边界增长。
+    // Send a request over the cap (no blank line), unbounded growth.
     const std::string big(wapp::DashboardResponder::kMaxRequestBytes + 4096, 'a');
     transport->write(reinterpret_cast<const std::uint8_t*>(big.data()), big.size());
 
@@ -361,8 +361,8 @@ bool test_recv_cap() {
         http.pump(now_ms());
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    // 双计回归：read_and_maybe_answer 超限路径不再自行 ++aborted_，pump()
-    // 对同一 return false 只计一次。若回归为双计，此处 ==1 会失败。
+    // Double-count regression: the over-cap path in read_and_maybe_answer no longer does its own ++aborted_, so pump()
+    // counts the same return false exactly once. If the double count regresses, the ==1 here fails.
     TEST_ASSERT(http.aborted() == 1, "oversized request counted exactly once");
     TEST_ASSERT(http.connections() == 0, "oversized connection drained");
     http.stop();
@@ -370,8 +370,8 @@ bool test_recv_cap() {
 }
 
 bool test_route_boundary() {
-    // /api/state 前缀匹配带路径边界："/api/stateXYZ" 等带后缀不命中
-    // /api/state，应 404 而非 200。
+    // /api/state prefix matching with a path boundary: suffixed paths like "/api/stateXYZ" do not hit
+    // /api/state and must get 404, not 200.
     wapp::DashboardConfig cfg;
     cfg.port = 0;
     wapp::DashboardResponder http(

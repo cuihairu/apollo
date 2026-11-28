@@ -1,25 +1,35 @@
 #pragma once
 
-// 指标聚合缝（apps/admin exporter：logging.md §5.1 单一 exporter——消费各
-// 进程 MetricRegistry 快照经 931 上行，聚合后自拼 Prometheus 文本，不引
-// prometheus-cpp）。
+// Metrics aggregation seam (apps/admin exporter: the single exporter of
+// logging.md §5.1 -- consumes each process's MetricRegistry snapshot via 931
+// uplink, aggregates it, then assembles Prometheus text itself, without
+// pulling in prometheus-cpp).
 //
-// 语义（采样流，与发送面 kDroppable 无队列成对）：
-//   last-wins per proc——迟到旧快照只会被更新覆盖，不回放（最新者胜）；
-//   apollo_proc_up = 陈旧判据（默认 30s）——陈旧进程只出 proc_up=0 墓碑，
-//   样本行不再出（该进程样本随墓碑一起离开 scrape 面，prom 侧 staleness
-//   处理自然接管，不留驻旧值）；
-//   体长上限（默认 4MB = Droppable 单拍容量口径）——超限即拒收计数、不
-//   覆盖既有快照，防单个进程每拍驻留兆字节。
+// Semantics (a sampled stream, paired with the send side's queue-less
+// kDroppable):
+//   last-wins per proc -- a late/old snapshot is simply overwritten by a newer
+//   one, never replayed (latest wins);
+//   apollo_proc_up = staleness criterion (default 30s) -- a stale process only
+//   yields a proc_up=0 tombstone, with no sample lines (that process's samples
+//   leave the scrape surface together with the tombstone, and Prometheus-side
+//   staleness handling naturally takes over, leaving no lingering old value);
+//   body-size cap (default 4MB = the Droppable per-tick capacity contract) --
+//   over the cap means count as rejected, do not overwrite the existing
+//   snapshot, so a single process cannot leave megabytes resident each tick.
 //
-// 线程纪律：ingest 由宿主 serve 循环拍内调用（受理面单写者），render 由
-// HTTP 面调用——两向都持锁，锁粒度 = 一次摄入/一次渲染，不跨拍。
-// 平台无关（纯内存 + 字符串拼装），Windows 照常构建。
+// Thread discipline: ingest is called inside the host's serve-loop tick
+// (intake surface, single writer), render is called from the HTTP surface --
+// both directions hold the lock, with a granularity of one ingest / one
+// render, never spanning ticks. Platform-independent (pure memory + string
+// assembly); builds on Windows as usual.
 //
-// 告警 notifier 独立面（alert_notifier.hpp，L7）：931 受理点直调不经
-// hub；webhook 出站面已交付（alert_webhook.hpp）。proc 存活告警（L8）经
-// proc_states() 读出口面同源判据。进程登记生命周期（陈旧不淘汰——
-// proc_up=0 墓碑常驻即「进程已下线」的可观测面，运维靠重启清表）。
+// The alert notifier is a separate surface (alert_notifier.hpp, L7): called
+// directly at the 931 intake point, not through the hub; the webhook egress
+// surface has shipped (alert_webhook.hpp). Proc liveness alerts (L8) read the
+// same egress-surface criteria via proc_states(). Process-registration
+// lifetime (stale entries are not evicted -- a resident proc_up=0 tombstone is
+// the observable sign that "the process is down"; operations clears the table
+// by restarting).
 
 #include <atomic>
 #include <cstdint>
@@ -32,28 +42,33 @@
 namespace apollo::admin {
 
 struct MetricsHubConfig {
-    std::uint64_t stale_ms = 30000;               // apollo_proc_up 陈旧判据
-    std::size_t max_body_bytes = 4 * 1024 * 1024;  // 快照体长上限
+    std::uint64_t stale_ms = 30000;               // apollo_proc_up staleness criterion
+    std::size_t max_body_bytes = 4 * 1024 * 1024;  // Snapshot body-size cap
 };
 
 class MetricsHub {
 public:
     explicit MetricsHub(MetricsHubConfig config = {});
 
-    // 收一条 931 快照。proc 空/体长超限 = 拒收计数、不覆盖既有快照。
-    // seen_ms = 注入时钟（宿主 serve 拍），免本缝读墙钟。
+    // Ingest one 931 snapshot. An empty proc or an over-cap body counts as
+    // rejected and does not overwrite the existing snapshot.
+    // seen_ms = the injected clock (the host's serve tick), so this seam never
+    // reads the wall clock.
     void ingest(std::string proc, std::string body, std::uint64_t seen_ms);
 
-    // 渲染当前 /metrics 文本（每 scrape 现算）。apollo_proc_up TYPE 行只出
-    // 一次；逐 proc 按名排序；陈旧 = 墓碑（样本行不出）。
+    // Render the current /metrics text (computed per scrape). The
+    // apollo_proc_up TYPE line appears only once; procs are ordered by name;
+    // stale = tombstone (sample lines are omitted).
     std::string render(std::uint64_t now_ms) const;
 
-    // 逐 proc 存活态（按名排序；up 判据与 render 出口面同源——proc_up 由
-    // 出口面合成不进推送体，告警面经此读同一判据）。时钟回拨按未陈旧。
+    // Per-proc liveness (ordered by name; the up criterion is shared with the
+    // render egress surface -- proc_up is synthesized on the egress surface
+    // and is not part of the pushed body; the alert surface reads the same
+    // criterion here). Clock rollback counts as not stale.
     std::vector<std::pair<std::string, bool>> proc_states(
         std::uint64_t now_ms) const;
 
-    // 观察面（验收/断言）
+    // Observation surface (acceptance / assertions)
     std::size_t procs() const;
     std::uint64_t ingested() const;
     std::uint64_t rejected() const;

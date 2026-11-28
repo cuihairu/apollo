@@ -1,14 +1,14 @@
-// AttrSyncManager attr hook window tests — scripting-lua §5.1 接线（attrsync 侧）。
+// AttrSyncManager attr hook window tests — scripting-lua §5.1 wiring (attrsync side).
 //
-// 覆盖：
-//   - 窗口时序：set_attribute 记录 → apply_attr_hook 修订 → collect 带修订值
-//   - 去重：同 tick 同 (entity,attr) 多写收敛为 first-old / last-new
-//   - 未修订条目（白名单外/预算跳过/错误保持原值/nil）原样通过
-//   - 修订走正规写路径（values/dirty/history/sink 双条日志）
-//   - 幂等：同 tick 二次 apply 空载
-//   - 修订不重新入窗（下 tick 无重处理，防死循环）
-//   - 空载零开销：无钩子不记录
-//   - 写序保持
+// Coverage:
+//   - window timing: set_attribute records → apply_attr_hook revises → collect carries revised values
+//   - dedup: multiple writes to the same (entity,attr) in one tick converge to first-old / last-new
+//   - unrevised entries (off-whitelist / budget-skipped / error keeps original / nil) pass through unchanged
+//   - revisions go through the regular write path (values/dirty/history/sink, two log entries)
+//   - idempotence: a second apply in the same tick is a no-op
+//   - revisions do not re-enter the window (no reprocessing next tick, preventing an infinite loop)
+//   - zero overhead when empty: no hook means nothing recorded
+//   - write order preserved
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -55,15 +55,16 @@ TEST(AttrSyncManagerAttrHook, RevisesValueBeforeCollect) {
 
     mgr.set_attribute(1001, 3, 20);
     mgr.apply_attr_hook();
-    EXPECT_EQ(mgr.get_attribute(1001, 3), 21);  // 存储已是修订值
+    EXPECT_EQ(mgr.get_attribute(1001, 3), 21);  // storage already holds the revised value
 
-    mgr.on_viewer_enter_collect(100, 1001);  // 快照先取基线
+    mgr.on_viewer_enter_collect(100, 1001);  // take the snapshot baseline first
     mgr.set_attribute(1001, 3, 30);
     mgr.apply_attr_hook();
     auto frames = mgr.collect(100, 1001);
     ASSERT_EQ(frames.size(), 1u);
     auto deltas = deltas_for(frames, 3);
-    // 同 tick 同变更两步（写入 + 修订）→ builder last-write-wins 收敛为一条最终值
+    // two steps for the same change in one tick (write + revision) → the builder's last-write-wins
+    // converges them into a single final value
     ASSERT_EQ(deltas.size(), 1u);
     EXPECT_EQ(deltas[0].value, 31);
     EXPECT_EQ(deltas[0].change_n, 2u);
@@ -80,11 +81,11 @@ TEST(AttrSyncManagerAttrHook, DedupesMultiWriteFirstOldLastNew) {
     });
 
     mgr.set_attribute(1001, 3, 10);
-    mgr.set_attribute(1001, 3, 30);  // 同 tick 同属性第二写
+    mgr.set_attribute(1001, 3, 30);  // second write to the same attr in the same tick
     mgr.apply_attr_hook();
 
-    ASSERT_EQ(seen.size(), 1u);   // 去重为一帧
-    EXPECT_EQ(seen[0].first, 0);   // first old = tick 前值（未设置 = 0）
+    ASSERT_EQ(seen.size(), 1u);   // deduped into one entry
+    EXPECT_EQ(seen[0].first, 0);   // first old = value before the tick (unset = 0)
     EXPECT_EQ(seen[0].second, 30); // last new
 }
 
@@ -93,7 +94,7 @@ TEST(AttrSyncManagerAttrHook, UnmodifiedEntriesKept) {
     mgr.set_attr_hook([](std::vector<AttrSyncManager::HookChange>& changes) {
         for (auto& c : changes) {
             if (c.attr_id == 3) {
-                c.new_value += 1;  // 只修订白名单内
+                c.new_value += 1;  // only revise entries inside the whitelist
             }
         }
     });
@@ -103,7 +104,7 @@ TEST(AttrSyncManagerAttrHook, UnmodifiedEntriesKept) {
     mgr.apply_attr_hook();
 
     EXPECT_EQ(mgr.get_attribute(1001, 3), 21);
-    EXPECT_EQ(mgr.get_attribute(1001, 7), 5);  // 未修订原样
+    EXPECT_EQ(mgr.get_attribute(1001, 7), 5);  // unrevised value passes through unchanged
 }
 
 TEST(AttrSyncManagerAttrHook, RevisionFiresChangeSink) {
@@ -123,9 +124,9 @@ TEST(AttrSyncManagerAttrHook, RevisionFiresChangeSink) {
 
     ASSERT_EQ(log.size(), 2u);
     EXPECT_EQ(log[0].first, 3u);
-    EXPECT_EQ(log[0].second, 42);  // 写入时
+    EXPECT_EQ(log[0].second, 42);  // on write
     EXPECT_EQ(log[1].first, 3u);
-    EXPECT_EQ(log[1].second, 43);  // 修订时
+    EXPECT_EQ(log[1].second, 43);  // on revision
 }
 
 TEST(AttrSyncManagerAttrHook, IdempotentWithinTick) {
@@ -135,8 +136,8 @@ TEST(AttrSyncManagerAttrHook, IdempotentWithinTick) {
 
     mgr.set_attribute(1001, 1, 10);
     mgr.apply_attr_hook();
-    mgr.apply_attr_hook();  // 同 tick 二次调用
-    EXPECT_EQ(calls, 1);    // 变更集取走即空，二次空载
+    mgr.apply_attr_hook();  // second call in the same tick
+    EXPECT_EQ(calls, 1);    // the change set is empty once taken, so the second call is a no-op
 }
 
 TEST(AttrSyncManagerAttrHook, RevisionNotReprocessedNextTick) {
@@ -153,9 +154,9 @@ TEST(AttrSyncManagerAttrHook, RevisionNotReprocessedNextTick) {
     mgr.apply_attr_hook();  // → 21
     EXPECT_EQ(calls, 1);
 
-    mgr.set_attribute(1001, 3, 50);  // 下 tick 新写入
+    mgr.set_attribute(1001, 3, 50);  // a new write on the next tick
     mgr.apply_attr_hook();            // → 51
-    EXPECT_EQ(calls, 2);              // 仅新写入一次，修订值未重入窗
+    EXPECT_EQ(calls, 2);              // only the new write fires; the revised value did not re-enter the window
     EXPECT_EQ(mgr.get_attribute(1001, 3), 51);
 }
 
@@ -163,7 +164,7 @@ TEST(AttrSyncManagerAttrHook, NoHookZeroOverhead) {
     auto mgr = make_manager();
     mgr.set_attribute(1001, 1, 10);
     mgr.set_attribute(1001, 2, 20);
-    mgr.apply_attr_hook();  // 无钩子空载 no-op
+    mgr.apply_attr_hook();  // no hook → empty no-op
     EXPECT_EQ(mgr.get_attribute(1001, 1), 10);
     EXPECT_EQ(mgr.get_attribute(1001, 2), 20);
 }

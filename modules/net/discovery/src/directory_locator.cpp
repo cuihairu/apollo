@@ -16,7 +16,7 @@ bool DirectoryLocator::send_query(UdpBeaconTransport& transport,
     p.op = Op::Query;
     p.component_id = self.component_id;
     p.zone_id = self.zone_id;
-    p.service_port = reply_port;  // 回执端口语义（见头注释）
+    p.service_port = reply_port;  // Reply-port semantics (see header comment)
     std::uint8_t buf[kWireSize];
     p.encode_to(buf);
     return transport.send_to(broadcast_host, directory_port, buf);
@@ -38,7 +38,7 @@ bool DirectoryLocator::collect_reply(UdpFeed& feed, std::uint32_t wait_ms,
                 out.port = p.service_port;
                 return true;
             }
-            // 非本层报文静默续等（wire 校验与 op 过滤同路）
+            // Foreign-layer packets: silently keep waiting (same path as wire validation and op filtering)
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -51,13 +51,13 @@ bool DirectoryLocator::locate(UdpBeaconTransport& transport,
                               std::uint32_t tries, std::uint32_t wait_ms_per_try,
                               DirectoryEndpoint& out) {
     UdpFeed reply_feed;
-    if (!reply_feed.open(0, "0.0.0.0")) {  // 回执端口 = 内核分配临时端口
+    if (!reply_feed.open(0, "0.0.0.0")) {  // Reply port = kernel-assigned ephemeral port
         return false;
     }
     for (std::uint32_t i = 0; i < tries; ++i) {
         if (!send_query(transport, broadcast_host, directory_port,
                         reply_feed.port(), self)) {
-            return false;  // 发送面故障（未 open/未开广播）不重试——调用方处置
+            return false;  // Send-side failure (not open / broadcast off) is not retried -- caller handles it
         }
         if (collect_reply(reply_feed, wait_ms_per_try, out)) {
             return true;

@@ -1,14 +1,16 @@
-// 全流程最小链路驱动（P4-2，任务书 §29：login→lobby→create instance→enter
-// →spawn→AOI→battle→reward→leave）。
+// Minimal end-to-end chain driver (P4-2, task spec §29: the full
+// login -> lobby -> create instance -> enter -> spawn -> AOI -> battle -> reward -> leave flow).
 //
-// 形态：进程内单线程驱动六模块真件（benchmark 同款直编惯例，不依赖
-// GAME_MODULE target）——登录锚（session/AvatarManager）→ 副本八态生命周期
-// （world/Instance）→ 进场 + AOI 事件流（world/Scene+SceneAoi）→ 五段战斗
-// （battle/BattleRuntime）→ 奖励落账（session/AvatarRewardSink→Avatar 长期态
-// mark_dirty）。跨进程接线（网关/login 协议栈、G-1 编队）不在本例——归
-// P3-1 G-1 收尾批与 net M1。
+// Shape: a single-threaded in-process driver over the six real modules (same
+// direct-compile convention as the benchmarks, no GAME_MODULE target dependency):
+// login anchor (session/AvatarManager) -> eight-state instance lifecycle
+// (world/Instance) -> entry plus AOI event stream (world/Scene+SceneAoi) -> five-stage
+// battle (battle/BattleRuntime) -> reward accounting (session/AvatarRewardSink -> long-lived
+// Avatar state mark_dirty). Cross-process wiring (gateway/login protocol stack, G-1
+// grouping) is out of scope here -- it belongs to the P3-1 G-1 close-out batch and net M1.
 //
-// 验证器口径：每步带断言门（失败即退出非零），可作 P0-P2 交付面的组合回归。
+// Contract for this verifier: every step has an assertion gate (failure exits non-zero),
+// so it doubles as a combined regression over the P0-P2 delivery surface.
 
 #include "apollo/game/battle/battle_runtime.hpp"
 #include "apollo/game/core/entity.hpp"
@@ -59,9 +61,9 @@ void step(const char* name) {
 } // namespace
 
 int main() {
-    constexpr std::uint64_t kPlayer = 1001;     // 主角（登录→战斗→奖励全程）
-    constexpr std::uint64_t kObserver = 1002;   // 场景观察者（AOI 事件视角）
-    constexpr float kWorld = 100.0f;            // 100² 世界（模型 B 同款）
+    constexpr std::uint64_t kPlayer = 1001;     // Main actor (login through battle and reward)
+    constexpr std::uint64_t kObserver = 1002;   // Scene observer (AOI event viewpoint)
+    constexpr float kWorld = 100.0f;            // 100x100 world (same as model B)
     constexpr std::uint64_t kSeed = 42;
 
     AvatarManager avatars;
@@ -69,27 +71,27 @@ int main() {
     std::uint64_t sync_events = 0;
     std::uint64_t leave_events = 0;
 
-    // ---- 1. login：登录锚激活（session 长期态在场） ----
+    // ---- 1. login: activate the login anchor (long-lived session state present) ----
     step("1. login（AvatarManager::activate）");
     auto base_avatar = avatars.activate(kPlayer);
     CHECK(base_avatar != nullptr, "锚激活");
     CHECK(avatars.find(kPlayer) == base_avatar, "重登幂等（同锚）");
 
-    // ---- 2. lobby：建副本（八态前两段 Create→Initialize→Waiting） ----
+    // ---- 2. lobby: create the instance (first two of the eight states: Create -> Initialize -> Waiting) ----
     step("2. lobby + create instance（八态 Create→Waiting）");
     Instance instance(1, 1, "demo-instance");
     CHECK(!instance.enter(PlayerId{kPlayer}), "Create 态进场拒绝（放行面仅 Waiting/Running）");
     CHECK(instance.initialize() && instance.ready(), "initialize→ready");
     CHECK(instance.state() == Instance::State::Waiting, "等待态");
 
-    // ---- 3. 装载玩法负载（挂接窗口 = Waiting；奖励单向落锚） ----
+    // ---- 3. Load the gameplay payload (attachment window = Waiting; rewards flow one way to the anchor) ----
     step("3. attach battle（IRewardSink→Avatar 单向落账口）");
     AvatarRewardSink sink(*base_avatar);
     auto battle = std::make_unique<BattleRuntime>(1, kSeed, &sink);
     CHECK(instance.attach_battle(std::move(battle)), "Waiting 窗口挂接");
     CHECK(instance.battle() != nullptr, "副本持有玩法负载");
 
-    // ---- 4. enter：副本进场 + 场景落点（观察者先行，主视角后进） ----
+    // ---- 4. enter: enter the instance and place the scene (observer first, main viewpoint second) ----
     step("4. enter instance + spawn to scene");
     CHECK(instance.enter(PlayerId{kObserver}), "观察者预进（Waiting 可进）");
     CHECK(instance.enter(PlayerId{kPlayer}), "主角预进");
@@ -112,7 +114,7 @@ int main() {
     CHECK(scene.enter(avatar, SceneAoi::Vec3{40.0f, 0.0f, 50.0f}), "主角落点（观察者视野内）");
     CHECK(enter_events == 1, "观察者视角 Enter×1（主角进视野）");
 
-    // ---- 5. move + AOI：匀速漂移差集（Sync 事件=广播消息量口径） ----
+    // ---- 5. move + AOI: constant-speed drift diff (Sync events = broadcast message volume contract) ----
     step("5. move + AOI diff（Enter/Sync/Leave 计数）");
     for (int f = 0; f < 3; ++f) {
         scene.aoi().move(EntityId(kPlayer),
@@ -121,12 +123,12 @@ int main() {
     CHECK(sync_events >= 1, "主角移动产生 Sync 差集");
     CHECK(leave_events == 0, "视野内未出界无 Leave");
 
-    // ---- 6. battle：五段中段（start 内部 begin；判定域显式 tick 推进） ----
-    // 骨架期口径：参战者收集由 Instance::enter 转发（收集期 Created/Entering）；
-    // Instance::start() 内部校验参战非空并调 battle.begin()；tick_index 空间
-    // 归 Instance::tick（内部驱动 battle.tick），显式 battle->tick 带输入是
-    // 骨架期唯一注入面——两者不可混用（抢拍）。本例走显式输入面，
-    // instance.tick 驱动随输入通道批接线。
+    // ---- 6. battle: middle of the five stages (start calls begin internally; decision domain advanced by explicit ticks) ----
+    // Skeleton-phase contract: participant collection is forwarded by Instance::enter (collection during Created/Entering);
+    // Instance::start() internally checks that participants are non-empty and calls battle.begin(); the tick_index space
+    // belongs to Instance::tick (which drives battle.tick internally), while an explicit battle->tick with input is
+    // the only injection surface during the skeleton phase -- the two must not be mixed (jumped the gun). This example uses the explicit input surface;
+    // instance.tick-driven execution comes with the input-channel wiring batch.
     step("6. battle（Waiting→start→Running；tick×5 带 opcode=1 意图）");
     CHECK(instance.start(), "start→Running（参战者收集完成校验在 start 内）");
     CHECK(instance.battle()->phase() == BattlePhase::Battling, "begin 已随 start 完成");
@@ -134,20 +136,20 @@ int main() {
     CHECK(!instance.attach_battle(nullptr), "Running 起挂接拒绝");
     for (std::uint32_t t = 0; t < 5; ++t) {
         std::vector<BattleInput> inputs;
-        inputs.push_back(BattleInput{t, kPlayer, 1}); // opcode 1=攻击
+        inputs.push_back(BattleInput{t, kPlayer, 1}); // opcode 1 = attack
         CHECK(instance.battle()->tick(t, inputs), "tick 推进");
     }
     CHECK(instance.battle()->hash_chain() != 0, "hash 链滚动（确定性指纹）");
     CHECK(instance.tick_count() == 0, "副本 tick 计数（显式判定域驱动不经 instance.tick）");
 
-    // ---- 7. reward：结算落账（battle→Avatar 长期态 mark_dirty） ----
+    // ---- 7. reward: settle and record (battle -> long-lived Avatar state mark_dirty) ----
     step("7. reward + settle（五段尾 Rewarding→Finished；exp 落账）");
     CHECK(instance.battle()->finish(), "finish 结算");
     CHECK(instance.battle()->phase() == BattlePhase::Finished, "散场终态");
     CHECK(base_avatar->progress(AvatarRewardSink::kExpKey) > 0, "exp 落账（长期态）");
     CHECK(!base_avatar->dirty_reasons().empty(), "长期态变更即脏（随 SaveQueue 落档）");
 
-    // ---- 8. leave：出视野 + 副本八态走完 + 登出 ----
+    // ---- 8. leave: leave view, complete the eight instance states, and log out ----
     step("8. leave（AOI Leave→finish→settle→drain→destroy→deactivate）");
     const auto leave_before = leave_events;
     CHECK(scene.leave(PlayerId{kObserver}), "观察者离场");
@@ -159,7 +161,7 @@ int main() {
     avatars.deactivate(kPlayer);
     CHECK(avatars.find(kPlayer) == nullptr, "登出锚回收");
 
-    // ---- 总结 ----
+    // ---- Summary ----
     std::cout << "\n全链路（login→lobby→instance→enter→spawn→AOI→battle→reward→leave）："
               << (g_failures == 0 ? "全部通过" : "存在失败") << std::endl;
     std::cout << "AOI 事件：Enter=" << enter_events << " Sync=" << sync_events

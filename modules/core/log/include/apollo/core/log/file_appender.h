@@ -11,38 +11,38 @@ namespace core {
 namespace log {
 
 /**
- * @brief 日志分割模式
+ * @brief Log rotation mode
  */
 enum class LogRotationMode {
-    None,       ///< 不分割，单文件
-    BySize,     ///< 按文件大小分割
-    ByDate,     ///< 按日期分割（每天一个文件）
-    ByBoth      ///< 同时按大小和日期分割
+    None,       ///< No rotation; a single file
+    BySize,     ///< Rotate by file size
+    ByDate,     ///< Rotate by date (one file per day)
+    ByBoth      ///< Rotate by both size and date
 };
 
 /**
- * @brief 日期分割类型
+ * @brief Date division type
  */
 enum class LogDateDivide {
-    Daily,      ///< 按天分割
-    Monthly     ///< 按月分割
+    Daily,      ///< Divide by day
+    Monthly     ///< Divide by month
 };
 
 /**
- * @brief 文件追加器配置
+ * @brief File appender configuration
  */
 struct FileAppenderConfig {
-    std::string baseName = "app";           ///< 基础文件名（不含扩展名）
-    std::string extension = "log";          ///< 文件扩展名
-    std::string directory = ".";            ///< 日志目录
-    size_t maxFileSize = 10 * 1024 * 1024; ///< 单文件最大大小（字节）
-    int maxFiles = 100;                     ///< 最多保留文件数量
-    bool flushOnWrite = true;               ///< 写入后立即刷新
-    bool appendMode = true;                 ///< 追加模式而非覆盖
-    LogRotationMode rotationMode = LogRotationMode::ByBoth; ///< 分割模式
-    LogDateDivide dateDivide = LogDateDivide::Daily; ///< 日期分割类型
-    /// 结构化行输出（logging.md §5.1 外采契约，规则见 structured.h）。
-    /// 默认关：现有人读消费零破坏；apps/LoggerApp 接线批打开。
+    std::string baseName = "app";           ///< Base file name (without extension)
+    std::string extension = "log";          ///< File extension
+    std::string directory = ".";            ///< Log directory
+    size_t maxFileSize = 10 * 1024 * 1024; ///< Maximum size of a single file (bytes)
+    int maxFiles = 100;                     ///< Maximum number of files to keep
+    bool flushOnWrite = true;               ///< Flush immediately after each write
+    bool appendMode = true;                 ///< Append instead of overwrite
+    LogRotationMode rotationMode = LogRotationMode::ByBoth; ///< Rotation mode
+    LogDateDivide dateDivide = LogDateDivide::Daily; ///< Date division type
+    /// Structured line output (logging.md §5.1 external contract; rules in structured.h).
+    /// Off by default: zero breakage for existing human-readable consumers; enabled in the apps/LoggerApp wiring batch.
     bool structuredOutput = false;
 
     static FileAppenderConfig daily() {
@@ -66,59 +66,59 @@ struct FileAppenderConfig {
 };
 
 /**
- * @brief 文件日志追加器
+ * @brief File log appender
  *
- * 支持按文件大小和日期分割日志文件
- * - 按大小分割：当文件超过指定大小时，创建新文件（带 _1, _2 等后缀）
- * - 按日期分割：每天创建新文件（带 _YYYYMMDD 后缀）
- * - 同时分割：日期后缀 + 大小序号（如 app_20241224_1.log）
+ * Supports rotating log files by size and date
+ * - Size rotation: when the file exceeds the configured size, a new file is created (with _1, _2 ... suffixes)
+ * - Date rotation: a new file is created every day (with a _YYYYMMDD suffix)
+ * - Both: date suffix + size index (e.g. app_20241224_1.log)
  */
 class FileAppender : public IAppender {
 public:
     /**
-     * @brief 构造函数
+     * @brief Constructor
      */
     explicit FileAppender(const FileAppenderConfig& config = FileAppenderConfig{});
     explicit FileAppender(const std::string& filePath);
 
     /**
-     * @brief 析构函数
+     * @brief Destructor
      */
     ~FileAppender() override;
 
-    // 禁止拷贝和移动
+    // Non-copyable and non-movable
     FileAppender(const FileAppender&) = delete;
     FileAppender& operator=(const FileAppender&) = delete;
     FileAppender(FileAppender&&) = delete;
     FileAppender& operator=(FileAppender&&) = delete;
 
     /**
-     * @brief 追加日志记录
+     * @brief Append a log record
      */
     void append(const LogRecord& record) override;
 
     /**
-     * @brief 刷新缓冲区
+     * @brief Flush the buffer
      */
     void flush() override;
 
     /**
-     * @brief 获取当前文件路径
+     * @brief Get the current file path
      */
     std::string getCurrentFilePath() const;
 
     /**
-     * @brief 获取配置
+     * @brief Get the configuration
      */
     const FileAppenderConfig& getConfig() const { return config_; }
 
     /**
-     * @brief 设置配置
+     * @brief Set the configuration
      */
     void setConfig(const FileAppenderConfig& config);
 
     /**
-     * @brief 强制执行日志分割
+     * @brief Force a log rotation
      */
     void rotate();
 
@@ -127,74 +127,74 @@ private:
     mutable std::mutex mutex_;
     std::ofstream fileStream_;
 
-    // 当前文件状态
-    std::string currentDate_;      ///< 当前日期字符串（YYYYMMDD）
-    size_t currentFileIndex_ = 0;  ///< 当前文件序号
-    size_t currentFileSize_ = 0;   ///< 当前文件大小
+    // Current file state
+    std::string currentDate_;      ///< Current date string (YYYYMMDD)
+    size_t currentFileIndex_ = 0;  ///< Current file index
+    size_t currentFileSize_ = 0;   ///< Current file size
 
     /**
-     * @brief 打开文件
+     * @brief Open the file
      */
     bool openFile(const std::string& filePath);
 
     /**
-     * @brief 关闭当前文件
+     * @brief Close the current file
      */
     void closeFile();
 
     /**
-     * @brief 检查是否需要分割
+     * @brief Check whether rotation is needed
      */
     bool checkRotation(const LogRecord& record);
 
     /**
-     * @brief 执行日志分割
+     * @brief Perform log rotation
      */
     void doRotation();
 
     /**
-     * @brief 生成文件路径
+     * @brief Generate a file path
      */
     std::string generateFilePath(const std::string& date, size_t index) const;
 
     /**
-     * @brief 获取当前日期字符串
+     * @brief Get the current date string
      */
     std::string getCurrentDate() const;
 
     /**
-     * @brief 获取当前月份字符串
+     * @brief Get the current month string
      */
     std::string getCurrentMonth() const;
 
     /**
-     * @brief 清理过期日志文件
+     * @brief Clean up expired log files
      */
     void cleanupOldFiles();
 
     /**
-     * @brief 获取日志文件列表（按修改时间排序）
+     * @brief Get the log file list (sorted by modification time)
      */
     std::vector<std::string> getLogFiles() const;
 
     /**
-     * @brief 解析文件路径中的日期和序号
+     * @brief Parse the date and index out of a file path
      */
     bool parseFileInfo(const std::string& fileName, std::string& date, size_t& index) const;
 
     /**
-     * @brief 扫描既有轮转文件，返回指定日期下一个可用序号（max+1；无既有文件为 0）
+     * @brief Scan existing rotated files and return the next available index for the given date (max+1; 0 if none exist)
      */
     size_t nextFileIndexForDate(const std::string& date) const;
 
     /**
-     * @brief 创建目录（如果不存在）
+     * @brief Create the directory if it does not exist
      */
     bool ensureDirectoryExists(const std::string& dir);
 };
 
 /**
- * @brief 文件追加器智能指针类型
+ * @brief Smart pointer type for the file appender
  */
 using FileAppenderPtr = std::shared_ptr<FileAppender>;
 

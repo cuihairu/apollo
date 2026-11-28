@@ -1,18 +1,18 @@
-// 编队面 re-home 真实进程链验收（P3-1：目录 owner 面 = Login 进程；
-// L19 资料归属切换后报告方 = Base 宿主 store，原 WorldApp 位由
-// StoreHost 替身承接）：
-//   真 LoginServer（镜像 owner / 恢复 intake / 死亡订阅三面）+ 独立
-//   PlayerStore 宿主（FleetReporter 全量重报）+ 测试侧 machined 替身
-//   （DeathNotifier 收订阅 / 发死亡通知）——全 UDP 真回环，无进程内桩直调。
+// Fleet re-home real-process chain acceptance (P3-1: directory owner = Login process;
+// after the L19 ownership switch the reporter is the Base host store, replacing the WorldApp slot with
+// a StoreHost stand-in):
+//   real LoginServer (mirror owner / recovery intake / death subscription, three surfaces) + an independent
+//   PlayerStore host (FleetReporter full report) + a test-side machined stand-in
+//   (DeathNotifier receives subscriptions / sends death notifications) — all over real UDP loopback, no in-process stub calls.
 //
-// 断言事实源（对齐 tooling.md 演练口径——日志不算证据）：
-//   1. 恢复相位排他：intake 口开启期 bindSession 拒绝（门闸关）；
-//   2. World 启动全量重报（真实 UDP datagram）→ 收敛开放（bindSession 放行）；
-//   3. 锚点锚定后刷新重报 → intake 落目录 → 镜像消费侧（真 DirectoryMirror
-//      收真 Delta/SnapshotReply）投影出 zone/会话/网关全量身份；
-//   4. machined 死亡通知（zone 44）→ 目录按 zone 反查进保活窗口（Suspended）；
-//   5. 窗口满 sweep → 条目终结 + SessionDown 增量达镜像（镜像行消失）；
-//      非 zone 命中行（无 zone 探针行）不受牵连。
+// Assertion sources of truth (aligned with the tooling.md drill contract — logs are not evidence):
+//   1. Recovery-phase exclusivity: bindSession is rejected while the intake port is open (gate closed);
+//   2. World startup full report (real UDP datagram) → convergence opens the gate (bindSession allowed);
+//   3. After anchoring, a refresh report → intake writes to the directory → the mirror consumer (a real DirectoryMirror
+//      receiving real Delta/SnapshotReply) projects the full zone/session/gateway identity;
+//   4. machined death notification (zone 44) → the directory looks up by zone and enters the keepalive window (Suspended);
+//   5. Window-full sweep → entry finalized + SessionDown delta reaches the mirror (mirror row disappears);
+//      Rows not matching the zone (probe rows without a zone) are unaffected.
 
 #include "apollo/net/discovery/udp_transport.hpp"
 #include "login/login_server.hpp"
@@ -55,7 +55,7 @@ struct TemporaryDirectory {
     }
 };
 
-// 轮询谓词（10ms 拍；全链路异步——重报/intake/sweep 各有节拍）
+// Polling predicate (10ms tick; the whole chain is asynchronous — reports/intake/sweep each have their own cadence)
 template <typename Pred>
 void pump_until(Pred&& done, int timeout_ms, const char* tag) {
     const auto deadline = std::chrono::steady_clock::now() +
@@ -71,7 +71,7 @@ void pump_until(Pred&& done, int timeout_ms, const char* tag) {
 void fleet_rehome_chain() {
     TemporaryDirectory files;
 
-    // ---- 测试侧镜像消费端 + machined 替身（真 UDP 面）----
+    // ---- Test-side mirror consumer + machined stand-in (real UDP surface) ----
     disco::UdpFeed mirror_feed;
     require(mirror_feed.open(0, "127.0.0.1"), "mirror feed did not bind");
     session::DirectoryMirror mirror;
@@ -82,21 +82,21 @@ void fleet_rehome_chain() {
     require(machined_send.open(), "machined send transport did not open");
     disco::DeathNotifier notifier(machined_send, 1000);
 
-    // ---- 目录 owner 进程：Login（三面全开）----
+    // ---- Directory owner process: Login (all three surfaces open) ----
     login::LoginConfig login_config;
     login_config.host = "127.0.0.1";
     login_config.directoryEnabled = true;
-    // 目录 M1 控制面（内核分配端口）——Login start() 以 listenPort()!=0 为
-    // 目录装配成功判据，测试不拨此面
+    // Directory M1 control surface (kernel-assigned port) — Login start() treats listenPort()!=0 as the
+    // criterion for successful directory assembly; the test does not call this surface
     login_config.directoryPort = 0;
     login_config.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
     login_config.directoryEpochPath = (files.path / "epoch/online.epoch").string();
     login_config.mirrorHost = "127.0.0.1";
     login_config.mirrorPort = mirror_feed.port();
     login_config.mirrorSnapshotMs = 300;
-    login_config.recoveryPort = 45873;  // 面开需显式端口（旧壳同款：0 = 关）
+    login_config.recoveryPort = 45873;  // Opening the surface requires an explicit port (as in the old shell: 0 = off)
     login_config.recoveryExpected = 1;
-    login_config.recoveryTimeoutMs = 30000;  // 收敛靠真实重报，不靠超时兜底
+    login_config.recoveryTimeoutMs = 30000;  // Convergence relies on a real full report, not a timeout backstop
     login_config.machinedPort = machined_feed.port();
     login_config.machinedComponentId = disco::kLoginDirectoryComponentId;
     login_config.suspendWindowTicks = 2;
@@ -107,15 +107,15 @@ void fleet_rehome_chain() {
     require(login.recoveryListenPort() != 0, "recovery intake did not listen");
     require(login.deathFeedPort() != 0, "death feed did not listen");
 
-    // 恢复相位排他（增量③）：收敛前 bindSession 拒绝——门闸关
+    // Recovery-phase exclusivity (increment ③): bindSession is rejected before convergence — gate closed
     base::SessionBinding probe_binding;
     probe_binding.session_id = 7777;
     probe_binding.gateway_id = 9;
     require(!login.onlineDirectory()->bindSession(777, probe_binding),
             "admission gate did not refuse during recovery");
 
-    // ---- 报告方进程：Base（L19 资料归属切换后 = Base 宿主 store + 全量
-    //      重报；StoreHost 替身与 base main 同口径装配）----
+    // ---- Reporter process: Base (after the L19 ownership switch = Base host store + full
+    //      report; the StoreHost stand-in is assembled with the same contract as base main) ----
     player_store::PlayerStoreConfig store_config;
     store_config.host = "127.0.0.1";
     store_config.m1Enabled = true;
@@ -128,8 +128,8 @@ void fleet_rehome_chain() {
     StoreHost base(store_config, login.recoveryListenPort(), 11, 44, 400);
     require(base.store->m1_listen_port(), "base store did not listen");
 
-    // Base 启动全量重报（真实 datagram）→ 收敛开放——门闸开。timeout
-    // (30s) 远大于重报到达，收敛是报告驱动不是超时兜底
+    // Base startup full report (real datagram) → convergence opens the gate. The timeout
+    // (30s) is far longer than report arrival; convergence is report-driven, not a timeout backstop
     pump_until([&] {
         return login.onlineDirectory()->bindSession(777, probe_binding);
     }, 10000, "gate open");
@@ -138,7 +138,7 @@ void fleet_rehome_chain() {
     require(probe->state == session::PlayerDirectory::EntryState::Online,
             "probe row not Online");
 
-    // ---- 锚点（真实宿主迁移接纳路径 adoptPlayer：会话绑定 + home zone）----
+    // ---- Anchor (real host-migration acceptance path adoptPlayer: session binding + home zone) ----
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> roster{
         {9001, 100}, {9002, 101}, {9003, 102}};
     for (const auto [session_id, player_id] : roster) {
@@ -146,7 +146,7 @@ void fleet_rehome_chain() {
                 "adoptPlayer failed");
     }
 
-    // ---- 刷新重报 → intake 落目录 → 镜像投影（真 Delta/快照 wire）----
+    // ---- Refresh report → intake writes to directory → mirror projection (real Delta/Snapshot wire) ----
     auto pump_mirror = [&] {
         std::uint8_t buf[disco::kMaxDatagramSize];
         std::size_t len = 0;
@@ -173,12 +173,12 @@ void fleet_rehome_chain() {
                 mirror.find(102) != nullptr,
             "mirror projection incomplete");
 
-    // ---- Base 报告面退场（真死亡拓扑：死亡进程不再刷新重报——后续
-    // intake 不再复活条目；intake 的 restore-not-kick 复活面正是对「活
-    // 进程重报」的语义，与本 死亡窗口 拍不冲突）----
+    // ---- Base reporter exits (real death topology: a dead process stops refreshing its report — subsequent
+    // intake no longer revives the entry; intake restore-not-kick revival is precisely the semantics for a live
+    // process reporting again, and does not conflict with this death-window beat) ----
     base.stop_reports();
 
-    // ---- machined 替身：收订阅（真 DeathSubscribe wire）→ 发死亡通知 ----
+    // ---- machined stand-in: receives subscriptions (real DeathSubscribe wire) → sends death notifications ----
     bool subscribed = false;
     for (int drained = 0; drained < 200 && !subscribed; ++drained) {
         std::uint8_t buf[disco::kWireSize];
@@ -192,7 +192,7 @@ void fleet_rehome_chain() {
         require(disco::WirePacket::decode_from(buf, packet),
                 "machined feed got undecodable packet");
         if (packet.op != disco::Op::DeathSubscribe) continue;
-        // 真链路核对：订阅回投端口 = Login 死亡收包口
+        // Real-chain check: the subscription callback port = the Login death-packet receive port
         require(packet.service_port == login.deathFeedPort(),
                 "death subscribe did not carry login death feed port");
         require(packet.component_id == disco::kLoginDirectoryComponentId,
@@ -205,12 +205,12 @@ void fleet_rehome_chain() {
     require(subscribed, "no death subscribe reached machined stand-in");
 
     disco::MemberId dead;
-    dead.component_id = 11;  // World 报告方组件号
+    dead.component_id = 11;  // World reporter component id
     dead.zone_id = 44;
     require(notifier.notify(dead, disco::DeathKind::TtlExpired, 0),
             "death notify send failed");
 
-    // ---- 死亡 → 目录按 zone 反查进保活窗口（Suspended；无事件）----
+    // ---- Death → directory reverse lookup by zone enters the keepalive window (Suspended; no event) ----
     pump_until([&] {
         const auto* entry = login.onlineDirectory()->directory().find(100);
         return entry != nullptr &&
@@ -222,7 +222,7 @@ void fleet_rehome_chain() {
                     entry->state == session::PlayerDirectory::EntryState::Suspended,
                 "zone suspend missed roster row");
     }
-    // 非 zone 命中行不受牵连（探针行 zone 未分组）
+    // Rows not matching the zone are unaffected (probe rows have no zone grouping)
     {
         const auto* entry = login.onlineDirectory()->directory().find(777);
         require(entry != nullptr &&
@@ -230,7 +230,7 @@ void fleet_rehome_chain() {
                 "probe row wrongly suspended by zone death");
     }
 
-    // ---- 窗口满 sweep → 条目终结 + SessionDown 达镜像（镜像行消失）----
+    // ---- Window-full sweep → entry finalized + SessionDown reaches the mirror (mirror row disappears) ----
     pump_until([&] {
         pump_mirror();
         return login.onlineDirectory()->directory().find(100) == nullptr &&
@@ -239,7 +239,7 @@ void fleet_rehome_chain() {
                mirror.find(100) == nullptr && mirror.find(101) == nullptr &&
                mirror.find(102) == nullptr;
     }, 15000, "sweep expiry");
-    // 探针行存活（zone 死亡处置不越界）
+    // Probe row survives (zone death handling stays within bounds)
     require(login.onlineDirectory()->directory().find(777) != nullptr &&
                 mirror.find(777) != nullptr,
             "probe row wrongly swept");

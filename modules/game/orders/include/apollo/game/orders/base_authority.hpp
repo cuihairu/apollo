@@ -1,20 +1,30 @@
 #pragma once
 
-// Base 唯一激活/写权登记（todo L64 批⑰）——「玩家当前 Base + 归属代次」的单一权威。
+// Exclusive Base activation/write-authority registry (todo L64 batch 17) —
+// the single authority for "player's current Base + ownership generation".
 //
-// 一个玩家同一时刻只有一个持权 Base：activate() 单调分配归属代次，后到顶替先到
-// （并发登录：新会话 Base 接管，旧 Base 的迟到写权即刻失效）；resolve() 是
-// OrderDelivery::BaseResolver 缝的真实来源（nullopt = 离线/无主/迁移中）；
-// release() 仅当代次匹配当前持有者——被顶替的旧 Base 迟到释放不动新归属。
-// 激活与释放均不接触 PlayerDirectory/会话面（离线激活即登记，登记即生效）。
+// A player has exactly one authority-holding Base at any instant: activate()
+// assigns ownership generations monotonically, and the later arrival replaces
+// the earlier one (concurrent login: the new session's Base takes over, and the
+// old Base's late write authority is immediately invalid); resolve() is the
+// real source for the OrderDelivery::BaseResolver seam (nullopt = offline /
+// no owner / mid-migration); release() only succeeds when the generation
+// matches the current holder — a late release from a displaced old Base leaves
+// the new ownership untouched. Neither activation nor release touches
+// PlayerDirectory/session state (an offline activation registers immediately
+// and takes effect on registration).
 //
-// journal 文本行（append-only 事件序，5 字段统一格式）：
+// Journal text lines (append-only event order, uniform 5-field format):
 //   state|player_id|generation|timestamp_ms|address
-//   state ∈ {A=激活, R=释放}；R 行地址字段为空（释放不指向 Base）。回放重建
-//   当前持有者 + 每玩家代次水位：重启不回退代次（旧进程拿不到已发号代次），
-//   故归属代次在接口/存储重启后仍是有效的校验凭据。释放事件不降水位。
+//   state ∈ {A=activated, R=released}; the address field is empty on R rows (a
+//   release does not point at a Base). Replay rebuilds the current holder and
+//   the per-player generation watermark: restarts never rewind generations
+//   (an old process cannot obtain an already-issued generation), so ownership
+//   generations remain valid validation credentials across interface/storage
+//   restarts. Release events never lower the watermark.
 //
-// 线程模型：类内互斥（激活面/投递面两线程安全）；resolve() 返回拷贝。
+// Threading model: class-internal mutex (activation side and delivery side are
+// both thread-safe); resolve() returns a copy.
 
 #include <cstdint>
 #include <fstream>
@@ -28,29 +38,33 @@
 namespace apollo::game::orders {
 
 struct AuthoritySnapshot {
-    std::uint64_t generation = 0;  // 归属代次（0 = 激活被拒/未知）
-    std::string address;            // 持权 Base 地址
-    std::int64_t since_ms = 0;      // 本代激活时刻
+    std::uint64_t generation = 0;  // ownership generation (0 = activation rejected/unknown)
+    std::string address;            // authority-holding Base address
+    std::int64_t since_ms = 0;      // activation time of this generation
 };
 
 class BaseAuthorityRegistry {
 public:
     explicit BaseAuthorityRegistry(std::string journal_path);
 
-    // 打开/恢复：回放重建当前持有者与代次水位；目录缺失/不可写 → false。
+    // Open/recover: replay to rebuild the current holder and generation watermark;
+    // missing/unwritable directory → false.
     bool open();
 
-    // 激活/接管：分配新代次并顶替既有持有者。空玩家/空地址 → 空快照（不写盘）。
+    // Activate/take over: assign a new generation and displace the existing
+    // holder. Empty player/address → empty snapshot (nothing written).
     AuthoritySnapshot activate(std::uint64_t player_id, const std::string& address,
                                std::int64_t now_ms);
 
-    // 当前写权归属（BaseResolver 缝来源）：nullopt = 离线/无主。
+    // Current write-authority owner (source for the BaseResolver seam): nullopt =
+    // offline / no owner.
     std::optional<BaseEndpoint> resolve(std::uint64_t player_id) const;
 
-    // 释放：仅当代次匹配当前持有者（被顶替旧 Base 迟到释放无效）。
+    // Release: only when the generation matches the current holder (a late
+    // release from a displaced old Base has no effect).
     bool release(std::uint64_t player_id, std::uint64_t generation);
 
-    std::optional<AuthoritySnapshot> holder(std::uint64_t player_id) const;  // 观测面
+    std::optional<AuthoritySnapshot> holder(std::uint64_t player_id) const;  // observability
     std::size_t holder_count() const;
 
 private:
@@ -58,12 +72,12 @@ private:
                             std::int64_t ms, const std::string& address) const;
     bool append_line(const std::string& line);
     bool replay();
-    std::uint64_t next_generation(std::uint64_t player_id) const;  // 锁内调用
+    std::uint64_t next_generation(std::uint64_t player_id) const;  // called with the lock held
 
     mutable std::mutex mutex_;
     std::string journal_path_;
-    std::map<std::uint64_t, AuthoritySnapshot> holders_;   // 当前持权
-    std::map<std::uint64_t, std::uint64_t> generation_;   // 每玩家代次水位
+    std::map<std::uint64_t, AuthoritySnapshot> holders_;   // current holders
+    std::map<std::uint64_t, std::uint64_t> generation_;   // per-player generation watermark
     std::ofstream out_;
     bool opened_ = false;
 };

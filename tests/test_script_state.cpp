@@ -1,11 +1,15 @@
-// ScriptRuntime 状态面只读内省测试（scripting-lua.md §7.2）。
+// ScriptRuntime read-only introspection of the state surface (scripting-lua.md §7.2).
 //
-// 覆盖：
-//   - GC 面：宿主 allocf 计数（执法真值）+ Lua 自视角 + 增量参数只读查询
-//   - 热替换审计环：成功/拒载入账（首次 from=0）、tick 溯源、环形上限
-//   - rollback 入账（from/to 翻转）
-//   - env 快照：原始类型化取值、条目上限截断、模块缺席、不触元方法、值截断
-//   - 装载路径 raw 探测：swap 冒烟/onReload + 契约结构探测不触元方法
+// Coverage:
+//   - GC surface: host allocf counter (enforcement ground truth) + Lua's own
+//     view + read-only queries of incremental parameters
+//   - hot-reload audit ring: success/rejection records (first from=0), tick
+//     provenance, ring cap
+//   - rollback records (from/to swapped)
+//   - env snapshot: raw typed values, entry-cap truncation, absent module, no
+//     metamethod triggering, value truncation
+//   - raw probing on load paths: swap smoke test/onReload + contract structure
+//     probing without triggering metamethods
 
 #include <cstdint>
 #include <string>
@@ -36,25 +40,27 @@ std::string find_entry(const LuaEnvSnapshot& snap, const std::string& key) {
 
 }  // namespace
 
-// ── GC 面 ──────────────────────────────────────────────
+// ── GC surface ─────────────────────────────────────────
 
 TEST(ScriptState, GcStateHostViewAndParams) {
     ScriptRuntime rt(make_config());
     rt.call_string("t", "x = {} for i = 1, 50 do x[i] = tostring(i) end");
     const LuaGcState s = rt.gc_state();
-    // 宿主 allocf 计数 = 执法真值，与 memory_used 同源。
+    // Host allocf count = enforcement ground truth, same source as
+    // memory_used.
     EXPECT_GT(s.used_bytes, 0u);
     EXPECT_EQ(s.used_bytes, rt.memory_used());
     EXPECT_EQ(s.limit_bytes, 1u << 20);
-    // GC 自视角（KiB）与增量参数（只读查询：value 传 -1）。
+    // GC's own view (KiB) and incremental parameters (read-only query: pass -1
+    // for value).
     EXPECT_GT(s.lua_gc_kib, 0u);
-    EXPECT_GT(s.gc_pause, 0u);    // 5.5 线默认 250（百分位标度）
-    EXPECT_GT(s.gc_stepmul, 0u);  // 默认 200
+    EXPECT_GT(s.gc_pause, 0u);    // 5.5 line default 250 (percentile scale)
+    EXPECT_GT(s.gc_stepmul, 0u);  // default 200
     EXPECT_GT(s.gc_stepsize, 0u);
-    EXPECT_TRUE(s.gc_is_running);  // 增量模式默认运行中
+    EXPECT_TRUE(s.gc_is_running);  // incremental mode defaults to running
 }
 
-// ── 热替换审计环 ──────────────────────────────────────
+// ── hot-reload audit ring ─────────────────────────────
 
 TEST(ScriptState, ReloadHistorySuccessAndFailure) {
     ScriptRuntime rt(make_config());
@@ -67,11 +73,11 @@ TEST(ScriptState, ReloadHistorySuccessAndFailure) {
     const auto& h = rt.reload_history();
     ASSERT_EQ(h.size(), 3u);
     EXPECT_EQ(h[0].name, "m");
-    EXPECT_EQ(h[0].from_version, 0u);  // 首次装载
+    EXPECT_EQ(h[0].from_version, 0u);  // first load
     EXPECT_EQ(h[0].to_version, 41u);
     EXPECT_TRUE(h[0].success);
     EXPECT_TRUE(h[0].reason.empty());
-    EXPECT_EQ(h[0].tick, 5u);  // 宿主喂入 tick 溯源
+    EXPECT_EQ(h[0].tick, 5u);  // tick provenance fed by the host
     EXPECT_EQ(h[1].from_version, 41u);
     EXPECT_EQ(h[1].to_version, 42u);
     EXPECT_EQ(h[1].tick, 7u);
@@ -81,13 +87,13 @@ TEST(ScriptState, ReloadHistorySuccessAndFailure) {
 
 TEST(ScriptState, ReloadHistoryFailureReasons) {
     ScriptRuntime rt(make_config());
-    rt.swap_module({"quest", 1, {}}, "return { version = 1 }");  // 供依赖校验
-    rt.swap_module({"a", 1, {}}, "return { = broken");           // 编译错
-    rt.swap_module({"b", 1, {}}, "error('boom')");               // 求值错
-    rt.swap_module({"c", 1, {}}, "return 42");                   // 非表
-    rt.swap_module({"d", 1, {}},                                 // 冒烟拒
+    rt.swap_module({"quest", 1, {}}, "return { version = 1 }");  // for dependency validation
+    rt.swap_module({"a", 1, {}}, "return { = broken");           // compile error
+    rt.swap_module({"b", 1, {}}, "error('boom')");               // eval error
+    rt.swap_module({"c", 1, {}}, "return 42");                   // non-table
+    rt.swap_module({"d", 1, {}},                                 // smoke rejection
                    "return { smoke = function() return false end }");
-    // 超长拒载原因截断（256 + "..."）。
+    // Oversized rejection reason truncated (256 + "...").
     const std::string long_dep(300, 'z');
     rt.swap_module({"e", 1, {long_dep}}, "return {}");
 
@@ -124,13 +130,13 @@ TEST(ScriptState, ReloadHistoryRingCap) {
                                                        std::to_string(i) + " }"));
     }
     const auto& h = rt.reload_history();
-    EXPECT_EQ(h.size(), 64u);  // 环形上限：丢最旧
+    EXPECT_EQ(h.size(), 64u);  // ring cap: oldest dropped
     EXPECT_EQ(h.front().from_version, 6u);
     EXPECT_EQ(h.front().to_version, 7u);
     EXPECT_EQ(h.back().to_version, 70u);
 }
 
-// ── env 快照 ──────────────────────────────────────────
+// ── env snapshot ──────────────────────────────────────
 
 TEST(ScriptState, EnvSnapshotPrimitives) {
     ScriptRuntime rt(make_config());
@@ -150,10 +156,10 @@ return {
     EXPECT_FALSE(snap.truncated);
     EXPECT_EQ(snap.entries.size(), 7u);
     EXPECT_EQ(find_entry(snap, "str"), "hello");
-    EXPECT_EQ(find_entry(snap, "num"), "42");    // 整数不走字符串转换
+    EXPECT_EQ(find_entry(snap, "num"), "42");    // integers do not go through string conversion
     EXPECT_EQ(find_entry(snap, "ratio"), "3.5");
     EXPECT_EQ(find_entry(snap, "flag"), "true");
-    EXPECT_EQ(find_entry(snap, "7"), "seven");   // 整数键照常渲染
+    EXPECT_EQ(find_entry(snap, "7"), "seven");   // integer keys rendered as usual
     EXPECT_EQ(find_entry(snap, "sub"), "<table>");
     EXPECT_EQ(find_entry(snap, "fn"), "<function>");
 }
@@ -179,19 +185,21 @@ TEST(ScriptState, EnvSnapshotAbsentModule) {
     const LuaEnvSnapshot snap = rt.env_snapshot("nope", 16);
     EXPECT_FALSE(snap.found);
     EXPECT_TRUE(snap.entries.empty());
-    // 零上限与空名恒未找到。
+    // Zero cap and empty name are always not-found.
     rt.swap_module({"cfg", 1, {}}, "return { a = 1 }");
     EXPECT_FALSE(rt.env_snapshot("cfg", 0).found);
     EXPECT_FALSE(rt.env_snapshot("", 16).found);
-    // 同名但非表的全局面（call_string 挂全局标量）→ 未找到。
+    // A global of the same name that is not a table (call_string attached a
+    // global scalar) -> not found.
     rt.call_string("t", "scalar = 7");
     EXPECT_FALSE(rt.env_snapshot("scalar", 16).found);
 }
 
 TEST(ScriptState, EnvSnapshotSkipsMetamethods) {
     ScriptRuntime rt(make_config());
-    // __pairs/__index/__tostring 一旦被触即 error——raw 遍历 + 类型化取值
-    // 全程不调 Lua 函数、不经元方法（§7.2 只读纪律）。
+    // __pairs/__index/__tostring raise an error if touched -- raw traversal +
+    // typed value reads never call Lua functions or go through metamethods
+    // (§7.2 read-only discipline).
     ASSERT_TRUE(rt.swap_module({"m", 1, {}}, R"(
 local t = { real = "value", n = 5 }
 setmetatable(t, {
@@ -214,20 +222,21 @@ TEST(ScriptState, EnvSnapshotValueCap) {
                                "return { big = string.rep('a', 1000) }"));
     const LuaEnvSnapshot snap = rt.env_snapshot("m", 16);
     EXPECT_TRUE(snap.found);
-    // 超长值截断：前 512 字符 + 截断标记。
+    // Oversized value truncated: first 512 chars + truncation marker.
     const std::string v = find_entry(snap, "big");
     EXPECT_EQ(v.size(), 512u + 14u);
     EXPECT_EQ(v.substr(0, 512), std::string(512, 'a'));
     EXPECT_EQ(v.substr(512), "...(truncated)");
 }
 
-// ── 装载路径 raw 探测（swap/契约共用纪律） ──────────────
+// ── raw probing on load paths (shared discipline for swap/contract) ───
 
 TEST(ScriptState, ContractLoadSurvivesHostileMetatable) {
     ScriptRuntime rt(make_config());
     ASSERT_TRUE(rt.call_string("env", "function onChat() end"));
-    // routes/write_whitelist/version 结构探测与数组读全 raw——__index
-    // 恶意 error 不再把错误抛出保护区（裸 lua_getfield 会崩进程）。
+    // Structure probing and array reads of routes/write_whitelist/version are
+    // all raw -- a hostile __index error can no longer escape the protected
+    // zone (a bare lua_getfield would crash the process).
     EXPECT_TRUE(rt.load_contract(R"(
 local t = setmetatable(
     { version = 1, routes = { [1001] = 'onChat' }, write_whitelist = { 3 } },
@@ -241,51 +250,56 @@ return t
     EXPECT_EQ(rt.contract_write_whitelist(), (std::vector<std::uint64_t>{3}));
 }
 
-// ── 宿主侧 global 访问 raw 纪律（_ENV 元表可被脚本运行期挂上） ──
+// ── raw discipline for host-side global access (a script may attach an _ENV
+// metatable at runtime) ──
 
 TEST(ScriptState, HostileEnvMetatableSurvivesHostPaths) {
     ScriptRuntime rt(make_config());
     ASSERT_TRUE(rt.swap_module({"m", 1, {}}, "return { f = function() end }"));
-    // _ENV 挂 __index/__newindex 恶意 error——此后宿主侧一切 global
-    // 访问（call_module/get_global_*/set_global_string/swap 提交）走 raw。
+    // _ENV gets hostile __index/__newindex errors -- thereafter every
+    // host-side global access (call_module/get_global_*/set_global_string/
+    // swap commit) goes raw.
     ASSERT_TRUE(rt.call_string("poison", R"(
 setmetatable(_ENV, {
     __index = function() error("__index must not fire") end,
     __newindex = function() error("__newindex must not fire") end,
 })
 )"));
-    EXPECT_TRUE(rt.call_module("m", "f"));                  // raw 查模块 + 查函数
-    EXPECT_FALSE(rt.call_module("m", "ghost"));             // 缺 handler 记 fault
+    EXPECT_TRUE(rt.call_module("m", "f"));                  // raw module + function lookup
+    EXPECT_FALSE(rt.call_module("m", "ghost"));             // missing handler records fault
     EXPECT_FALSE(rt.call_global("nosuch"));
     EXPECT_EQ(rt.get_global_string("x"), "");
     EXPECT_FALSE(rt.get_global_bool("x"));
-    rt.set_global_string("x", "v");                         // raw 写不经 __newindex
+    rt.set_global_string("x", "v");                         // raw write bypasses __newindex
     EXPECT_EQ(rt.get_global_string("x"), "v");
-    EXPECT_TRUE(rt.swap_module({"m", 2, {}}, "return {}"));  // 换表提交 raw
-    EXPECT_TRUE(rt.env_snapshot("m", 4).found);             // 快照面 raw
+    EXPECT_TRUE(rt.swap_module({"m", 2, {}}, "return {}"));  // swap commit raw
+    EXPECT_TRUE(rt.env_snapshot("m", 4).found);             // snapshot surface raw
 }
 
 TEST(ScriptState, HostileModuleMetatableSurvivesCallPath) {
     ScriptRuntime rt(make_config());
     ASSERT_TRUE(rt.swap_module({"m", 1, {}}, "return { f = function() end }"));
-    ASSERT_TRUE(rt.swap_module({"m", 2, {}}, "return { f = function() end }"));  // 冷冻区 = v1
-    // 装载后模块表被挂恶意元表（load 期探测管不到运行期改表）。
+    ASSERT_TRUE(rt.swap_module({"m", 2, {}}, "return { f = function() end }"));  // frozen zone = v1
+    // After loading, the module table gets a hostile metatable attached (load-time
+    // probing cannot see runtime table mutation).
     ASSERT_TRUE(rt.call_string("poison", R"(
 setmetatable(m, { __index = function() error("__index must not fire") end })
 )"));
-    EXPECT_TRUE(rt.call_module("m", "f"));       // 自带字段 raw 命中
-    EXPECT_FALSE(rt.call_module("m", "ghost"));  // 缺 handler 记 fault 不崩
-    // 契约路由完整性闸经 resolve_handler：hostile 模块缺函数 → 拒换不崩。
+    EXPECT_TRUE(rt.call_module("m", "f"));       // own field hits via raw
+    EXPECT_FALSE(rt.call_module("m", "ghost"));  // missing handler records fault without crashing
+    // The contract-route integrity gate goes through resolve_handler: a hostile
+    // module missing the function -> swap rejected without crashing.
     ASSERT_TRUE(rt.call_string("env", "function onChat() end"));
     EXPECT_FALSE(rt.load_contract(
         "return { routes = { [1001] = 'm.ghost' } }"));
-    EXPECT_TRUE(rt.rollback_module("m"));        // 回滚提交 raw
+    EXPECT_TRUE(rt.rollback_module("m"));        // rollback commit raw
     EXPECT_EQ(rt.module_version("m"), 1u);
 }
 
 TEST(ScriptState, HostPathsKeepStackBalanced) {
-    // raw_setglobal 栈语义回归：宿主写/读全局后栈零残留（残留值会污染
-    // eval 语句路径的结果面——sanitizer 树先行暴露）。
+    // raw_setglobal stack semantics regression: zero stack residue after host
+    // global writes/reads (leftover values would pollute the eval statement
+    // path's result surface - first exposed on the sanitizer tree).
     ScriptRuntime rt(make_config());
     rt.set_global_string("a", "1");
     rt.set_global_string("b", "2");
@@ -295,11 +309,12 @@ TEST(ScriptState, HostPathsKeepStackBalanced) {
     ASSERT_TRUE(rt.rollback_module("m"));
     std::string out;
     EXPECT_TRUE(rt.eval_debug("x = 5", out));
-    EXPECT_TRUE(out.empty());  // 语句路径无返回值（残留栈会使此断言红）
+    EXPECT_TRUE(out.empty());  // statement path returns nothing (stack residue would fail this assert)
     EXPECT_EQ(lua_gettop(rt.raw()), 0);
 }
 
-// ── §7.3 profile 归因（调用边界分桶 + 超标事件状态面） ──
+// ── §7.3 profile attribution (call-boundary bucketing + over-budget event
+// state surface) ──
 
 namespace {
 const ProfileBucket* find_bucket(const std::vector<ProfileBucket>& snap,
@@ -315,13 +330,13 @@ const ProfileBucket* find_bucket(const std::vector<ProfileBucket>& snap,
 
 TEST(ScriptState, ProfileCallStringBucket) {
     ScriptRuntime rt(make_config());
-    EXPECT_TRUE(rt.call_string("hot", "for i = 1, 15000 do end"));  // 预算内过 10k 量化步
+    EXPECT_TRUE(rt.call_string("hot", "for i = 1, 15000 do end"));  // within budget, past the 10k quantization step
     const auto snap = rt.profile_snapshot();
     const auto* b = find_bucket(snap, "hot");
     ASSERT_NE(b, nullptr);
     EXPECT_EQ(b->calls, 1u);
-    EXPECT_GT(b->instructions, 0u);   // 粗检 10k 步进量化
-    EXPECT_GT(b->wall_us, 0u);        // 宿主侧 steady 掐表
+    EXPECT_GT(b->instructions, 0u);   // coarse check: 10k-step quantization
+    EXPECT_GT(b->wall_us, 0u);        // host-side steady clock
 }
 
 TEST(ScriptState, ProfileCallModuleBucket) {
@@ -329,7 +344,7 @@ TEST(ScriptState, ProfileCallModuleBucket) {
     ASSERT_TRUE(rt.swap_module({"quest", 1, {}}, "return { onTick = function() end }"));
     EXPECT_TRUE(rt.call_module("quest", "onTick"));
     EXPECT_TRUE(rt.call_module("quest", "onTick"));
-    EXPECT_FALSE(rt.call_module("quest", "ghost"));  // 查找失败不执行不入账
+    EXPECT_FALSE(rt.call_module("quest", "ghost"));  // failed lookup: no execution, no record
     const auto snap = rt.profile_snapshot();
     const auto* b = find_bucket(snap, "quest");
     ASSERT_NE(b, nullptr);
@@ -346,7 +361,7 @@ TEST(ScriptState, ProfileCallRouteBucket) {
     EXPECT_TRUE(rt.call_route(1001));
     EXPECT_TRUE(rt.call_route(1002));
     const auto snap = rt.profile_snapshot();
-    EXPECT_EQ(find_bucket(snap, "onChat")->calls, 1u);          // 按 handler 名入账
+    EXPECT_EQ(find_bucket(snap, "onChat")->calls, 1u);          // recorded under handler name
     EXPECT_EQ(find_bucket(snap, "quest.onStart")->calls, 1u);
 }
 
@@ -360,7 +375,7 @@ TEST(ScriptState, ProfileAttrHookAndEvalBuckets) {
     std::string out;
     EXPECT_TRUE(rt.eval_debug("1 + 2", out));
     const auto snap = rt.profile_snapshot();
-    EXPECT_EQ(find_bucket(snap, "myHook")->calls, 2u);       // 钩子按注册名入账
+    EXPECT_EQ(find_bucket(snap, "myHook")->calls, 2u);       // hook recorded under its registered name
     EXPECT_EQ(find_bucket(snap, "debug_eval")->calls, 1u);
 }
 
@@ -368,11 +383,11 @@ TEST(ScriptState, ProfileOverBudgetRecorded) {
     ScriptConfig cfg = make_config();
     cfg.instruction_budget = 50000;
     ScriptRuntime rt(cfg);
-    EXPECT_FALSE(rt.call_string("spin", "while true do end"));  // 预算中止
+    EXPECT_FALSE(rt.call_string("spin", "while true do end"));  // budget abort
     const auto& hist = rt.over_budget_history();
     ASSERT_EQ(hist.size(), 1u);
     EXPECT_EQ(hist[0].chunk, "spin");
-    EXPECT_GT(hist[0].consumed, 0u);              // 当次指令消耗
+    EXPECT_GT(hist[0].consumed, 0u);              // instructions consumed this call
     EXPECT_EQ(hist[0].budget, 50000u);
 }
 
@@ -385,7 +400,7 @@ TEST(ScriptState, ProfileOverBudgetRingCap) {
         EXPECT_FALSE(rt.call_string("spin", "while true do end"));
     }
     EXPECT_EQ(rt.over_budget_history().size(), 64u);
-    EXPECT_EQ(rt.over_budget_history().front().tick, 6u);  // 丢最旧
+    EXPECT_EQ(rt.over_budget_history().front().tick, 6u);  // oldest dropped
 }
 
 TEST(ScriptState, ProfileSnapshotCopyAndReset) {
@@ -395,5 +410,5 @@ TEST(ScriptState, ProfileSnapshotCopyAndReset) {
     ASSERT_EQ(snap.size(), 1u);
     rt.profile_reset();
     EXPECT_TRUE(rt.profile_snapshot().empty());
-    EXPECT_EQ(snap.size(), 1u);  // 快照是拷贝，reset 不追溯
+    EXPECT_EQ(snap.size(), 1u);  // snapshot is a copy; reset does not retroact
 }

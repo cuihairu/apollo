@@ -1,17 +1,19 @@
-// admin——指标 exporter 进程壳入口（metrics admin 通道，logging.md §5.1
-// 单一 exporter 定案）。
+// admin -- process-shell entry point for the metrics exporter (the metrics
+// admin channel; the single-exporter ruling in logging.md §5.1).
 //
-// v1 形态 = serve 受面子命令：link passive "metrics"(9106) 收 931 快照 +
-// HTTP(9107) 吐 /metrics。admin 不进业务路径（三禁），crash 采集面照常。
+// v1 shape = a serve subcommand: link passive "metrics" (9106) receives 931
+// snapshots + HTTP(9107) serves /metrics. admin stays off the business path
+// (the three prohibitions); crash capture runs as usual.
 
 #include "apollo/core/log/log_manager.h"
 #include "apollo/runtime/crash_capture.hpp"
 #include "admin/admin_app.hpp"
 
 int main(int argc, char* argv[]) {
-    // stdout 是查询结果面（serve 起始行）——admin 自身不配任何日志出口
-    // （ring 仅内存），惰性默认初始化会装 console appender 污染输出，
-    // 故先显式 initialize。
+    // stdout is the query-result surface (serve's opening line) -- admin has
+    // no log sinks of its own (the ring is memory-only), and lazy default
+    // initialization would install a console appender and pollute output, so
+    // initialize explicitly up front.
     auto& logs = apollo::core::log::global_log_manager();
     apollo::core::log::LogManagerConfig config;
     config.consoleEnabled = false;

@@ -1,20 +1,28 @@
-// 告警 notifier 最小面测试（AlertNotifierTests，P3-3 余项批）。
+// Alert notifier minimal-surface tests (AlertNotifierTests, P3-3 remaining
+// items batch).
 //
-// 覆盖（logging.md §5.2 层 B 内核，见 apps/admin/include/admin/
-// alert_notifier.hpp 头注）：
-//   1. 规则判定：greater/less 阈值、首拍即火（sustain=0）、空规则零开销；
-//   2. sustain 跨拍持续窗：未满不火、恢复清零重来；
-//   3. silence 静默窗：fire-once，窗内不重火，窗外可再火；
-//   4. 全局速率上限：固定窗限额、弃火计数、窗口翻转后再火；
-//   5. proc 隔离：同规则跨进程状态互不串；
-//   6. exposition 解析：带标签/裸样本/末样本胜/注释与 histogram 族跳过；
-//   7. env 规则面：解析、坏条目跳过；
-//   8. 缺席清态：度量缺席不挂陈值；
-//   9. 出站：sink 注入捕获、异常吞掉不外溢、缺省行文本逐位、缺省计数；
-//   10. proc 存活告警（L8）：内置规则首拍即火/恢复清零/静默重火/
-//       set_rules 不清存活账/proc 隔离/共用全局速率上限。
+// Covers (logging.md §5.2 layer B core, see the header note in
+// apps/admin/include/admin/alert_notifier.hpp):
+//   1. rule evaluation: greater/less thresholds, fires on the first tick
+//      (sustain=0), zero cost with no rules;
+//   2. sustain cross-tick persistence window: no fire before it fills,
+//      recovery clears and restarts;
+//   3. silence window: fire-once, no re-fire inside the window, can fire
+//      again once it passes;
+//   4. global rate cap: fixed-window quota, dropped-fire counting, firing
+//      again after window rollover;
+//   5. proc isolation: state for the same rule across processes never bleeds;
+//   6. exposition parsing: labeled / bare samples, last sample wins, skip
+//      comments and the histogram family;
+//   7. env rule surface: parsing, bad-entry skipping;
+//   8. absence clears state: no stale value lingers when a metric vanishes;
+//   9. egress: injected sink captures, exceptions swallowed without leaking,
+//      default line text byte-exact, default counts;
+//   10. proc liveness alerts (L8): built-in rules fire on the first tick /
+//       recovery clears / silent re-fire / set_rules leaves the liveness
+//       ledger intact / proc isolation / shared global rate cap.
 //
-// 纯逻辑面（无平台依赖），Windows 同跑。
+// Pure logic (no platform dependencies), runs on Windows too.
 
 #include "admin/alert_notifier.hpp"
 
@@ -81,7 +89,7 @@ bool test_sustain_window() {
     AlertNotifier notifier;
     std::vector<AlertEvent> events;
     notifier.set_sink([&](const AlertEvent& e) { events.push_back(e); });
-    // silence=0：本组只验 sustain 面（silence 独立成组）
+    // silence=0: this group covers only the sustain surface (silence has its own group)
     notifier.set_rules({rule_at("frame_ms", 20, true, 100, 0)});
     notifier.observe("world", "frame_ms 30\n", 0);
     TEST_ASSERT(notifier.fired() == 0, "持续未满不火");
@@ -89,7 +97,7 @@ bool test_sustain_window() {
     TEST_ASSERT(notifier.fired() == 0, "持续过半不火");
     notifier.observe("world", "frame_ms 30\n", 100);
     TEST_ASSERT(notifier.fired() == 1, "持续满窗即火");
-    // 恢复清零：回落再超限，sustain 重启
+    // Recovery clears: after dropping below and exceeding again, sustain restarts
     notifier.observe("world", "frame_ms 5\n", 150);
     notifier.observe("world", "frame_ms 30\n", 200);
     TEST_ASSERT(notifier.fired() == 1, "恢复后重启 sustain");
@@ -122,11 +130,11 @@ bool test_rate_cap() {
     notifier.observe("world", "m1_total 1\nm2_total 1\nm3_total 1\n", 0);
     TEST_ASSERT(notifier.fired() == 2, "限额内两火");
     TEST_ASSERT(notifier.dropped() == 1, "超限弃火计数");
-    // 同窗内继续弃：m3 首次被弃未进静默窗（③弃火不更新②静默）——再拍
-    // 重试仍被限额拦（m1 在静默窗内不再试探，②③各归其位）
+    // Keep dropping within the same window: m3 was dropped on first sight without entering
+    // the silence window (3 - dropped fire does not update 2 - silence) - a retry
     notifier.observe("world", "m3_total 2\n", 1000);
     TEST_ASSERT(notifier.dropped() == 2, "窗内继续弃");
-    // 窗口翻转后再火
+    // Fire again after the window rolls over
     notifier.observe("world", "m1_total 3\n", 60000);
     TEST_ASSERT(notifier.fired() == 3 && notifier.dropped() == 2,
                 "窗口翻转后再火");
@@ -163,8 +171,8 @@ bool test_exposition_parsing() {
                 "带标签样本末个胜（负值）");
     TEST_ASSERT(!apollo::admin::exposition_lookup(body, "nope_total", v),
                 "缺席不命中");
-    // histogram 族段整段不参与匹配（# TYPE <name> histogram 起至下一
-    // TYPE）；_count 结尾的常规度量名不误吞（后缀启发式已弃）
+    // The whole histogram-family section is excluded from matching (from
+    // # TYPE <name> histogram up to the next TYPE); regular metric names ending in
     TEST_ASSERT(!apollo::admin::exposition_lookup(body, "frame_ms_bucket", v),
                 "bucket 行段内跳过");
     TEST_ASSERT(!apollo::admin::exposition_lookup(body, "frame_ms_sum", v),
@@ -196,7 +204,7 @@ bool test_missing_metric_clears_state() {
     AlertNotifier notifier;
     notifier.set_rules({rule_at("frame_ms", 20, true, 100)});
     notifier.observe("world", "frame_ms 30\n", 0);
-    notifier.observe("world", "queue_depth 1\n", 50);  // 度量缺席 = 清态
+    notifier.observe("world", "queue_depth 1\n", 50);  // Metric absence = clear state
     notifier.observe("world", "frame_ms 30\n", 60);
     TEST_ASSERT(notifier.fired() == 0, "缺席清态后 sustain 重启（不挂陈值）");
     notifier.observe("world", "frame_ms 30\n", 160);
@@ -205,14 +213,14 @@ bool test_missing_metric_clears_state() {
 }
 
 bool test_sink_and_default_line() {
-    // sink 抛异常吞掉不外溢，计数照记
+    // Exceptions thrown by the sink are swallowed, counts still recorded
     AlertNotifier notifier;
     notifier.set_sink([](const AlertEvent&) { throw std::runtime_error("x"); });
     notifier.set_rules({rule_at("m_total", 0, true)});
     notifier.observe("world", "m_total 1\n", 0);
     TEST_ASSERT(notifier.fired() == 1, "异常吞掉计数照记");
 
-    // 缺省行文本（cat=alert 行 msg 段）逐位比对
+    // Default line text (the msg portion of the cat=alert line) compared byte-for-byte
     AlertEvent e;
     e.rule_name = "queue_depth";
     e.proc = "cell@1";
@@ -232,10 +240,10 @@ bool test_sink_and_default_line() {
     return true;
 }
 
-// ---- proc 存活告警（apollo_proc_up<1，L8）：内置规则 + hub 同源判据 ----
+// ---- proc liveness alerts (apollo_proc_up<1, L8): built-in rule + same hub-side criterion ----
 
 bool test_liveness_builtin() {
-    AlertNotifier notifier;  // 空规则表——内置规则不受 env 规则面影响
+    AlertNotifier notifier;  // Empty rule table - built-in rules are unaffected by the env rule surface
     TEST_ASSERT(notifier.rule_count() == 0, "内置规则不占规则表");
     std::vector<AlertEvent> events;
     notifier.set_sink([&](const AlertEvent& e) { events.push_back(e); });
@@ -249,12 +257,12 @@ bool test_liveness_builtin() {
                     events[0].threshold == 1 && !events[0].greater &&
                     events[0].now_ms == 1000,
                 "事件字段 = 内置规则口径（墓碑值 0 < 1）");
-    // 持续 down：静默窗（默认 60s）内不重火，窗外按窗重火（持续告警）
+    // Sustained down: no re-fire within the silence window (default 60s), re-fires
     notifier.observe_liveness("world", false, 30000);
     TEST_ASSERT(notifier.fired() == 1, "持续 down 静默窗内不重火");
     notifier.observe_liveness("world", false, 61000);
     TEST_ASSERT(notifier.fired() == 2, "静默窗外再火");
-    // 内置规则与 env 规则共存：规则面照常判定，互不串
+    // Built-in and env rules coexist: each evaluates normally, no cross-talk
     notifier.set_rules({rule_at("queue_depth", 10, true)});
     notifier.observe("world", "queue_depth 11\n", 61000);
     TEST_ASSERT(notifier.fired() == 3, "规则面与存活告警共用出口");
@@ -265,14 +273,14 @@ bool test_liveness_recovery() {
     AlertNotifier notifier;
     notifier.observe_liveness("world", false, 0);
     TEST_ASSERT(notifier.fired() == 1, "down 首火");
-    notifier.observe_liveness("world", true, 1000);   // 恢复清零
-    notifier.observe_liveness("world", false, 2000);  // 静默窗内再 down
+    notifier.observe_liveness("world", true, 1000);   // Recovery clears
+    notifier.observe_liveness("world", false, 2000);  // Another down inside the silence window
     TEST_ASSERT(notifier.fired() == 1, "恢复后静默窗口径不变（不重火）");
-    // set_rules 只清规则账，不清存活账（两路状态互不串）
+    // set_rules clears only the rule ledger, not the liveness ledger (two independent states)
     notifier.set_rules({rule_at("other", 1, true)});
     notifier.observe_liveness("world", false, 61000);
     TEST_ASSERT(notifier.fired() == 2, "set_rules 后静默窗外再火");
-    // proc 隔离：逐 proc 独立记账
+    // Proc isolation: each proc keeps its own ledger
     notifier.observe_liveness("gateway", false, 61000);
     TEST_ASSERT(notifier.fired() == 3, "proc 独立记账");
     return true;

@@ -1,9 +1,9 @@
 #pragma once
 
-// Windows 平台相关头文件（必须最先包含）
+// Windows platform headers (must come first)
 #ifdef _WIN32
     #ifndef _WINSOCKAPI_
-        #define _WINSOCKAPI_    // 防止包含 winsock.h
+        #define _WINSOCKAPI_    // prevent winsock.h inclusion
     #endif
     #include <winsock2.h>
     typedef SOCKET socket_t;
@@ -28,15 +28,15 @@ namespace apollo {
 namespace net {
 
 //==============================================================================
-// 事件类型
+// Event types
 //==============================================================================
 
 enum class EventType : uint32_t {
     NONE = 0,
-    READ = 1 << 0,      // 可读事件
-    WRITE = 1 << 1,     // 可写事件
-    ERR = 1 << 2,       // 错误事件
-    EDGE_TRIGGER = 1 << 3  // 边缘触发 (仅支持 EPOLL)
+    READ = 1 << 0,      // readable
+    WRITE = 1 << 1,     // writable
+    ERR = 1 << 2,       // error
+    EDGE_TRIGGER = 1 << 3  // edge-triggered (EPOLL only)
 };
 
 inline EventType operator|(EventType a, EventType b) {
@@ -57,37 +57,37 @@ inline bool HasEvent(EventType events, EventType flag) {
 }
 
 //==============================================================================
-// Socket 事件回调
+// Socket event callback
 //==============================================================================
 
 using SocketCallback = std::function<void(socket_t sockfd, EventType events)>;
 
 //==============================================================================
-// 定时器 ID
+// Timer ID
 //==============================================================================
 
 using TimerId = uint64_t;
 
 //==============================================================================
-// 定时器回调
+// Timer callback
 //==============================================================================
 
 using TimerCallback = std::function<void()>;
 
 //==============================================================================
-// 事件循环统计
+// Event loop statistics
 //==============================================================================
 
 struct EventLoopStats {
-    uint64_t loopCount = 0;        // 循环次数
-    uint64_t eventsProcessed = 0;  // 处理的事件数
-    uint64_t timersFired = 0;      // 触发的定时器数
-    uint64_t wakeups = 0;          // 唤醒次数
-    uint64_t currentConnections = 0; // 当前连接数
+    uint64_t loopCount = 0;        // loop iterations
+    uint64_t eventsProcessed = 0;  // events handled
+    uint64_t timersFired = 0;      // timers fired
+    uint64_t wakeups = 0;          // wakeups
+    uint64_t currentConnections = 0; // current connections
 };
 
 //==============================================================================
-// 定时器
+// Timer
 //==============================================================================
 
 class Timer {
@@ -102,12 +102,12 @@ public:
     bool periodic() const { return periodic_; }
     const TimerCallback& callback() const { return callback_; }
 
-    // 计算下一次触发时间
+    // Compute the next fire time
     std::chrono::steady_clock::time_point nextTrigger() const {
         return lastTrigger_ + std::chrono::milliseconds(intervalMs_);
     }
 
-    // 触发定时器
+    // Fire the timer
     void fire() {
         lastTrigger_ = std::chrono::steady_clock::now();
         if (callback_) {
@@ -115,7 +115,7 @@ public:
         }
     }
 
-    // 重置定时器
+    // Reset the timer
     void reset() {
         lastTrigger_ = std::chrono::steady_clock::now();
     }
@@ -129,18 +129,18 @@ private:
 };
 
 //==============================================================================
-// 事件循环配置
+// Event loop configuration
 //==============================================================================
 
 struct EventLoopConfig {
-    uint32_t maxEvents = 1024;      // 每次处理的最大事件数
-    int timeoutMs = 1000;           // poll/epoll_wait 超时时间
-    bool enableTimer = true;        // 启用定时器
-    bool enableStats = true;        // 启用统计
+    uint32_t maxEvents = 1024;      // max events handled per pass
+    int timeoutMs = 1000;           // poll/epoll_wait timeout
+    bool enableTimer = true;        // enable timers
+    bool enableStats = true;        // enable stats
 };
 
 //==============================================================================
-// 事件循环 - 增强版 Reactor
+// Event loop - enhanced Reactor
 //==============================================================================
 
 class EventLoop {
@@ -148,89 +148,89 @@ public:
     EventLoop();
     virtual ~EventLoop();
 
-    // 禁止拷贝和移动
+    // Non-copyable and non-movable
     EventLoop(const EventLoop&) = delete;
     EventLoop& operator=(const EventLoop&) = delete;
     EventLoop(EventLoop&&) = delete;
     EventLoop& operator=(EventLoop&&) = delete;
 
-    // 初始化
+    // Initialize
     bool init(const EventLoopConfig& config = {});
 
-    // 启动事件循环
+    // Run the event loop
     bool run();
 
-    // 在独立线程中运行
+    // Run in a dedicated thread
     bool runInThread();
 
-    // 停止事件循环
+    // Stop the event loop
     void stop();
 
-    // 唤醒事件循环
+    // Wake up the event loop
     void wakeup();
 
-    // 是否运行中
+    // Whether the loop is running
     bool isRunning() const;
 
-    // 在事件循环线程中执行任务
+    // Run a task on the event loop thread
     using Task = std::function<void()>;
     void executeInLoop(Task task);
     void executeInLoopAsync(Task task);
 
     //==========================================================================
-    // Socket 管理
+    // Socket management
     //==========================================================================
 
-    // 添加 Socket 监听
+    // Add a socket listener
     bool addSocket(socket_t sockfd, EventType events, SocketCallback callback);
 
-    // 修改 Socket 事件
+    // Modify socket events
     bool modifySocket(socket_t sockfd, EventType events);
 
-    // 移除 Socket 监听
+    // Remove a socket listener
     bool removeSocket(socket_t sockfd);
 
     //==========================================================================
-    // 定时器管理
+    // Timer management
     //==========================================================================
 
-    // 添加一次性定时器
+    // Add a one-shot timer
     TimerId addTimer(uint64_t delayMs, TimerCallback callback);
 
-    // 添加周期性定时器
+    // Add a periodic timer
     TimerId addPeriodicTimer(uint64_t intervalMs, TimerCallback callback);
 
-    // 移除定时器
+    // Remove a timer
     bool removeTimer(TimerId timerId);
 
-    // 检查定时器是否存在
+    // Check whether a timer exists
     bool hasTimer(TimerId timerId) const;
 
     //==========================================================================
-    // 统计信息
+    // Statistics
     //==========================================================================
 
     EventLoopStats getStats() const;
     void resetStats();
 
 private:
-    // 处理定时器
+    // Process timers
     void processTimers();
 
-    // 计算下一个定时器的超时时间
+    // Compute the next timer timeout
     int calculateNextTimeout();
 
-    // 执行待处理任务
+    // Run pending tasks
     void processPendingTasks();
 
-    // 实现
+    // Implementation
     class Impl;
     Impl* impl_;
     std::thread eventThread_;
 };
 
 //==============================================================================
-// 心跳管理器
+// Heartbeat manager
 //==============================================================================
 
 class HeartbeatManager {
@@ -239,22 +239,23 @@ public:
     using TimeoutCallback = std::function<void(socket_t sockfd)>;
 
     HeartbeatManager(EventLoop* loop);
-    // 析构：移除周期检查定时器——回调捕获 this，manager 先死则定时器回调
-    // 打悬空 this（audit P0#3）
+    // Destructor: remove the periodic check timer — the callback captures
+    // this; if the manager dies first the timer callback dereferences a
+    // dangling this (audit P0#3)
     ~HeartbeatManager();
 
-    // 添加心跳检测
+    // Add heartbeat monitoring
     void addHeartbeat(socket_t sockfd, uint64_t intervalMs,
                      HeartbeatCallback heartbeatCb,
                      TimeoutCallback timeoutCb);
 
-    // 移除心跳检测
+    // Remove heartbeat monitoring
     void removeHeartbeat(socket_t sockfd);
 
-    // 更新心跳 (收到数据时调用)
+    // Update the heartbeat (call on data received)
     void updateHeartbeat(socket_t sockfd);
 
-    // 检查超时
+    // Check for timeouts
     void checkTimeouts();
 
 private:
@@ -276,7 +277,7 @@ private:
 };
 
 //==============================================================================
-// 重连管理器
+// Reconnect manager
 //==============================================================================
 
 class ReconnectManager {
@@ -284,18 +285,19 @@ public:
     using ReconnectCallback = std::function<bool()>;
 
     ReconnectManager(EventLoop* loop);
-    // 析构：移除全部活跃重连定时器（回调捕获 this，manager 先死则悬空）
+    // Destructor: remove every active reconnect timer (callbacks capture
+    // this; if the manager dies first they dangle)
     ~ReconnectManager();
 
-    // 添加重连任务
+    // Add a reconnect task
     uint64_t addReconnect(const std::string& address, uint16_t port,
                          uint64_t intervalMs, uint32_t maxRetries,
                          ReconnectCallback callback);
 
-    // 移除重连任务
+    // Remove a reconnect task
     bool removeReconnect(uint64_t reconnectId);
 
-    // 手动触发重连
+    // Trigger a reconnect manually
     bool triggerReconnect(uint64_t reconnectId);
 
 private:
@@ -320,13 +322,13 @@ private:
 };
 
 //==============================================================================
-// 便捷全局函数
+// Convenience global functions
 //==============================================================================
 
-// 获取当前线程的事件循环
+// Get the current thread's event loop
 EventLoop* getCurrentEventLoop();
 
-// 设置当前线程的事件循环
+// Set the current thread's event loop
 void setCurrentEventLoop(EventLoop* loop);
 
 } // namespace net

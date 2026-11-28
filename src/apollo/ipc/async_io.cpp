@@ -1,6 +1,6 @@
 /**
  * @file async_io.cpp
- * @brief 跨平台异步 I/O 实现 (IOCP / io_uring / epoll / kqueue)
+ * @brief Cross-platform async I/O implementation (IOCP / io_uring / epoll / kqueue)
  */
 
 #include "apollo/ipc/async_io.h"
@@ -15,7 +15,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 平台检测与后端名称
+// Platform detection and backend names
 //==============================================================================
 
 const char* IoMultiplexer::getBackendName() {
@@ -33,7 +33,7 @@ const char* IoMultiplexer::getBackendName() {
 }
 
 //==============================================================================
-// 工厂方法
+// Factory methods
 //==============================================================================
 
 std::unique_ptr<IoMultiplexer> IoMultiplexer::create(size_t maxEvents) {

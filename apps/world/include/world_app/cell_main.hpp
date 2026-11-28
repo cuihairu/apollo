@@ -2,16 +2,20 @@
 
 #include <memory>
 
-// cell 执行端独立入口（本切片：执行端进程边界 + 模拟循环迁出的最小可跑
-// 骨架）。批⑳已把模拟内核从 WorldApp 抽入 CellApp；本面把执行端运行装配
-// 从 world 共用二进制的内联角色分支显式化为可独立启动的入口，供真正的
-// cellapp 可执行进程边界复用。
+// Cell executor standalone entry (this slice: the minimal runnable skeleton of
+// the executor process boundary + the migrated-out simulation loop). Batch
+// (circled) has already extracted the simulation kernel from WorldApp into
+// CellApp; this surface turns the executor runtime assembly out of the shared
+// binary's inline role branch into an explicitly standalone-launchable entry,
+// for reuse by the real cellapp executable process boundary.
 //
-// 进程边界：cellServer 二进制只编译执行端源（cell_app/m1_link_server/
-// cell_register_client + 协议编解码），不编译 WorldApp 管理壳——执行端
-// 进程不再携带世界管理/注册/拓扑/容量的管理职责代码。world 不再保留
-// --role=cell 委托（L104 收口片一），cellServer 是执行端唯一入口；执行端
-// 装配来源 = run_cell_entry_body（本文件声明 + cell_main.cpp 定义）。
+// Process boundary: the cellServer binary compiles only executor-side sources
+// (cell_app/m1_link_server/cell_register_client + protocol codec), and does
+// not compile the WorldApp management shell -- the executor process no longer
+// carries the world management/registration/topology/capacity management duty
+// code. world no longer keeps the --role=cell delegation (L104 close-out slice
+// one), cellServer is the sole executor entry; the executor assembly source =
+// run_cell_entry_body (declared here + defined in cell_main.cpp).
 
 namespace apollo {
 namespace core {
@@ -23,16 +27,20 @@ class Logger;
 
 namespace world_app {
 
-// 运行 cell 执行端并返回进程退出码（cellServer 独立入口）。语义：
-// CellApp 内核 + 仅意图 M1 受理面（eval/编排/排空回调缺席→分发判空拒收）
-// + 可选 World 注册拨号（--register-*）+ 可选编队注册（--machined-*）。
-// 自持日志/崩溃捕获/配置解析（不依赖 manager 壳）。
+// Run the cell executor and return the process exit code (cellServer standalone
+// entry). Semantics: CellApp kernel + intent-only M1 acceptance surface (when
+// eval/orchestration/drain callbacks are absent, dispatch checks for null and
+// rejects) + optional World registration dial-out (--register-*) + optional
+// machined registration (--machined-*). Self-contained logging/crash capture/
+// config parsing (no dependency on the manager shell).
 int run_cell_entry(int argc, char* argv[]);
 
-// 执行端装配与主循环（不含日志/崩溃捕获/信号注册——由调用方负责）。
-// logger 由调用方注入：cellServer 独立入口自建 cell 日志。信号处理与本
-// 进程停机面在本函数内装配（覆盖调用方既有注册，无竞态面——信号注册在
-// 装配前单线程执行）。
+// Executor assembly and main loop (excluding logging/crash capture/signal
+// registration -- those are the caller's responsibility). The logger is
+// injected by the caller: the cellServer standalone entry builds its own cell
+// logger. Signal handling and this process's shutdown surface are assembled
+// inside this function (overriding any existing caller registrations, with no
+// race window -- signal registration runs single-threaded before assembly).
 int run_cell_entry_body(int argc, char* argv[],
                         const std::shared_ptr<apollo::core::log::Logger>& logger);
 

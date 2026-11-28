@@ -1,19 +1,19 @@
 /**
  * @file ranking.h
- * @brief 排行榜算法实现
+ * @brief Leaderboard algorithm implementations
  *
- * 适用场景：
- * - 玩家积分排名
- * - 公会战排行榜
- * - 竞技场排名
- * - 刷本记录排名
+ * Typical use cases:
+ * - Player score rankings
+ * - Guild war leaderboards
+ * - Arena rankings
+ * - Dungeon clear-time record rankings
  *
- * 特性：
- * - 支持增量更新（无需全排序）
- * - 支持分数相同时的排名规则（并列/先后）
- * - 支持分页查询
- * - 支持按多个维度排序
- * - 高性能：O(log n) 插入/删除
+ * Features:
+ * - Incremental updates (no full re-sort needed)
+ * - Tie handling rules for equal scores (tied / strict order)
+ * - Paged queries
+ * - Multi-dimension sorting
+ * - High performance: O(log n) insert/remove
  */
 
 #pragma once
@@ -30,45 +30,45 @@ namespace apollo {
 namespace algorithm {
 
 //==============================================================================
-// 排行榜配置
+// Leaderboard configuration
 //==============================================================================
 
 /**
- * @brief 排名规则
+ * @brief Ranking rules
  */
 enum class RankRule {
-    Strict,      // 严格排序：分数相同时按先后顺序
-    Tied,        // 并列排名：分数相同则排名相同
-    Dense        // 紧密排名：并列后下一个排名连续（如 1,2,2,3 而非 1,2,2,4）
+    Strict,      // Strict ordering: equal scores are broken by arrival order
+    Tied,        // Tied ranking: equal scores share the same rank
+    Dense        // Dense ranking: the rank after a tie stays consecutive (e.g. 1,2,2,3 instead of 1,2,2,4)
 };
 
 /**
- * @brief 排行榜配置
+ * @brief Leaderboard configuration
  */
 template<typename T>
 struct RankingConfig {
-    size_t maxSize = 1000;         // 最大条目数
-    RankRule rule = RankRule::Tied; // 排名规则
-    bool threadSafe = true;         // 是否线程安全
+    size_t maxSize = 1000;         // Maximum number of entries
+    RankRule rule = RankRule::Tied; // Ranking rule
+    bool threadSafe = true;         // Whether the container is thread-safe
 
-    // 比较函数（返回 true 表示 a 排在 b 前面）
+    // Comparison function (returns true when a is ordered before b)
     using Compare = std::function<bool(const T&, const T&)>;
-    Compare compare = std::greater<T>();  // 默认降序（分数高的在前）
+    Compare compare = std::greater<T>();  // Descending by default (higher scores first)
 };
 
 //==============================================================================
-// 排行榜条目
+// Leaderboard entries
 //==============================================================================
 
 /**
- * @brief 排行榜条目
+ * @brief Leaderboard entry
  */
 template<typename T>
 struct RankingEntry {
-    T data;              // 数据（如玩家 ID、分数等）
-    size_t rank = 0;     // 当前排名
-    int64_t score = 0;   // 分数（如果有单独分数字段）
-    int64_t timestamp = 0; // 更新时间戳
+    T data;              // Payload (e.g. player ID, score, etc.)
+    size_t rank = 0;     // Current rank
+    int64_t score = 0;   // Score (when kept as a separate field)
+    int64_t timestamp = 0; // Timestamp of the last update
 
     RankingEntry() = default;
 
@@ -78,14 +78,14 @@ struct RankingEntry {
 };
 
 //==============================================================================
-// 排行榜实现
+// Leaderboard implementation
 //==============================================================================
 
 /**
- * @brief 通用排行榜
+ * @brief General-purpose leaderboard
  *
- * @tparam KeyType 键类型（如玩家 ID）
- * @tparam ScoreType 分数类型
+ * @tparam KeyType Key type (e.g. player ID)
+ * @tparam ScoreType Score type
  */
 template <
     typename KeyType,
@@ -94,13 +94,13 @@ template <
 class Ranking {
 public:
     /**
-     * @brief 排名条目
+     * @brief Ranking entry
      */
     struct Entry {
-        KeyType key;         // 玩家/实体 ID
-        ScoreType score;     // 分数
-        size_t rank;         // 排名
-        int64_t updateTime;  // 更新时间
+        KeyType key;         // Player/entity ID
+        ScoreType score;     // Score
+        size_t rank;         // Rank
+        int64_t updateTime;  // Time of the last update
 
         Entry() : score(0), rank(0), updateTime(0) {}
 
@@ -111,11 +111,11 @@ public:
     using EntryVector = std::vector<Entry>;
 
     //==========================================================================
-    // 构造函数
+    // Constructors
     //==========================================================================
 
     /**
-     * @brief 默认构造（降序排列）
+     * @brief Default construction (descending order)
      */
     Ranking(size_t maxSize = 1000, RankRule rule = RankRule::Tied, bool threadSafe = true)
         : maxSize_(maxSize)
@@ -125,15 +125,15 @@ public:
     }
 
     //==========================================================================
-    // 排名操作
+    // Ranking operations
     //==========================================================================
 
     /**
-     * @brief 更新分数
-     * @param key 键
-     * @param score 新分数
-     * @param timestamp 时间戳
-     * @return 新排名，0 表示未进入排行榜
+     * @brief Update a score
+     * @param key Entry key
+     * @param score New score
+     * @param timestamp Update timestamp
+     * @return The new rank, or 0 when the entry did not make the leaderboard
      */
     size_t update(const KeyType& key, ScoreType score, int64_t timestamp = 0) {
         if constexpr (threadSafe_) {
@@ -145,7 +145,7 @@ public:
     }
 
     /**
-     * @brief 批量更新分数
+     * @brief Update scores in bulk
      */
     void batchUpdate(const std::vector<std::pair<KeyType, ScoreType>>& updates) {
         if constexpr (threadSafe_) {
@@ -163,7 +163,7 @@ public:
     }
 
     /**
-     * @brief 移除条目
+     * @brief Remove an entry
      */
     bool remove(const KeyType& key) {
         if constexpr (threadSafe_) {
@@ -175,8 +175,8 @@ public:
     }
 
     /**
-     * @brief 获取排名
-     * @return 排名，0 表示未上榜
+     * @brief Get the rank of an entry
+     * @return The rank, or 0 when the entry is not on the leaderboard
      */
     size_t getRank(const KeyType& key) const {
         if constexpr (threadSafe_) {
@@ -188,7 +188,7 @@ public:
     }
 
     /**
-     * @brief 获取分数
+     * @brief Get the score
      */
     ScoreType getScore(const KeyType& key) const {
         if constexpr (threadSafe_) {
@@ -202,11 +202,11 @@ public:
     }
 
     //==========================================================================
-    // 查询操作
+    // Query operations
     //==========================================================================
 
     /**
-     * @brief 获取前 N 名
+     * @brief Get the top N entries
      */
     EntryVector getTopN(size_t n) const {
         EntryVector result;
@@ -232,7 +232,7 @@ public:
     }
 
     /**
-     * @brief 获取排名范围
+     * @brief Get a range of ranks
      */
     EntryVector getRange(size_t startRank, size_t endRank) const {
         EntryVector result;
@@ -267,7 +267,7 @@ public:
     }
 
     /**
-     * @brief 获取某玩家周围的排名（用于显示排行榜界面）
+     * @brief Get the ranks around a player (for rendering the leaderboard UI)
      */
     EntryVector getAround(const KeyType& key, size_t count = 10) const {
         EntryVector result;
@@ -277,7 +277,7 @@ public:
 
             size_t targetRank = getRankImpl(key);
             if (targetRank == 0) {
-                return result;  // 未上榜
+                return result;  // Not on the leaderboard
             }
 
             size_t start = (targetRank > count / 2) ? targetRank - count / 2 : 1;
@@ -298,7 +298,7 @@ public:
     }
 
     /**
-     * @brief 获取所有条目
+     * @brief Get all entries
      */
     EntryVector getAll() const {
         if constexpr (threadSafe_) {
@@ -310,11 +310,11 @@ public:
     }
 
     //==========================================================================
-    // 状态查询
+    // State queries
     //==========================================================================
 
     /**
-     * @brief 获取条目数量
+     * @brief Get the number of entries
      */
     size_t size() const {
         if constexpr (threadSafe_) {
@@ -325,14 +325,14 @@ public:
     }
 
     /**
-     * @brief 是否为空
+     * @brief Whether the leaderboard is empty
      */
     bool empty() const {
         return size() == 0;
     }
 
     /**
-     * @brief 是否包含某键
+     * @brief Whether a key is present
      */
     bool contains(const KeyType& key) const {
         if constexpr (threadSafe_) {
@@ -344,7 +344,7 @@ public:
     }
 
     /**
-     * @brief 清空排行榜
+     * @brief Clear the leaderboard
      */
     void clear() {
         if constexpr (threadSafe_) {
@@ -360,22 +360,22 @@ public:
     }
 
     //==========================================================================
-    // 高级功能
+    // Advanced features
     //==========================================================================
 
     /**
-     * @brief 获取排行榜快照（用于存档或传输）
+     * @brief Get a leaderboard snapshot (for persistence or transfer)
      */
     std::string serialize() const {
-        // 简化实现
+        // Simplified implementation
         return std::to_string(size()) + " entries";
     }
 
     /**
-     * @brief 从快照恢复
+     * @brief Restore from a snapshot
      */
     bool deserialize(const std::string& data) {
-        // 简化实现
+        // Simplified implementation
         return true;
     }
 
@@ -383,40 +383,40 @@ private:
     using size_type = size_t;
 
     //==========================================================================
-    // 内部实现（不加锁）
+    // Internal implementation (no locking)
     //==========================================================================
 
     size_t updateImpl(const KeyType& key, ScoreType score, int64_t timestamp) {
         auto it = entryMap_.find(key);
 
         if (it != entryMap_.end()) {
-            // 更新现有条目
+            // Update an existing entry
             it->second.score = score;
             it->second.updateTime = timestamp;
 
-            // 重新排序并更新排名
+            // Re-sort and refresh ranks
             std::sort(entries_.begin(), entries_.end(),
                 [](const Entry& a, const Entry& b) {
-                    return a.score > b.score;  // 降序
+                    return a.score > b.score;  // Descending order
                 });
 
             recalculateRanks();
 
             return getRankImpl(key);
         } else {
-            // 新条目
+            // New entry
             if (entries_.size() >= maxSize_) {
-                // 检查是否值得加入（分数需要高于最后一名）
+                // Check whether it is worth adding (the score must beat the last entry)
                 if (entries_.empty() || score <= entries_.back().score) {
-                    return 0;  // 不够格
+                    return 0;  // Not eligible
                 }
 
-                // 移除最后一名
+                // Remove the last-place entry
                 entryMap_.erase(entries_.back().key);
                 entries_.pop_back();
             }
 
-            // 找到插入位置
+            // Find the insertion position
             size_t pos = 0;
             for (; pos < entries_.size(); ++pos) {
                 if (score > entries_[pos].score) {
@@ -439,7 +439,7 @@ private:
             return false;
         }
 
-        // 从 vector 中移除
+        // Remove from the vector
         auto it = std::find_if(entries_.begin(), entries_.end(),
             [&key](const Entry& e) { return e.key == key; });
 
@@ -465,16 +465,16 @@ private:
 
         switch (rule_) {
             case RankRule::Strict:
-                // 严格排名：1, 2, 3, 4, ...
+                // Strict ranking: 1, 2, 3, 4, ...
                 for (size_t i = 0; i < entries_.size(); ++i) {
                     entries_[i].rank = i + 1;
-                    // 更新 map 中的指针
+                    // Refresh the pointers in the map
                     entryMap_[entries_[i].key] = &entries_[i];
                 }
                 break;
 
             case RankRule::Tied:
-                // 并列排名：1, 2, 2, 4, ...
+                // Tied ranking: 1, 2, 2, 4, ...
                 {
                     size_t currentRank = 1;
                     ScoreType lastScore = entries_[0].score;
@@ -491,7 +491,7 @@ private:
                 break;
 
             case RankRule::Dense:
-                // 紧密排名：1, 2, 2, 3, ...
+                // Dense ranking: 1, 2, 2, 3, ...
                 {
                     size_t currentRank = 1;
                     ScoreType lastScore = entries_[0].score;
@@ -536,13 +536,13 @@ private:
 };
 
 //==============================================================================
-// 多维度排行榜
+// Multi-dimension leaderboard
 //==============================================================================
 
 /**
- * @brief 多维度排序的排行榜
+ * @brief Leaderboard with multi-dimension sorting
  *
- * 当分数相同时，按次要维度排序（如先达到者排名更高）
+ * When scores are equal, a secondary dimension breaks the tie (e.g. earlier achievers rank higher)
  */
 template <
     typename KeyType,
@@ -551,22 +551,22 @@ template <
 class MultiDimensionRanking : public Ranking<KeyType, ScoreType> {
 public:
     /**
-     * @brief 多维度条目
+     * @brief Multi-dimension entry
      */
     struct MDEntry {
         KeyType key;
-        ScoreType primaryScore;   // 主分数（如积分）
-        ScoreType secondaryScore; // 次分数（如达成时间）
-        int64_t timestamp;        // 时间戳
+        ScoreType primaryScore;   // Primary score (e.g. points)
+        ScoreType secondaryScore; // Secondary score (e.g. time of achievement)
+        int64_t timestamp;        // Timestamp
 
         bool operator<(const MDEntry& other) const {
             if (primaryScore != other.primaryScore) {
-                return primaryScore > other.primaryScore;  // 分数高优先
+                return primaryScore > other.primaryScore;  // Higher score wins
             }
             if (secondaryScore != other.secondaryScore) {
-                return secondaryScore < other.secondaryScore;  // 次分数小的优先（如时间）
+                return secondaryScore < other.secondaryScore;  // Smaller secondary score wins (e.g. time)
             }
-            return timestamp < other.timestamp;  // 先达成优先
+            return timestamp < other.timestamp;  // Earlier achievement wins
         }
     };
 
@@ -576,14 +576,14 @@ public:
 };
 
 //==============================================================================
-// 增量排行榜（高性能）
+// Incremental leaderboard (high performance)
 //==============================================================================
 
 /**
- * @brief 增量更新排行榜
+ * @brief Leaderboard with incremental updates
  *
- * 使用索引堆实现 O(log n) 的插入和更新，
- * 适合需要频繁更新的场景。
+ * Uses an indexed heap for O(log n) insertion and updates,
+ * suited to scenarios with frequent score changes.
  */
 template <
     typename KeyType,
@@ -599,26 +599,26 @@ public:
     }
 
     /**
-     * @brief 更新分数（增量，不重新计算全部排名）
+     * @brief Update a score incrementally (without recalculating every rank)
      */
     size_t update(const KeyType& key, ScoreType score) {
         auto it = entryMap_.find(key);
 
         if (it != entryMap_.end()) {
-            // 已存在，更新分数
+            // Already present: update the score
             size_t oldIndex = it->second;
             entries_[oldIndex].score = score;
             entries_[oldIndex].updateTime = getCurrentTimeMs();
 
-            // 更新堆
+            // Update the heap
             siftDown(oldIndex);
             siftUp(oldIndex);
 
-            return entries_[0].rank;  // 返回新排名
+            return entries_[0].rank;  // Return the new rank
         } else {
-            // 新条目
+            // New entry
             if (entries_.size() >= maxSize_) {
-                // 需要替换最低分
+                // The lowest score needs to be replaced
                 if (score <= entries_.back().score) {
                     return 0;
                 }
@@ -637,7 +637,7 @@ public:
     }
 
     /**
-     * @brief 获取前 N 名
+     * @brief Get the top N entries
      */
     EntryVector getTopN(size_t n) const {
         n = std::min(n, entries_.size());

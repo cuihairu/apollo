@@ -4,9 +4,12 @@
 
 #if !defined(_WIN32)
 
-// POSIX 真实现：内部泵线程单写者——链路收发/重连/补投全归泵拍；push 只
-// 互斥入队。发送用 Reliable（跨重连恰一次补投，行序不乱）；链路背压拒收
-// = 停排留队（队列才是断连缓冲的权威，link 队列只承接在途）。
+// POSIX real implementation: the internal pump thread is the single writer —
+// all link traffic, reconnects, and re-delivery happen on pump beats; push only
+// enqueues under the mutex. Sending uses Reliable (exactly-once re-delivery
+// across reconnects, line order preserved); link backpressure rejection means
+// stop draining and keep the queue (the queue is the authoritative disconnect
+// buffer; the link queue only carries frames in flight).
 
 #include "apollo/net/link/route_json.hpp"
 #include "apollo/net/wire/contract_wire.hpp"
@@ -30,7 +33,7 @@ constexpr std::uint16_t id_of(MsgId id) {
     return static_cast<std::uint16_t>(id);
 }
 
-// 单调毫秒（泵节拍；与内核注入时钟同口径）
+// Monotonic milliseconds (pump beat; same clock source as the kernel-injected timing)
 std::uint64_t now_ms() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
@@ -59,7 +62,7 @@ bool LogPushClient::start() {
 #if APOLLO_NET_LINK_HAS_JSON
         if (!link::load_route_table_json(buffer.str(), *route_table_)) {
             route_table_.reset();
-            return false;  // 装配错误显形（坏 JSON = 本地-only 降级，不 throw）
+            return false;  // Assembly error surfaces (bad JSON = local-only degradation, no throw)
         }
 #else
         route_table_.reset();
@@ -77,7 +80,7 @@ bool LogPushClient::start() {
     manager_ = std::make_unique<link::LinkManager>(mc);
 
     link::EndpointConfig ep;
-    ep.name = "logger";  // 对端 collector 的握手身份（dial 目标别名）
+    ep.name = "logger";  // Handshake identity of the peer collector (dial target alias)
     ep.host = config_.host;
     ep.port = config_.port;
     ep.role = link::EndpointRole::kActive;
@@ -108,7 +111,7 @@ void LogPushClient::stop() {
 bool LogPushClient::push(std::string structured_line) {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (queue_.size() >= config_.queue_cap) {
-        ++dropped_;  // 顶格丢新：本地文件恒为真相源，丢推不丢账
+        ++dropped_;  // Drop newest when full: the local file is always the source of truth; a dropped push never loses the ledger
         return false;
     }
     queue_.push_back(std::move(structured_line));
@@ -140,12 +143,16 @@ std::size_t LogPushClient::queued() const {
 void LogPushClient::run() {
     while (running_.load(std::memory_order_acquire)) {
         auto* link = manager_ ? manager_->link("logger") : nullptr;
-        // 只在 kUp 拍出队：link() 对 active 端点 peer up 前恒非空，且
-        // kIdle/kDown 也受理 Reliable（假绿）——无守卫时断连期批量帧会
-        // 被吞进死链路，队列不再是断连缓冲的权威（macOS CI 实证：
-        // disconnect_buffering queued() 断言竞态）。metrics 客户端同款守卫。
+        // Dequeue only on kUp beats: link() is always non-null before the
+        // active endpoint's peer comes up, and kIdle/kDown also accept
+        // Reliable (false green) — without this guard, batches produced
+        // during a disconnect would be swallowed by a dead link and the
+        // queue would no longer be the authoritative disconnect buffer
+        // (proven on macOS CI: disconnect_buffering queued() assertion race).
+        // The metrics client uses the same guard.
         if (link != nullptr && link->state() == link::LinkState::kUp) {
-            // 出队一批（上限一段，防大积压单拍独占泵线程）
+            // Dequeue one batch (capped so a large backlog cannot monopolize
+            // the pump thread for a single beat)
             std::deque<std::string> batch;
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -163,12 +170,13 @@ void LogPushClient::run() {
                 fields[0].text = line;
                 std::vector<std::uint8_t> payload;
                 if (!wire::encode_payload(id_of(MsgId::logger_line_push), fields, payload)) {
-                    continue;  // 编码失败不可恢复：落地计数（本地文件仍有）
+                    continue;  // Unrecoverable encode failure: count it as dropped (the local file still has it)
                 }
                 if (link->send(id_of(MsgId::logger_line_push), payload.data(),
                                payload.size(), link::SendClass::kReliable) !=
                     link::SendCode::kAccepted) {
-                    // 背压/断连：停排留队（队头塞回，下拍再试——行序不乱）
+                    // Backpressure/disconnect: stop draining and keep the queue
+                    // (push the head back, retry next beat — line order is preserved)
                     std::lock_guard<std::mutex> lock(queue_mutex_);
                     queue_.push_front(std::move(line));
                     break;
@@ -193,8 +201,9 @@ LogPushClient::LogPushClient(LogPushClientConfig config) : config_(std::move(con
 LogPushClient::~LogPushClient() = default;
 
 bool LogPushClient::start() {
-    // link TCP 底座不进本批（POSIX only）——Windows 退空件：start 假成，
-    // push 恒落地（本地文件照写），调用面无 #if。
+    // The link TCP base is not part of this batch (POSIX only) — Windows
+    // degrades to a stub: start returns true, push always lands (the local
+    // file is still written), and the call site needs no #if.
     return true;
 }
 

@@ -1,8 +1,8 @@
-// §3.4 宿主启动装载·handler 面同步闸（玩法 Lua 批第一片）：
-// shipped handler 占位模块（apps/world/scripts/contract_handlers.lua）必须
-// 满足 golden 契约（sdks/cpp/generated/contract.lua）的路由完整性闸——
-// apollo_gen 新增 reflect 消息而 handler 面没跟上时，此处即刻红。
-// 装载闸语义见 ScriptRuntime::load_contract（routes 逐条 resolve_handler）。
+// §3.4 host-boot load: handler-face sync gate (first slice of the gameplay Lua batch):
+// the shipped handler placeholder module (apps/world/scripts/contract_handlers.lua) must
+// satisfy the route-completeness gate of the golden contract (sdks/cpp/generated/contract.lua) --
+// if apollo_gen adds a reflected message and the handler face does not keep up, this turns red immediately.
+// Load-gate semantics: see ScriptRuntime::load_contract (resolves routes to handlers one by one).
 #include "apollo/script/script_runtime.hpp"
 
 #include <fstream>
@@ -30,7 +30,7 @@ std::string read_whole_file(const char* path) {
 
 }  // namespace
 
-// 随仓 golden（绝对路径四树同源——同 script_tests 的生成器产物纪律）。
+// In-repo golden (one absolute path, four trees share the same source -- the generated-artifact discipline of script_tests).
 #ifndef APOLLO_WORLD_APP_CONTRACT_HANDLERS_LUA
 #error "APOLLO_WORLD_APP_CONTRACT_HANDLERS_LUA not defined"
 #endif
@@ -47,7 +47,7 @@ TEST(ContractHandlers, ShippedHandlersSatisfyGeneratedContract) {
     apollo::script::ScriptRuntime rt(make_config());
     std::string last_fault;
     rt.set_fault_sink([&](const apollo::script::ScriptFaultEvent& e) {
-        last_fault = e.message;  // 闸拒载时点名缺失 handler（诊断面）
+        last_fault = e.message;  // The gate names the missing handler when refusing a load (diagnostic face)
     });
     ASSERT_TRUE(rt.call_string("contract_handlers", handlers))
         << (last_fault.empty() ? "" : last_fault);
@@ -64,15 +64,16 @@ TEST(ContractHandlers, ContractDataFaceExposedAfterBootLoad) {
     apollo::script::ScriptRuntime rt(make_config());
     ASSERT_TRUE(rt.call_string("contract_handlers", handlers));
     ASSERT_TRUE(rt.load_contract(contract));
-    // 数据面：version 数 + routes 非空（§3.4 消费面入口）。
+    // Data face: nonzero version + non-empty routes (§3.4 consumer-face entry).
     EXPECT_GT(rt.contract_version(), 0u);
     EXPECT_FALSE(rt.contract_routes().empty());
 }
 
-// D26 首切片（仅代码更新·样本级验收）：handler 面纯内部改动（全局名/路由面
-// 不动）→ 装载闸绿且契约面与基线全等（version + routes 逐条）——「仅代码
-// 更新保持编号、字段与 wire」的样本证据；对照第二测：破坏 wire 的更新
-// （handler 全局缺失）被装载闸红且 fault 点名，编号/路由漂移不得静默过闸。
+// D26 first slice (code-only update, sample-level acceptance): a purely internal change to the handler
+// face (global names / routing face untouched) -> load gate green and contract face fully equal to the
+// baseline (version + routes entry by entry) -- sample evidence that "code-only updates keep numbering,
+// fields, and wire"; counter-test: a wire-breaking update (a handler global missing) is refused red by
+// the load gate and the fault names it; numbering/route drift must not slip through the gate silently.
 TEST(ContractHandlers, CodeOnlyPatchKeepsContractWireFace) {
     const std::string handlers = read_whole_file(APOLLO_WORLD_APP_CONTRACT_HANDLERS_LUA);
     const std::string contract = read_whole_file(APOLLO_GENERATED_CONTRACT_LUA);
@@ -86,8 +87,8 @@ TEST(ContractHandlers, CodeOnlyPatchKeepsContractWireFace) {
     const auto base_routes = rt_base.contract_routes();
     ASSERT_FALSE(base_routes.empty());
 
-    // 仅代码更新样本：首个 handler 内部改写（局部状态+等价无操作），全局名
-    // 与签名不动——维护者改 handler 内部而不动路由面的最小形态。
+    // Code-only update sample: rewrite the first handler's body (local state + equivalent no-op), global
+    // name and signature unchanged -- minimal form of editing handler internals without changing the routing face.
     const std::string needle = "session_up = function() end";
     const std::size_t at = handlers.find(needle);
     ASSERT_NE(at, std::string::npos) << "shipped placeholder line not found";
@@ -106,7 +107,7 @@ TEST(ContractHandlers, CodeOnlyPatchKeepsContractWireFace) {
     ASSERT_TRUE(rt_new.load_contract(contract))
         << (last_fault.empty() ? "" : last_fault);
 
-    // wire 面全等：契约版本与编号→handler 映射逐条一致（编号/字段未变）。
+    // Wire face fully equal: contract version and number-to-handler mapping identical entry by entry (numbering/fields unchanged).
     EXPECT_EQ(base_version, rt_new.contract_version());
     EXPECT_EQ(base_routes, rt_new.contract_routes());
 }
@@ -117,12 +118,12 @@ TEST(ContractHandlers, WireBreakingHandlerUpdateRejectedByLoadGate) {
     ASSERT_FALSE(handlers.empty());
     ASSERT_FALSE(contract.empty());
 
-    // 对照基线：shipped 过闸。
+    // Counter-baseline: the shipped file passes the gate.
     apollo::script::ScriptRuntime rt_ok(make_config());
     ASSERT_TRUE(rt_ok.call_string("contract_handlers", handlers));
     ASSERT_TRUE(rt_ok.load_contract(contract));
 
-    // 破坏 wire 的更新样本：末行 handler 缺失（route 裸名解析不到）→ 闸红。
+    // Wire-breaking update sample: the last handler line is missing (bare route name resolves to nothing) -> gate red.
     const std::string needle = "space_position_projection = function() end\n";
     const std::size_t at = handlers.find(needle);
     ASSERT_NE(at, std::string::npos) << "shipped placeholder line not found";
@@ -139,7 +140,7 @@ TEST(ContractHandlers, WireBreakingHandlerUpdateRejectedByLoadGate) {
     EXPECT_NE(last_fault.find("route handler missing: space_position_projection"),
               std::string::npos)
         << (last_fault.empty() ? "(no fault)" : last_fault);
-    // 拒换纪律：闸红后旧数据面不动（首载即红 = 空面，version/routes 保持零值）。
+    // Refusal discipline: the old data face stays untouched after the gate goes red (red on first load = empty face, version/routes remain zero).
     EXPECT_EQ(rt_bad.contract_version(), 0u);
     EXPECT_TRUE(rt_bad.contract_routes().empty());
 }

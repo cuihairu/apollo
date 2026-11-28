@@ -1,6 +1,6 @@
 /**
  * @file serializer_demo.cpp
- * @brief 数据序列化工具使用示例
+ * @brief Examples of using the data serialization utilities
  */
 
 #include <bitset>
@@ -14,7 +14,7 @@
 using namespace apollo::utils;
 
 //==============================================================================
-// 示例1：基础类型序列化
+// Example 1: basic type serialization
 //==============================================================================
 
 struct PlayerInfo {
@@ -51,7 +51,7 @@ struct PlayerInfo {
 void example1_BasicTypes() {
     std::cout << "\n=== Example 1: Basic Types Serialization ===" << std::endl;
 
-    // 写入
+    // Write
     BinaryWriter writer;
     writer.write(static_cast<int32_t>(-12345));
     writer.write(static_cast<uint32_t>(0xDEADBEEF));
@@ -63,7 +63,7 @@ void example1_BasicTypes() {
 
     std::cout << "Written " << writer.size() << " bytes" << std::endl;
 
-    // 读取
+    // Read
     BinaryReader reader(writer.buffer());
 
     int32_t i32; uint32_t u32; int64_t i64;
@@ -87,7 +87,7 @@ void example1_BasicTypes() {
 }
 
 //==============================================================================
-// 示例2：结构体序列化
+// Example 2: struct serialization
 //==============================================================================
 
 void example2_StructSerialization() {
@@ -102,13 +102,13 @@ void example2_StructSerialization() {
     original.mp = 1800.75;
     original.vip = true;
 
-    // 序列化
+    // Serialize
     BinaryWriter writer;
     original.serialize(writer);
 
     std::cout << "Serialized PlayerInfo: " << writer.size() << " bytes" << std::endl;
 
-    // 反序列化
+    // Deserialize
     PlayerInfo decoded;
     BinaryReader reader(writer.data(), writer.size());
     decoded.deserialize(reader);
@@ -124,13 +124,13 @@ void example2_StructSerialization() {
 }
 
 //==============================================================================
-// 示例3：容器序列化
+// Example 3: container serialization
 //==============================================================================
 
 void example3_ContainerSerialization() {
     std::cout << "\n=== Example 3: Container Serialization ===" << std::endl;
 
-    // 写入数组
+    // Write the arrays
     BinaryWriter writer;
 
     std::vector<int32_t> scores = {100, 200, 150, 300, 250};
@@ -147,7 +147,7 @@ void example3_ContainerSerialization() {
 
     std::cout << "Serialized vectors: " << writer.size() << " bytes" << std::endl;
 
-    // 读取
+    // Read
     BinaryReader reader(writer.data(), writer.size());
 
     std::vector<int32_t> readScores;
@@ -166,7 +166,7 @@ void example3_ContainerSerialization() {
 }
 
 //==============================================================================
-// 示例4：Varint 编码
+// Example 4: Varint encoding
 //==============================================================================
 
 void example4_VarintEncoding() {
@@ -186,7 +186,7 @@ void example4_VarintEncoding() {
         }
         std::cout << std::endl;
 
-        // 验证解码
+        // Verify decoding
         uint32_t decoded;
         size_t consumed;
         bool ok = Varint::decodeUInt32(buffer, size, decoded, consumed);
@@ -195,7 +195,7 @@ void example4_VarintEncoding() {
 }
 
 //==============================================================================
-// 示例5：ZigZag 编码
+// Example 5: ZigZag encoding
 //==============================================================================
 
 void example5_ZigZagEncoding() {
@@ -217,13 +217,13 @@ void example5_ZigZagEncoding() {
 }
 
 //==============================================================================
-// 示例6：协议编解码
+// Example 6: protocol encoding and decoding
 //==============================================================================
 
 void example6_ProtocolCodec() {
     std::cout << "\n=== Example 6: Protocol Codec ===" << std::endl;
 
-    // 模拟消息结构: [MsgId(2) | Seq(4) | BodyLen(4) | Body | Checksum(1)]
+    // Mock message layout: [MsgId(2) | Seq(4) | BodyLen(4) | Body | Checksum(1)]
 
     enum MessageId : uint16_t {
         MSG_LOGIN = 1001,
@@ -231,32 +231,32 @@ void example6_ProtocolCodec() {
         MSG_CHAT = 1003
     };
 
-    // 构建登录消息
+    // Build a login message
     BinaryWriter writer;
     writer.write(static_cast<uint16_t>(MSG_LOGIN));
     writer.write(static_cast<uint32_t>(1)); // seq
 
     size_t bodyLenPos = writer.size();
-    writer.write(static_cast<uint32_t>(0)); // 占位
+    writer.write(static_cast<uint32_t>(0)); // placeholder
 
-    // 消息体
+    // Message body
     writer.writeString("PlayerName");
     writer.writeString("password123");
     writer.write(static_cast<uint32_t>(10001)); // playerId
 
-    // 填充消息体长度
+    // Fill in the body length
     uint32_t bodyLen = static_cast<uint32_t>(writer.size() - bodyLenPos - 4);
     uint32_t netLen = hostToNetwork(bodyLen);
     std::memcpy(const_cast<char*>(writer.data()) + bodyLenPos, &netLen, 4);
 
-    // 计算校验和
+    // Compute the checksum
     uint8_t checksum = ProtocolCodec::calculateChecksum(
-        writer.data() + 10, writer.size() - 10); // 跳过头部
+        writer.data() + 10, writer.size() - 10); // skip the header
     writer.write(checksum);
 
     std::cout << "Encoded message: " << writer.size() << " bytes" << std::endl;
 
-    // 解码
+    // Decode
     BinaryReader reader(writer.data(), writer.size());
 
     uint16_t msgId; uint32_t seq; uint32_t len;
@@ -288,7 +288,7 @@ void example6_ProtocolCodec() {
 }
 
 //==============================================================================
-// 示例7：位级操作
+// Example 7: bit-level operations
 //==============================================================================
 
 void example7_BitOperations() {
@@ -296,7 +296,7 @@ void example7_BitOperations() {
 
     BitWriter writer;
 
-    // 写入位域数据
+    // Write bit-field data
     writer.writeBits(0b10110, 5);  // 5 bits
     writer.writeBits(0b110011, 6); // 6 bits
     writer.writeBits(0xFF, 8);     // 8 bits
@@ -308,7 +308,7 @@ void example7_BitOperations() {
 
     std::cout << "BitWriter size: " << writer.size() << " bytes" << std::endl;
 
-    // 读取
+    // Read
     BitReader reader(writer.buffer().data(), writer.size());
 
     uint32_t v1, v2, v3;
@@ -328,7 +328,7 @@ void example7_BitOperations() {
 }
 
 //==============================================================================
-// 示例8：性能测试
+// Example 8: performance test
 //==============================================================================
 
 void example8_PerformanceTest() {
@@ -336,7 +336,7 @@ void example8_PerformanceTest() {
 
     const int iterations = 100000;
 
-    // 序列化测试
+    // Serialization test
     auto start = std::chrono::high_resolution_clock::now();
 
     std::vector<std::vector<char>> buffers;
@@ -354,7 +354,7 @@ void example8_PerformanceTest() {
     auto end = std::chrono::high_resolution_clock::now();
     auto serializeTime = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
 
-    // 反序列化测试
+    // Deserialization test
     start = std::chrono::high_resolution_clock::now();
 
     for (auto& buf : buffers) {
@@ -377,7 +377,7 @@ void example8_PerformanceTest() {
 }
 
 //==============================================================================
-// 主程序
+// Main program
 //==============================================================================
 
 int main() {

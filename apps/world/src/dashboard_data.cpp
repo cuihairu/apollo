@@ -16,8 +16,8 @@ namespace world_app {
 
 namespace {
 
-// /proc/self 读取（Linux；Windows 本批退化显示 "n/a"——与 metrics_http 的
-// POSIX-only 口径一致）。文件缺失/解析失败返回 0。
+// /proc/self reading (Linux; Windows degrades to "n/a" in this batch, matching the
+// metrics_http POSIX-only contract). Missing file / parse failure returns 0.
 std::uint64_t read_proc_u64(const std::string& path, std::size_t skip_fields) {
     std::ifstream in(path);
     if (!in) {
@@ -34,14 +34,14 @@ std::uint64_t read_proc_u64(const std::string& path, std::size_t skip_fields) {
     return v;
 }
 
-// RSS 页数 → KB（/proc/self/statm 第 2 字段 = 驻留页数；页大小 4096）。
+// RSS pages -> KB (/proc/self/statm field 2 = resident pages; page size 4096).
 std::uint64_t rss_kb() {
     const std::uint64_t pages = read_proc_u64("/proc/self/statm", 1);
     return pages * 4;  // 4096/1024
 }
 
 std::uint64_t threads() {
-    // /proc/self/status 的 Threads 字段（第 2 个 token = 数值）
+    // Threads field of /proc/self/status (2nd token = the value)
     std::ifstream in("/proc/self/status");
     std::string line;
     while (std::getline(in, line)) {
@@ -78,7 +78,7 @@ std::string escape_json(const std::string& s) {
     return out;
 }
 
-// 编队成员列表（读 FLEET_DIR/fleet.roster 的 name 列；空/缺失 = 空表）。
+// Fleet member list (reads the name column of FLEET_DIR/fleet.roster; empty/missing = empty list).
 std::vector<std::string> fleet_roles(const std::string& fleet_dir) {
     std::vector<std::string> out;
     if (fleet_dir.empty()) {
@@ -105,8 +105,8 @@ std::vector<std::string> fleet_roles(const std::string& fleet_dir) {
     return out;
 }
 
-// 就绪判定（读成员日志中的就绪行——设计文档 §4：各成员就绪日志行出现即
-// ready，与 start.sh ready_line 口径同源）。
+// Readiness check (reads the ready line in the member log - design doc §4: a member is
+// ready once its ready log line appears; same origin as the start.sh ready_line contract).
 bool fleet_ready(const std::string& fleet_dir, const std::string& role) {
     std::ifstream in(fleet_dir + "/logs/" + role + ".log");
     std::string line;
@@ -120,7 +120,7 @@ bool fleet_ready(const std::string& fleet_dir, const std::string& role) {
     return false;
 }
 
-// 日志尾（前 N 行；就绪面渲染只取末 3 行——设计文档 §4/§6）。
+// Log tail (last N lines; the readiness face renders only the last 3 - design doc §4/§6).
 std::vector<std::string> fleet_log_tail(const std::string& fleet_dir,
                                         const std::string& role,
                                         std::size_t max_lines) {
@@ -130,7 +130,7 @@ std::vector<std::string> fleet_log_tail(const std::string& fleet_dir,
     while (std::getline(in, line)) {
         all.push_back(line);
         if (all.size() > 1024) {
-            all.erase(all.begin());  // 环形窗口（读侧限，不驻留全文件）
+            all.erase(all.begin());  // ring window (read-side bound; the whole file is never held)
         }
     }
     const std::size_t start = all.size() > max_lines ? all.size() - max_lines : 0;
@@ -145,7 +145,7 @@ std::uint64_t read_pid(const std::string& fleet_dir, const std::string& role) {
     return pid;
 }
 
-// pid 存活（0 = 不活；kill(pid, 0) EPERM 也算活——权限不足≠不在）。
+// pid alive check (0 = not alive; kill(pid, 0) EPERM also counts as alive - no permission is not absence).
 bool pid_alive(std::uint64_t pid) {
     if (pid == 0) {
         return false;
@@ -153,7 +153,7 @@ bool pid_alive(std::uint64_t pid) {
 #if !defined(_WIN32)
     return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
 #else
-    (void)pid;  // Windows 退化：编队 pid 存活探针不接线（POSIX kill 语义），一律报不活
+    (void)pid;  // Windows degradation: fleet pid liveness probe is not wired (POSIX kill semantics); always report not alive
     return false;
 #endif
 }
@@ -190,8 +190,8 @@ void DashboardDataCollector::collect_metrics(
 
 void DashboardDataCollector::collect_fleet(
     const std::vector<apollo::net::link::LinkSnapshot>&) {
-    // 编队成员块读本机 dev_fleet 运行目录文件面；本批无独立采集——
-    // render 直接读文件（见 fleet 段）。
+    // The fleet member block reads files from the local dev_fleet run directory; no
+    // independent collection in this batch - render reads the files directly (see fleet section).
 }
 
 std::string DashboardDataCollector::render() const {
@@ -232,10 +232,10 @@ std::string DashboardDataCollector::render() const {
     }
     out << "]";
 
-    // orders（本批生产进程无 OrderStore 实例 → 空表；契约面保形状）
+    // orders (this batch's producer process has no OrderStore instance -> empty table; contract face keeps the shape)
     out << ",\"orders\":{\"pending\":0,\"delivered\":0,\"pending_detail\":[]}";
 
-    // fleet（本机编队文件面：pid + ready + 日志尾）
+    // fleet (local fleet file face: pid + ready + log tail)
     out << ",\"fleet\":[";
     bool first_fleet = true;
     for (const auto& role : fleet_roles(info_.fleet_dir)) {
@@ -268,7 +268,7 @@ std::string DashboardDataCollector::render() const {
     }
     out << "]}";
 
-    // load（ticks_total + gauges）
+    // load (ticks_total + gauges)
     std::uint64_t ticks_total = 0;
     out << ",\"load\":{\"ticks_total\":";
     for (const auto& s : data_.metrics) {

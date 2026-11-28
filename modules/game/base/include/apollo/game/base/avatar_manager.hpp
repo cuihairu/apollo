@@ -18,8 +18,8 @@ public:
     AvatarPtr find(std::uint64_t player_id) const;
     void deactivate(std::uint64_t player_id);
     [[nodiscard]] std::size_t avatar_count() const;
-    // 快照（P0-4）：关闭 flush / 自动保存遍历脏Avatar用；锁内拷贝指针，
-    // 遍历期间不持锁
+    // Snapshot (P0-4): for shutdown flush / auto-save walking dirty Avatars;
+    // pointers copied under the lock, no lock held during the walk
     [[nodiscard]] std::vector<AvatarPtr> snapshot() const;
 
 private:

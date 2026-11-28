@@ -2,14 +2,14 @@
 //
 // FrameCodec — AttrSyncFrame ↔ wire bytes（attribute-sync §7.1）。
 //
-// 编码布局（varint，零依赖）：
+// Encoding layout (varint, zero dependencies):
 //   entity_id: varint(u64)
 //   base_seq:  varint(u64)
 //   flags:     varint(u8) — bit0 = is_snapshot
-//   count:     varint(u32) — delta 条目数
-//   deltas:    count × AttrDelta 编码（attr_id varint + value zigzag + change_n varint）
+//   count:     varint(u32) — number of delta entries
+//   deltas:    count × AttrDelta encoding (attr_id varint + value zigzag + change_n varint)
 //
-// 批量编码：count(varint) + count × frame 编码
+// Batch encoding: count(varint) + count × frame encoding
 //
 
 #include <cstdint>

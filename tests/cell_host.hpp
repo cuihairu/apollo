@@ -1,10 +1,13 @@
 #pragma once
 
-// 切片3 测试宿主：独立执行端（CellApp）+ 注册客户端 + M1 传输泵。
+// Slice 3 test host: standalone execution end (CellApp) + register client + M1
+// transport pump.
 //
-// WorldApp 只承载管理面；集成测试需要模拟宿主时以本接线复现生产形态：
-// cell 主动拨 World 注册，World 经注册连接反向转发意图/管理命令；下行与
-// 延时应答经同一注册连接回程，World 再转 gateway。
+// WorldApp only carries the management face; when integration tests need to
+// simulate a host, this wiring reproduces the production shape: the cell dials
+// World to register, World forwards intents/admin commands back over the register
+// connection; downlink and deferred replies return over the same register
+// connection, and World then forwards to the gateway.
 #include "world_app/cell_app.hpp"
 #include "world_app/cell_register_client.hpp"
 #include "world_app/m1_link_server.hpp"
@@ -27,18 +30,21 @@ struct CellLinkEgress final : public world_app::IM1Egress {
     world_app::M1LinkServer* link = nullptr;
     world_app::CellRegisterClient* register_client = nullptr;
     world_app::M1LinkServer* world_link = nullptr;
-    // 内核下行发射计数（D24 时间线观测面）：deliverToClient 每次出口调用
-    // +1——链路是否送达无关（断链期调用照发生效失败）。冻结停推进 = 计数
-    // 停走（外部副作用停在冻结时刻），复核解冻 = 计数恢复前进。
+    // Kernel downlink emit counter (D24 timeline observation face): +1 per
+    // deliverToClient egress call — whether the link actually delivers is
+    // irrelevant (calls still happen and fail during a disconnect). Freeze stops
+    // advancement = the counter stops (external side effects are pinned at the
+    // freeze instant); a verified unfreeze = the counter resumes.
     std::atomic<std::uint64_t> deliver_count{0};
 
     void sendClientDeliver(std::uint64_t session_id, std::uint32_t gateway_id,
                            const std::vector<std::uint8_t>& payload) override {
         deliver_count.fetch_add(1, std::memory_order_relaxed);
         if (world_link) {
-            // 下行经 World M1 端点转发 gateway（生产 cell 宿主经注册连接回
-            // World，World 再 gateway_link() 转发；测试 cell 无 gateway 直连，
-            // 用 World 端点代转）。
+            // Downlink is forwarded to the gateway through the World M1 endpoint
+            // (the production cell host goes back to World over the register
+            // connection, and World forwards via gateway_link(); the test cell has
+            // no direct gateway link, so the World endpoint stands in).
             world_link->sendClientDeliver(session_id, gateway_id, payload);
         } else if (link) {
             link->sendClientDeliver(session_id, gateway_id, payload);
@@ -61,16 +67,18 @@ struct CellHost {
     world_app::M1LinkServer* world_link = nullptr;
     std::unique_ptr<apollo::script::ModuleRollout> module_rollout;
     std::string last_rollout_name;
-    // 944 debug eval 在途账（scene_id → eval_id 集；post_tick 收账，原
-    // WorldApp 内嵌形态同型）。
+    // 944 debug eval in-flight ledger (scene_id -> set of eval_ids; collected at
+    // post_tick, same shape as the original embedded WorldApp form).
     std::map<std::uint64_t, std::set<std::uint64_t>> eval_pending;
     std::int32_t drain_state = 0;
     std::uint64_t drain_deadline_ms = 0;
     std::string drain_detail;
-    // 显式换场观测面（L135/D15 真链路验证）：cell 的 scene 表单写者 = 内核
-    // 线程，测试线程直读即数据竞争——post_tick（= 内核线程）采样被跟踪玩家
-    // 所在 Space 并经 atomic 发布（同 reportedReady/reportedLoad 纪律）。
-    // observedPlayer_ = 0 未跟踪（不采样、不发布）。
+    // Explicit scene-change observation face (L135/D15 real-chain verification):
+    // the cell's scene table has a single writer — the kernel thread — so a direct
+    // read from the test thread is a data race; post_tick (i.e. the kernel thread)
+    // samples the Space of the tracked player and publishes it atomically (same
+    // discipline as reportedReady/reportedLoad). observedPlayer_ = 0 means untracked
+    // (no sampling, no publishing).
     std::atomic<std::uint64_t> observedPlayer_{0};
     std::atomic<std::uint64_t> observedSpace_{0};
     void observe_player_space(std::uint64_t player_id) {
@@ -79,9 +87,10 @@ struct CellHost {
     std::uint64_t observed_space() const {
         return observedSpace_.load(std::memory_order_acquire);
     }
-    // 动态创建分配观测面（L134 动态创建分配路径批）：单 space 宿主采样——
-    // post_tick（内核线程）读 scene 表合法，atomic 发布（测试线程不直读）。
-    // watchedSpace_ = 0 未跟踪。
+    // Dynamic-creation allocation observation face (L134 dynamic-creation
+    // allocation path batch): the single-space host samples — post_tick (the
+    // kernel thread) reading the scene table is legal, published atomically (the
+    // test thread never reads it directly). watchedSpace_ = 0 means untracked.
     std::atomic<std::uint64_t> watchedSpace_{0};
     std::atomic<bool> watchedSpaceHosted_{false};
     void watch_hosts_space(std::uint64_t space_id) {
@@ -90,9 +99,11 @@ struct CellHost {
     bool watched_hosts_space() const {
         return watchedSpaceHosted_.load(std::memory_order_acquire);
     }
-    // 冻结/解冻计数（D24 时间线观测面）：生产接线（freeze 监听器 →
-    // set_frozen(true)；readmit 监听器 → set_frozen(false)）随 start() 接
-    // 线，触发即计数——真链断链宽限到期/复核解冻时刻的测试断言面。
+    // Freeze/unfreeze counter (D24 timeline observation face): the production
+    // wiring (freeze listener -> set_frozen(true); readmit listener ->
+    // set_frozen(false)) is hooked up with start(); counting happens on trigger —
+    // a test assertion face for the real-chain link-grace-expiry / verified-unfreeze
+    // moments.
     std::atomic<int> freeze_count{0};
     std::atomic<int> readmit_count{0};
 
@@ -103,8 +114,9 @@ struct CellHost {
         if (config.host.empty()) {
             config.host = "127.0.0.1";
         }
-        // cell 自身监听口由 port 参数决定（0 = 内核分配）；config 缺省值
-        //（9101）不隐式生效——测试与生产拓扑的端口面显式覆盖。
+        // The cell's own listening port is decided by the port argument (0 = kernel
+        // allocated); the config default (9101) never takes effect implicitly — the
+        // port face of the test and production topologies is covered explicitly.
         config.m1Port = port;
         config.m1RouteJson = config.m1RouteJson.empty()
                                  ? "sdks/cpp/generated/contract_route.json"
@@ -140,9 +152,10 @@ struct CellHost {
             }
         });
         cell->set_post_tick([this](double) {
-            // 944 eval 收账（Scene tick 边界已执行在途 eval——回 945 经注册
-            // 连接 → World → fleetctl peer，原 WorldApp drainDebugEvalResults
-            // 同型）。
+            // 944 eval collection (in-flight evals already executed at the Scene tick
+            // boundary — replies go back as 945 over the register connection -> World
+            // -> fleetctl peer, same shape as the original WorldApp
+            // drainDebugEvalResults).
             for (auto it = eval_pending.begin(); it != eval_pending.end();) {
                 auto* scene = cell->find_scene(it->first);
                 if (scene == nullptr) {
@@ -168,8 +181,9 @@ struct CellHost {
                     ++it;
                 }
             }
-            // module rollout 观察窗推进（test 宿主最小面；生产 cell 宿主经
-            // register_client 反向 953，观察窗推进随拍自驱）。
+            // Module rollout observation-window advancement (minimal test-host face;
+            // the production cell host goes through reverse 953 via register_client,
+            // with the observation window advancing on each tick).
             if (module_rollout) {
                 auto* script = cell->script_runtime();
                 if (script) {
@@ -192,24 +206,28 @@ struct CellHost {
                     }
                 }
             }
-            // 远端销毁回执（L134 两 cell 回收确认批）：tick 边界取走内核
-            // 线程入队的已腾空销毁，逐条经注册连接发 969 给 World（同生产
-            // cell 宿主 post_tick 纪律；须在下方 drain 早退分支之前）。
+            // Remote-destroy acknowledgements (L134 two-cell reclaim confirmation
+            // batch): at the tick boundary, take the emptied destroys enqueued by the
+            // kernel thread and send each as 969 to World over the register connection
+            // (same post_tick discipline as the production cell host; must run before
+            // the drain early-return branch below).
             if (register_client) {
                 for (const auto& space_id : cell->takeCompletedReclaims()) {
                     register_client->sendSpaceReclaim(space_id);
                 }
             }
-            // 显式换场观测采样（L135/D15 真链路验证）：post_tick = 内核线程，
-            // 读 scene 表合法；经 atomic 发布供测试线程读（同 reportedReady
-            // 纪律；未跟踪玩家 = 0 不采样）。
+            // Explicit scene-change observation sampling (L135/D15 real-chain
+            // verification): post_tick = kernel thread, so reading the scene table is
+            // legal; publish atomically for the test thread (same discipline as
+            // reportedReady; an untracked player = 0 is not sampled).
             if (const auto pid = observedPlayer_.load(std::memory_order_acquire);
                 pid != 0) {
                 observedSpace_.store(cell->space_of_player(pid),
                                      std::memory_order_release);
             }
-            // 动态创建分配观测采样（L134）：同 observedSpace_ 纪律——内核
-            // 线程读 scene 表，atomic 发布；未跟踪 space 不采样不发布。
+            // Dynamic-creation allocation observation sampling (L134): same discipline
+            // as observedSpace_ — the kernel thread reads the scene table and publishes
+            // atomically; an untracked space is neither sampled nor published.
             if (const auto w = watchedSpace_.load(std::memory_order_acquire);
                 w != 0) {
                 watchedSpaceHosted_.store(cell->hosts_space(w),
@@ -250,7 +268,7 @@ struct CellHost {
                 cell->onIntent(std::move(intent));
             });
         egress.link = link.get();
-        // 下行经 World M1 端点转发（见 CellLinkEgress::sendClientDeliver）。
+        // Downlink forwards via the World M1 endpoint (see CellLinkEgress::sendClientDeliver).
         world_link = nullptr;
         cell->start();
         if (!link->start()) {
@@ -265,16 +283,19 @@ struct CellHost {
         rc.advertise_port = link->listenPort();
         rc.route_json = config.m1RouteJson;
         rc.heartbeat_ms = 500;
-        rc.link_grace_ms = config.linkGraceMs;  // D24：宽限窗透传（缺省 15000）
-        rc.capabilities = config.declaredCapabilities;  // L134：声明能力位透传
+        rc.link_grace_ms = config.linkGraceMs;  // D24: grace window pass-through (default 15000)
+        rc.capabilities = config.declaredCapabilities;  // L134: declared capability bits pass-through
         register_client = world_app::makeCellRegisterClient(std::move(rc));
         if (!register_client) {
             return false;
         }
-        // 962 Space 归属视图应用面（L134 两 cell 回收确认批；同生产 cell 宿主
-        // 纪律）：ready=1 且归属本 cell = 建 scene + 取消陈旧待撤；ready=0 或
-        // 归属它方 = 让渡——真持有才入待撤表（从未认领过该 Space 的 cell 见
-        // 它方归属不得空入表），占用中 remove_space 拒绝保持路由、下一拍再试。
+        // 962 Space ownership-view application face (L134 two-cell reclaim
+        // confirmation batch; same discipline as the production cell host):
+        // ready=1 and assigned to this cell = create scene + cancel a stale pending
+        // revoke; ready=0 or assigned to another cell = yield — only true ownership
+        // enters the pending-revoke table (a cell that never claimed a Space must not
+        // enter it empty on seeing another cell's assignment), and a remove_space
+        // refusal while occupied keeps the route and retries next tick.
         register_client->setSpaceAssignListener(
             [this](const world_app::SpaceAssignRecord& rec) {
                 if (!rec.ready || rec.assigned_cell_id != config.cellId) {
@@ -291,9 +312,11 @@ struct CellHost {
                         config, rec.space_id,
                         world_app::declared_space_name(config, rec.space_id)));
             });
-        // 控制面失联冻结接线（D24 时间线批补齐的生产镜像半面；同生产
-        // cell_main 纪律）：宽限到期/裁决拒 → 内核冻结；解冻只随 961 复核
-        // 受理。缺省宽限 15000ms 下既有用例不受影响（短断链不触窗）。
+        // Control-plane loss freeze wiring (production-mirror half face added by the
+        // D24 timeline batch; same discipline as production cell_main): grace expiry
+        // or a rejected ruling -> the kernel freezes; unfreeze only rides on 961 review
+        // acceptance. Existing cases are unaffected under the default 15000ms grace
+        // (a short disconnect never enters the window).
         register_client->set_link_freeze_listener(
             [this](world_app::LinkFreezeReason) {
                 cell->set_frozen(true);
@@ -428,9 +451,11 @@ struct CellHost {
                             {mod}, {"cell"},
                             apollo::script::CanaryParams{req.observe_ticks,
                                                          req.fault_threshold});
-                        // 驱动名在 commit 成功后才登记（onTick 只对已激活
-                        // 版本——prepare 后提前 call_module 会因模块未提交
-                        // 产生 fault 污染 canary 窗，判坏误回滚）。
+                        // The driver name is only registered after commit succeeds
+                        // (onTick applies to activated versions only — calling
+                        // call_module early after prepare would fault on the uncommitted
+                        // module, polluting the canary window and misjudging it as bad,
+                        // triggering a wrong rollback).
                         reply(ok, state_of(), 0, script->module_version(req.name),
                               detail_of());
                         return;
@@ -525,8 +550,9 @@ struct CellHost {
 
     world_app::CellRegisterClient& client() { return *register_client; }
 
-    // L134：本 cell 的 M1 监听端点（960 advertise_host/port 同源——968 投影
-    // 与 962 分配均携带，断言/装配用）。
+    // L134: this cell's M1 listening endpoint (same source as the 960
+    // advertise_host/port — carried by both the 968 projection and the 962
+    // assignment; used for assertions/assembly).
     std::uint16_t listen_port() const {
         return link ? link->listenPort() : 0;
     }
@@ -539,8 +565,9 @@ struct CellHost {
         const auto deadline = std::chrono::steady_clock::now()
             + std::chrono::milliseconds(timeout_ms);
         while (!registered() && std::chrono::steady_clock::now() < deadline) {
-            // 注册泵由 cell 内核线程的 pre-tick 钩子驱动（单线程纪律）；
-            // 测试线程只轮询观测面，不手动泵注册客户端（双泵即竞态）。
+            // The register pump is driven by the cell kernel thread's pre-tick hook
+            // (single-thread discipline); the test thread only polls the observation
+            // face and never pumps the register client manually (double pumping is a race).
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
@@ -554,9 +581,11 @@ struct CellHost {
     }
 
     void stop() {
-        // 停机顺序与装配相反：先停内核（关闸/尾扫/join，pre-tick 钩子仍
-        // 驱动注册泵），再停注册客户端与 M1 端点——保证 pre-tick 钩子访问
-        // 的注册客户端对象在内核 join 后仍存活。
+        // Shutdown order is the reverse of assembly: stop the kernel first (gate
+        // close / tail sweep / join, with the pre-tick hook still driving the register
+        // pump), then the register client and M1 endpoint — guaranteeing that the
+        // register-client object accessed by the pre-tick hook is still alive after
+        // the kernel join.
         if (cell) {
             cell->stop();
             cell.reset();

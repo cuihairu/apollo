@@ -192,8 +192,10 @@ bool decode_field(WireType type, const std::uint8_t* data, std::size_t size, std
             if (!get_u32(data, size, off, count)) {
                 return false;
             }
-            // 每串至少 4 字节（u32 长度前缀）——count 超过剩余字节即不可能，
-            // 拒绝在 resize 前，防无界分配（同 Int64List 的 (size-off)/N 守卫）。
+            // Each string takes at least 4 bytes (u32 length prefix) — a count
+            // beyond the remaining bytes is impossible; reject before resize to
+            // prevent unbounded allocation (same guard as Int64List's
+            // (size-off)/N).
             if ((size - off) / 4 < count) {
                 return false;
             }

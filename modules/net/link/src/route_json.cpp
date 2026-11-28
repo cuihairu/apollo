@@ -1,4 +1,4 @@
-// contract_route.json 装载器实现（net M1 内核 · 增量 2）。
+// contract_route.json loader implementation (net M1 core, increment 2).
 
 #include "apollo/net/link/route_json.hpp"
 
@@ -71,7 +71,7 @@ bool load_route_table_json(const std::string& text, RouteTable& out) {
             return false;
         }
         if (!table.add(std::move(entry))) {
-            return false;  // 产物内 id 重复 = 生成器不变量破，整表拒
+            return false;  // Duplicate id in the generated artifact = broken generator invariant; reject the whole table
         }
     }
     table.set_meta(std::move(schema_hash), std::move(client_hash), std::move(internal_hash));

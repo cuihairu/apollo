@@ -1,21 +1,30 @@
 #pragma once
 
-// §3.2 current 版本指针持久化（防坏版本崩溃循环）：内存换表只在进程活着时
-// 有效——回滚前崩溃会让重启重新装载已判坏版本。回滚/换表成功即回写持久
-// current 指针（patch 目录版本清单），重启默认装载「最新已知健康版本」。
+// §3.2 persistence of the current version pointer (guards against the
+// broken-version crash loop): the in-memory table swap only holds while the
+// process is alive - a crash before rollback would make the next restart load
+// the version already judged bad. On successful rollback/swap the persistent
+// current pointer (the patch-directory version manifest) is written back, and
+// a restart defaults to loading "the latest known healthy version".
 //
-// 与 §3.5 字节码缓存的分工：缓存 manifest 是**构建期产物、运行期只读**；
-// 本清单是**运行期写、控制面读**——两者同处 patch 目录但访问面相反，故分文件。
+// Division of labor vs. the §3.5 bytecode cache: the cache manifest is a
+// build-time artifact and read-only at runtime; this manifest is written at
+// runtime and read by the control plane - both live in the patch directory but
+// with opposite access directions, hence separate files.
 //
-// 清单格式（行式，TAB 分隔；'#' 注释行）：
+// Manifest format (line-based, TAB separated; '#' comment lines):
 //   <name>\t<version:016x>
-// name = 模块名；version = 当前（最新已知健康）版本号。
+// name = module name; version = current (latest known healthy) version.
 //
-// 写入纪律：整表读改写 + 临时文件 rename 原子替换（防写一半崩溃留半截清单）。
-// 部分 Windows CRT 的 rename 不替换已存在目标（二次写返回非零）——回退先删
-// 目标再 rename（tmp 已写完才删，目标位置不出现半截文件）。
-// 写时机只有两处——换表成功（finish_module_swap_）与回滚成功
-// （rollback_module）；prepare 不写（版本尚未激活）。
+// Write discipline: read-modify-write of the whole table + atomic replacement
+// via temp-file rename (guards against a crash mid-write leaving a truncated
+// manifest). On some Windows CRT builds rename does not replace an existing
+// target (the second write returns non-zero) - the fallback deletes the target
+// first and then renames (tmp is fully written before deletion, so no partial
+// file ever appears at the target path).
+// There are only two write points - successful table swap (finish_module_swap_)
+// and successful rollback (rollback_module); prepare does not write (the
+// version is not yet active).
 
 #include <cstdint>
 #include <string>
@@ -28,13 +37,15 @@ struct VersionEntry {
     std::uint64_t version = 0;
 };
 
-// 行解析（格式不符/字段缺失/hex 非法 = false）。
+// Line parsing (format mismatch / missing field / invalid hex = false).
 bool parse_version_line(const std::string& line, VersionEntry& out);
 
-// 清单全读（文件缺失 = 空清单——调用方按未命中处理；坏行跳过）。
+// Read the whole manifest (missing file = empty manifest - caller treats as
+// cache miss; bad lines are skipped).
 std::vector<VersionEntry> load_version_manifest(const std::string& path);
 
-// 整表原子写（临时文件 + rename；目录不可写 = false，不抛）。
+// Atomic write of the whole table (temp file + rename; unwritable directory =
+// false, does not throw).
 bool write_version_manifest(const std::string& path,
                             const std::vector<VersionEntry>& entries);
 

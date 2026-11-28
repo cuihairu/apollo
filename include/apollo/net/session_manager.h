@@ -17,7 +17,7 @@ namespace net {
 class ISession;
 class IConnection;
 
-/// 会话状态
+/// Session state
 enum class SessionState {
     Disconnected = 0,
     Connecting = 1,
@@ -26,7 +26,7 @@ enum class SessionState {
     Closing = 4
 };
 
-/// 会话事件
+/// Session event
 enum class SessionEvent {
     Connected = 1,
     Disconnected = 2,
@@ -36,15 +36,15 @@ enum class SessionEvent {
     Timeout = 6
 };
 
-/// 会话信息
+/// Session information
 struct SessionInfo {
     uint64_t sessionId;
     uint64_t playerId;
     std::string remoteAddress;
     uint16_t remotePort;
     SessionState state;
-    uint64_t connectTime;      // 连接时间（毫秒时间戳）
-    uint64_t lastActiveTime;   // 最后活跃时间
+    uint64_t connectTime;      // connection time (millisecond timestamp)
+    uint64_t lastActiveTime;   // last active time
     uint64_t totalRecvBytes;
     uint64_t totalSentBytes;
     uint32_t recvPackets;
@@ -58,64 +58,64 @@ struct SessionInfo {
         , recvPackets(0), sentPackets(0) {}
 };
 
-/// 会话监听器
+/// Session listener
 class ISessionListener {
 public:
     virtual ~ISessionListener() = default;
 
-    /// 连接建立
+    /// Connection established
     virtual void onConnected(uint64_t sessionId) = 0;
 
-    /// 连接断开
+    /// Connection closed
     virtual void onDisconnected(uint64_t sessionId, int reason) = 0;
 
-    /// 数据接收
+    /// Data received
     virtual void onDataReceived(uint64_t sessionId, const void* data, size_t length) = 0;
 
-    /// 数据发送
+    /// Data sent
     virtual void onDataSent(uint64_t sessionId) = 0;
 
-    /// 认证成功
+    /// Authentication succeeded
     virtual void onAuthenticated(uint64_t sessionId, uint64_t playerId) = 0;
 
-    /// 会话超时
+    /// Session timed out
     virtual void onTimeout(uint64_t sessionId) = 0;
 };
 
-/// 会话接口
+/// Session interface
 class ISession {
 public:
     virtual ~ISession() = default;
 
-    /// 获取会话 ID
+    /// Get the session ID
     virtual uint64_t getSessionId() const = 0;
 
-    /// 获取玩家 ID
+    /// Get the player ID
     virtual uint64_t getPlayerId() const = 0;
 
-    /// 设置玩家 ID
+    /// Set the player ID
     virtual void setPlayerId(uint64_t playerId) = 0;
 
-    /// 获取会话状态
+    /// Get the session state
     virtual SessionState getState() const = 0;
 
-    /// 发送数据
+    /// Send data
     virtual bool send(const void* data, size_t length) = 0;
 
-    /// 发送数据（向量）
+    /// Send data (vector overload)
     virtual bool send(const std::vector<uint8_t>& data) = 0;
 
-    /// 关闭会话
+    /// Close the session
     virtual void close(int reason = 0) = 0;
 
-    /// 更新会话（检测超时等）
+    /// Update the session (timeout checks, etc.)
     virtual void update(uint64_t currentTime) = 0;
 
-    /// 获取会话信息（按值快照，state 实时同步当前原子状态）
+    /// Get session info (by-value snapshot; state tracks the live atomic state)
     virtual SessionInfo getInfo() const = 0;
 };
 
-/// 网络连接接口
+/// Network connection interface
 class IConnection {
 public:
     virtual ~IConnection() = default;
@@ -129,20 +129,21 @@ public:
     virtual uint16_t getRemotePort() const = 0;
 };
 
-/// 会话实现
+/// Session implementation
 class Session : public ISession {
 public:
     Session(uint64_t sessionId, std::unique_ptr<IConnection> connection,
             ISessionListener* listener);
     ~Session() override;
 
-    // ISession 实现
+    // ISession implementation
     uint64_t getSessionId() const override { return info_.sessionId; }
     uint64_t getPlayerId() const override { return info_.playerId; }
     void setPlayerId(uint64_t playerId) override {
         info_.playerId = playerId;
-        // CAS：仅在 Connected 时原子转换 Authenticated。并发 close 若先置
-        // Disconnected，CAS 失败，不复活已关会话、不触发 onAuthenticated。
+        // CAS: atomically transition to Authenticated only from Connected. If
+        // a concurrent close sets Disconnected first, CAS fails: no revival
+        // of a closed session and no onAuthenticated callback.
         SessionState expected = SessionState::Connected;
         if (state_.compare_exchange_strong(
                 expected, SessionState::Authenticated,
@@ -166,85 +167,88 @@ public:
         return info;
     }
 
-    /// 设置超时时间（毫秒）
+    /// Set the timeout (milliseconds)
     void setTimeout(uint32_t timeoutMs) { timeoutMs_ = timeoutMs; }
 
-    /// 获取超时时间（毫秒）
+    /// Get the timeout (milliseconds)
     uint32_t getTimeoutMs() const { return timeoutMs_; }
 
-    /// 标记为已连接
+    /// Mark as connected
     void markConnected();
 
-    /// 处理接收的数据
+    /// Handle received data
     void handleReceivedData(const void* data, size_t length);
 
-    /// 获取连接对象
+    /// Get the connection object
     IConnection* getConnection() { return connection_.get(); }
 
 private:
     SessionInfo info_;
-    // 并发面（broadcast 锁外 send 与并发 closeSession 的 close 读/写）：
-    // info_.state 非原子成员，send 读 / close 写并发即数据竞争 UB（CR 发现）。
-    // 遗留模块无 live 引用，此处以原子 state_ 收敛并发路径；info_.state 仅
-    // 构造置初值（getInfo() 快照时用 state_ 覆盖，接口快照与真实状态一致）。
+    // Concurrency surface (out-of-lock broadcast send vs concurrent
+    // closeSession close read/write): info_.state is non-atomic, so a
+    // concurrent send read / close write is a data-race UB (CR finding).
+    // Legacy modules have no live references; here an atomic state_ closes
+    // off the concurrent path; info_.state is only initialized at
+    // construction (getInfo() overwrites it with state_, so the snapshot
+    // matches the real state).
     std::atomic<SessionState> state_{SessionState::Disconnected};
     std::unique_ptr<IConnection> connection_;
     ISessionListener* listener_;
     uint32_t timeoutMs_;
 
-    // 发送缓冲区
+    // Send buffer
     static constexpr size_t SEND_BUFFER_SIZE = 64 * 1024;
     std::vector<uint8_t> sendBuffer_;
     size_t sendBufferOffset_;
 
-    // 接收缓冲区
+    // Receive buffer
     static constexpr size_t RECV_BUFFER_SIZE = 64 * 1024;
     uint8_t recvBuffer_[RECV_BUFFER_SIZE];
 };
 
-/// 会话管理器
+/// Session manager
 class SessionManager : public ISessionListener {
 public:
-    /// 获取单例
+    /// Get the singleton
     static SessionManager& instance();
 
-    /// 初始化
+    /// Initialize
     bool initialize(uint32_t maxSessions = 10000);
 
-    /// 关闭
+    /// Shut down
     void shutdown();
 
-    /// 创建会话
+    /// Create a session
     ISession* createSession(std::unique_ptr<IConnection> connection);
 
-    /// 获取会话
+    /// Get a session
     ISession* getSession(uint64_t sessionId);
 
-    /// 通过玩家 ID 获取会话
+    /// Get a session by player ID
     ISession* getSessionByPlayerId(uint64_t playerId);
 
-    /// 关闭会话
+    /// Close a session
     void closeSession(uint64_t sessionId, int reason = 0);
 
-    /// 通过玩家 ID 关闭会话
+    /// Close a session by player ID
     void closeSessionByPlayerId(uint64_t playerId, int reason = 0);
 
-    /// 更新所有会话
+    /// Update all sessions
     void update(uint64_t currentTime);
 
-    /// 获取当前会话数
+    /// Get the current session count
     size_t getSessionCount() const { return sessionCount_; }
 
-    /// 获取最大会话数
+    /// Get the maximum session count
     size_t getMaxSessions() const { return maxSessions_; }
 
-    /// 设置监听器
+    /// Set the listener
     void setListener(ISessionListener* listener) { listener_ = listener; }
 
-    /// 设置默认超时时间
+    /// Set the default timeout
     void setDefaultTimeout(uint32_t timeoutMs) { defaultTimeoutMs_ = timeoutMs; }
 
-    // ISessionListener 实现
+    // ISessionListener implementation
     void onConnected(uint64_t sessionId) override;
     void onDisconnected(uint64_t sessionId, int reason) override;
     void onDataReceived(uint64_t sessionId, const void* data, size_t length) override;
@@ -252,28 +256,31 @@ public:
     void onAuthenticated(uint64_t sessionId, uint64_t playerId) override;
     void onTimeout(uint64_t sessionId) override;
 
-    /// 获取所有会话 ID
+    /// Get all session IDs
     std::vector<uint64_t> getAllSessionIds() const;
 
-    /// 踢出玩家
+    /// Kick a player
     bool kickPlayer(uint64_t playerId, int reason = 0);
 
-    /// 广播消息给所有会话
+    /// Broadcast a message to all sessions
     size_t broadcast(const void* data, size_t length, uint64_t exceptSessionId = 0);
 
 private:
     SessionManager();
     ~SessionManager();
 
-    // 摘除会话并完成映射簿记（不触发回调），返回会话供调用方出锁后 close
-    // （close 触发 onDisconnected，监听器可重入 manager——锁内调即自死锁，
-    // audit P1#10）
+    // Detach the session and finish the map bookkeeping (no callbacks);
+    // return it for the caller to close after dropping the lock (close fires
+    // onDisconnected and the listener can re-enter the manager — calling it
+    // under the lock would self-deadlock, audit P1#10)
     std::shared_ptr<Session> internalCloseSession(uint64_t sessionId, int reason);
 
     utils::IdPool sessionIdPool_;
-    // 广播在出锁后逐个 send；若 sessions_ 存裸 unique_ptr，锁外并发
-    // closeSession 擦除映射即析构 Session（use-after-free）。持 shared_ptr
-    // 让广播在锁外保活目标（close 后 send 见 !isConnected 安全返回）。
+    // Broadcasting sends one by one after dropping the lock; if sessions_
+    // held raw unique_ptr, a concurrent closeSession erasing the map would
+    // destroy the Session (use-after-free). Holding shared_ptr keeps targets
+    // alive across the out-of-lock broadcast (after close, send sees
+    // !isConnected and returns safely).
     std::unordered_map<uint64_t, std::shared_ptr<Session>> sessions_;
     std::unordered_map<uint64_t, uint64_t> playerIdToSessionId_;  // playerId -> sessionId
     size_t sessionCount_;
@@ -283,13 +290,13 @@ private:
     mutable std::mutex mutex_;
 };
 
-/// 会话辅助函数
+/// Session helpers
 namespace SessionHelper {
 
-/// 发送数据包（带长度头）
+/// Send a packet (with a length header)
 bool sendPacket(ISession* session, const void* data, size_t length);
 
-/// 接收并处理完整数据包
+/// Receive and process a complete packet
 void processPacket(ISession* session, const uint8_t* buffer, size_t length,
                    std::function<void(const void*, size_t)> handler);
 

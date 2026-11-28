@@ -1,9 +1,9 @@
 /**
  * @file game_server_demo.cpp
- * @brief 完整游戏服务器示例
+ * @brief Complete game server example
  *
- * 演示如何使用 Apollo 框架构建一个简单的 MMORPG 服务器架构
- * 包含：登录服务器、游戏服务器、网关服务器的完整流程
+ * Demonstrates how to build a simple MMORPG server architecture with the Apollo framework,
+ * covering the full flow across the login server, game server, and gateway server
  */
 
 #include <cmath>
@@ -22,26 +22,26 @@ namespace apollo {
 namespace demo {
 
 //==============================================================================
-// 消息协议定义
+// Message protocol definitions
 //==============================================================================
 
-/// 消息类型
+/// Message types
 enum class MsgType : uint16_t {
-    // 客户端 -> 登录服务器
+    // Client -> login server
     CS_LOGIN_REQUEST = 1001,
     CS_LOGOUT_REQUEST = 1002,
 
-    // 登录服务器 -> 客户端
+    // Login server -> client
     SC_LOGIN_RESPONSE = 2001,
     SC_LOGOUT_RESPONSE = 2002,
 
-    // 客户端 -> 网关 -> 游戏服务器
+    // Client -> gateway -> game server
     CS_ENTER_GAME = 1003,
     CS_MOVE_REQUEST = 1004,
     CS_CAST_SKILL = 1005,
     CS_CHAT_MESSAGE = 1006,
 
-    // 游戏服务器 -> 网关 -> 客户端
+    // Game server -> gateway -> client
     SC_ENTER_GAME_RESPONSE = 2003,
     SC_PLAYER_INFO = 2004,
     SC_MOVE_NOTIFY = 2005,
@@ -49,14 +49,14 @@ enum class MsgType : uint16_t {
     SC_CHAT_NOTIFY = 2007,
     SC_AOI_UPDATE = 2008,
 
-    // 服务器间消息
+    // Inter-server messages
     SS_REGISTER_GATEWAY = 3001,
     SS_PLAYER_LOGIN = 3002,
     SS_PLAYER_LOGOUT = 3003,
     SS_BROADCAST = 3004
 };
 
-/// 消息头
+/// Message header
 struct MsgHeader {
     MsgType type;
     uint32_t length;
@@ -68,7 +68,7 @@ struct MsgHeader {
     MsgHeader(MsgType t, uint64_t pid = 0) : type(t), length(0), playerId(pid) {}
 };
 
-/// 登录请求
+/// Login request
 struct LoginRequest {
     char account[32];
     char password[32];
@@ -81,9 +81,9 @@ struct LoginRequest {
     }
 };
 
-/// 登录响应
+/// Login response
 struct LoginResponse {
-    uint32_t resultCode;  // 0=成功
+    uint32_t resultCode;  // 0 = success
     uint64_t playerId;
     char token[64];
     char gatewayIp[16];
@@ -96,12 +96,12 @@ struct LoginResponse {
     }
 };
 
-/// 移动请求
+/// Movement request
 struct MoveRequest {
     float x, y, z;
 };
 
-/// 玩家信息
+/// Player info
 struct PlayerInfo {
     uint64_t playerId;
     char name[32];
@@ -116,7 +116,7 @@ struct PlayerInfo {
     }
 };
 
-/// AOI 实体信息
+/// AOI entity info
 struct AOIEntityInfo {
     uint64_t entityId;
     uint8_t entityType;  // 0=player, 1=npc, 2=monster
@@ -126,7 +126,7 @@ struct AOIEntityInfo {
 };
 
 //==============================================================================
-// 玩家数据存储
+// Player data store
 //==============================================================================
 
 class PlayerDatabase {
@@ -147,14 +147,14 @@ public:
     }
 
     bool verifyAccount(const std::string& account, const std::string& password) {
-        // 模拟验证
+        // Simulated validation
         return !account.empty() && account.length() >= 3;
     }
 
     PlayerData* loadByAccount(const std::string& account) {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        // 模拟：如果不存在就创建
+        // Simulated: create the record if it does not exist
         auto& data = players_[account];
         if (data.playerId == 0) {
             data.playerId = nextPlayerId_++;
@@ -181,7 +181,7 @@ public:
 
     void save(const PlayerData& data) {
         std::lock_guard<std::mutex> lock(mutex_);
-        // 模拟保存
+        // Simulated save
     }
 
 private:
@@ -193,7 +193,7 @@ private:
 };
 
 //==============================================================================
-// 消息队列（用于服务器间通信）
+// Message queue (for inter-server communication)
 //==============================================================================
 
 template<typename T>
@@ -234,7 +234,7 @@ private:
 };
 
 //==============================================================================
-// 服务器基类
+// Server base class
 //==============================================================================
 
 class PlayerStore {
@@ -282,7 +282,7 @@ protected:
 };
 
 //==============================================================================
-// 登录服务器
+// Login server
 //==============================================================================
 
 class LoginServer : public PlayerStore {
@@ -295,20 +295,20 @@ public:
     LoginServer(uint16_t port = 7001)
         : PlayerStore("LoginServer", port) {}
 
-    // 处理登录请求
+    // Handle a login request
     void handleLogin(uint64_t sessionId, const LoginRequest& req) {
         std::cout << "[" << name_ << "] Login attempt: " << req.account << std::endl;
 
         LoginResponse resp;
 
-        // 验证账号
+        // Verify the account
         if (!PlayerDatabase::instance().verifyAccount(req.account, req.password)) {
-            resp.resultCode = 1;  // 认证失败
+            resp.resultCode = 1;  // Authentication failed
             sendResponse(sessionId, MsgType::SC_LOGIN_RESPONSE, resp);
             return;
         }
 
-        // 加载玩家数据
+        // Load player data
         auto* playerData = PlayerDatabase::instance().loadByAccount(req.account);
 
         resp.resultCode = 0;
@@ -326,20 +326,20 @@ public:
     void sendResponse(uint64_t sessionId, MsgType type, const auto& data) {
         std::cout << "[" << name_ << "] Sending response to session "
                   << sessionId << std::endl;
-        // 实际实现会发送到网络
+        // A real implementation would send over the network
     }
 
 protected:
     void run() override {
         while (running_) {
-            // 模拟处理登录请求
+            // Simulate handling a login request
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
 };
 
 //==============================================================================
-// 网关服务器
+// Gateway server
 //==============================================================================
 
 class GatewayServer : public PlayerStore {
@@ -354,7 +354,7 @@ public:
     GatewayServer(uint16_t port = 7002)
         : PlayerStore("GatewayServer", port), nextSessionId_(1) {}
 
-    // 客户端连接
+    // Client connection
     uint64_t onClientConnect(const std::string& addr) {
         uint64_t sessionId = nextSessionId_++;
 
@@ -371,12 +371,12 @@ public:
         return sessionId;
     }
 
-    // 客户端断开
+    // Client disconnect
     void onClientDisconnect(uint64_t sessionId) {
         auto it = sessions_.find(sessionId);
         if (it != sessions_.end()) {
             if (it->second.playerId > 0) {
-                // 通知游戏服务器玩家离线
+                // Notify the game server that the player is offline
                 notifyPlayerLogout(it->second.playerId);
             }
             sessions_.erase(it);
@@ -384,7 +384,7 @@ public:
         }
     }
 
-    // 转发消息到游戏服务器
+    // Forward the message to the game server
     void forwardToGameServer(uint64_t sessionId, MsgType type,
                             const void* data, size_t length) {
         auto it = sessions_.find(sessionId);
@@ -395,13 +395,13 @@ public:
         std::cout << "[" << name_ << "] Forwarding msg type " << static_cast<int>(type)
                   << " from player " << it->second.playerId << " to game server" << std::endl;
 
-        // 实际实现会通过网络发送
+        // A real implementation would send over the network
     }
 
-    // 从游戏服务器转发消息到客户端
+    // Forward messages from the game server to the client
     void forwardToClient(uint64_t playerId, MsgType type,
                         const void* data, size_t length) {
-        // 查找玩家会话
+        // Look up the player session
         for (auto& pair : sessions_) {
             if (pair.second.playerId == playerId) {
                 std::cout << "[" << name_ << "] Forwarding msg type "
@@ -411,14 +411,14 @@ public:
         }
     }
 
-    // 认证成功
+    // Authentication succeeded
     void onAuthenticated(uint64_t sessionId, uint64_t playerId) {
         auto it = sessions_.find(sessionId);
         if (it != sessions_.end()) {
             it->second.playerId = playerId;
             it->second.authenticated = true;
 
-            // 通知游戏服务器玩家登录
+            // Notify the game server that the player logged in
             notifyPlayerLogin(playerId);
         }
     }
@@ -446,7 +446,7 @@ private:
 };
 
 //==============================================================================
-// 游戏服务器
+// Game server
 //==============================================================================
 
 class GameServer : public PlayerStore {
@@ -458,14 +458,14 @@ public:
         float x, y, z;
         uint64_t sessionId;
 
-        // AOI 相关
+        // AOI-related
         std::vector<uint64_t> visibleEntities;
     };
 
     GameServer(uint16_t port = 7003)
         : PlayerStore("GameServer", port) {}
 
-    // 玩家进入游戏
+    // Player enters the game
     void onPlayerEnter(uint64_t playerId) {
         auto* playerData = PlayerDatabase::instance().loadById(playerId);
         if (!playerData) {
@@ -487,21 +487,21 @@ public:
                   << " (ID:" << playerId << ") entered game at ("
                   << player.x << ", " << player.z << ")" << std::endl;
 
-        // 发送玩家信息
+        // Send player info
         sendPlayerInfo(playerId, player);
 
-        // 发送周围实体（AOI）
+        // Send nearby entities (AOI)
         updateAOI(playerId);
     }
 
-    // 玩家离开
+    // Player leaves
     void onPlayerLeave(uint64_t playerId) {
         auto it = players_.find(playerId);
         if (it != players_.end()) {
             std::cout << "[" << name_ << "] Player " << it->second.name
                       << " (ID:" << playerId << ") left game" << std::endl;
 
-            // 通知周围玩家：playerId 从他们的视野中离开
+            // Notify nearby players that playerId has left their view
             for (uint64_t otherId : it->second.visibleEntities) {
                 notifyEntityLeave(otherId, playerId);
             }
@@ -510,20 +510,20 @@ public:
         }
     }
 
-    // 处理移动
+    // Handle movement
     void onMoveRequest(uint64_t playerId, const MoveRequest& req) {
         auto it = players_.find(playerId);
         if (it == players_.end()) return;
 
         auto& player = it->second;
 
-        // 简单的距离检查
+        // Simple distance check
         float dx = req.x - player.x;
         float dz = req.z - player.z;
         float dist = std::sqrt(dx * dx + dz * dz);
 
         if (dist > 10.0f) {
-            // 移动距离过大，可能是作弊
+            // Movement distance is too large; possible cheating
             std::cout << "[" << name_ << "] Player " << player.name
                       << " tried to move too far!" << std::endl;
             return;
@@ -533,14 +533,14 @@ public:
         player.y = req.y;
         player.z = req.z;
 
-        // 广播移动
+        // Broadcast movement
         broadcastMove(playerId, player);
 
-        // 更新 AOI
+        // Update AOI
         updateAOI(playerId);
     }
 
-    // 处理聊天消息
+    // Handle chat messages
     void onChatMessage(uint64_t playerId, const std::string& msg) {
         auto it = players_.find(playerId);
         if (it == players_.end()) return;
@@ -548,7 +548,7 @@ public:
         std::cout << "[" << name_ << "] Chat - " << it->second.name
                   << ": " << msg << std::endl;
 
-        // 广播给附近玩家
+        // Broadcast to nearby players
         broadcastChat(playerId, it->second.name, msg);
     }
 
@@ -557,7 +557,7 @@ protected:
         std::cout << "[" << name_ << "] Game loop started" << std::endl;
 
         while (running_) {
-            // 游戏循环 tick
+            // Game loop tick
             gameTick();
 
             std::this_thread::sleep_for(std::chrono::milliseconds(50));  // 20 FPS
@@ -566,9 +566,9 @@ protected:
 
 private:
     void gameTick() {
-        // 处理定时事件、AI、战斗等
+        // Handle timed events, AI, combat, etc.
         static int tickCount = 0;
-        if (++tickCount % 100 == 0) {  // 每5秒
+        if (++tickCount % 100 == 0) {  // Every 5 seconds
             std::cout << "[" << name_ << "] Online players: "
                       << players_.size() << std::endl;
         }
@@ -584,7 +584,7 @@ private:
         auto& player = players_[playerId];
         std::vector<uint64_t> newVisible;
 
-        // 查找附近的玩家
+        // Find nearby players
         for (const auto& pair : players_) {
             if (pair.first == playerId) continue;
 
@@ -592,22 +592,22 @@ private:
             float dz = pair.second.z - player.z;
             float dist = std::sqrt(dx * dx + dz * dz);
 
-            if (dist < 50.0f) {  // 50米视野
+            if (dist < 50.0f) {  // 50-meter view range
                 newVisible.push_back(pair.first);
             }
         }
 
-        // 检查变化
+        // Check for changes
         auto& oldVisible = player.visibleEntities;
 
-        // 进入视野的实体
+        // Entities that entered the view
         for (uint64_t id : newVisible) {
             if (std::find(oldVisible.begin(), oldVisible.end(), id) == oldVisible.end()) {
                 notifyEntityEnter(playerId, id);
             }
         }
 
-        // 离开视野的实体
+        // Entities that left the view
         for (uint64_t id : oldVisible) {
             if (std::find(newVisible.begin(), newVisible.end(), id) == newVisible.end()) {
                 notifyEntityLeave(playerId, id);
@@ -631,19 +631,19 @@ private:
     }
 
     void broadcastMove(uint64_t playerId, const OnlinePlayer& player) {
-        // 实际实现会广播给周围玩家
+        // A real implementation would broadcast to nearby players
     }
 
     void broadcastChat(uint64_t playerId, const std::string& name,
                       const std::string& msg) {
-        // 实际实现会广播给附近玩家
+        // A real implementation would broadcast to nearby players
     }
 
     std::unordered_map<uint64_t, OnlinePlayer> players_;
 };
 
 //==============================================================================
-// 服务器集群管理
+// Server cluster management
 //==============================================================================
 
 class ServerCluster {
@@ -656,12 +656,12 @@ public:
     void initialize() {
         std::cout << "=== Initializing Server Cluster ===" << std::endl;
 
-        // 创建服务器
+        // Create servers
         loginServer_ = std::make_unique<LoginServer>(7001);
         gatewayServer_ = std::make_unique<GatewayServer>(7002);
         gameServer_ = std::make_unique<GameServer>(7003);
 
-        // 启动服务器
+        // Start servers
         loginServer_->start();
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -697,7 +697,7 @@ private:
 };
 
 //==============================================================================
-// 模拟客户端
+// Simulated client
 //==============================================================================
 
 class MockClient {
@@ -720,13 +720,13 @@ public:
 
         cluster_.getLoginServer()->handleLogin(sessionId_, req);
 
-        // 模拟响应
-        playerId_ = 1001;  // 简化处理
+        // Simulated response
+        playerId_ = 1001;  // Simplified handling
 
-        // 通知网关认证成功
+        // Notify the gateway of successful authentication
         cluster_.getGatewayServer()->onAuthenticated(sessionId_, playerId_);
 
-        // 进入游戏
+        // Enter the game
         enterGame();
     }
 
@@ -762,7 +762,7 @@ private:
 };
 
 //==============================================================================
-// 示例场景
+// Example scenarios
 //==============================================================================
 
 void scenario1_SinglePlayerLogin() {
@@ -791,7 +791,7 @@ void scenario2_Multiplayer() {
 
     std::vector<std::unique_ptr<MockClient>> clients;
 
-    // 创建多个玩家
+    // Create multiple players
     for (int i = 0; i < 5; ++i) {
         std::string account = "player00" + std::to_string(i + 1);
         auto client = std::make_unique<MockClient>(account);
@@ -804,13 +804,13 @@ void scenario2_Multiplayer() {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    // 玩家聊天
+    // Player chat
     clients[0]->chat("Let's form a team!");
     clients[1]->chat("Count me in!");
 
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-    // 断开连接
+    // Disconnect
     for (auto& client : clients) {
         client->disconnect();
     }
@@ -823,13 +823,13 @@ void scenario3_AoiDemo() {
 
     std::vector<std::unique_ptr<MockClient>> clients;
 
-    // 创建中心玩家
+    // Create the central player
     auto centerPlayer = std::make_unique<MockClient>("center");
     centerPlayer->connect();
     centerPlayer->login("password123");
     centerPlayer->move(100.0f, 0.0f, 100.0f);
 
-    // 创建周围玩家（在视野内）
+    // Create nearby players (within view)
     for (int i = 0; i < 3; ++i) {
         auto client = std::make_unique<MockClient>("near_" + std::to_string(i));
         client->connect();
@@ -838,7 +838,7 @@ void scenario3_AoiDemo() {
         clients.push_back(std::move(client));
     }
 
-    // 创建远处玩家（在视野外）
+    // Create distant players (out of view)
     for (int i = 0; i < 2; ++i) {
         auto client = std::make_unique<MockClient>("far_" + std::to_string(i));
         client->connect();
@@ -849,13 +849,13 @@ void scenario3_AoiDemo() {
 
     std::cout << "\n[Center player moving to check AOI changes...]" << std::endl;
 
-    // 中心玩家移动
+    // The central player moves
     centerPlayer->move(120.0f, 0.0f, 120.0f);
-    centerPlayer->move(200.0f, 0.0f, 200.0f);  // 应该能看到远处的玩家了
+    centerPlayer->move(200.0f, 0.0f, 200.0f);  // Distant players should now be visible
 
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
-    // 清理
+    // Cleanup
     centerPlayer->disconnect();
     for (auto& client : clients) {
         client->disconnect();
@@ -863,7 +863,7 @@ void scenario3_AoiDemo() {
 }
 
 //==============================================================================
-// 主程序
+// Main program
 //==============================================================================
 
 int main() {
@@ -871,15 +871,15 @@ int main() {
     std::cout << "=== Apollo Game Server Demo ===" << std::endl;
     std::cout << "========================================" << std::endl;
 
-    // 初始化服务器集群
+    // Initialize the server cluster
     ServerCluster::instance().initialize();
 
-    // 运行场景
+    // Run the scenarios
     scenario1_SinglePlayerLogin();
     scenario2_Multiplayer();
     scenario3_AoiDemo();
 
-    // 关闭服务器集群
+    // Shut down the server cluster
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     ServerCluster::instance().shutdown();
 

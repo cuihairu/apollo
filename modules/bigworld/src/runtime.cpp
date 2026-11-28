@@ -46,7 +46,7 @@ struct Runtime::TimerEntry {
 Runtime::Runtime() : timers_(std::make_unique<TimerEntry>()) {}
 
 Runtime::~Runtime() {
-    // 先销毁实体，保证 onDestroy 等回调在定时器状态销毁前执行。
+    // Destroy entities first so callbacks such as onDestroy run before the timer state is torn down.
     std::vector<EntityId> ids;
     ids.reserve(entities_.size());
     for (const auto& [id, _] : entities_) {
@@ -117,7 +117,7 @@ void Runtime::update() {
             }
         }
 
-        // 回调内可能取消定时器或销毁实体，需要重新校验状态。
+        // A callback may cancel timers or destroy entities, so re-validate the state.
         it = timers_->timers.find(ev.timerId);
         if (it == timers_->timers.end() || it->second.cancelled) {
             continue;
@@ -202,7 +202,7 @@ bool Runtime::destroyEntity(EntityId id) {
         ent->detach();
     }
 
-    // 兜底清理：移除所有仍指向该实体的定时器。
+    // Backstop cleanup: remove every timer still pointing at this entity.
     if (timers_) {
         for (auto jt = timers_->timers.begin(); jt != timers_->timers.end();) {
             if (jt->second.ownerId == id) {

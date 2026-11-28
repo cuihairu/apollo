@@ -41,12 +41,12 @@ struct TemporaryDirectory {
 
 void hosted_services() {
     TemporaryDirectory files;
-    // 档案宿主 = Base（L19 资料归属切换）：store M1 面独立进程壳装配，
-    // 不再经由 WorldApp 宿主。
+    // Archive host = Base (L19 ownership switch): the store M1 surface is assembled in a standalone process shell,
+    // no longer via the WorldApp host.
     player_store::PlayerStoreConfig store_config;
     store_config.host = "127.0.0.1";
     store_config.m1Enabled = true;
-    store_config.m1Port = 0;  // 内核分配
+    store_config.m1Port = 0;  // kernel-assigned
     store_config.m1SelfName = "base";
     store_config.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
     store_config.dataDir = (files.path / "players").string();

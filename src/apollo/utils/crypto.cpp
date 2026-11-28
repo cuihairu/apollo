@@ -1,12 +1,12 @@
 /**
  * @file crypto.cpp
- * @brief 加密和哈希工具实现
+ * @brief Encryption and hashing utility implementation
  */
 
-// ========== 平台相关头文件（必须最先包含）==========
+// ========== Platform-specific headers (must be included first) ==========
 #ifdef _WIN32
     #ifndef NOMINMAX
-        #define NOMINMAX       // 防止 min/max 宏冲突
+        #define NOMINMAX       // Prevent min/max macro conflicts
     #endif
     #include <windows.h>
     #include <bcrypt.h>
@@ -22,14 +22,14 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// SecureRandom 实现
+// SecureRandom implementation
 //==============================================================================
 
 thread_local std::random_device g_randomDevice;
 thread_local std::mt19937_64 g_generator(g_randomDevice());
 
 void SecureRandom::initialize() {
-    // 已在 thread_local 初始化
+    // Already initialized in thread_local storage
 }
 
 void SecureRandom::nextBytes(void* buffer, size_t size) {
@@ -41,7 +41,7 @@ void SecureRandom::nextBytes(void* buffer, size_t size) {
         BCRYPT_USE_SYSTEM_PREFERRED_RNG
     );
     if (status != 0) {
-        // 回退到软件随机
+        // Fall back to software randomness
         uint8_t* ptr = static_cast<uint8_t*>(buffer);
         std::uniform_int_distribution<int> dist(0, 255);
         for (size_t i = 0; i < size; ++i) {
@@ -103,19 +103,19 @@ std::string SecureRandom::nextString(size_t length, const std::string& charset) 
 }
 
 std::string SecureRandom::generateUUID() {
-    // UUID v4 格式: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
+    // UUID v4 format: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
     std::string uuid;
     uuid.reserve(36);
 
-    // 生成 16 字节随机数据
+    // Generate 16 bytes of random data
     uint8_t data[16];
     nextBytes(data, 16);
 
-    // 设置版本和变体位
-    data[6] = (data[6] & 0x0F) | 0x40; // 版本 4
-    data[8] = (data[8] & 0x3F) | 0x80; // 变体
+    // Set the version and variant bits
+    data[6] = (data[6] & 0x0F) | 0x40; // Version 4
+    data[8] = (data[8] & 0x3F) | 0x80; // Variant
 
-    // 格式化为字符串
+    // Format as a string
     const char* hex = "0123456789abcdef";
     for (int i = 0; i < 16; ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10) {
@@ -133,12 +133,12 @@ std::string SecureRandom::generateUUIDv4() {
 }
 
 std::string SecureRandom::generateGUID() {
-    // GUID 格式: {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}
+    // GUID format: {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}
     return "{" + generateUUID() + "}";
 }
 
 //==============================================================================
-// Hash 实现
+// Hash implementation
 //==============================================================================
 
 std::string Hash::md5(const void* data, size_t size) {
@@ -343,7 +343,7 @@ uint32_t Hash::xxhash32(const void* data, size_t size, uint32_t seed) {
 }
 
 uint64_t Hash::cityHash64(const void* data, size_t size) {
-    // 简化实现，使用 FNV-1a 64-bit 作为替代
+    // Simplified implementation: use FNV-1a 64-bit as a substitute
     return fnv1a64(data, size);
 }
 

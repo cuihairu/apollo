@@ -1,16 +1,22 @@
 #pragma once
 //
-// 出站 HTTP 客户端（net-abstraction §5.10 裁决①④，2026-10-12 交付）：
-//   ① curl 进 vcpkg，rest_client 转真实现——APOLLO_CURL_STUB 桩路径删除；
-//   ④ 目标白名单（SSRF 面）：出站目标必须在构建期给定的白名单内
-//     （RestTemplateBuilder::allowHost/allowHosts，运行期不可追加），
-//     未配置 = 全拒——「脚本可发起的出站目标必须可枚举」。条目形态：
-//     精确主机名（api.example.com）/ 前导点后缀（.example.com = 其子域）/
-//     IPv4 网段 CIDR（10.0.0.0/8）。判定对象是 URL 字面 host（端口与
-//     userinfo 剥离、大小写归一）；重定向每一跳同守卫
-//     （CURLOPT_PREREQFUNCTION，跨白名单跳转即断）。
-//   （裁决③同步 API 禁场景线程直调：异步交接归 scripting-lua §8 批，
-//     本面同步语义与 SQL/Redis 同族；裁决② Drogon 备选分支已删除。）
+// Outbound HTTP client (net-abstraction §5.10 rulings ①④, delivered
+// 2026-10-12):
+//   ① curl enters vcpkg, rest_client becomes a real implementation — the
+//     APOLLO_CURL_STUB stub path is deleted;
+//   ④ destination whitelist (SSRF surface): outbound targets must be inside
+//     the whitelist fixed at build time (RestTemplateBuilder::allowHost /
+//     allowHosts, not appendable at runtime); unconfigured = reject all —
+//     "script-initiated outbound targets must be enumerable". Entry forms:
+//     exact hostname (api.example.com) / leading-dot suffix (.example.com =
+//     its subdomains) / IPv4 CIDR range (10.0.0.0/8). The match target is
+//     the URL's literal host (port and userinfo stripped, lowercased); every
+//     redirect hop re-applies the same guard
+//     (CURLOPT_PREREQFUNCTION, a cross-whitelist hop is cut off).
+//   (Ruling ③: sync APIs forbid direct calls on script threads — async
+//     handover belongs to the scripting-lua §8 batch; this surface keeps
+//     sync semantics in the same family as SQL/Redis. Ruling ② — the Drogon
+//     alternative branch — was deleted.)
 
 #include <string>
 #include <functional>
@@ -24,12 +30,14 @@ namespace net {
 namespace http {
 
 //==============================================================================
-// HTTP 方法枚举
+// HTTP method enum
 //==============================================================================
 
-// DELETE 成员不带 winnt.h 的 DELETE 宏名（Windows 经 winsock2.h 链定义
-// (0x00010000L)，预处理期会改写同名源码文本——含 windows.h 的任何包含
-// 顺序都炸）；wire 语义由 toString 保持 "DELETE" 字面。
+// The DELETE member does not carry winnt.h's DELETE macro name (on Windows
+// it comes defined (0x00010000L) via the winsock2.h chain, and the
+// preprocessor rewrites same-named source text — any include order that
+// pulls in windows.h blows up); wire semantics keep the "DELETE" literal
+// via toString.
 enum class HttpMethod {
     GET,
     POST,
@@ -54,30 +62,30 @@ inline const char* toString(HttpMethod method) {
 }
 
 //==============================================================================
-// HTTP 头部
+// HTTP headers
 //==============================================================================
 
 using HttpHeaders = std::map<std::string, std::string>;
 
 //==============================================================================
-// HTTP 响应
+// HTTP response
 //==============================================================================
 
 struct HttpResponse {
-    int statusCode = 0;              // 状态码 (200, 404, etc.)
-    std::string statusMessage;       // 状态消息 (OK, Not Found, etc.)
-    HttpHeaders headers;             // 响应头
-    std::string body;                // 响应体
+    int statusCode = 0;              // status code (200, 404, etc.)
+    std::string statusMessage;       // status message (OK, Not Found, etc.)
+    HttpHeaders headers;             // response headers
+    std::string body;                // response body
     std::string contentType;         // Content-Type
     int64_t contentLength = -1;      // Content-Length
-    std::string error;               // 错误信息 (如果有)
+    std::string error;               // error message (if any)
 
-    // 便捷方法
+    // Convenience methods
     bool isOk() const { return statusCode >= 200 && statusCode < 300; }
     bool isClientError() const { return statusCode >= 400 && statusCode < 500; }
     bool isServerError() const { return statusCode >= 500 && statusCode < 600; }
 
-    // 获取头部
+    // Header access
     std::string getHeader(const std::string& name) const {
         auto it = headers.find(name);
         return it != headers.end() ? it->second : "";
@@ -89,20 +97,20 @@ struct HttpResponse {
 };
 
 //==============================================================================
-// HTTP 请求实体
+// HTTP request entity
 //==============================================================================
 
 struct HttpEntity {
-    std::string body;                // 请求体
-    HttpHeaders headers;             // 请求头
+    std::string body;                // request body
+    HttpHeaders headers;             // request headers
 
-    // 设置 Content-Type
+    // Set Content-Type
     HttpEntity& setContentType(const std::string& contentType) {
         headers["Content-Type"] = contentType;
         return *this;
     }
 
-    // 设置其他头部
+    // Set other headers
     HttpEntity& setHeader(const std::string& name, const std::string& value) {
         headers[name] = value;
         return *this;
@@ -110,24 +118,24 @@ struct HttpEntity {
 };
 
 //==============================================================================
-// 请求选项
+// Request options
 //==============================================================================
 
 struct RequestOptions {
-    uint32_t timeoutMs = 30000;         // 请求超时 (30秒)
-    uint32_t connectTimeoutMs = 10000;  // 连接超时 (10秒)
-    bool followRedirects = true;        // 跟随重定向
-    int maxRedirects = 5;               // 最大重定向次数
-    bool verifyPeer = true;             // 验证 SSL 证书
-    bool verifyHost = true;             // 验证 SSL 主机名
-    std::string proxy;                  // 代理地址 (http://proxy:port)
-    std::string proxyUsername;          // 代理用户名
-    std::string proxyPassword;          // 代理密码
+    uint32_t timeoutMs = 30000;         // request timeout (30 s)
+    uint32_t connectTimeoutMs = 10000;  // connect timeout (10 s)
+    bool followRedirects = true;        // follow redirects
+    int maxRedirects = 5;               // maximum redirect count
+    bool verifyPeer = true;             // verify the SSL certificate
+    bool verifyHost = true;             // verify the SSL hostname
+    std::string proxy;                  // proxy address (http://proxy:port)
+    std::string proxyUsername;          // proxy username
+    std::string proxyPassword;          // proxy password
     std::string userAgent = "ApolloHttpClient/1.0";  // User-Agent
 };
 
 //==============================================================================
-// RestTemplate - 类似 Spring RestTemplate 的 HTTP 客户端
+// RestTemplate - an HTTP client in the style of Spring's RestTemplate
 //==============================================================================
 
 class RestTemplate {
@@ -135,22 +143,22 @@ public:
     RestTemplate();
     ~RestTemplate();
 
-    // 禁止拷贝，允许移动
+    // No copy; move allowed
     RestTemplate(const RestTemplate&) = delete;
     RestTemplate& operator=(const RestTemplate&) = delete;
     RestTemplate(RestTemplate&&) noexcept;
     RestTemplate& operator=(RestTemplate&&) noexcept;
 
     //==========================================================================
-    // 同步请求方法
+    // Synchronous request methods
     //==========================================================================
 
-    // GET 请求
+    // GET request
     HttpResponse get(const std::string& url);
     HttpResponse get(const std::string& url, const RequestOptions& options);
     HttpResponse get(const std::string& url, const HttpHeaders& headers);
 
-    // POST 请求 (字符串 body)
+    // POST request (string body)
     HttpResponse post(const std::string& url, const std::string& body);
     HttpResponse post(const std::string& url, const std::string& body,
                       const std::string& contentType);
@@ -158,25 +166,25 @@ public:
     HttpResponse post(const std::string& url, const HttpEntity& entity,
                       const RequestOptions& options);
 
-    // PUT 请求
+    // PUT request
     HttpResponse put(const std::string& url, const std::string& body);
     HttpResponse put(const std::string& url, const HttpEntity& entity);
 
-    // DELETE 请求
+    // DELETE request
     HttpResponse delete_(const std::string& url);
     HttpResponse delete_(const std::string& url, const std::string& body);
 
-    // PATCH 请求
+    // PATCH request
     HttpResponse patch(const std::string& url, const std::string& body);
     HttpResponse patch(const std::string& url, const HttpEntity& entity);
 
-    // HEAD 请求
+    // HEAD request
     HttpResponse head(const std::string& url);
 
-    // OPTIONS 请求
+    // OPTIONS request
     HttpResponse options(const std::string& url);
 
-    // 通用请求方法
+    // Generic request method
     HttpResponse request(HttpMethod method, const std::string& url);
     HttpResponse request(HttpMethod method, const std::string& url,
                         const HttpEntity& entity);
@@ -184,7 +192,7 @@ public:
                         const HttpEntity& entity, const RequestOptions& options);
 
     //==========================================================================
-    // 异步请求方法
+    // Asynchronous request methods
     //==========================================================================
 
     using Callback = std::function<void(const HttpResponse&)>;
@@ -197,92 +205,95 @@ public:
     void postAsync(const std::string& url, const std::string& body, Callback callback);
 
     //==========================================================================
-    // 便捷方法 - JSON
+    // Convenience methods - JSON
     //==========================================================================
 
-    // 发送 JSON 请求
+    // Send a JSON request
     HttpResponse postForJson(const std::string& url, const std::string& jsonBody);
     HttpResponse putForJson(const std::string& url, const std::string& jsonBody);
 
-    // 获取并解析为 JSON
+    // Fetch and parse as JSON
     template<typename T>
     T getForObject(const std::string& url);
 
-    // 发送对象作为 JSON
+    // Send an object as JSON
     template<typename T>
     HttpResponse postForObject(const std::string& url, const T& obj);
 
     //==========================================================================
-    // 便捷方法 - 表单
+    // Convenience methods - form
     //==========================================================================
 
-    // 发送表单数据
+    // Send form data
     HttpResponse postForForm(const std::string& url,
                             const std::map<std::string, std::string>& formData);
 
     //==========================================================================
-    // 配置方法
+    // Configuration methods
     //==========================================================================
 
-    // 设置默认超时
+    // Set the default timeout
     void setTimeout(uint32_t timeoutMs);
 
-    // 设置默认请求头
+    // Set a default request header
     void setDefaultHeader(const std::string& name, const std::string& value);
     void setDefaultHeaders(const HttpHeaders& headers);
 
-    // 设置基本认证
+    // Set basic auth
     void setBasicAuth(const std::string& username, const std::string& password);
 
-    // 设置 Bearer Token
+    // Set a Bearer token
     void setBearerToken(const std::string& token);
 
-    // 设置代理
+    // Set the proxy
     void setProxy(const std::string& proxy);
 
-    // 设置 SSL 验证
+    // Set SSL verification
     void setVerifyPeer(bool verify);
     void setVerifyHost(bool verify);
 
     //==========================================================================
-    // 连接池管理
+    // Connection pool management
     //==========================================================================
 
-    // 启用连接池
+    // Enable the connection pool
     void enableConnectionPool(bool enable = true, size_t maxConnections = 10);
 
-    // 设置 Keep-Alive
+    // Set Keep-Alive
     void setKeepAlive(bool enable, int idleTimeoutMs = 60000);
 
     //==========================================================================
-    // 出站目标白名单（§5.10：配置面在 RestTemplateBuilder，运行期不可加）
+    // Outbound destination whitelist (§5.10: configured on
+    // RestTemplateBuilder, not appendable at runtime)
     //==========================================================================
 
-    // URL 是否在白名单内（未配置 = 恒 false；测试与预检共用）
+    // Is the URL inside the whitelist? (unconfigured = always false; shared
+    // by tests and preflight)
     bool destinationAllowed(const std::string& url) const;
 
-    // URL 字面 host 提取（白名单装配面用；去 scheme/userinfo/端口、小写）
+    // Extract the URL's literal host (for whitelist assembly; strips
+    // scheme/userinfo/port, lowercases)
     static std::string hostOf(const std::string& url);
 
     //==========================================================================
-    // 工具方法
+    // Utility methods
     //==========================================================================
 
-    // URL 编码
+    // URL-encode
     static std::string encodeUrl(const std::string& url);
 
-    // URL 编码参数
+    // URL-encode a parameter
     static std::string encodeParam(const std::string& param);
 
-    // 构建查询字符串
+    // Build a query string
     static std::string buildQueryString(
         const std::map<std::string, std::string>& params);
 
-    // 解析 JSON 响应 (需要 JSON 库)
+    // Parse a JSON response (needs a JSON library)
     template<typename T>
     static T parseJson(const std::string& json);
 
-    // 序列化对象为 JSON
+    // Serialize an object to JSON
     template<typename T>
     static std::string toJson(const T& obj);
 
@@ -290,20 +301,21 @@ private:
     class Impl;
     Impl* impl_;
 
-    // 白名单传递缝：仅 RestTemplateBuilder::build() 可达（§5.10 运行期不可加）
+    // Whitelist handover seam: reachable only from RestTemplateBuilder::build()
+    // (§5.10: not appendable at runtime)
     friend class RestTemplateBuilder;
     void applyWhitelist(std::vector<std::string> hosts);
 };
 
 //==============================================================================
-// RestTemplateBuilder - 构建器模式
+// RestTemplateBuilder - builder pattern
 //==============================================================================
 
 class RestTemplateBuilder {
 public:
     RestTemplateBuilder();
 
-    // 链式配置
+    // Chained configuration
     RestTemplateBuilder& timeout(uint32_t timeoutMs);
     RestTemplateBuilder& connectTimeout(uint32_t timeoutMs);
     RestTemplateBuilder& followRedirects(bool follow);
@@ -319,13 +331,14 @@ public:
     RestTemplateBuilder& connectionPool(size_t maxConnections);
     RestTemplateBuilder& keepAlive(bool enable, int idleTimeoutMs = 60000);
 
-    // 出站目标白名单条目追加（构建期封闭——build 后运行期不可加，§5.10）。
-    // 条目形态：精确主机名 / 前导点后缀（.example.com = 其子域）/
-    // IPv4 网段 CIDR。不配置 = 出站全拒。
+    // Append outbound destination whitelist entries (closed at build time —
+    // not appendable at runtime after build(), §5.10). Entry forms: exact
+    // hostname / leading-dot suffix (.example.com = its subdomains) / IPv4
+    // CIDR range. Unconfigured = reject all outbound.
     RestTemplateBuilder& allowHost(const std::string& entry);
     RestTemplateBuilder& allowHosts(const std::vector<std::string>& entries);
 
-    // 构建
+    // Build
     RestTemplate build() const;
 
 private:
@@ -352,23 +365,24 @@ private:
 };
 
 //==============================================================================
-// 便捷全局函数（§5.10 白名单立场注记：白名单未配置 = 出站全拒——本组
-// 快捷面恒拒；生产用法走 RestTemplateBuilder 配置目标后实例化）
+// Convenience global functions (§5.10 whitelist stance note: an unconfigured
+// whitelist = reject all outbound — this shortcut group always rejects; in
+// production, configure destinations on RestTemplateBuilder and instantiate)
 //==============================================================================
 
-// 快速 GET 请求
+// Quick GET request
 inline HttpResponse httpGet(const std::string& url) {
     RestTemplate client;
     return client.get(url);
 }
 
-// 快速 POST JSON
+// Quick POST JSON
 inline HttpResponse httpPostJson(const std::string& url, const std::string& json) {
     RestTemplate client;
     return client.postForJson(url, json);
 }
 
-// 快速 POST 表单
+// Quick POST form
 inline HttpResponse httpPostForm(const std::string& url,
                                 const std::map<std::string, std::string>& form) {
     RestTemplate client;

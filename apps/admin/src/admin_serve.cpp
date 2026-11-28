@@ -26,12 +26,16 @@
 
 #if !defined(_WIN32)
 
-// exporter 受理面真实现（POSIX）：零内部线程——受理（link pump）与出口
-// （HTTP pump）全在宿主 serve 循环拍内，单写者。
+// Real implementation of the exporter intake surface (POSIX): zero internal
+// threads -- intake (link pump) and egress (HTTP pump) both run inside the
+// host's serve-loop tick, single writer.
 //
-// 断连降级（logging.md §5）：admin 挂 = 各进程推面丢拍不崩（kDroppable
-// 无队列，发送面已实测）；本端重启 = 对端退避重拨自然恢复，快照自含
-// （最新者胜，不补投）；scrape 掉 = hub 已聚合，下拍重拉即恢复。
+// Disconnect degradation (logging.md §5): if admin dies, every process's push
+// surface drops ticks without crashing (kDroppable, no queue; the send surface
+// is proven by testing); if this side restarts, the peer's backoff redial
+// restores things naturally, and snapshots are self-contained (latest wins, no
+// back-delivery); if a scrape drops, the hub has already aggregated and the
+// next pull recovers.
 
 #ifndef APOLLO_ADMIN_CONTRACT_ROUTE_JSON
 #define APOLLO_ADMIN_CONTRACT_ROUTE_JSON ""
@@ -56,7 +60,8 @@ void on_signal(int) {
     g_run = 0;
 }
 
-// 单调毫秒（serve 泵节拍；与内核注入时钟同口径）
+// Monotonic milliseconds (the serve pump's beat; same contract as the
+// kernel-injected clock)
 std::uint64_t now_ms() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
@@ -91,7 +96,8 @@ int run_serve(const ServeOptions& options) {
 #endif
     }
 
-    // 受理链路先于出口（9106 起得来、9107 落不下 = 装配错误显形）
+    // Intake link before egress (9106 comes up but 9107 fails = an assembly
+    // error made visible)
     link::LinkManagerConfig mc;
     mc.self_name = "admin";
     mc.route_version = link::route_version_from_hash(table.schema_hash());
@@ -99,7 +105,8 @@ int run_serve(const ServeOptions& options) {
     link::LinkManager manager(mc);
 
     link::EndpointConfig ep;
-    ep.name = "metrics";  // 各进程 active 端点的 dial 目标别名
+    ep.name = "metrics";  // Dial-target alias for each process's active
+                          // endpoint
     ep.host = options.host;
     ep.port = options.port;
     ep.role = link::EndpointRole::kPassive;
@@ -123,11 +130,14 @@ int run_serve(const ServeOptions& options) {
         return 1;
     }
 
-    // 告警 notifier 最小面（§5.2 层 B 内核）：规则 = APOLLO_ALERT_RULES
-    // env（缺省空 = 不判定零开销）；出站缺省 cat=alert 结构化行（本地留
-    // 证）。webhook 出站面（§5.2 ①④⑤）：APOLLO_WEBHOOK_URL 装配即启用，
-    // 双出口——事件正文照常落本地行 + webhook 入队（worker 线程出站，
-    // serve 拍永不阻塞 HTTP）；密钥/env 不落日志。
+    // Alert notifier minimal surface (§5.2 layer B kernel): rules come from
+    // the APOLLO_ALERT_RULES env (empty by default = no evaluation, zero
+    // overhead); the default egress is the cat=alert structured line (local
+    // evidence trail). Webhook egress surface (§5.2 (1)(4)(5)): APOLLO_WEBHOOK_URL
+    // set at assembly time enables it, dual egress -- the event body still
+    // lands in the local line + is enqueued for the webhook (a worker thread
+    // delivers it; the serve tick never blocks on HTTP); secrets/env values
+    // never reach the logs.
     AlertNotifier notifier;
     notifier.set_rules(parse_alert_rules(std::getenv("APOLLO_ALERT_RULES")
                                              ? std::getenv("APOLLO_ALERT_RULES")
@@ -139,16 +149,20 @@ int run_serve(const ServeOptions& options) {
         webhook = std::make_unique<AlertWebhook>(webhook_config);
         webhook->start();
         notifier.set_sink([&webhook](const AlertEvent& event) {
-            std::cerr << alert_log_line(event) << std::endl;  // 本地留证照常
+            std::cerr << alert_log_line(event) << std::endl;  // Local evidence
+                                                              // trail as usual
             webhook->send(event);
         });
         std::cerr << "alert webhook enabled (target host: "
                   << apollo::net::http::RestTemplate::hostOf(webhook_config.url)
-                  << ")" << std::endl;  // 只记 host——④密钥/token 不进日志
+                  << ")" << std::endl;  // Host only -- (4) secrets/tokens never
+                                        // enter the logs
     }
 
-    // 受理装配随 peer 上线（fan-in 面）；handler 只挂 931——快照原文入库
-    //（proc/body 保真），聚合/渲染在出口面
+    // The intake assembly follows each peer coming online (fan-in surface);
+    // the handler serves only 931 -- the snapshot body enters the store
+    // verbatim (proc/body kept faithful), aggregation/rendering live on the
+    // egress surface
     std::atomic<std::uint64_t> received{0};
     std::atomic<std::uint64_t> rejected{0};
     manager.set_peer_listener([&](link::InterServerLink& peer) {
@@ -185,9 +199,11 @@ int run_serve(const ServeOptions& options) {
         const auto t = now_ms();
         manager.pump(t);
         http.pump(t);
-        // proc 存活告警（apollo_proc_up<1，L8）：up 态挂 hub 出口面同源
-        // 判据（proc_up 由出口面合成不进推送体），逐拍取存活态喂内置
-        // 规则——静默/速率上限与规则面共用
+        // Proc liveness alert (apollo_proc_up<1, L8): the up state comes from
+        // the hub's egress-surface criteria (proc_up is synthesized on the
+        // egress surface and is not part of the pushed body); each tick the
+        // liveness state feeds the built-in rule -- silence/rate cap shared
+        // with the rule surface
         for (const auto& [proc, up] : hub.proc_states(t)) {
             notifier.observe_liveness(proc, up, t);
         }
@@ -215,8 +231,8 @@ int run_serve(const ServeOptions& options) {
 namespace apollo::admin {
 
 int run_serve(const ServeOptions& /*options*/) {
-    // link TCP 底座不进本批（POSIX only）：serve 在 Windows 不可用，
-    // 聚合/渲染面不受影响。
+    // The link TCP base is out of scope for this batch (POSIX only): serve is
+    // unavailable on Windows; the aggregation/rendering surface is unaffected.
     std::cerr << "admin serve: requires the link TCP base (POSIX only)"
               << std::endl;
     return 1;

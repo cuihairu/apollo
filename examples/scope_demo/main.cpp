@@ -2,9 +2,9 @@
 #include <chrono>
 #include <thread>
 
-// ========== 测试用的服务类 ==========
+// ========== Service classes used by the tests ==========
 
-// 数据库服务 - 应该是 Singleton
+// Database service - should be Singleton
 class DatabaseService {
 private:
     std::string connectionInfo_;
@@ -31,7 +31,7 @@ public:
 };
 int DatabaseService::instanceCount = 0;
 
-// 玩家会话 - 可以是 Prototype 或 Thread Scope
+// Player session - can be Prototype or Thread scope
 class PlayerSession {
 private:
     std::string playerId_;
@@ -68,7 +68,7 @@ private:
 };
 int PlayerSession::instanceCount = 0;
 
-// 计算器 - 应该是 Prototype（每次都是新的）
+// Calculator - should be Prototype (a fresh one every time)
 class Calculator {
 private:
     double value_;
@@ -96,7 +96,7 @@ public:
 };
 int Calculator::instanceCount = 0;
 
-// 线程本地计数器
+// Thread-local counter
 class ThreadLocalCounter {
 private:
     int count_;
@@ -123,18 +123,18 @@ public:
 };
 int ThreadLocalCounter::instanceCount = 0;
 
-// ========== 测试函数 ==========
+// ========== Test functions ==========
 
 void TestSingletonScope(apollo::ApplicationContext& app) {
     std::cout << "\n========== 测试 Singleton Scope ==========" << std::endl;
 
-    // 获取多次，应该是同一个实例
+    // Fetching several times should yield the same instance
     std::cout << "\n获取 DatabaseService 三次：" << std::endl;
     auto db1 = app.GetBean<DatabaseService>("databaseService");
     auto db2 = app.GetBean<DatabaseService>("databaseService");
     auto db3 = app.GetBean<DatabaseService>("databaseService");
 
-    // 验证是同一个实例
+    // Verify it is the same instance
     if (db1.get() == db2.get() && db2.get() == db3.get()) {
         std::cout << "\n✓ 验证通过：三个指针指向同一个实例！" << std::endl;
         std::cout << "  实例总数: " << db1->GetInstanceCount() << std::endl;
@@ -148,20 +148,20 @@ void TestSingletonScope(apollo::ApplicationContext& app) {
 void TestPrototypeScope(apollo::ApplicationContext& app) {
     std::cout << "\n========== 测试 Prototype Scope ==========" << std::endl;
 
-    // 获取多次，每次都应该是新实例
+    // Fetching several times should yield a new instance each time
     std::cout << "\n获取 Calculator 三次：" << std::endl;
     auto calc1 = app.GetBean<Calculator>("calculator");
     auto calc2 = app.GetBean<Calculator>("calculator");
     auto calc3 = app.GetBean<Calculator>("calculator");
 
-    // 验证是不同的实例
+    // Verify these are different instances
     if (calc1.get() != calc2.get() && calc2.get() != calc3.get()) {
         std::cout << "\n✓ 验证通过：每次都创建新实例！" << std::endl;
     } else {
         std::cout << "\n✗ 验证失败：实例被复用了！" << std::endl;
     }
 
-    // 测试每个实例是独立的
+    // Test that each instance is independent
     std::cout << "\n测试实例独立性：" << std::endl;
     calc1->Add(10);
     calc2->Add(20);
@@ -175,28 +175,28 @@ void TestPrototypeScope(apollo::ApplicationContext& app) {
 void TestThreadScope(apollo::ApplicationContext& app) {
     std::cout << "\n========== 测试 Thread Scope ==========" << std::endl;
 
-    // 在主线程获取
+    // Fetch on the main thread
     std::cout << "\n主线程获取 ThreadLocalCounter：" << std::endl;
     auto mainCounter = app.GetBean<ThreadLocalCounter>("threadCounter");
     mainCounter->Increment();
     mainCounter->Increment();
 
-    // 创建多个线程测试
+    // Create several threads for testing
     std::vector<std::thread> threads;
     for (int i = 1; i <= 3; ++i) {
         threads.emplace_back([&app, i]() {
             std::cout << "\n--- 线程 " << i << " 开始 ---" << std::endl;
 
-            // 每个线程第一次获取
+            // First fetch within each thread
             auto counter1 = app.GetBean<ThreadLocalCounter>("threadCounter");
             counter1->Increment();
             counter1->Increment();
 
-            // 同一线程再次获取，应该是同一个实例
+            // Fetching again in the same thread should give the same instance
             auto counter2 = app.GetBean<ThreadLocalCounter>("threadCounter");
             counter2->Increment();
 
-            // 验证同一线程内的实例是同一个
+            // Verify the instance stays the same within one thread
             if (counter1.get() == counter2.get()) {
                 std::cout << "  ✓ 线程 " << i << " 内复用同一个实例" << std::endl;
             }
@@ -205,11 +205,11 @@ void TestThreadScope(apollo::ApplicationContext& app) {
         });
     }
 
-    // 主线程再次获取
+    // Fetch again on the main thread
     auto mainCounter2 = app.GetBean<ThreadLocalCounter>("threadCounter");
     mainCounter2->Increment();
 
-    // 等待所有线程结束
+    // Wait for all threads to finish
     for (auto& t : threads) {
         t.join();
     }
@@ -220,28 +220,28 @@ void TestThreadScope(apollo::ApplicationContext& app) {
 void MixedScopeTest(apollo::ApplicationContext& app) {
     std::cout << "\n========== 混合 Scope 测试 ==========" << std::endl;
 
-    // 创建任务线程
+    // Create the task threads
     std::vector<std::thread> threads;
     for (int i = 1; i <= 2; ++i) {
         threads.emplace_back([&app, i]() {
             std::cout << "\n[任务线程 " << i << "] 开始处理请求" << std::endl;
 
-            // 每个请求都获取新的计算器
+            // Every request fetches a new calculator
             auto calc = app.GetBean<Calculator>("calculator");
             calc->Add(i * 100);
 
-            // 但是共享同一个数据库连接
+            // But they share the same database connection
             auto db = app.GetBean<DatabaseService>("databaseService");
 
-            // 每个线程有自己的计数器
+            // Each thread has its own counter
             auto counter = app.GetBean<ThreadLocalCounter>("threadCounter");
             counter->Increment();
 
-            // 再次获取计算器，应该是新实例
+            // Fetching the calculator again should give a new instance
             auto calc2 = app.GetBean<Calculator>("calculator");
             calc2->Add(i * 200);
 
-            // 再次获取数据库，应该是同一个实例
+            // Fetching the database again should give the same instance
             auto db2 = app.GetBean<DatabaseService>("databaseService");
 
             if (db.get() == db2.get()) {
@@ -257,33 +257,33 @@ void MixedScopeTest(apollo::ApplicationContext& app) {
     }
 }
 
-// ========== 主函数 ==========
+// ========== Main function ==========
 
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "      Apollo Scope 系统演示程序" << std::endl;
     std::cout << "========================================\n" << std::endl;
 
-    // 创建应用上下文
+    // Create the application context
     apollo::ApplicationContext app;
 
-    // 注册不同 Scope 的 Bean
+    // Register beans in different scopes
     std::cout << "注册 Beans..." << std::endl;
     app.RegisterBean<DatabaseService>("databaseService", "singleton");
-    app.RegisterBean<PlayerSession>("playerSession", "prototype");  // 使用 prototype
+    app.RegisterBean<PlayerSession>("playerSession", "prototype");  // uses prototype
     app.RegisterBean<Calculator>("calculator", "prototype");
     app.RegisterBean<ThreadLocalCounter>("threadCounter", "thread");
 
-    // 初始化应用
+    // Initialize the application
     app.Initialize();
 
-    // 运行各种测试
+    // Run the various tests
     TestSingletonScope(app);
     TestPrototypeScope(app);
     TestThreadScope(app);
     MixedScopeTest(app);
 
-    // 打印最终统计信息
+    // Print the final statistics
     apollo::ScopeManager::Instance().PrintStatistics();
 
     std::cout << "\n========================================" << std::endl;

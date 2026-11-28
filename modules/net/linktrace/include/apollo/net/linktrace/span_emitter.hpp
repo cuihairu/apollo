@@ -1,15 +1,19 @@
 #pragma once
 //
-// span 发射缝（logging.md §5.1：采样命中的 span 以结构化行进日志流——
-// 默认出口 = cat=trace 日志器的结构化行（六键 + span kv 段），与既有
-// push 管线自然汇流；不引 OTLP exporter）。
+// Span emission seam (logging.md §5.1: sampled spans enter the log stream as
+// structured line records — the default outlet is the structured rows of the
+// cat=trace logger (six keys plus the span kv section), converging naturally
+// with the existing push pipeline; no OTLP exporter is introduced).
 //
-// 发射点 = 消息处理跨度终点的一次性整段记录（start/end 毫秒都带，dur_ms
-// 由行面现算）。未采样上下文零开销直返（emit 前不取锁不构串）。
+// The emission point is a one-shot whole-span record at the end of message
+// handling (start/end milliseconds both carried; dur_ms is computed on the
+// fly at line level). Unsampled contexts return immediately at zero cost (no
+// lock taken, no string built before emit).
 //
-// 测试缝：set_span_sink 注入收集器（进程级）；注入 nullptr = 恢复默认
-// 行出口。sink 抛异常吞掉——观测面不构成运行依赖（logging.md §5 三禁
-// 同源）。
+// Test seam: set_span_sink injects a collector (process-wide); injecting
+// nullptr restores the default line outlet. Exceptions thrown by the sink are
+// swallowed — the observability face must not become a runtime dependency
+// (same source as logging.md §5's three prohibitions).
 
 #include <atomic>
 #include <cstdint>
@@ -20,38 +24,41 @@
 
 namespace apollo::net::trace {
 
-// span id 生成（进程内唯一即可——链关联键是 trace_id；进程种子 + 原子
-// 计数经 splitmix64 混淆，线程安全）。
+// Span id generation (only needs to be unique within the process — the chain
+// correlation key is trace_id; process seed plus atomic counter mixed through
+// splitmix64, thread-safe).
 SpanId generate_span_id();
 
-// trace id 生成（根进程入口逐消息新链——span 界定 = 消息边界，M1 前递面
-// 每意图独立链；与 span id 同混淆族，线程安全）。
+// Trace id generation (one new chain per message at the root process entry —
+// span boundaries equal message boundaries, each intent gets its own chain on
+// the M1 forwarding face; same mixing family as span ids, thread-safe).
 TraceId generate_trace_id();
 
-// 稳态毫秒（跨度计时的统一时钟口径——steady_clock since epoch，
-// 与 logpush/metricspush 同式）。
+// Steady-clock milliseconds (the single clock contract for span timing —
+// steady_clock since epoch, same form as logpush/metricspush).
 std::uint64_t now_ms();
 
 struct SpanRecord {
-    std::string name;       // 跨度名（gateway_intent_forward / world_intent_execute …）
-    TraceContext ctx;       // trace_id + 发端 parent + sampled（恒 true——未采样不发射）
-    SpanId span_id{};       // 本 span（对端下一跳的 parent_span_id 来源）
+    std::string name;       // Span name (gateway_intent_forward / world_intent_execute …)
+    TraceContext ctx;       // trace_id + originating parent + sampled (always true — unsampled spans are not emitted)
+    SpanId span_id{};       // This span (source of parent_span_id for the peer's next hop)
     std::uint64_t start_ms = 0;
     std::uint64_t end_ms = 0;
 };
 
 using SpanSink = std::function<void(const SpanRecord&)>;
 
-// 进程级注入缝（测试收集器/特化出口；线程安全——mutex 护换入，读取经
-// 拷贝快照）。
+// Process-wide injection seam (test collector / specialized outlet;
+// thread-safe — swaps guarded by a mutex, reads via a copied snapshot).
 void set_span_sink(SpanSink sink);
 
-// 默认行出口的 kv 段格式（msg=span 后接；公开供格式断言）：
+// Format of the kv section on the default line outlet (appended after
+// msg=span; public so format assertions can check it):
 //   span name=<name> trace_id=<32hex> span_id=<16hex>
 //        parent_span_id=<16hex|-> start_ms=<n> end_ms=<n> dur_ms=<n>
 std::string span_log_line(const SpanRecord& record);
 
-// 发射（仅 sampled 且 trace 非零；否则零开销直返）。
+// Emit (only when sampled and trace is nonzero; otherwise returns at zero cost).
 void emit_span(const SpanRecord& record);
 
 }  // namespace apollo::net::trace

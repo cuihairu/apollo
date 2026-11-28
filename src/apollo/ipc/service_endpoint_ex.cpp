@@ -1,6 +1,6 @@
 /**
  * @file service_endpoint_ex.cpp
- * @brief 扩展服务端点实现
+ * @brief Extended service endpoint implementation
  */
 
 #include "apollo/ipc/service_endpoint_ex.h"
@@ -11,7 +11,7 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// ServiceEndpointEx 序列化
+// ServiceEndpointEx serialization
 //==============================================================================
 
 std::string ServiceEndpointEx::toJsonEx() const {
@@ -26,10 +26,10 @@ std::string ServiceEndpointEx::toJsonEx() const {
         << "\"weight\":" << weight << ","
         << "\"lastHeartbeat\":" << lastHeartbeat << ","
 
-        // 扩展字段
+        // Extended fields
         << "\"transportMask\":" << static_cast<uint8_t>(transportMask) << ","
 
-        // 地址信息
+        // Address information
         << "\"shmAddress\":{"
         << "\"serverHost\":\"" << shmAddress.serverHost << "\","
         << "\"serverPort\":" << shmAddress.serverPort << ","
@@ -51,7 +51,7 @@ std::string ServiceEndpointEx::toJsonEx() const {
         << "\"protocol\":\"" << tcpAddress.protocol << "\""
         << "},"
 
-        // 部署信息
+        // Deployment information
         << "\"pid\":\"" << pid << "\","
         << "\"startTime\":" << startTime << ","
         << "\"dataCenter\":\"" << dataCenter << "\","
@@ -59,7 +59,7 @@ std::string ServiceEndpointEx::toJsonEx() const {
         << "\"hostId\":" << static_cast<int>(hostId) << ","
         << "\"priority\":" << static_cast<int>(priority) << ","
 
-        // 元数据
+        // Metadata
         << "\"metadata\":{";
 
     bool first = true;
@@ -76,10 +76,10 @@ std::string ServiceEndpointEx::toJsonEx() const {
 ServiceEndpointEx ServiceEndpointEx::fromJsonEx(const std::string& json) {
     ServiceEndpointEx ex;
 
-    // 简化版解析，生产环境应使用 nlohmann/json
-    // TODO: 完整 JSON 解析
+    // Simplified parser; production should use nlohmann/json
+    // TODO: full JSON parsing
 
-    // 从基础 ServiceEndpoint 解析
+    // Parse from the base ServiceEndpoint
     size_t pos;
 
     if ((pos = json.find("\"id\":")) != std::string::npos) {
@@ -105,7 +105,7 @@ ServiceEndpointEx ServiceEndpointEx::fromJsonEx(const std::string& json) {
 }
 
 //==============================================================================
-// LocalFirstSelector 实现
+// LocalFirstSelector implementation
 //==============================================================================
 
 ServiceEndpointEx LocalFirstSelector::select(
@@ -113,26 +113,26 @@ ServiceEndpointEx LocalFirstSelector::select(
 
     if (endpoints.empty()) return {};
 
-    // 先过滤本地可达的
+    // First filter locally reachable endpoints
     auto localEndpoints = filterLocal(endpoints);
 
-    // 如果有本地端点，优先选择
+    // If there are local endpoints, prefer them
     if (!localEndpoints.empty()) {
-        // 按优先级排序后选择第一个
+        // Sort by priority and take the first
         auto sorted = sortByPriority(std::move(localEndpoints));
 
-        // 在同优先级中随机选择
+        // Pick randomly among endpoints of the same priority
         if (sorted.size() > 1) {
             static thread_local std::random_device rd;
             static thread_local std::mt19937 gen(rd());
             std::uniform_int_distribution<size_t> dist(0,
-                std::min(sorted.size(), size_t(3)) - 1);  // 从前3个中随机
+                std::min(sorted.size(), size_t(3)) - 1);  // Pick randomly among the first three
             return sorted[dist(gen)];
         }
         return sorted[0];
     }
 
-    // 没有本地端点，返回第一个远程端点（已按优先级排序）
+    // No local endpoint: return the first remote endpoint (already sorted by priority)
     auto sorted = sortByPriority(endpoints);
     return sorted[0];
 }
@@ -143,7 +143,7 @@ std::vector<ServiceEndpointEx> LocalFirstSelector::filterLocal(
     std::vector<ServiceEndpointEx> result;
 
     for (const auto& ep : endpoints) {
-        // 检查是否同一数据中心和主机
+        // Check whether the data center and host match
         bool sameDataCenter = (config_.localDataCenter == "0" ||
                                config_.localDataCenter == ep.dataCenter);
 
@@ -164,7 +164,7 @@ std::vector<ServiceEndpointEx> LocalFirstSelector::sortByPriority(
 
     std::sort(endpoints.begin(), endpoints.end(),
         [](const ServiceEndpointEx& a, const ServiceEndpointEx& b) {
-            // 按优先级排序，数字越小优先级越高
+            // Sort by priority; a lower number means higher priority
             return static_cast<int>(a.priority) < static_cast<int>(b.priority);
         });
 

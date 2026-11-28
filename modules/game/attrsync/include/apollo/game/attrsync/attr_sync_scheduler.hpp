@@ -1,20 +1,20 @@
 #pragma once
 //
-// AttrSyncScheduler — 优先级与节流调度（attribute-sync §5）。
+// AttrSyncScheduler — priority and throttling scheduler (attribute-sync §5).
 //
-// 职责：
-//   - 每 viewer token bucket：带宽预算，每拍重置（§5.1）
-//   - 实体优先级：importance × 1000 + dirty_count（§5.2，distance/visible
-//     待 scene 位置面接入，当前为 0 权重）
-//   - min_interval 节流分级：INSTANT(0) / HIGH(1) / NORM(4) / LOW(20)（§5.3）
-//   - 饥饿保护：推迟 ≥ max_defer_ticks 强制发送（§5.2）
+// Responsibilities:
+//   - Per-viewer token bucket: bandwidth budget, reset each tick (§5.1)
+//   - Entity priority: importance × 1000 + dirty_count (§5.2; distance/visible
+//     awaits integration with the scene position surface and currently carries 0 weight)
+//   - min_interval throttle tiers: INSTANT(0) / HIGH(1) / NORM(4) / LOW(20) (§5.3)
+//   - Starvation protection: force a send once deferred >= max_defer_ticks (§5.2)
 //
-// 调度流程（schedule）：
-//   1. 过滤：跳过 min_interval 窗口内的实体（饥饿除外）
-//   2. 排序：priority 降序（importance 为主，dirty 破平，entity_id 定序）
-//   3. 贪心装包：逐实体 collect → 编码量 ≤ 余量则发出，余量耗尽停
+// Scheduling flow (schedule):
+//   1. Filter: skip entities inside their min_interval window (starving ones excepted)
+//   2. Sort: priority descending (importance first, dirty breaks ties, entity_id orders)
+//   3. Greedy packing: collect per entity → emit while encoded size <= headroom, stop when headroom runs out
 //
-// 单写者：归 scene 线程，无内锁。
+// Single writer: owned by the scene thread, no internal locking.
 //
 
 #include <cstdint>
@@ -32,58 +32,58 @@ class AttrSyncScheduler {
 public:
     explicit AttrSyncScheduler(AttrSyncManager& mgr);
 
-    // ---- §5.1 带宽预算 ----
-    // 每拍字节上限（encode_frame 产物之和）。默认 3276（32KB/s @ 10Hz）
+    // ---- §5.1 bandwidth budget ----
+    // Per-tick byte cap (sum of encode_frame output). Default 3276 (32KB/s @ 10Hz)
     void set_bandwidth_budget(std::uint64_t bytes_per_tick) {
         bytes_per_tick_ = bytes_per_tick;
     }
 
-    // ---- §5.2 实体优先级 ----
-    // importance 0-255（契约字段 importance(class)）；默认 0
+    // ---- §5.2 entity priority ----
+    // importance 0-255 (contract field importance(class)); default 0
     void set_entity_importance(std::uint64_t entity_id, std::uint8_t importance) {
         importance_[entity_id] = importance;
     }
 
-    // ---- §5.3 min_interval 节流 ----
-    // tick 数；0=INSTANT（不节流）。默认 0
+    // ---- §5.3 min_interval throttle ----
+    // Number of ticks; 0 = INSTANT (no throttling). Default 0
     void set_min_interval(std::uint64_t entity_id, std::uint32_t min_interval) {
         min_interval_[entity_id] = min_interval;
     }
 
-    // ---- §5.2 饥饿保护 ----
-    // 推迟超过此拍数强制发送（即使 min_interval 未满足）。默认 100
+    // ---- §5.2 starvation protection ----
+    // Force a send once deferred beyond this many ticks (even if min_interval is unsatisfied). Default 100
     void set_max_defer_ticks(std::uint64_t ticks) { max_defer_ticks_ = ticks; }
 
-    // ---- 拍推进 ----
-    // 递增当前拍号 + 重置每 viewer 预算
+    // ---- Tick advance ----
+    // Increment the current tick number + reset per-viewer budgets
     void advance_tick();
 
-    // ---- 调度 ----
-    // 给定 viewer 与其可见实体集，返回本拍应下发的帧（按优先级排序，
-    // 总编码量 ≤ 预算）。发送后更新 last_sent_tick。
+    // ---- Scheduling ----
+    // Given a viewer and its visible entity set, return the frames to deliver this tick
+    // (priority-sorted, total encoded size <= budget). Updates last_sent_tick after sending.
     [[nodiscard]] std::vector<AttrSyncFrame> schedule(
         std::uint64_t viewer, const std::vector<std::uint64_t>& visible);
 
-    // ---- 查询 ----
+    // ---- Queries ----
     [[nodiscard]] std::uint64_t current_tick() const noexcept { return current_tick_; }
     [[nodiscard]] std::uint64_t budget_remaining(std::uint64_t viewer) const;
 
 private:
-    // (viewer, entity) 展平键（与 AttrSyncManager::pair_key 同构）
+    // Flattened (viewer, entity) key (same shape as AttrSyncManager::pair_key)
     static std::uint64_t pair_key(std::uint64_t viewer, std::uint64_t entity_id) {
         return (viewer << 32) | (entity_id & 0xFFFFFFFFull);
     }
 
-    // 优先级：importance 为主权重，dirty_count 破平
+    // Priority: importance is the primary weight, dirty_count breaks ties
     static std::uint64_t priority(std::uint64_t importance, std::uint64_t dirty) {
         return importance * 1000 + dirty;
     }
 
     AttrSyncManager& mgr_;
 
-    // 每 viewer 预算余量
+    // Per-viewer budget headroom
     std::unordered_map<std::uint64_t, std::uint64_t> budget_;
-    // (viewer, entity) → last_sent_tick（MAX = 从未发送）
+    // (viewer, entity) → last_sent_tick (MAX = never sent)
     std::unordered_map<std::uint64_t, std::uint64_t> last_sent_tick_;
 
     std::unordered_map<std::uint64_t, std::uint8_t> importance_;

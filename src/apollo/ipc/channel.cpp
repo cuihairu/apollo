@@ -111,7 +111,7 @@ void BackpressureManager::reset() {
 } // namespace apollo
 
 //==============================================================================
-// ChannelBuilder 实现
+// ChannelBuilder implementation
 //==============================================================================
 
 ChannelBuilder::ChannelBuilder() = default;

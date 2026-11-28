@@ -17,7 +17,8 @@ using apollo::net::NetEventType;
 using apollo::net::Reactor;
 using apollo::net::Socket;
 
-// 回环建连：listener(端口 0) + 客户端阻塞 connect + 服务端 Accept
+// Loopback connection setup: listener (port 0) + blocking client connect
+// + server-side Accept
 bool make_connected_pair(Socket& listener, Socket& client,
                          std::unique_ptr<Socket>& server_conn,
                          uint16_t& port) {
@@ -68,13 +69,15 @@ bool test_reactor_write_then_read_events() {
 
     std::atomic<bool> write_fired{false};
     std::atomic<bool> read_fired{false};
-    // Windows socket_t 为无符号 SOCKET，花括号初始化 -1 属窄化转换（MSVC
-    // C2398），显式转换保哨兵语义
+    // On Windows socket_t is an unsigned SOCKET, so brace-initializing with -1
+    // is a narrowing conversion (MSVC C2398); the explicit cast preserves
+    // the sentinel semantics
     std::atomic<socket_t> read_fd{static_cast<socket_t>(-1)};
     std::atomic<char> read_byte{0};
     const socket_t conn_fd = server_conn->GetFd();
 
-    // 1) WRITE 事件：已建立连接的发送缓冲即刻可写，回调应立即触发
+    // 1) WRITE event: the send buffer of an established connection is
+    // writable right away, so the callback should fire immediately
     if (!reactor.AddSocket(conn_fd, NetEventType::WRITE,
                            [&](socket_t, NetEventType events) {
                                if ((events & NetEventType::WRITE) != NetEventType::NONE) {
@@ -93,7 +96,8 @@ bool test_reactor_write_then_read_events() {
         return false;
     }
 
-    // 2) Modify 切 READ：对端写入后 READ 回调触发并读得数据
+    // 2) Modify switches to READ: once the peer writes, the READ callback
+    // fires and the data is read
     if (!reactor.ModifySocket(conn_fd, NetEventType::READ)) {
         reactor.Stop();
         loop.join();
@@ -154,7 +158,7 @@ bool test_reactor_remove_and_unknown_fd() {
     if (!reactor.AddSocket(s.GetFd(), NetEventType::READ, noop)) {
         return false;
     }
-    // 重复添加同 fd：map 覆盖语义，仍成功
+    // Re-adding the same fd: map overwrite semantics, still succeeds
     if (!reactor.AddSocket(s.GetFd(), NetEventType::WRITE, noop)) {
         return false;
     }
@@ -162,10 +166,10 @@ bool test_reactor_remove_and_unknown_fd() {
     if (!reactor.RemoveSocket(s.GetFd())) {
         return false;
     }
-    if (reactor.RemoveSocket(s.GetFd())) {   // 二次移除应失败
+    if (reactor.RemoveSocket(s.GetFd())) {   // second removal must fail
         return false;
     }
-    if (reactor.ModifySocket(s.GetFd(), NetEventType::READ)) {  // 未知 fd 应失败
+    if (reactor.ModifySocket(s.GetFd(), NetEventType::READ)) {  // unknown fd must fail
         return false;
     }
 
@@ -180,7 +184,8 @@ bool test_reactor_empty_loop_stop() {
         return false;
     }
 
-    // 空 fd 集：循环走 10ms idle 睡眠分支，Stop 后收敛退出
+    // Empty fd set: the loop takes the 10ms idle-sleep branch and converges
+    // to an exit after Stop
     std::thread loop([&reactor]() { reactor.EventLoop(); });
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     if (!reactor.IsRunning()) {

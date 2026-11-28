@@ -1,16 +1,17 @@
-// Scene §7.1 admin attach 执行队列测试（scripting-lua §7.1 宿主接线）。
+// Scene §7.1 admin attach execution-queue tests (scripting-lua §7.1 host wiring).
 //
-// 覆盖：
-//   - 入队不执行、tick 首拍固定调试点执行、结果按 id 关联回传
-//   - 执行失败回 ok=false（错误隔离、结果空、fault 仍计数）
-//   - 队列深度上限：超限拒收（打爆防护）
-//   - 结果按深度上限丢弃最旧（FIFO 有界，不无限积压）
-//   - 无 script attach 拒收入队；detach 清队列停执行
-//   - 跨线程并发入队无丢失（Scene 唯一跨线程面）
-//   - 同 tick 限流通透（超出预算部分标记失败）
+// Coverage:
+//   - enqueue does not execute; the first tick runs at the fixed debug point; results are correlated by id
+//   - execution failures yield ok=false (error isolation, empty result, fault still counted)
+//   - queue depth cap: over-cap submissions are rejected (overflow protection)
+//   - results drop the oldest at the depth cap (bounded FIFO, no unbounded backlog)
+//   - enqueue without a script attach is rejected; detach clears the queue and stops execution
+//   - concurrent cross-thread enqueue loses nothing (Scene's only cross-thread surface)
+//   - per-tick rate limiting passes through (over-budget items are marked failed)
 //
-// 语义分工：本批 = owning 场景线程任务队列 + tick 边界固定调试点 + 结果回传。
-// transport（admin 单入口 + control 通道转发到目标进程）留 admin/control 面批次。
+// Division of responsibilities: this batch = owning scene-thread task queue + fixed debug point at the
+// tick boundary + result delivery. transport (admin single entry + control channel forwarding to the
+// target process) is left to the admin/control batch.
 
 #include <algorithm>
 #include <cstdint>
@@ -38,7 +39,7 @@ protected:
         scene.attach_script(rt);
     }
 
-    // 执行结果数与 ok 计数（断言辅助）。
+    // Counts successful results and ok flags (assertion helper).
     static int ok_count(const std::vector<Scene::DebugEvalResult>& out) {
         int n = 0;
         for (const auto& r : out) {
@@ -50,13 +51,13 @@ protected:
     }
 };
 
-// ── tick 边界执行 + id 关联回传 ──────────────────────────────
+// ── tick-boundary execution + id-correlated delivery ──────────────────────
 
 TEST_F(SceneDebugQueueTest, ExecutesAtTickBoundaryReturnsByRequestId) {
     attach();
 
     ASSERT_TRUE(scene.enqueue_debug_eval(1, "counter = 41"));
-    // 未 tick：不执行（沙盒不越 tick 边界提前跑）
+    // No tick yet: not executed (the sandbox does not run ahead of the tick boundary).
     EXPECT_TRUE(scene.drain_debug_eval_results().empty());
 
     scene.tick(0.016);
@@ -64,9 +65,9 @@ TEST_F(SceneDebugQueueTest, ExecutesAtTickBoundaryReturnsByRequestId) {
     ASSERT_EQ(out.size(), 1u);
     EXPECT_EQ(out[0].id, 1u);
     EXPECT_TRUE(out[0].ok);
-    EXPECT_TRUE(out[0].result.empty());  // 语句路径无返回值
+    EXPECT_TRUE(out[0].result.empty());  // statement path has no return value
 
-    // 副作用可观察：下一次 tick eval 表达式读回
+    // Side effect is observable: evaluate an expression on the next tick to read it back.
     ASSERT_TRUE(scene.enqueue_debug_eval(2, "counter"));
     scene.tick(0.016);
     const auto out2 = scene.drain_debug_eval_results();
@@ -75,10 +76,10 @@ TEST_F(SceneDebugQueueTest, ExecutesAtTickBoundaryReturnsByRequestId) {
     EXPECT_EQ(out2[0].result, "41");
 }
 
-// ── 错误隔离 ────────────────────────────────────────────────
+// ── error isolation ────────────────────────────────────────────────────────
 
-// 失败面：ok=false 且 result = 错误原文（§7.1 契约——错误随 result 出参
-// 自然带出，宿主/945 按 ok 分流投影）。
+// Failure surface: ok=false with result = raw error text (§7.1 contract — the error
+// is carried out naturally in the result parameter; host/945 routes by ok).
 TEST_F(SceneDebugQueueTest, RuntimeFailureYieldsOkFalse) {
     attach();
 
@@ -89,11 +90,11 @@ TEST_F(SceneDebugQueueTest, RuntimeFailureYieldsOkFalse) {
     ASSERT_EQ(out.size(), 1u);
     EXPECT_EQ(out[0].id, 7u);
     EXPECT_FALSE(out[0].ok);
-    EXPECT_NE(out[0].result.find("boom"), std::string::npos);  // 错误原文在 result
-    EXPECT_EQ(rt.stats().debug_evals, 1u);  // 失败也计执行
+    EXPECT_NE(out[0].result.find("boom"), std::string::npos);  // raw error text is in result
+    EXPECT_EQ(rt.stats().debug_evals, 1u);  // failures count as executions too
     EXPECT_EQ(rt.stats().fault_runtime, 1u);
 
-    // 状态可继续：下一 tick 仍能执行
+    // State remains usable: the next tick can still execute.
     ASSERT_TRUE(scene.enqueue_debug_eval(8, "counter"));
     scene.tick(0.016);
     const auto out2 = scene.drain_debug_eval_results();
@@ -111,11 +112,11 @@ TEST_F(SceneDebugQueueTest, SyntaxErrorYieldsOkFalse) {
     const auto out = scene.drain_debug_eval_results();
     ASSERT_EQ(out.size(), 1u);
     EXPECT_FALSE(out[0].ok);
-    EXPECT_FALSE(out[0].result.empty());  // 语法错原文在 result
+    EXPECT_FALSE(out[0].result.empty());  // raw syntax error text is in result
     EXPECT_EQ(rt.stats().fault_syntax, 1u);
 }
 
-// ── 队列边界 ────────────────────────────────────────────────
+// ── queue boundaries ───────────────────────────────────────────────────────
 
 TEST_F(SceneDebugQueueTest, DepthLimitRejectsOversubscription) {
     attach();
@@ -123,7 +124,7 @@ TEST_F(SceneDebugQueueTest, DepthLimitRejectsOversubscription) {
 
     ASSERT_TRUE(scene.enqueue_debug_eval(1, "1"));
     ASSERT_TRUE(scene.enqueue_debug_eval(2, "2"));
-    EXPECT_FALSE(scene.enqueue_debug_eval(3, "3"));  // 超限拒收（打爆防护）
+    EXPECT_FALSE(scene.enqueue_debug_eval(3, "3"));  // over the cap: rejected (overflow protection)
 
     scene.tick(0.016);
     const auto out = scene.drain_debug_eval_results();
@@ -138,11 +139,11 @@ TEST_F(SceneDebugQueueTest, ResultsDropOldestWhenNotDrained) {
 
     ASSERT_TRUE(scene.enqueue_debug_eval(1, "1"));
     ASSERT_TRUE(scene.enqueue_debug_eval(2, "2"));
-    scene.tick(0.016);  // 结果 2 条，未超 cap
+    scene.tick(0.016);  // 2 results, still under the cap
 
     ASSERT_TRUE(scene.enqueue_debug_eval(3, "3"));
     ASSERT_TRUE(scene.enqueue_debug_eval(4, "4"));
-    scene.tick(0.016);  // 结果 4 条 → cap 2 → 保留最新两条
+    scene.tick(0.016);  // 4 results → cap 2 → keep the two newest
 
     const auto out = scene.drain_debug_eval_results();
     ASSERT_EQ(out.size(), 2u);
@@ -150,12 +151,12 @@ TEST_F(SceneDebugQueueTest, ResultsDropOldestWhenNotDrained) {
     EXPECT_EQ(out[1].id, 4u);
 }
 
-// ── attach 生命周期 ─────────────────────────────────────────
+// ── attach lifecycle ───────────────────────────────────────────────────────
 
 TEST_F(SceneDebugQueueTest, RejectsEnqueueWithoutRuntime) {
-    EXPECT_FALSE(scene.enqueue_debug_eval(1, "1"));  // 未 attach_script
+    EXPECT_FALSE(scene.enqueue_debug_eval(1, "1"));  // no attach_script call
 
-    scene.tick(0.016);  // 无 script 的 tick 不炸
+    scene.tick(0.016);  // a tick without a script is harmless
     EXPECT_TRUE(scene.drain_debug_eval_results().empty());
 }
 
@@ -166,12 +167,12 @@ TEST_F(SceneDebugQueueTest, DetachClearsPendingAndStopsExecution) {
     scene.detach_script();
     EXPECT_FALSE(scene.script_attached());
 
-    scene.tick(0.016);  // 在队请求随 detach 丢弃，不执行
+    scene.tick(0.016);  // queued requests are dropped on detach, not executed
     EXPECT_TRUE(scene.drain_debug_eval_results().empty());
-    EXPECT_FALSE(scene.enqueue_debug_eval(2, "2"));  // 已 detach 拒收
+    EXPECT_FALSE(scene.enqueue_debug_eval(2, "2"));  // rejected after detach
 }
 
-// ── 跨线程面（mutex 保护，任意线程可投递）────────────────────
+// ── cross-thread surface (mutex-protected, any thread may submit) ─────────
 
 TEST_F(SceneDebugQueueTest, ConcurrentEnqueueNoLoss) {
     attach();
@@ -208,14 +209,14 @@ TEST_F(SceneDebugQueueTest, ConcurrentEnqueueNoLoss) {
     std::set<std::uint64_t> ids;
     for (const auto& r : out) {
         EXPECT_TRUE(r.ok);
-        EXPECT_TRUE(ids.insert(r.id).second);  // 不重不丢
+        EXPECT_TRUE(ids.insert(r.id).second);  // no duplicates, no losses
     }
 }
 
-// ── 同 tick 限流通透 ────────────────────────────────────────
+// ── per-tick rate limiting passes through ─────────────────────────────────
 
 TEST_F(SceneDebugQueueTest, RateLimitCapsExecutionsPerTick) {
-    attach();  // 默认 debug_eval_max_per_tick = 8
+    attach();  // default debug_eval_max_per_tick = 8
     scene.set_debug_eval_queue_depth(16);
 
     for (int i = 0; i < 12; ++i) {
@@ -224,8 +225,8 @@ TEST_F(SceneDebugQueueTest, RateLimitCapsExecutionsPerTick) {
     scene.tick(0.016);
 
     const auto out = scene.drain_debug_eval_results();
-    ASSERT_EQ(out.size(), 12u);  // 队列一次跑完，超额部分标记失败
-    EXPECT_EQ(ok_count(out), 8);  // 限流生效（8/tick）
-    EXPECT_EQ(rt.stats().debug_evals, 8u);  // 限流的调用不计执行
+    ASSERT_EQ(out.size(), 12u);  // the queue runs in one pass; over-budget items are marked failed
+    EXPECT_EQ(ok_count(out), 8);  // rate limit in effect (8/tick)
+    EXPECT_EQ(rt.stats().debug_evals, 8u);  // rate-limited calls do not count as executions
     EXPECT_EQ(rt.stats().fault_runtime, 4u);
 }

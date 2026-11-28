@@ -16,11 +16,11 @@ using apollo::utils::PasswordHash;
 
 namespace login {
 //==============================================================================
-// LoginServer 实现
+// LoginServer implementation
 //==============================================================================
 
 //==============================================================================
-// 编队面（P3-1 re-home：baseappmgr 退场后目录 owner = Login 进程）
+// Fleet face (P3-1 re-home: directory owner = the Login process after baseappmgr exits)
 //==============================================================================
 
 namespace {
@@ -34,8 +34,8 @@ std::uint64_t steady_now_ms() {
             .count());
 }
 
-// 目录全量快照导出（旧 baseappmgr 壳同款，增量② owner 侧）：Online 条目 →
-// 镜像投影条目（gateway_addr 不上 wire——镜像是定位面不是连接面）。
+// Full directory snapshot export (same as the old baseappmgr shell, on the increment-2 owner side): Online entries ->
+// mirror projection entries (gateway_addr is not put on the wire -- the mirror is a locating face, not a connection face).
 std::vector<session_ns::MirrorEntry> collect_mirror_entries(
     const online_directory::OnlineDirectory& directory) {
     std::vector<session_ns::MirrorEntry> entries;
@@ -99,10 +99,10 @@ void LoginServer::start() {
     }
     running_ = true;
 
-    // M1 准入受理面（P4-4 批①）：m1Port = 0 = 不装配（非 M1 接线的本地
-    // 构建面）；装配失败降级（警告 + 不拦启动）。nng 准入 REP 已随批⑤退役
-    // （桩传输死面）——handleLoginRequest/handlePing 留作 P3-2 ingress
-    // 主线接线面。
+    // M1 admission intake face (P4-4 batch-1): m1Port = 0 = not assembled (local build face without M1 wiring);
+    // assembly failure degrades (warning + does not block startup). The nng admission REP was retired in batch 5
+    // (stub transport dead face) -- handleLoginRequest/handlePing remain wired as the P3-2 ingress
+    // main line.
     if (config_.m1Enabled || config_.m1Port != 0) {
         M1AdmissionConfig m1Config;
         m1Config.host = config_.host;
@@ -127,10 +127,10 @@ void LoginServer::start() {
         }
     }
 
-    // M1 服务注册受理面（L123 首切片）：显式 opt-in（CLI 传
-    // --service-register-port 即装配；不传 = 不装配）；port 0 = 内核分配
-    //（listenPort 读回实际端口）；装配失败降级（警告 + 不拦启动，同准入
-    // 面）。registry 常驻（面关也可观测/后续批本地写入）。
+    // M1 service-register intake face (L123 first slice): explicit opt-in (passing
+    // --service-register-port on the CLI assembles it; omitting = off); port 0 = kernel assigns
+    // (listenPort reads back the actual port); assembly failure degrades (warning + does not block startup, same as the admission
+    // face). The registry is always present (observable even when the face is off, and supports local writes in later batches).
     if (config_.serviceRegisterEnabled) {
         M1ServiceRegisterConfig regConfig;
         regConfig.host = config_.host;
@@ -153,8 +153,8 @@ void LoginServer::start() {
         }
     }
 
-    // M1 base 客户端面（P4-4 批③）：worldStoreM1Port = 0 = 不装配（RPC 面缺席
-    // = 降级缝 throw）；装配失败降级（警告 + 不拦启动）。
+    // M1 base client face (P4-4 batch-3): worldStoreM1Port = 0 = not assembled (RPC face absent
+    // = degradation seam throws); assembly failure degrades (warning + does not block startup).
     if (config_.worldStoreM1Port != 0) {
         M1BaseClientConfig baseConfig;
         baseConfig.host = config_.worldStoreM1Host;
@@ -174,8 +174,8 @@ void LoginServer::start() {
         }
     }
 
-    // M1 manager 客户端面（P4-4 批④）：AssignWorld 落点裁决链路；装配
-    // 失败降级（警告 + 不拦启动），AssignWorld 缺席 = 降级缝 throw。
+    // M1 manager client face (P4-4 batch-4): the AssignWorld placement-verdict chain; assembly
+    // failure degrades (warning + does not block startup), and AssignWorld absence = degradation seam throws.
     if (!directory_ && config_.m1OnlineDirectoryPort != 0) {
         M1BaseClientConfig mgrConfig;
         mgrConfig.host = config_.m1OnlineDirectoryHost;
@@ -196,8 +196,8 @@ void LoginServer::start() {
         }
     }
 
-    // ---- 编队面（P3-1 re-home：baseappmgr 退场后目录 owner = Login 进程；
-    //      三面全关 = 零接线零线程，与旧进程壳默认一致）----
+    // ---- Fleet face (P3-1 re-home: directory owner = the Login process after baseappmgr exits;
+    //      all three faces off = zero wiring, zero threads, matching the old process shell default)----
     if (directory_ && config_.mirrorPort != 0 && mirrorTransport_.open()) {
         const auto host = config_.mirrorHost;
         const auto port = config_.mirrorPort;
@@ -208,8 +208,8 @@ void LoginServer::start() {
     }
     if (directory_ && config_.recoveryPort != 0 &&
         recoveryFeed_.open(config_.recoveryPort, "0.0.0.0")) {
-        // 恢复相位排他（拒新）：进程启动 = machined 拉起后的恢复序——收各
-        // World/gateway 全量重报，收敛（全报或超时）开放准入。
+        // Recovery phase exclusion (reject new): process start = the recovery sequence after machined brings it up -- receive
+        // full re-reports from each World/gateway, then open admission once converged (all reported or timeout).
         recovery_ = std::make_unique<session_ns::FleetRecoveryCoordinator>(
             config_.recoveryExpected, config_.recoveryTimeoutMs,
             [this](std::uint64_t component_id, std::uint32_t zone_id,
@@ -234,15 +234,15 @@ void LoginServer::start() {
                    std::to_string(config_.recoveryTimeoutMs) + "ms)");
     }
     if (directory_ && mirrorPublisher_) {
-        // 目录事件链入镜像 publisher（迁移编排完成后的改指立即推由
-        // set_snapshot_publisher 承担；快照按周期发布）
+        // Directory event chain feeds the mirror publisher (immediate push of re-pointed targets after migration orchestration completes is
+        // handled by set_snapshot_publisher; snapshots are published periodically)
         directory_->set_snapshot_publisher(mirrorPublisher_);
         directory_->set_directory_event_listener(
             [publisher = mirrorPublisher_](
                 const apollo::game::session::PlayerDirectory::Event& event) {
                 publisher->publish(event);
             });
-        // 启动即发一轮全量（晚加入镜像不用等首周期）
+        // Publish one full round at startup (late joiners to the mirror do not wait for the first period)
         mirrorPublisher_->publish_snapshot(collect_mirror_entries(*directory_));
     }
     if (config_.machinedPort != 0 && config_.machinedComponentId != 0 &&
@@ -258,7 +258,7 @@ void LoginServer::start() {
         fleetThread_ = std::thread([this]() { fleetLoop(); });
     }
 
-    // 启动会话清理线程
+    // Start the session cleanup thread
     cleanupThread_ = std::thread([this]() {
         std::unique_lock<std::mutex> lock(cleanupMutex_);
         while (!cleanupWake_.wait_for(lock, std::chrono::seconds(60), [this] { return !running_.load(); })) {
@@ -278,7 +278,7 @@ void LoginServer::stop() {
     running_ = false;
     cleanupWake_.notify_all();
 
-    // 编队面先收线（fleet 线程引用 directory_/协调器/publisher，先 join 再拆）。
+    // Wind down the fleet face first (the fleet thread references directory_/coordinator/publisher; join before teardown).
     if (fleetThread_.joinable()) {
         fleetThread_.join();
     }
@@ -286,20 +286,20 @@ void LoginServer::stop() {
     recovery_.reset();
     mirrorPublisher_.reset();
 
-    // M1 准入面先收线（泵线程停驱 + 监听拆线）。
+    // Wind down the M1 admission face first (stop the pump + tear down the listener).
     if (m1Admission_) {
         m1Admission_->stop();
         m1Admission_.reset();
     }
 
-    // M1 服务注册面收线（同准入面：泵线程停驱 + 监听拆线）。
+    // Wind down the M1 service-register face (same as the admission face: stop the pump + tear down the listener).
     if (m1ServiceRegister_) {
         m1ServiceRegister_->stop();
         m1ServiceRegister_.reset();
     }
 
-    // M1 base / manager 客户端面收线（in-flight call 由宿主泵线程先归还
-    // ——本函数只在宿主停驱后执行）。
+    // Wind down the M1 base / manager client faces (in-flight calls are returned first by the host pump thread
+    // -- this function runs only after the host stops pumping).
     if (worldStoreClient_) {
         worldStoreClient_->stop();
         worldStoreClient_.reset();
@@ -319,7 +319,7 @@ void LoginServer::stop() {
 }
 
 //==============================================================================
-// 编队面（P3-1 re-home：baseappmgr 退场后目录 owner = Login 进程）
+// Fleet face (P3-1 re-home: directory owner = the Login process after baseappmgr exits)
 //==============================================================================
 
 void LoginServer::fleetLoop() {
@@ -334,7 +334,7 @@ void LoginServer::fleetLoop() {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         since_snapshot += std::chrono::seconds(1);
 
-        // 恢复相位轮询（增量③）：收 FullReport 分片 + 喂钟收敛判定
+        // Recovery phase polling (increment 3): receive FullReport fragments + feed the clock for convergence determination
         if (recovery_) {
             std::size_t rlen = 0;
             while (recoveryFeed_.try_receive(report_buf, sizeof(report_buf), rlen)) {
@@ -350,7 +350,7 @@ void LoginServer::fleetLoop() {
                              + std::to_string(recovery_->last_reported_count())
                              + "/" + std::to_string(config_.recoveryExpected)
                              + ", admission open");
-                // 收敛即向镜像面发一轮全量（重建目录进投影）
+                // Publish one full round on convergence (rebuild the directory into the projection)
                 if (mirrorPublisher_ && directory_) {
                     const auto entries =
                         collect_mirror_entries(*directory_);
@@ -363,7 +363,7 @@ void LoginServer::fleetLoop() {
             }
         }
 
-        // 周期全量快照（对账 healing 面：delta 丢失由快照收敛）
+        // Periodic full snapshot (reconciliation healing face: lost deltas converge via snapshot)
         if (mirrorPublisher_ && directory_ &&
             since_snapshot.count() >=
                 static_cast<std::int64_t>(config_.mirrorSnapshotMs)) {
@@ -375,8 +375,8 @@ void LoginServer::fleetLoop() {
                          std::to_string(parts));
         }
 
-        // 窗口满扫描（§4 tick 驱动）：到期 Suspended 删条目 + SessionDown
-        //（事件链自动进镜像面）。0 终结不打日志（空转是常态）。
+        // Window-expiry sweep (driven by the §4 tick): delete expired Suspended entries + SessionDown
+        // (the event chain automatically enters the mirror face). No log at zero terminations (idling is normal).
         if (directory_) {
             if (const auto expired =
                     directory_->sweep_suspended(steady_now_ms() / 1000);
@@ -388,10 +388,10 @@ void LoginServer::fleetLoop() {
         if (!deathListener_) {
             continue;
         }
-        // 订阅刷新（幂等——machined 侧 TTL = 3 × 其心跳周期，漏刷即停推）
+        // Subscription refresh (idempotent -- on the machined side TTL = 3 x its heartbeat period; missing a refresh stops the push)
         (void)deathListener_->subscribe();
-        // 死亡事件收包 → 死亡行窗口处置（zone 行 / gateway 行批量进保活
-        // 窗口，窗口满由 sweep 终结）
+        // Receive death-event packets -> dispose of death rows in the keepalive window (zone rows / gateway rows go into the window in batches,
+        // and the sweep terminates them when the window expires)
         std::string sender_host;
         std::uint16_t sender_port = 0;
         while (deathFeed_.try_receive(death_buf, sender_host, sender_port)) {

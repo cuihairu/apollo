@@ -9,7 +9,8 @@ Guild::Guild(std::uint64_t guild_id, std::string name, std::uint64_t leader_play
     : guild_id_(guild_id)
     , name_(std::move(name))
     , leader_player_id_(leader_player_id) {
-    // 创会人即首位成员（会长必为成员——transfer_leader 的前置不变式）
+    // The founder is the first member (the leader must be a member -- the
+    // precondition invariant of transfer_leader)
     members_.push_back(leader_player_id_);
     member_index_.emplace(leader_player_id_, 0);
 }
@@ -40,10 +41,10 @@ bool Guild::has_member(std::uint64_t player_id) const noexcept {
 
 bool Guild::add_member(std::uint64_t player_id) {
     if (members_.size() >= kMaxMembers) {
-        return false;  // 满员拒绝
+        return false;  // full roster: reject
     }
     if (member_index_.count(player_id) != 0) {
-        return false;  // 重复加入拒绝
+        return false;  // duplicate join: reject
     }
     member_index_.emplace(player_id, members_.size());
     members_.push_back(player_id);
@@ -52,7 +53,8 @@ bool Guild::add_member(std::uint64_t player_id) {
 
 bool Guild::remove_member(std::uint64_t player_id) {
     if (player_id == leader_player_id_) {
-        return false;  // 会长不可被移除（先 transfer_leader 或 disband）
+        return false;  // the leader cannot be removed (transfer_leader or
+                       // disband first)
     }
     auto it = member_index_.find(player_id);
     if (it == member_index_.end()) {
@@ -61,7 +63,7 @@ bool Guild::remove_member(std::uint64_t player_id) {
     const auto pos = it->second;
     members_.erase(members_.begin() + static_cast<std::ptrdiff_t>(pos));
     member_index_.erase(it);
-    // 尾段下标回填（保序删除的索引维护）
+    // Backfill the tail indices (index maintenance for order-preserving erase)
     for (auto i = pos; i < members_.size(); ++i) {
         member_index_[members_[i]] = i;
     }
@@ -70,10 +72,10 @@ bool Guild::remove_member(std::uint64_t player_id) {
 
 bool Guild::transfer_leader(std::uint64_t new_leader_player_id) {
     if (new_leader_player_id == leader_player_id_) {
-        return false;  // 自转移无意义，拒绝
+        return false;  // self-transfer is meaningless: reject
     }
     if (!has_member(new_leader_player_id)) {
-        return false;  // 新会长须为在册成员
+        return false;  // the new leader must be a member on the roster
     }
     leader_player_id_ = new_leader_player_id;
     return true;
@@ -82,7 +84,7 @@ bool Guild::transfer_leader(std::uint64_t new_leader_player_id) {
 Guild* GuildManager::create(std::uint64_t guild_id, std::string name,
                             std::uint64_t leader_player_id) {
     if (by_id_.count(guild_id) != 0 || by_name_.count(name) != 0) {
-        return nullptr;  // 重 id/重名拒绝
+        return nullptr;  // duplicate id/name: reject
     }
     guilds_.push_back(std::make_unique<Guild>(guild_id, std::move(name), leader_player_id));
     const auto pos = guilds_.size() - 1;
@@ -98,12 +100,12 @@ bool GuildManager::disband(std::uint64_t guild_id, std::uint64_t requester_playe
     }
     const auto pos = it->second;
     if (guilds_[pos]->leader_player_id() != requester_player_id) {
-        return false;  // 仅会长可解散
+        return false;  // only the leader may disband
     }
     by_name_.erase(guilds_[pos]->name());
     guilds_.erase(guilds_.begin() + static_cast<std::ptrdiff_t>(pos));
     by_id_.erase(it);
-    // 尾段下标回填
+    // Backfill the tail indices
     for (auto i = pos; i < guilds_.size(); ++i) {
         by_id_[guilds_[i]->guild_id()] = i;
         by_name_[guilds_[i]->name()] = i;

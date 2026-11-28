@@ -11,13 +11,13 @@
 
 namespace apollo {
 
-/// 对象池 - 用于重用对象，减少内存分配
+/// Object pool - reuses objects to reduce memory allocations
 template<typename T>
 class ObjectPool {
 public:
-    /// 构造函数
-    /// @param initialSize 初始对象数量
-    /// @param maxSize 最大对象数量
+    /// Constructor
+    /// @param initialSize initial object count
+    /// @param maxSize maximum object count
     explicit ObjectPool(size_t initialSize = 16, size_t maxSize = 256)
         : maxSize_(maxSize) {
         for (size_t i = 0; i < initialSize; ++i) {
@@ -25,7 +25,7 @@ public:
         }
     }
 
-    /// 获取对象
+    /// Acquire an object
     std::unique_ptr<T, std::function<void(T*)>> Acquire() {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -33,7 +33,7 @@ public:
             auto obj = std::move(pool_.back());
             pool_.pop_back();
 
-            // 自定义删除器，将对象归还到池中
+            // Custom deleter: returns the object to the pool
             return std::unique_ptr<T, std::function<void(T*)>>(
                 obj.release(),
                 [this](T* ptr) {
@@ -47,7 +47,7 @@ public:
             );
         }
 
-        // 池为空，创建新对象
+        // Pool empty; create a new object
         return std::unique_ptr<T, std::function<void(T*)>>(
             new T(),
             [this](T* ptr) {
@@ -61,13 +61,13 @@ public:
         );
     }
 
-    /// 获取池中可用对象数量
+    /// Available object count in the pool
     size_t GetAvailableCount() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return pool_.size();
     }
 
-    /// 清理池
+    /// Clear the pool
     void Clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         pool_.clear();
@@ -79,37 +79,37 @@ private:
     size_t maxSize_;
 };
 
-/// 内存块池 - 固定大小内存块管理
+/// Block pool - fixed-size memory block manager
 class MemoryPool {
 public:
-    /// 构造函数
-    /// @param blockSize 内存块大小
-    /// @param initialBlocks 初始内存块数量
-    /// @param maxBlocks 最大内存块数量
+    /// Constructor
+    /// @param blockSize block size in bytes
+    /// @param initialBlocks initial block count
+    /// @param maxBlocks maximum block count
     explicit MemoryPool(size_t blockSize, size_t initialBlocks = 16, size_t maxBlocks = 256)
         : blockSize_(blockSize), maxBlocks_(maxBlocks) {
 
-        // 分配大块内存
+        // Allocate a large chunk
         size_t chunkSize = blockSize_ * initialBlocks;
         chunk_ = std::make_unique<char[]>(chunkSize);
 
-        // 初始化空闲列表
+        // Initialize the free list
         for (size_t i = 0; i < initialBlocks; ++i) {
             auto* block = chunk_.get() + i * blockSize_;
             freeBlocks_.push(block);
         }
     }
 
-    /// 分配内存块
+    /// Allocate a memory block
     void* Allocate() {
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (freeBlocks_.empty()) {
             if (allocatedBlocks_ >= maxBlocks_) {
-                return nullptr;  // 达到最大限制
+                return nullptr;  // reached the maximum
             }
 
-            // 分配新的内存块
+            // Allocate a new memory block
             auto* block = new char[blockSize_];
             allocatedBlocks_++;
             return block;
@@ -120,7 +120,7 @@ public:
         return block;
     }
 
-    /// 释放内存块
+    /// Deallocate a memory block
     void Deallocate(void* ptr) {
         if (!ptr) {
             return;
@@ -128,7 +128,7 @@ public:
 
         std::lock_guard<std::mutex> lock(mutex_);
 
-        // 检查是否是池内内存
+        // Check whether this is a pool-allocated block
         char* p = static_cast<char*>(ptr);
         if (p >= chunk_.get() && p < chunk_.get() + blockSize_ * initialBlocks_) {
             freeBlocks_.push(p);
@@ -138,10 +138,10 @@ public:
         }
     }
 
-    /// 获取内存块大小
+    /// Block size
     size_t GetBlockSize() const { return blockSize_; }
 
-    /// 获取空闲内存块数量
+    /// Free block count
     size_t GetFreeBlockCount() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return freeBlocks_.size();
@@ -157,18 +157,18 @@ private:
     mutable std::mutex mutex_;
 };
 
-/// 内存池管理器 - 管理多种大小的内存池
+/// Memory pool manager - manages pools of various block sizes
 class MemoryPoolManager {
 public:
-    /// 获取单例
+    /// Singleton instance
     static MemoryPoolManager& Instance() {
         static MemoryPoolManager instance;
         return instance;
     }
 
-    /// 分配内存
+    /// Allocate memory
     void* Allocate(size_t size) {
-        // 调整到合适的块大小
+        // Round up to a suitable block size
         size_t adjustedSize = AdjustSize(size);
         size_t index = GetPoolIndex(adjustedSize);
 
@@ -176,7 +176,7 @@ public:
 
         auto& pool = pools_[index];
         if (!pool) {
-            // 创建新的内存池
+            // Create a new memory pool
             size_t initialBlocks = 16;
             size_t maxBlocks = 256;
             pool = std::make_unique<MemoryPool>(adjustedSize, initialBlocks, maxBlocks);
@@ -185,7 +185,7 @@ public:
         return pool->Allocate();
     }
 
-    /// 释放内存
+    /// Deallocate memory
     void Deallocate(void* ptr, size_t size) {
         if (!ptr) {
             return;
@@ -202,7 +202,7 @@ public:
         }
     }
 
-    /// 获取统计信息
+    /// Pool statistics
     struct PoolStats {
         size_t totalAllocated;
         size_t totalDeallocated;
@@ -221,7 +221,7 @@ private:
     MemoryPoolManager() = default;
     ~MemoryPoolManager() = default;
 
-    // 调整大小到最近的2的幂
+    // Round size up to the nearest power of two
     size_t AdjustSize(size_t size) {
         if (size <= 8) return 8;
         if (size <= 16) return 16;
@@ -236,7 +236,7 @@ private:
         return ((size + 4095) / 4096) * 4096;
     }
 
-    // 获取池索引
+    // Get the pool index for a given size
     size_t GetPoolIndex(size_t size) {
         switch (size) {
             case 8:   return 0;
@@ -259,7 +259,7 @@ private:
 
 }  // namespace apollo
 
-/// 自定义分配器 - 使用内存池
+/// Custom allocator - backed by the memory pool
 template<typename T>
 struct PoolAllocator {
     using value_type = T;

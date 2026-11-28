@@ -9,7 +9,7 @@
 
 namespace gametest {
 
-class GametestClient; // 前向声明
+class GametestClient; // forward declaration
 
 struct Command {
     std::string name;
@@ -23,26 +23,26 @@ public:
     explicit Shell(std::shared_ptr<GametestClient> client);
     ~Shell();
 
-    // 运行 shell
+    // Run the shell
     void run();
     void stop();
 
-    // 命令注册
+    // Command registration
     void registerCommand(const Command& command);
 
-    // 提示符
+    // Prompt
     void setPrompt(const std::string& prompt) { prompt_ = prompt; }
 
-    // 获取命令列表（用于自动补全）
+    // Get the command list (used for auto-completion)
     const std::map<std::string, Command>& getCommands() const { return commands_; }
 
 private:
-    // 命令处理
+    // Command processing
     void processCommand(const std::string& line);
     void parseCommand(const std::string& line, std::string& cmd, std::vector<std::string>& args);
     std::vector<std::string> splitArgs(const std::string& args);
 
-    // 内建命令
+    // Built-in commands
     void cmdHelp(const std::vector<std::string>& args);
     void cmdQuit(const std::vector<std::string>& args);
     void cmdConnect(const std::vector<std::string>& args);
@@ -54,12 +54,12 @@ private:
     void cmdInfo(const std::vector<std::string>& args);
     void cmdClear(const std::vector<std::string>& args);
 
-    // 实用功能
+    // Utility functions
     void printWelcome();
     void printPrompt();
     int levenshtein_distance(const std::string& s1, const std::string& s2);
 
-    // 成员变量
+    // Member variables
     std::shared_ptr<GametestClient> client_;
     std::map<std::string, Command> commands_;
     std::string prompt_;

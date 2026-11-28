@@ -1,9 +1,11 @@
 /**
  * @file contract_hash.hpp
- * @brief schema_hash（sdk-contract §6）：SHA-256(契约规范内容 + 生成器版本)。
+ * @brief schema_hash (sdk-contract §6): SHA-256(canonical contract content + generator version).
  *
- * hash 基于规范化序列化而非原始文件字节——改排版不改语义时 hash 不变，改语义
- * （哪怕漏改手工版本号）hash 必变，握手即暴露。
+ * The hash is computed over the canonical serialization, not raw file bytes --
+ * layout-only changes leave the hash untouched, any semantic change (even one
+ * that forgets to bump the manual version) must change the hash, which the
+ * handshake then exposes.
  */
 
 #pragma once
@@ -16,7 +18,7 @@
 
 namespace apollo::contract {
 
-/// 自包含 SHA-256（无 OpenSSL 依赖——契约工具链不把加密库拖进链接图）。
+/// Self-contained SHA-256 (no OpenSSL dependency -- the contract toolchain keeps crypto libraries out of its link graph).
 class Sha256 {
 public:
     Sha256();
@@ -34,13 +36,15 @@ private:
     size_t bufferLen_;
 };
 
-/// schema_hash = SHA-256(canonicalBundle(contract) + generatorVersion)。返回十六进制。
+/// schema_hash = SHA-256(canonicalBundle(contract) + generatorVersion). Returns hex.
 std::string computeSchemaHash(const Contract& c, const std::string& generatorVersion);
 
-/// 双域 hash（sdk-contract §11.3 ②）= SHA-256(canonicalDomainBundle + generatorVersion)。
-/// 算法同上，输入按域过滤——internal-only 变更不改 client_hash（客户端握手稳定、
-/// 客户端包字节不变），client 域变更不改 internal_hash；握手用 client_hash，
-/// internal_hash 只做服务端部署期同批断言。
+/// Dual-domain hash (sdk-contract §11.3 ②) = SHA-256(canonicalDomainBundle + generatorVersion).
+/// Same algorithm as above, with the input filtered by domain -- an internal-only
+/// change does not move client_hash (client handshake stays stable, client package
+/// bytes unchanged), and a client-domain change does not move internal_hash; the
+/// handshake uses client_hash, while internal_hash only serves as a server-side
+/// same-batch assertion at deploy time.
 std::string computeDomainHash(const Contract& c, const std::string& generatorVersion,
                               MsgDomain domain);
 

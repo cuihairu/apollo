@@ -9,12 +9,13 @@ namespace world_app {
 
 namespace {
 
-// 读侧缓冲（MetricsHttp 同值——单响应语义，一次 read chunk）
+// Read-side buffer (same value as MetricsHttp - single-response semantics, one read chunk)
 constexpr std::size_t kReadChunk = 4096;
 
-// 内嵌单页 HTML（§6 页面结构）：无框架，内嵌 script 每 2s fetch('/api/state')
-// 渲染六块。内容随阶段 3 完整化；本批先给骨架（token 状态/区块占位），
-// JSON 面先于页面完整化。
+// Embedded single-page HTML (§6 page structure): no framework; the inline script fetches
+// /api/state every 2s and renders six blocks. Content will be completed in phase 3; this
+// batch provides the skeleton (token state / block placeholders), with the JSON face
+// completed ahead of the page.
 const char kDashboardHtml[] = R"HTML(<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -92,12 +93,13 @@ setInterval(refresh, 2000);
 </html>
 )HTML";
 
-// 401/404 响应体
+// 401/404 response bodies
 constexpr const char* kUnauthorizedBody = "Unauthorized\r\n";
 constexpr const char* kNotFoundBody = "Not Found\r\n";
 
-// 请求头里取 Authorization 值（首个冒号后的空白剥除，行尾 \r 剥除——读侧
-// 按完整头聚合，\r\n\r\n 分界）。
+// Extract the Authorization value from a request header (strip whitespace after the
+// first colon and trailing \r - the read side aggregates complete headers, delimited
+// by \r\n\r\n).
 std::string header_value(const std::string& request, const char* name) {
     const std::string needle = std::string(name) + ":";
     std::size_t pos = 0;
@@ -107,7 +109,7 @@ std::string header_value(const std::string& request, const char* name) {
             break;
         }
         if (pos > 0 && request[pos - 1] != '\n' && request[pos - 1] != '\r') {
-            // 行首必须紧贴行首（非 name 内子串——例如 "XAuthorization"）
+            // must match at line start (not a substring inside a name, e.g. "XAuthorization")
             pos += needle.size();
             continue;
         }
@@ -204,7 +206,7 @@ void DashboardResponder::pump(std::uint64_t now_ms) {
                 ++i;
                 continue;
             }
-            continue;  // 本拍刚生成响应——下拍推进写出
+            continue;  // response generated this tick - write-out advances on the next tick
         }
         if (!write_out(conn)) {
             ++aborted_;

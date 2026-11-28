@@ -25,7 +25,7 @@ public:
     bool isConnected() const override { return true; }
     bool send(const void*, size_t) override {
         if (block) {
-            // 阻在 send 内，稳定制造 broadcast 锁外窗口。
+            // Block inside send to reliably create the broadcast outside-the-lock window.
             enteredSend.store(true);
             while (!release) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -38,9 +38,10 @@ public:
     std::atomic<bool> release{false};
 };
 
-// 持锁回调重入回归（CR-09 复核）：onDisconnected 持 mutex_ 内调
-// getSession 二次上锁非递归 mutex 自锁死锁。修复后直接查 sessions_ 不再
-// 二次上锁。带护栏，原实现下超时失败（exit 2）。
+// Reentrant-callback-under-lock regression (CR-09 review): onDisconnected calling
+// getSession while holding mutex_ would re-lock a non-recursive mutex and self-deadlock.
+// After the fix it looks up sessions_ directly with no second lock. Guarded with a watchdog
+// that fails with exit 2 under the original implementation.
 bool test_onDisconnected_no_double_lock() {
     auto& manager = apollo::net::SessionManager::instance();
     manager.initialize(1);
@@ -66,14 +67,15 @@ bool test_onDisconnected_no_double_lock() {
     returned.store(true);
     watcher.join();
 
-    const bool ok = manager.getSessionCount() == 1;  // 映射未清，仅移玩家映射
+    const bool ok = manager.getSessionCount() == 1;  // mapping not cleared, only player mapping removed
     manager.shutdown();
     return ok;
 }
 
-// broadcast 锁外 send 期间并发 closeSession（CR-09 复核）：sessions_ 存
-// shared_ptr，close 擦除映射后广播持有的本地副本仍保活 Session——不悬垂。
-// 修复前裸 unique_ptr 被擦除即析构，锁外 send 用后即悬垂（UB/ASan 捕获）。
+// Concurrent closeSession during a broadcast's outside-the-lock send (CR-09 review):
+// sessions_ stores shared_ptr, so after close erases the mapping the broadcast's local
+// copy keeps the Session alive — no dangling pointer. Before the fix, a bare unique_ptr was
+// destroyed on erase and the outside-the-lock send used a dangling pointer (UB, caught by ASan).
 bool test_broadcast_keeps_alive_during_close() {
     auto& manager = apollo::net::SessionManager::instance();
     manager.initialize(1);
@@ -84,8 +86,9 @@ bool test_broadcast_keeps_alive_during_close() {
     }
 
     auto* blocking = static_cast<RecordingConnection*>(nullptr);
-    // createSession 接管 connection；Session::getConnection() 返回裸指针，
-    // 仅测试内用于阻塞控制。createSession 返回 ISession*，向下转型取观测面。
+    // createSession takes ownership of the connection; Session::getConnection() returns a raw
+    // pointer, used here in the test only for blocking control. createSession returns ISession*,
+    // so downcast to reach the observation surface.
     if (auto* s = dynamic_cast<apollo::net::Session*>(session)) {
         blocking = static_cast<RecordingConnection*>(s->getConnection());
     }
@@ -95,8 +98,8 @@ bool test_broadcast_keeps_alive_during_close() {
     }
     blocking->block = true;
     std::thread closer([&] {
-        // 等 broadcast 进入锁外 send（持 shared_ptr 副本）后再关会话，确保
-        // 复现「锁外 send 期间并发 closeSession」窗口。
+        // Wait until broadcast enters its outside-the-lock send (holding a shared_ptr copy)
+        // before closing, to reliably reproduce the "concurrent closeSession during send" window.
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!blocking->enteredSend.load() &&
@@ -108,20 +111,23 @@ bool test_broadcast_keeps_alive_during_close() {
         }
         blocking->release.store(true);
     });
-    // 广播拷贝 shared_ptr 后出锁，逐个 send；close 与 send 并发无害。
+    // Broadcast copies shared_ptr, leaves the lock, then sends one by one; concurrent close
+    // and send are harmless.
     (void)manager.broadcast(nullptr, 0);
     closer.join();
 
-    // close 后映射已擦除（count 0/1 均可——send 与 close 竞争结果无关），
-    // 关键是未崩溃（ASan/TSan 下悬垂即失败）。
-    // 关键断言：并发 closeSession 未悬垂（ASan/TSan 下 UAF 即失败）；会话
-    // 已擦除。sendCalls 不在此读——session 析构后 blocking 悬垂。
+    // After close the mapping is erased (count 0 or 1 is fine — the send/close race outcome is
+    // irrelevant); what matters is no crash (a dangling pointer fails under ASan/TSan).
+    // Key assertion: concurrent closeSession leaves no dangling pointer (a UAF fails under
+    // ASan/TSan); the session has been erased. sendCalls is not read here — after the session
+    // is destroyed, blocking would dangle.
     const bool ok = manager.getSessionCount() == 0;
     manager.shutdown();
     return ok;
 }
 
-// 发现1：getInfo().state 应实时反映原子 state_，而非永远停留 Connecting。
+// Finding 1: getInfo().state must reflect the atomic state_ in real time, not stay stuck at
+// Connecting forever.
 bool test_getInfo_state_reflects_atomic() {
     auto& manager = apollo::net::SessionManager::instance();
     manager.initialize(1);
@@ -130,7 +136,7 @@ bool test_getInfo_state_reflects_atomic() {
         std::cerr << "getInfo_state: createSession failed\n";
         return false;
     }
-    // createSession 内 markConnected 置 Connected；getInfo 快照须同步。
+    // createSession calls markConnected, setting Connected; the getInfo snapshot must match.
     const auto st = session->getInfo().state;
     const bool ok = st == apollo::net::SessionState::Connected;
     if (!ok) {
@@ -141,7 +147,8 @@ bool test_getInfo_state_reflects_atomic() {
     return ok;
 }
 
-// 发现2：setPlayerId 与并发 close 不得复活已关会话（CAS 原子转换）。
+// Finding 2: setPlayerId concurrent with close must not revive a closed session
+// (atomic CAS transition).
 bool test_setPlayerId_no_revive_after_close() {
     auto& manager = apollo::net::SessionManager::instance();
     manager.initialize(1);
@@ -150,8 +157,8 @@ bool test_setPlayerId_no_revive_after_close() {
         std::cerr << "setPlayerId: createSession failed\n";
         return false;
     }
-    // 先关会话，再 setPlayerId；CAS 应失败，状态保持 Disconnected，
-    // 不得复活为 Authenticated。
+    // Close first, then setPlayerId; CAS must fail and the state stays Disconnected,
+    // never revived to Authenticated.
     session->close(0);
     const auto before = session->getState();
     session->setPlayerId(99);
@@ -167,13 +174,16 @@ bool test_setPlayerId_no_revive_after_close() {
     return ok;
 }
 
-// 发现2-并发窗口：setPlayerId 与 close 真正并发（非串行）时，会话最终必须
-// 停在 Disconnected。旧实现为先 load 后 store 的非原子组合，并发 close 可在
-// 两步之间置 Disconnected，随后被写回 Authenticated——复活在最终状态上必然
-// 显形（close 是最后写入者：CAS 先成功则 close 覆盖，CAS 后到则失败）。
-// 不以「回调是否在 close 返回之后触发」判成败：CAS 先成功属合法交错，其
-// 回调可被调度到 close 之后，按回调时序判据会对正确实现随机误报（审计发现
-// 已修正）。
+// Finding 2 — concurrency window: with setPlayerId and close genuinely concurrent (not
+// serialized), the final state must remain Disconnected. The old implementation's non-atomic
+// load-then-store let a concurrent close set Disconnected between the two steps, only for the
+// store to write back Authenticated — the revival always shows up in the final state (close
+// is the last writer: if the CAS wins first, close overwrites it; if the CAS arrives later,
+// it fails).
+// Pass/fail is not judged by "whether the callback fires after close returns": a successful
+// CAS first is a legal interleaving whose callback may be scheduled after close, so judging
+// by callback timing would randomly false-alarm on a correct implementation (audit finding
+// corrected).
 bool test_setPlayerId_concurrent_close_no_revive() {
     auto& manager = apollo::net::SessionManager::instance();
     manager.initialize(1);
@@ -205,9 +215,9 @@ bool test_setPlayerId_concurrent_close_no_revive() {
         closer.join();
         setter.join();
 
-        // 复活判据 = 最终状态：close 与 setPlayerId 无论谁先，close 都是
-        // 最后写入者，会话必须停在 Disconnected；停在 Authenticated 即
-        // 旧实现的两步写回复活了已关会话。
+        // Revival criterion = final state: regardless of whether close or setPlayerId goes
+        // first, close is the last writer, so the session must end at Disconnected; ending at
+        // Authenticated means the old implementation's two-step write revived a closed session.
         if (session->getState() != apollo::net::SessionState::Disconnected) {
             ++failures;
         }

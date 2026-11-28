@@ -8,7 +8,8 @@ namespace apollo::net::link {
 
 namespace {
 
-// Hello 协议魔数 'LINK'（握手层自有，与帧层 magic 无关）。
+// Hello protocol magic 'LINK' (owned by the handshake layer, unrelated to
+// the frame-layer magic).
 constexpr std::uint32_t kHelloProto = 0x4C494E4BU;
 
 void store32(std::uint8_t* p, std::uint32_t v) {
@@ -44,8 +45,9 @@ std::size_t business_wire_size(std::size_t body_size) {
     return kFrameHeaderSize + kFrameTailSize + 2 + body_size;  // 2 = u16 msg id
 }
 
-// 业务帧载荷信封：u16 LE id + 载荷（一次性定长构造——不用 push_back 逐个
-// 长大，绕开 GCC 15 -Wfree-nonheap-object 误报内联路径）。
+// Business-frame payload envelope: u16 LE id + payload (built once at fixed
+// size, rather than growing through repeated push_back, to avoid the GCC 15
+// -Wfree-nonheap-object false positive on the inlining path).
 std::vector<std::uint8_t> make_business_payload(std::uint16_t msg_id, const std::uint8_t* body,
                                                 std::size_t size) {
     std::vector<std::uint8_t> payload(2 + size);
@@ -68,7 +70,7 @@ std::uint64_t process_authority_epoch() {
 InterServerLink::InterServerLink(LinkConfig config)
     : config_(std::move(config)), watermark_(config_.watermark) {
     if (config_.authority_epoch == 0) {
-        config_.authority_epoch = process_authority_epoch();  // 进程代次自铸
+        config_.authority_epoch = process_authority_epoch();  // Mint the process generation locally
     }
 }
 
@@ -89,7 +91,7 @@ void InterServerLink::attach(std::unique_ptr<ILinkTransport> transport, std::uin
     tx_offset_ = 0;
     control_queue_.clear();
     control_bytes_ = 0;
-    sent_count_ = 0;  // 本连接全量重发未确认 reliable（收端按 epoch+seq 去重兜底）
+    sent_count_ = 0;  // Resend all unacked reliable frames on this connection (the receive side dedups by epoch+seq as a backstop)
     state_ = LinkState::kHandshaking;
     last_rx_ms_ = now_ms;
     last_ping_ms_ = now_ms;
@@ -100,12 +102,13 @@ void InterServerLink::attach(std::unique_ptr<ILinkTransport> transport, std::uin
 SendCode InterServerLink::send(std::uint16_t msg_id, const std::uint8_t* payload,
                                std::size_t size, SendClass cls) {
     if (cls == SendClass::kControl) {
-        ++stats_.send_rejected;  // control 是链路保留类，外部不可用
+        ++stats_.send_rejected;  // control is reserved by the link; callers cannot use it
         return SendCode::kBackPressured;
     }
     const std::uint64_t wire = business_wire_size(size);
     if (cls == SendClass::kDroppable) {
-        // §5.7 OneWay 默认丢弃语义：断连期间 Droppable 不排队（直接拒）。
+        // §5.7 OneWay default drop semantics: Droppable traffic is not queued
+        // while disconnected (rejected outright).
         if (state_ != LinkState::kUp && state_ != LinkState::kHandshaking) {
             ++stats_.send_rejected;
             return SendCode::kBackPressured;
@@ -123,7 +126,8 @@ SendCode InterServerLink::send(std::uint16_t msg_id, const std::uint8_t* payload
         droppable_queue_.push_back(std::move(q));
         return SendCode::kAccepted;
     }
-    // Reliable：断连期间也受理（§5.7 in-flight 表——重连后重发）。
+    // Reliable: accepted even while disconnected (§5.7 in-flight table —
+    // resent after reconnection).
     if (watermark_.admit(watermark_.level(queued_bytes()), SendClass::kReliable, wire) !=
         SendCode::kAccepted) {
         ++stats_.send_rejected;
@@ -150,7 +154,8 @@ bool InterServerLink::pump(std::uint64_t now_ms) {
         return false;
     }
 
-    // 读侧：排空到暂无 / EOF。任意入帧即刷新活性（含握手帧）。
+    // Read side: drain until nothing is available or EOF. Any inbound frame,
+    // including handshake frames, refreshes liveness.
     std::uint8_t buf[16 * 1024];
     for (;;) {
         const int n = transport_->read(buf, sizeof buf);
@@ -166,7 +171,7 @@ bool InterServerLink::pump(std::uint64_t now_ms) {
             last_rx_ms_ = now_ms;
             handle_frame(frame);
             if (state_ != LinkState::kUp && state_ != LinkState::kHandshaking) {
-                return false;  // 帧处理中触发断连（协议错误/失配）
+                return false;  // Frame handling triggered a disconnect (protocol error / mismatch)
             }
         }
         if (out.fatal) {
@@ -175,7 +180,8 @@ bool InterServerLink::pump(std::uint64_t now_ms) {
         }
     }
 
-    // 心跳：超时判活（握手期同表——握手超时即此门）。
+    // Heartbeat: liveness is judged by timeout (same table during handshake —
+    // the handshake timeout is this very gate).
     if (now_ms - last_rx_ms_ >= config_.heartbeat_timeout_ms) {
         finish_down(LinkDownReason::kHeartbeatTimeout);
         return false;
@@ -185,7 +191,7 @@ bool InterServerLink::pump(std::uint64_t now_ms) {
         enqueue_control(kCtrlPing, nullptr, 0);
     }
 
-    // 背压 cut 持续 → 断（§4.2）。
+    // Sustained backpressure cut → disconnect (§4.2).
     cut_sustainer_.update(watermark_.level(queued_bytes()) == WatermarkLevel::kCut, now_ms);
     if (cut_sustainer_.sustained_for(now_ms, config_.cut_close_ms)) {
         finish_down(LinkDownReason::kBackpressureCut);
@@ -205,7 +211,7 @@ void InterServerLink::enqueue_control(std::uint8_t subtype, const std::uint8_t* 
     }
     const std::uint64_t wire = kFrameHeaderSize + kFrameTailSize + payload.size();
     if (watermark_.admit_control(queued_bytes(), control_bytes_, wire) != SendCode::kAccepted) {
-        return;  // control 预算耗尽：丢（Hello/首 Ack 不会触及——预算 16KiB）
+        return;  // Control budget exhausted: drop (Hello/first Ack never reach it — budget is 16KiB)
     }
     control_bytes_ += wire;
     control_queue_.push_back(std::move(payload));
@@ -235,7 +241,7 @@ void InterServerLink::handle_frame(const Frame& frame) {
 
 void InterServerLink::handle_control(const Frame& frame) {
     if (frame.payload.empty()) {
-        return;  // 无子类型，无法解释——忽略（空帧无害）
+        return;  // No subtype, cannot interpret — ignore (an empty frame is harmless)
     }
     const std::uint8_t* body = frame.payload.data() + 1;
     const std::size_t size = frame.payload.size() - 1;
@@ -250,9 +256,9 @@ void InterServerLink::handle_control(const Frame& frame) {
             enqueue_control(kCtrlPong, nullptr, 0);
             break;
         case kCtrlPong:
-            break;  // 活性已由入帧刷新
+            break;  // Liveness was already refreshed by the inbound frame
         default:
-            finish_down(LinkDownReason::kProtocolError);  // 未知子类型：内核从严
+            finish_down(LinkDownReason::kProtocolError);  // Unknown subtype: the core stays strict
             break;
     }
 }
@@ -273,9 +279,13 @@ void InterServerLink::handle_hello(const std::uint8_t* body, std::size_t size) {
         finish_down(LinkDownReason::kProtocolError);
         return;
     }
-    // 版本受理集 = {本代} ∪ compat_route_versions（N-1 兼容窗口，sdk-contract
-    // §6 发布窗）：窗内旧代正常握手（上层按 peer_route_version 选代次口径），
-    // 窗外仍拒。窗口是发布期的双向声明（两端各自开窗互检），收敛后撤窗。
+    // Accepted version set = {current generation} ∪ compat_route_versions
+    // (N-1 compatibility window, sdk-contract §6 release window): old
+    // generations inside the window handshake normally (the upper layer picks
+    // its generation contract via peer_route_version), outside the window
+    // they are still refused. The window is a two-sided declaration over the
+    // release period (both ends open windows and cross-check each other) and
+    // is withdrawn once converged.
     if (route_version != config_.route_version &&
         std::find(config_.compat_route_versions.begin(), config_.compat_route_versions.end(),
                   route_version) == config_.compat_route_versions.end()) {
@@ -283,13 +293,17 @@ void InterServerLink::handle_hello(const std::uint8_t* body, std::size_t size) {
         return;
     }
 
-    // 对端自报名（握手三元组第一元；重连重握手覆盖——对端身份以最新为准）。
+    // Peer self-reported name (first element of the handshake triple;
+    // overwritten by re-handshake on reconnect — the latest peer identity
+    // wins).
     peer_name_.assign(reinterpret_cast<const char*>(body) + 24, name_len);
     peer_route_version_ = route_version;
 
     if (peer_epoch_seen_ && epoch != peer_epoch_) {
-        // 对端重启（§5.7：epoch 失配 ≠ 断线重连）：清可靠队列（老一代永不再
-        // ack），重置收端去重水位（新一代 seq 从头计），事件交上层裁决。
+        // Peer restart (§5.7: an epoch mismatch is not a dropped connection):
+        // clear the reliable queue (the old generation will never ack again),
+        // reset the receive dedup watermark (the new generation's seq starts
+        // from zero), and hand the event to the upper layer for a ruling.
         const std::uint64_t old = peer_epoch_;
         stats_.reliable_cleared += reliable_queue_.size();
         reliable_queue_.clear();
@@ -330,7 +344,8 @@ void InterServerLink::handle_ack(const std::uint8_t* body, std::size_t size) {
 
 void InterServerLink::handle_business(const Frame& frame) {
     if (state_ != LinkState::kUp) {
-        // 握手未毕的业务帧 = 对端握手纪律破坏，内核从严断连。
+        // A business frame before the handshake finishes = the peer broke
+        // handshake discipline; the core disconnects strictly.
         finish_down(LinkDownReason::kProtocolError);
         return;
     }
@@ -344,8 +359,10 @@ void InterServerLink::handle_business(const Frame& frame) {
 
     const bool reliable = (frame.flags & kFlagReliable) != 0;
     if (reliable && frame.seq <= last_reliable_seq_) {
-        // 重复帧（重发撞上去重水位）：丢弃计数，但仍推进回执水位——
-        // 重连收敛靠它（对端重发的旧帧换来更高 ack，出队随之）。
+        // Duplicate frame (a resend hit the dedup watermark): count and drop
+        // it, but still advance the ack watermark — reconnection convergence
+        // relies on it (the peer's resent old frame buys a higher ack, and the
+        // queue drains accordingly).
         ++stats_.dup_dropped;
         ack_watermark_ = std::max(ack_watermark_, frame.seq);
         ack_dirty_ = true;
@@ -398,16 +415,20 @@ void InterServerLink::flush(std::uint64_t /*now_ms*/) {
     control_bytes_ = 0;
 
     if (state_ == LinkState::kUp) {
-        // 业务帧待握手完成才上线：重启检出（读对端 Hello → 清队）必然先于
-        // 本连接任何业务帧过线，老一代排队帧不会漏进新一代。
-        // reliable：只发本连接未发过的；已发未 ack 的留队列（重连全量重发）。
+        // Business frames go on the wire only after the handshake completes:
+        // restart detection (reading the peer's Hello → clear the queue)
+        // necessarily precedes any business frame on this connection, so no
+        // queued frame from the old generation can leak into the new one.
+        // Reliable: send only what this connection has not sent yet; already
+        // sent but unacked frames stay queued (resent in full on reconnect).
         while (sent_count_ < reliable_queue_.size()) {
             const QueuedFrame& q = reliable_queue_[sent_count_];
             append_frame(tx_buffer_, q.seq, kFlagReliable, q.payload);
             ++sent_count_;
         }
 
-        // droppable：序列化即出队（fire-and-forget；丢失不作数）。
+        // Droppable: dequeued as soon as serialized (fire-and-forget; losses
+        // do not count).
         for (const QueuedFrame& q : droppable_queue_) {
             append_frame(tx_buffer_, q.seq, 0, q.payload);
         }
@@ -427,7 +448,7 @@ bool InterServerLink::write_transport() {
             return false;
         }
         if (n == 0) {
-            break;  // 缝暂时不可写：余量下个泵周期续写
+            break;  // Seam temporarily unwritable: the remainder continues next pump cycle
         }
         tx_offset_ += static_cast<std::size_t>(n);
     }
@@ -456,10 +477,12 @@ void InterServerLink::finish_down(LinkDownReason reason) {
     parser_.reset();
     cut_sustainer_.reset();
     ack_dirty_ = false;
-    // 保留：reliable_queue_（同 epoch 重发，收端去重水位兜底恰一次）、
-    // rx 去重水位、peer_epoch 记忆（重启判定基准）、ack_watermark_（新帧
-    // 到达后回执从既有水位续计）。清零它们只该发生在对端重启（handle_hello
-    // epoch 分支）或 Link 实例重建。
+    // Retained: reliable_queue_ (resend within the same epoch, with the
+    // receive dedup watermark as the exactly-once backstop), the rx dedup
+    // watermark, peer_epoch memory (the baseline for restart detection), and
+    // ack_watermark_ (new frames continue acking from the existing watermark).
+    // Clearing any of these should happen only on a peer restart (the
+    // handle_hello epoch branch) or when the Link instance is rebuilt.
     state_ = LinkState::kDown;
     if (sink_.on_down) {
         sink_.on_down(reason);

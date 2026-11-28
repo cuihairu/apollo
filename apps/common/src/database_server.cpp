@@ -113,20 +113,20 @@ std::vector<std::uint8_t> Server::dispatch(const std::vector<std::uint8_t>& fram
             } else if (!impl_->drain()) {
                 response.errorMessage = "previous storage operation pending";
             } else {
-                // L23 写入代次（database 半）：写端自持代次，database 只验单调。
-                // 地板 = 已落盘档案的 writeGen（磁盘真源，重启天然恢复）。
+                // L23 write generation (database half): the writer owns its generation; the database only checks monotonicity.
+                // Floor = the writeGen of the profile already persisted (disk source of truth, naturally restored on restart).
                 player_store::PlayerData landed{};
                 const auto hasArchive = impl_->storage.loadPlayer(request.playerId, landed);
                 const auto floor = hasArchive ? landed.writeGen : std::uint64_t(0);
                 if (request.writeGen != 0 && request.writeGen < floor) {
-                    // 旧进程迟到写 / 旧快照回放：如实拒绝，档案不动
+                    // late write from an old process / stale snapshot replay: reject honestly, leave the profile untouched
                     response.errorMessage = "stale write generation";
                 } else if (request.writeGen != 0 && request.writeGen == floor) {
-                    // 同代次重试（回执丢失重放）：幂等成功，不重复落盘
+                    // same-generation retry (replay after a lost receipt): idempotent success, no duplicate persistence
                     response.success = true;
                 } else {
-                    // 受理落盘：代次感知写端落自身代次；无版本写端（0）兼容
-                    // 受理但不清代次地板（后续旧代次仍拒）
+                    // accept and persist: a generation-aware writer persists its own generation; a writer without a version (0) stays compatible,
+                    // accepted but the generation floor is not cleared (later lower generations are still rejected)
                     profile.writeGen = request.writeGen != 0 ? request.writeGen : floor;
                     const auto now = std::chrono::system_clock::now().time_since_epoch();
                     const auto sequence = impl_->journal.append(std::to_string(profile.playerId),

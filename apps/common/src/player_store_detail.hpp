@@ -4,8 +4,9 @@
 
 namespace player_store::store_detail {
 
-// player_store 拆分单元共享日志出口（cat=base_server；单定义在
-// player_store.cpp——各拆分 TU 经匿名转发保持调用点不变）
+// Shared log outlet for the player_store split units (cat=base_server; single definition
+// in player_store.cpp - each split TU forwards via an anonymous namespace so call sites
+// stay unchanged)
 apollo::core::log::Logger& blog();
 
 } // namespace player_store::store_detail

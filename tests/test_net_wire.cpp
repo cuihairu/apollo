@@ -1,13 +1,16 @@
-// 契约 wire codec 测试（golden：对随仓契约全量消息做确定性随机值
-// encode→decode round-trip；布局事实源 = 生成头 kMsgs，字段型逐一对表）。
+// Contract wire codec tests (golden: deterministic random-value encode→decode
+// round-trip over every message in the shipped contract; the layout source of truth is
+// the generated header kMsgs, with each field type checked against it).
 //
-// 覆盖：
-//   1. 全量消息 round-trip（逐字段按型比对，含无字段消息）；
-//   2. 信封层：u16 id 剥出 + 载荷跟随；
-//   3. 截断负例：任一前缀长度的字节流解码必失败（无字段消息除外）；
-//   4. 尾部余字节负例（布局不符）；
-//   5. id 不在契约 → encode/decode 双向拒绝；
-//   6. 字段数不符 → 编码拒绝；Int32 越界 → 编码拒绝。
+// Coverage:
+//   1. Round-trip of all messages (field-by-field comparison by type, including
+//      fieldless messages);
+//   2. Envelope layer: u16 id stripped off + payload following;
+//   3. Truncation negatives: decoding a byte stream at any prefix length must fail
+//      (except fieldless messages);
+//   4. Trailing-byte negative (layout mismatch);
+//   5. id absent from the contract → rejected by both encode and decode;
+//   6. Field count mismatch → encode rejects; Int32 out of range → encode rejects.
 
 #include "apollo/net/wire/contract_wire.hpp"
 
@@ -27,7 +30,8 @@
 
 namespace {
 
-// 确定性伪随机（同 seed 同序列——golden 断言不许漂）。
+// Deterministic pseudo-random (same seed, same sequence — golden assertions must not
+// drift).
 std::mt19937_64& rng() {
     static std::mt19937_64 engine(0x5041C0DE);
     return engine;
@@ -89,7 +93,8 @@ bool fields_equal(const apollo::net::wire::FieldValue& a,
         case WireType::Float: {
             const float fa = static_cast<float>(a.real);
             const float fb = static_cast<float>(b.real);
-            return fa == fb;  // float 精度即线形精度，round-trip 后须逐位同
+            return fa == fb;  // float precision is the wire precision; round-trip must be
+                              // bit-identical
         }
         case WireType::Double:
             return a.real == b.real;
@@ -143,7 +148,8 @@ bool test_full_contract_roundtrip() {
 
 bool test_truncation_rejected() {
     std::cout << "Running: test_truncation_rejected..." << std::endl;
-    // 取带字段的代表性消息（cell_skill_cast 十一字段，含 float/int32/int64）。
+    // Pick a representative message with fields (cell_skill_cast, eleven fields,
+    // including float/int32/int64).
     const auto id = static_cast<std::uint16_t>(apollo::contract::gen::MsgId::cell_skill_cast);
     const auto* meta = apollo::net::wire::find_msg(id);
     TEST_ASSERT(meta != nullptr && meta->fieldCount == 11, "skill cast has 11 fields");
@@ -173,7 +179,7 @@ bool test_layout_mismatch_rejected() {
     const auto* meta = apollo::net::wire::find_msg(id);
     TEST_ASSERT(meta != nullptr && meta->fieldCount == 3, "ack has 3 fields");
 
-    // 正确编码后追加尾字节：布局不符必拒。
+    // Append a trailing byte after a correct encode: layout mismatch must be rejected.
     std::vector<apollo::net::wire::FieldValue> in(3);
     in[0].integer = 7;
     in[1].integer = 2101;
@@ -187,7 +193,7 @@ bool test_layout_mismatch_rejected() {
     TEST_ASSERT(!apollo::net::wire::decode_envelope(envelope.data(), envelope.size(), out_id, out),
                 "trailing bytes rejected");
 
-    // id 不在契约。
+    // id absent from the contract.
     TEST_ASSERT(apollo::net::wire::find_msg(0xDEAD) == nullptr, "unknown id absent");
     TEST_ASSERT(!apollo::net::wire::decode_envelope(envelope.data(), 2, out_id, out),
                 "unknown id decode rejected");
@@ -195,12 +201,12 @@ bool test_layout_mismatch_rejected() {
     TEST_ASSERT(!apollo::net::wire::encode_payload(0xDEAD, in, junk),
                 "unknown id encode rejected");
 
-    // 字段数不符。
+    // Field count mismatch.
     std::vector<apollo::net::wire::FieldValue> too_few(2);
     TEST_ASSERT(!apollo::net::wire::encode_payload(id, too_few, junk),
                 "field count mismatch rejected");
 
-    // Int32 越界（entity_type 型 Int32；塞超 int32 值域的值）。
+    // Int32 out of range (entity_type is Int32; stuff a value beyond the int32 domain).
     const auto move_id = static_cast<std::uint16_t>(apollo::contract::gen::MsgId::cell_create_entity);
     const auto* move_meta = apollo::net::wire::find_msg(move_id);
     std::vector<apollo::net::wire::FieldValue> over(move_meta->fieldCount);
@@ -224,7 +230,7 @@ bool test_empty_payload_msg() {
     const auto* meta = apollo::net::wire::find_msg(id);
     TEST_ASSERT(meta != nullptr && meta->fieldCount == 0, "party_create has no fields");
 
-    std::vector<std::uint8_t> payload{{0xAB, 0xCD}};  // 预置非空：encode 须清空
+    std::vector<std::uint8_t> payload{{0xAB, 0xCD}};  // pre-seeded non-empty: encode must clear it
     std::vector<apollo::net::wire::FieldValue> in;
     TEST_ASSERT(apollo::net::wire::encode_payload(id, in, payload), "encode ok");
     TEST_ASSERT(payload.empty(), "no-field payload is empty");

@@ -34,13 +34,13 @@ bool Party::empty() const noexcept {
 
 bool Party::add_member(std::uint64_t player_id) {
     if (members_.size() >= kMaxMembers) {
-        return false;  // 满员拒绝
+        return false;  // full roster: reject
     }
     if (member_index_.count(player_id) != 0) {
-        return false;  // 重复加入拒绝
+        return false;  // duplicate join: reject
     }
     if (members_.empty()) {
-        leader_player_id_ = player_id;  // 首位成员即队长
+        leader_player_id_ = player_id;  // first member becomes leader
     }
     member_index_.emplace(player_id, members_.size());
     members_.push_back(player_id);
@@ -59,17 +59,18 @@ bool Party::leave(std::uint64_t player_id) {
         member_index_[members_[i]] = i;
     }
     if (player_id == leader_player_id_ && !members_.empty()) {
-        leader_player_id_ = members_.front();  // 队长退队移交最早成员
+        leader_player_id_ = members_.front();  // leader leaving hands over to the earliest member
     }
     return true;
 }
 
 bool Party::kick(std::uint64_t target_player_id, std::uint64_t requester_player_id) {
     if (requester_player_id != leader_player_id_) {
-        return false;  // 仅队长可踢人
+        return false;  // only the leader may kick
     }
     if (target_player_id == requester_player_id) {
-        return false;  // 踢自己走 leave（语义分立：kick 是队长对他人）
+        return false;  // kicking oneself goes through leave (separate
+                       // semantics: kick is the leader acting on another)
     }
     return leave(target_player_id);
 }
@@ -79,7 +80,7 @@ bool Party::transfer_leader(std::uint64_t new_leader_player_id) {
         return false;
     }
     if (!has_member(new_leader_player_id)) {
-        return false;  // 新队长须为在册成员
+        return false;  // the new leader must be a member on the roster
     }
     leader_player_id_ = new_leader_player_id;
     return true;
@@ -87,11 +88,11 @@ bool Party::transfer_leader(std::uint64_t new_leader_player_id) {
 
 Party* PartyManager::create(std::uint64_t party_id, std::uint64_t leader_player_id) {
     if (by_id_.count(party_id) != 0) {
-        return nullptr;  // 重 id 拒绝
+        return nullptr;  // duplicate id: reject
     }
     parties_.push_back(std::make_unique<Party>(party_id));
     const auto pos = parties_.size() - 1;
-    parties_[pos]->add_member(leader_player_id);  // 队长即首位成员
+    parties_[pos]->add_member(leader_player_id);  // the leader is the first member
     by_id_.emplace(party_id, pos);
     return parties_[pos].get();
 }
@@ -103,7 +104,7 @@ bool PartyManager::disband(std::uint64_t party_id, std::uint64_t requester_playe
     }
     const auto pos = it->second;
     if (parties_[pos]->leader_player_id() != requester_player_id) {
-        return false;  // 仅队长可解散
+        return false;  // only the leader may disband
     }
     parties_.erase(parties_.begin() + static_cast<std::ptrdiff_t>(pos));
     by_id_.erase(it);

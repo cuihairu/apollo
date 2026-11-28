@@ -2,21 +2,21 @@
 
 /**
  * @file log.h
- * @brief Apollo 日志系统统一头文件
+ * @brief Unified header for the Apollo logging system
  *
- * 特性：
- * - 多级别日志（Debug, Info, Warning, Error, Critical）
- * - 多种追加器（控制台、文件）
- * - 日志文件分割（按大小、按日期）
- * - 线程安全
- * - 便捷的日志宏
+ * Features:
+ * - Multiple log levels (Debug, Info, Warning, Error, Critical)
+ * - Multiple appenders (console, file)
+ * - Log file rotation (by size, by date)
+ * - Thread safe
+ * - Convenient logging macros
  *
- * 基本用法：
+ * Basic usage:
  * @code
  * #include "apollo/core/log/log.h"
  *
  * int main() {
- *     // 初始化日志系统
+ *     // Initialize the logging system
  *     apollo::core::log::LogManagerConfig config;
  *     config.consoleEnabled = true;
  *     config.fileEnabled = true;
@@ -24,11 +24,11 @@
  *     config.fileConfig.rotationMode = apollo::core::log::LogRotationMode::ByBoth;
  *     apollo::core::log::LogManager::instance().initialize(config);
  *
- *     // 使用宏记录日志
+ *     // Log with macros
  *     APOLLO_LOG_INFO("Application started");
  *     APOLLO_LOG_ERROR_F("Error code: %d", errorCode);
  *
- *     // 或使用日志器
+ *     // Or use a logger directly
  *     auto logger = apollo::core::log::LogManager::instance().getDefaultLogger();
  *     logger->info("Direct log message");
  *

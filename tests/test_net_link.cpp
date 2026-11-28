@@ -1,14 +1,18 @@
-// net M1 内核测试（LinkTests）。
+// net M1 core tests (LinkTests).
 //
-// 增量 1 覆盖（帧定界）：
-//   1. CRC32C 已知向量（"123456789" → 0xE3069283）与空串向量；
-//   2. 编码→解析 round-trip（空载/载荷/control 旗标/多帧连发）；
-//   3. 流式喂入：逐字节喂、任意切分喂，与一次整喂等价；
-//   4. 坏头重同步：magic 破坏 / 头校验破坏 → 逐字节扫描丢弃至下一好帧，
-//      resync_dropped 记账；
-//   5. 载荷尾校验破坏 → fatal（链路须断连）；
-//   6. len 超上限 → fatal；
-//   7. 头校验护 len：改 len 字节必被 hcrc 拦下（重同步而非误读）。
+// Increment 1 coverage (frame delimiting):
+//   1. CRC32C known vectors ("123456789" → 0xE3069283) and the empty-string
+//      vector;
+//   2. encode→parse round-trip (empty payload / payload / control flag /
+//      several frames back to back);
+//   3. streaming feed: byte-by-byte and arbitrary splits must equal a single
+//      whole-buffer feed;
+//   4. bad-header resync: magic corrupt / header checksum corrupt → byte-wise
+//      scan-and-drop until the next good frame, with resync_dropped accounting;
+//   5. payload tail-checksum corrupt → fatal (the link must disconnect);
+//   6. len above the cap → fatal;
+//   7. header checksum guards len: tampering the len byte is always caught by
+//      hcrc (resync, not a misread).
 
 #include "apollo/net/link/dispatcher.hpp"
 #include "apollo/net/link/frame.hpp"
@@ -45,7 +49,7 @@ namespace {
 using namespace apollo::net::link;
 
 bool test_crc32c_vectors() {
-    // Castagnoli 标准检查向量。
+    // Castagnoli standard check vectors.
     const std::string check = "123456789";
     TEST_ASSERT(crc32c(reinterpret_cast<const std::uint8_t*>(check.data()), check.size()) ==
                     0xE3069283u,
@@ -61,7 +65,7 @@ bool test_crc32c_vectors() {
 bool test_roundtrip() {
     std::vector<std::uint8_t> wire;
     const std::vector<std::uint8_t> p1 = {'h', 'e', 'l', 'l', 'o'};
-    const std::vector<std::uint8_t> p2;  // 空载荷
+    const std::vector<std::uint8_t> p2;  // empty payload
     std::vector<std::uint8_t> p3(300);
     for (std::size_t i = 0; i < p3.size(); ++i) {
         p3[i] = static_cast<std::uint8_t>(i * 7);
@@ -93,7 +97,7 @@ bool test_stream_split_feed() {
     append_frame(wire, 7, 0, payload);
     append_frame(wire, 8, kFlagControl, std::vector<std::uint8_t>{1, 2, 3});
 
-    // 逐字节喂与整喂必须等价。
+    // Byte-by-byte feeding must equal a single whole-buffer feed.
     FrameParser byte_wise;
     std::vector<Frame> collected;
     for (std::uint8_t b : wire) {
@@ -108,7 +112,7 @@ bool test_stream_split_feed() {
     TEST_ASSERT(collected[0].seq == 7 && collected[0].payload.size() == 1000, "frame A");
     TEST_ASSERT(collected[1].seq == 8 && is_control(collected[1]), "frame B");
 
-    // 奇怪切分（7/13/1...）同样等价。
+    // Odd splits (7/13/1...) are equally equivalent.
     FrameParser odd;
     std::size_t off = 0;
     std::size_t total_frames = 0;
@@ -130,7 +134,7 @@ bool test_resync_on_bad_magic() {
     std::vector<std::uint8_t> wire;
     const std::vector<std::uint8_t> p = {9, 8, 7};
     append_frame(wire, 5, 0, p);
-    // 头部插入 5 字节垃圾 + 半个魔数。
+    // Prepend 5 garbage bytes plus half a magic number before the header.
     const std::uint8_t garbage[] = {0x00, 0xFF, 0x50, 0x41, 0x01};
     FrameParser parser;
     ParseOutcome o1 = parser.feed(garbage, sizeof(garbage));
@@ -145,7 +149,8 @@ bool test_resync_on_bad_magic() {
 bool test_resync_on_header_crc_corrupt() {
     std::vector<std::uint8_t> wire;
     append_frame(wire, 11, 0, std::vector<std::uint8_t>{'x'});
-    // 破坏头内 len 字节（offset 8）——hcrc 必拦，走重同步不误读。
+    // Corrupt the len byte inside the header (offset 8) — hcrc must catch it
+    // and take the resync path, not a misread.
     wire[8] ^= 0xFF;
     std::vector<std::uint8_t> wire2;
     append_frame(wire2, 12, 0, std::vector<std::uint8_t>{'y'});
@@ -155,7 +160,8 @@ bool test_resync_on_header_crc_corrupt() {
     ParseOutcome out = parser.feed(wire);
     TEST_ASSERT(!out.fatal, "header corruption resyncs, not fatal");
     TEST_ASSERT(out.frames.size() == 1 && out.frames[0].seq == 12, "second frame recovered");
-    // 帧 1 全长（16B 头 + 1B 载荷 + 4B 尾校验）被逐字节扫描丢弃。
+    // Frame 1's full length (16B header + 1B payload + 4B tail checksum) is
+    // dropped by the byte-wise scan.
     TEST_ASSERT(out.resync_dropped == kFrameHeaderSize + 1 + kFrameTailSize,
                 "first frame dropped byte-wise");
     return true;
@@ -164,7 +170,7 @@ bool test_resync_on_header_crc_corrupt() {
 bool test_payload_crc_fatal() {
     std::vector<std::uint8_t> wire;
     append_frame(wire, 21, 0, std::vector<std::uint8_t>{1, 2, 3, 4, 5, 6, 7, 8});
-    wire[kFrameHeaderSize] ^= 0x01;  // 破坏载荷首字节（尾校验必不过）
+    wire[kFrameHeaderSize] ^= 0x01;  // corrupt the first payload byte (tail checksum must fail)
 
     FrameParser parser;
     ParseOutcome out = parser.feed(wire);
@@ -176,10 +182,10 @@ bool test_payload_crc_fatal() {
 bool test_oversize_len_fatal() {
     std::vector<std::uint8_t> wire;
     append_frame(wire, 31, 0, std::vector<std::uint8_t>{1});
-    wire[8] = 0xFF;  // len 低字节
+    wire[8] = 0xFF;  // len low byte
     wire[9] = 0xFF;
-    wire[10] = 0x10;  // len ≈ 0x10FFFF > 1 MiB 上限
-    // 重算 hcrc 使头校验通过（直达 len 检查）。
+    wire[10] = 0x10;  // len ≈ 0x10FFFF, above the 1 MiB cap
+    // Recompute hcrc so the header checksum passes (reaching the len check).
     const std::uint32_t hc = crc32c(wire.data(), 14);
     wire[14] = static_cast<std::uint8_t>(hc & 0xFF);
     wire[15] = static_cast<std::uint8_t>((hc >> 8) & 0xFF);
@@ -190,7 +196,7 @@ bool test_oversize_len_fatal() {
     return true;
 }
 
-// ---- 增量 2：契约路由表 + 按 id 分发 ----
+// ---- Increment 2: contract route table + dispatch by id ----
 
 using namespace apollo::net::link;
 
@@ -227,7 +233,7 @@ bool test_route_version_from_hash() {
     const std::uint64_t v2 = route_version_from_hash(h2);
     TEST_ASSERT(v1 == route_version_from_hash(h1), "deterministic");
     TEST_ASSERT(v1 != v2, "different hashes differ");
-    // 首 16 hex = 132a03c831fc1863 → 大端 u64。
+    // First 16 hex chars = 132a03c831fc1863 → big-endian u64.
     TEST_ASSERT(v1 == 0x132a03c831fc1863ull, "big-endian prefix value");
     TEST_ASSERT(route_version_from_hash("") == 0, "empty hash safe");
     TEST_ASSERT(route_version_from_hash("zzzz") == 0, "non-hex safe");
@@ -235,8 +241,9 @@ bool test_route_version_from_hash() {
 }
 
 bool test_compat_route_versions_from_text() {
-    // 兼容窗口装配文本：逗号/空白分隔的旧代 schema_hash 列表 → 握手版本
-    // 集合。口径与 route_version_from_hash 同源（首 16 hex 大端）。
+    // Assembly text for the compat window: a comma/whitespace-separated list of
+    // legacy-generation schema_hash values → the handshake version set. Same
+    // contract as route_version_from_hash (first 16 hex chars, big-endian).
     const std::string h1 = "132a03c831fc18630207e5fb22272df7f97275c0abf85b32b22f75955f44a874";
     const std::string h2 = "c7b4dac8bdfa7b782f910ec2c4b5f452c1f47bcf9566d8dd4caca83d4658eaff";
     const auto two = compat_route_versions_from_text(h1 + "," + h2);
@@ -270,13 +277,13 @@ bool test_dispatcher_gates() {
         ++hits;
     });
 
-    // 无白名单 = 机制默认开放：命中。
+    // No whitelist = mechanism defaults to open: hit.
     const std::uint8_t body[] = {1, 2, 3};
     TEST_ASSERT(d.dispatch(900, body, sizeof(body)) == DispatchResult::kDispatched,
                 "dispatch hit without filter");
     TEST_ASSERT(hits == 1 && got_id == 900 && got_size == 3, "handler args");
 
-    // 域白名单收口后：internal 过闸，client 拒。
+    // Once the domain whitelist is closed out: internal passes the gate, client is denied.
     d.allow_domain("internal");
     TEST_ASSERT(d.dispatch(900, nullptr, 0) == DispatchResult::kDispatched, "internal passes");
     TEST_ASSERT(d.dispatch(10, nullptr, 0) == DispatchResult::kDomainForbidden,
@@ -299,9 +306,11 @@ bool test_dispatcher_no_table_rejects() {
 }
 
 bool test_dispatcher_handler_error() {
-    // audit P1#11：handler 抛异常（坏 JSON/残帧解码）不冒泡出传输层——帧按
-    // 异常拒收（kHandlerError + handler_error 计数）。原裸调 handler 无捕获，
-    // 客户端残帧即炸进程（nlohmann parse_error / Invalid data size 裸抛）。
+    // audit P1#11: an exception thrown by a handler (bad JSON / partial-frame
+    // decode) must not bubble out of the transport layer — the frame is rejected
+    // as a handler error (kHandlerError + handler_error count). Previously the
+    // bare handler call had no catch, so a partial client frame crashed the
+    // process (nlohmann parse_error / Invalid data size thrown raw).
     RouteTable t;
     t.add(make_entry(900, "internal"));
 
@@ -317,7 +326,7 @@ bool test_dispatcher_handler_error() {
     TEST_ASSERT(d.stats().handler_error == 1 && d.stats().dispatched == 0,
                 "handler error counted, not dispatched");
 
-    // fallback（透传口）抛异常同样按异常拒收
+    // A fallback (pass-through port) throwing is rejected the same way
     Dispatcher d2;
     d2.set_route_table(&t);
     d2.set_fallback([](std::uint16_t, const std::uint8_t*, std::size_t) {
@@ -327,7 +336,7 @@ bool test_dispatcher_handler_error() {
                 "fallback throw → kHandlerError");
     TEST_ASSERT(d2.stats().handler_error == 1, "fallback error counted");
 
-    // 正常 handler 不误伤：kDispatched 且不计 handler_error
+    // A normal handler is unaffected: kDispatched and no handler_error count
     Dispatcher d3;
     d3.set_route_table(&t);
     int hits = 0;
@@ -356,15 +365,16 @@ bool test_load_golden_route_json() {
     TEST_ASSERT(!t.schema_hash().empty() && t.schema_hash().size() == 64, "schema hash present");
     TEST_ASSERT(!t.internal_hash().empty(), "internal hash present");
 
-    // 契约锚点：internal 域 900 session_up 在表（P1-2 目录事件族）。
+    // Contract anchor: internal-domain id 900 session_up is in the table
+    // (P1-2 directory event family).
     const RouteEntry* e = t.find(900);
     TEST_ASSERT(e != nullptr && e->name == "session_up" && e->domain == "internal",
                 "session_up internal anchored");
-    // client 域锚点：10 move。
+    // Client-domain anchor: id 10 move.
     const RouteEntry* m = t.find(10);
     TEST_ASSERT(m != nullptr && m->name == "move" && m->domain == "client", "move client anchored");
 
-    // 坏结构整表拒。
+    // A malformed structure rejects the whole table.
     RouteTable bad;
     TEST_ASSERT(!load_route_table_json("{\"routes\": []}", bad), "empty routes rejected");
     TEST_ASSERT(!load_route_table_json("not json", bad), "garbage rejected");
@@ -377,11 +387,11 @@ bool test_load_golden_route_json() {
 #endif
 }
 
-// ---- 增量 3：背压水位 ----
+// ---- Increment 3: backpressure watermarks ----
 
 bool test_watermark_levels() {
     WatermarkConfig cfg;
-    cfg.capacity_bytes = 1000;  // 小容量好算：1‰ = 1B
+    cfg.capacity_bytes = 1000;  // small capacity keeps arithmetic easy: 1‰ = 1B
     const Watermark wm(cfg);
 
     TEST_ASSERT(wm.level(0) == WatermarkLevel::kOk, "empty ok");
@@ -401,7 +411,7 @@ bool test_watermark_admit_matrix() {
     cfg.capacity_bytes = 1000;
     const Watermark wm(cfg);
 
-    // Reliable：cut 才拒。
+    // Reliable: only cut rejects.
     TEST_ASSERT(wm.admit(WatermarkLevel::kOk, SendClass::kReliable, 10) ==
                 SendCode::kAccepted, "reliable ok");
     TEST_ASSERT(wm.admit(WatermarkLevel::kHard, SendClass::kReliable, 10) ==
@@ -409,7 +419,7 @@ bool test_watermark_admit_matrix() {
     TEST_ASSERT(wm.admit(WatermarkLevel::kCut, SendClass::kReliable, 10) ==
                 SendCode::kBackPressured, "reliable cut rejected");
 
-    // Droppable：soft 起拒新。
+    // Droppable: rejects from soft upward.
     TEST_ASSERT(wm.admit(WatermarkLevel::kOk, SendClass::kDroppable, 10) ==
                 SendCode::kAccepted, "droppable ok");
     TEST_ASSERT(wm.admit(WatermarkLevel::kSoft, SendClass::kDroppable, 10) ==
@@ -417,11 +427,13 @@ bool test_watermark_admit_matrix() {
     TEST_ASSERT(wm.admit(WatermarkLevel::kCut, SendClass::kDroppable, 10) ==
                 SendCode::kBackPressured, "droppable cut rejected");
 
-    // Control：主闸永远放行（独立预算在 admit_control）。
+    // Control: the main gate always admits (the independent budget lives in
+    // admit_control).
     TEST_ASSERT(wm.admit(WatermarkLevel::kCut, SendClass::kControl, 10) ==
                 SendCode::kAccepted, "control bypasses main gate");
 
-    // Control 独立预算：预算内放行、超预算拒（主队列满不满无关）。
+    // Control's independent budget: within budget admit, over budget reject
+    // (regardless of whether the main queue is full).
     TEST_ASSERT(wm.admit_control(0, 0, 100) == SendCode::kAccepted, "control reserve ok");
     TEST_ASSERT(wm.admit_control(0, 15 * 1024 + 1, 1024) == SendCode::kBackPressured,
                 "control reserve exhausted");
@@ -434,22 +446,22 @@ bool test_cut_sustainer() {
     CutSustainer s;
     TEST_ASSERT(!s.sustained_for(1000, 500), "not cutting");
 
-    s.update(true, 1000);  // 进入 cut @1000ms
+    s.update(true, 1000);  // enter cut @1000ms
     TEST_ASSERT(!s.sustained_for(1499, 500), "1499ms not sustained");
     TEST_ASSERT(s.sustained_for(1500, 500), "1500ms sustained");
 
-    s.update(false, 1600);  // 退出 cut 复位
+    s.update(false, 1600);  // leaving cut resets
     TEST_ASSERT(!s.sustained_for(5000, 500), "reset after leaving cut");
 
     s.update(true, 2000);
-    s.update(true, 2100);  // 重复 update 不改起点
+    s.update(true, 2100);  // a repeated update does not move the anchor
     TEST_ASSERT(s.sustained_for(2500, 500), "sustain anchored at first cut");
     return true;
 }
 
-// ---- 增量 4：InterServerLink（握手 / 分发 / 可靠重发 / 背压 / 断连可检）----
+// ---- Increment 4: InterServerLink (handshake / dispatch / reliable resend / backpressure / disconnect detectable) ----
 
-using LinkClock = std::uint64_t;  // 单调毫秒（注入）
+using LinkClock = std::uint64_t;  // monotonic milliseconds (injected)
 
 struct SinkRecorder {
     int ups = 0;
@@ -502,7 +514,8 @@ RouteTable make_dispatch_table() {
     return t;
 }
 
-// 泵四拍：一拍送出、一拍处理回执、一拍收 ack，冗余一拍兜底。
+// Pump four beats: one to send, one to process the receipt, one to collect the
+// ack, with one spare beat as backstop.
 void pump_rounds(InterServerLink& a, InterServerLink& b, LinkClock now) {
     for (int i = 0; i < 4; ++i) {
         const LinkClock t = now + static_cast<LinkClock>(i);
@@ -553,8 +566,10 @@ bool test_link_handshake_dispatch() {
     TEST_ASSERT(a.stats().reliable_acked == 1 && a.reliable_pending() == 0,
                 "ack round trip drained queue");
 
-    // 域闸（§11.3）：client 域 id 未过 internal 白名单 → 拒收计数、不投 handler，
-    // 但 reliable 语义照常回执（链路层送达与路由拒收是两件事）。
+    // Domain gate (§11.3): a client-domain id that did not pass the internal
+    // whitelist → rejection counted, no handler invoked, but reliable semantics
+    // still return a receipt (link-layer delivery and route rejection are two
+    // different things).
     TEST_ASSERT(a.send(5, body, SendClass::kReliable) == SendCode::kAccepted,
                 "client-id send accepted");
     pump_rounds(a, b, 3000);
@@ -616,7 +631,8 @@ bool test_link_disconnect_detect() {
                 "peer close detected");
     TEST_ASSERT(a.state() == LinkState::kDown, "state down");
 
-    // 断连期间的发送语义（§5.7）：Droppable 即拒，Reliable 照常入队待重发。
+    // Send semantics while disconnected (§5.7): Droppable is rejected at once,
+    // Reliable queues as usual awaiting resend.
     const std::vector<std::uint8_t> body = {'x'};
     TEST_ASSERT(a.send(901, body, SendClass::kDroppable) == SendCode::kBackPressured,
                 "droppable rejected while down");
@@ -643,16 +659,18 @@ bool test_link_redelivery_exactly_once() {
     b.attach(std::move(ep_b), 1000);
     TEST_ASSERT(up_both(a, b, 1100), "up");
 
-    // m1 已送达 B 但 ack 在途中死于断连：A 侧保持未确认。
+    // m1 has reached B but its ack dies in flight with the disconnect: A keeps
+    // it unacknowledged.
     const std::vector<std::uint8_t> body = {'m', '1'};
     TEST_ASSERT(a.send(901, body, SendClass::kReliable) == SendCode::kAccepted, "m1 accepted");
     TEST_ASSERT(a.pump(2000), "flush m1");
     TEST_ASSERT(b.pump(2001), "b consumes m1");
     TEST_ASSERT(rx.got.size() == 1, "m1 dispatched");
-    a.close();  // A 不读 ack 即断——ack 随旧传输湮灭
+    a.close();  // A disconnects without reading the ack — it perishes with the old transport
     TEST_ASSERT(a.reliable_pending() == 1, "m1 still unacked");
 
-    // 同 epoch 重连（Link 对象不换）：A 重发未确认帧，B 按去重水位判重。
+    // Reconnect with the same epoch (Link object unchanged): A resends the
+    // unacknowledged frame and B judges it duplicate by its dedup watermark.
     auto [ep2_a, ep2_b] = make_loopback_pair();
     a.attach(std::move(ep2_a), 3000);
     b.attach(std::move(ep2_b), 3000);
@@ -686,8 +704,10 @@ bool test_link_peer_restart_epoch() {
     pump_rounds(a, *b, 2000);
     TEST_ASSERT(rx.got.size() == 1, "m1 dispatched");
 
-    // 对端重启：进程换代（epoch 2），Link 对象重建。A 断连期间排队的
-    // reliable 在重启检出时清队（§5.7：老一代永不再 ack，上层裁决重发）。
+    // Peer restart: process generation changes (epoch 2), Link object rebuilt.
+    // Reliable frames queued at A while disconnected are cleared when the
+    // restart is detected (§5.7: the old generation will never ack again; the
+    // upper layer decides on resending).
     b->close();
     TEST_ASSERT(a.pump(3000) == false, "a sees peer close");
     TEST_ASSERT(a.send(901, body, SendClass::kReliable) == SendCode::kAccepted,
@@ -710,7 +730,8 @@ bool test_link_peer_restart_epoch() {
                 "stale generation queue cleared");
     TEST_ASSERT(rx2.got.empty(), "cleared frame never reached new generation");
 
-    // 新一代去重水位已重置：新帧按序正常恰一次。
+    // The new generation's dedup watermark is reset: a new frame is delivered
+    // exactly once in order.
     TEST_ASSERT(a.send(901, body, SendClass::kReliable) == SendCode::kAccepted, "m3 accepted");
     pump_rounds(a, *b2, 5000);
     TEST_ASSERT(rx2.got.size() == 1, "m3 delivered once to new generation");
@@ -719,10 +740,12 @@ bool test_link_peer_restart_epoch() {
 }
 
 bool test_epoch_auto_mint() {
-    // §5.7 进程代次自铸（缺省 0 = 进程自铸）：0 只在 LinkConfig 缺省面出现；
-    // 链对象构造即换铸成进程常量——同进程全链同代次（握手零重启事件），
-    // 不据此断言跨主机唯一性。显式非 0 值原样使用（重启语义单测在此注入，见
-    // test_link_peer_restart_epoch）。
+    // §5.7 process-generation auto-mint (default 0 = minted by the process): 0
+    // appears only in the LinkConfig default face; constructing a Link replaces
+    // it with the process constant — all links in one process share a generation
+    // (zero restart events at handshake), and no cross-host uniqueness is
+    // asserted from this. Explicit nonzero values are used verbatim (the restart
+    // semantics unit test injects them here; see test_link_peer_restart_epoch).
     TEST_ASSERT(LinkConfig{}.authority_epoch == 0, "default config keeps mint sentinel");
     const auto minted = process_authority_epoch();
     TEST_ASSERT(minted != 0, "minted epoch is never zero");
@@ -730,14 +753,14 @@ bool test_epoch_auto_mint() {
 
     RouteTable table = make_dispatch_table();
     auto [ep_a, ep_b] = make_loopback_pair();
-    LinkConfig cfg_a;  // epoch 缺省 0 = 构造时自铸（make_link_config 注入 1，勿用）
+    LinkConfig cfg_a;  // default epoch 0 = minted at construction (make_link_config injects 1 — don't use it)
     cfg_a.self_name = "auth";
     cfg_a.route_version = 7;
     LinkConfig cfg_b;
     cfg_b.self_name = "game";
     cfg_b.route_version = 7;
     InterServerLink a(cfg_a);
-    InterServerLink b(cfg_b);  // 同进程：同一自铸值
+    InterServerLink b(cfg_b);  // same process: same minted value
     SinkRecorder sa;
     a.set_sink(sa.sink());
     a.dispatcher().set_route_table(&table);
@@ -761,11 +784,12 @@ bool test_epoch_auto_mint() {
 
 bool test_link_send_gates() {
     LinkConfig c = make_link_config("auth", 7);
-    c.watermark.capacity_bytes = 1000;  // soft 500 / hard 750 / cut 950（千分比缺省）
+    c.watermark.capacity_bytes = 1000;  // soft 500 / hard 750 / cut 950 (per-mille defaults)
     InterServerLink a(c);
     const std::vector<std::uint8_t> body(300, 'z');
 
-    // 断连（kIdle）：Droppable 即拒；Reliable 入队（in-flight 表语义）。
+    // Disconnected (kIdle): Droppable is rejected; Reliable is queued
+    // (in-flight table semantics).
     TEST_ASSERT(a.send(901, body, SendClass::kDroppable) == SendCode::kBackPressured,
                 "droppable rejected while idle");
     TEST_ASSERT(a.send(901, body, SendClass::kReliable) == SendCode::kAccepted, "r1 accepted");
@@ -779,7 +803,7 @@ bool test_link_send_gates() {
                 "reliable frozen at cut");
     TEST_ASSERT(a.stats().send_rejected == 3, "rejections counted");
 
-    // 连上并腾空后闸门复位。
+    // The gate resets once the link is up and drained.
     RouteTable table = make_dispatch_table();
     auto [ep_a, ep_b] = make_loopback_pair();
     InterServerLink b(make_link_config("game", 7));
@@ -800,7 +824,7 @@ bool test_link_cut_sustained_down() {
     LinkConfig c = make_link_config("auth", 7);
     c.watermark.capacity_bytes = 1000;
     c.cut_close_ms = 5000;
-    c.heartbeat_timeout_ms = 60000;  // 隔离心跳，单测 cut 断连
+    c.heartbeat_timeout_ms = 60000;  // isolate heartbeat so the test exercises cut-driven disconnect
     InterServerLink a(c);
     RouteTable table = make_dispatch_table();
     auto [ep_a, ep_b] = make_loopback_pair();
@@ -813,7 +837,8 @@ bool test_link_cut_sustained_down() {
     b.attach(std::move(ep_b), 1000);
     TEST_ASSERT(up_both(a, b, 1100), "up");
 
-    // 灌到 cut 并停泵对端（ack 永不到来）：占用持续 ≥95%。
+    // Fill to cut and stop pumping the peer (acks never arrive): occupancy
+    // sustained ≥95%.
     const std::vector<std::uint8_t> body(300, 'z');
     for (int i = 0; i < 3; ++i) {
         TEST_ASSERT(a.send(901, body, SendClass::kReliable) == SendCode::kAccepted, "fill");
@@ -854,24 +879,28 @@ bool test_link_route_version_mismatch() {
     pump_rounds(a, b, 1100);
     TEST_ASSERT(a.state() == LinkState::kDown && b.state() == LinkState::kDown,
                 "mismatch kills both");
-    // 失配由读到外来 Hello 的一侧检出；另一侧只见随之而来的对端关闭。
+    // The mismatch is detected by the side that reads the foreign Hello; the
+    // other side only sees the peer close that follows.
     TEST_ASSERT(sb.last_reason == LinkDownReason::kRouteVersionMismatch, "reader detects");
     TEST_ASSERT(sa.last_reason == LinkDownReason::kPeerClosed, "other side sees close");
     return true;
 }
 
 bool test_link_compat_window() {
-    // N/N-1 兼容窗口（sdk-contract §6 发布窗）：滚动发布期两端各带受理集
-    // {本代} ∪ {旧代}，hello 互检按各自受理集裁决——窗内旧代对端正常握
-    // 手、业务照跑、对端代次可观测（上层据它选解码口径）。
+    // N/N-1 compat window (sdk-contract §6 release window): during a rolling
+    // release each side carries an accepted set {current} ∪ {legacy}, and the
+    // hello cross-check is judged against each side's own set — inside the
+    // window a legacy peer handshakes normally, business keeps running, and the
+    // peer generation is observable (the upper layer picks its decoding terms
+    // from it).
     const std::uint64_t v_old = 0xAAAA000000000001ull;
     const std::uint64_t v_new = 0xBBBB000000000002ull;
     RouteTable table = make_dispatch_table();
     auto [ep_a, ep_b] = make_loopback_pair();
     LinkConfig ca = make_link_config("auth", v_new);
-    ca.compat_route_versions = {v_old};  // 新代进程开窗受理旧代
+    ca.compat_route_versions = {v_old};  // new-generation process opens a window for the legacy one
     LinkConfig cb = make_link_config("game", v_old);
-    cb.compat_route_versions = {v_new};  // 旧代进程开窗受理新代
+    cb.compat_route_versions = {v_new};  // legacy-generation process opens a window for the new one
     InterServerLink a(ca), b(cb);
     SinkRecorder sa, sb;
     RxLog rx;
@@ -886,7 +915,7 @@ bool test_link_compat_window() {
     TEST_ASSERT(up_both(a, b, 1100), "window pair up");
     TEST_ASSERT(a.peer_route_version() == v_old, "new side sees old-gen peer");
     TEST_ASSERT(b.peer_route_version() == v_new, "old side sees new-gen peer");
-    // 窗内业务照跑（可靠帧过线 + ack 出队）。
+    // Business keeps running inside the window (reliable frame crosses the wire + ack drains the queue).
     TEST_ASSERT(a.send(901, std::vector<std::uint8_t>{'w'}, SendClass::kReliable) ==
                     SendCode::kAccepted,
                 "send accepted");
@@ -898,13 +927,16 @@ bool test_link_compat_window() {
 }
 
 bool test_link_compat_window_edges() {
-    // 窗外与回滚三形（sdk-contract §6 发布/回滚验收）：
-    // ① N-2 代对窗 {N, N-1} = 窗外拒；② 收敛关窗后旧代 = 拒（原语义）；
-    // ③ 服务端回滚到旧代、对端已升新代 = 拒；④ 双端同回旧代 = up。
+    // Outside-window and rollback forms (sdk-contract §6 release/rollback
+    // acceptance): ① N-2 against window {N, N-1} = outside-window rejection;
+    // ② legacy generation after converged window close = rejection (original
+    // semantics); ③ server rolled back to legacy while peer upgraded = rejection;
+    // ④ both sides back on legacy = up.
     const std::uint64_t v_old = 0xAAAA000000000001ull;
     const std::uint64_t v_new = 0xBBBB000000000002ull;
     const std::uint64_t v_far = 0xCCCC000000000003ull;
-    // ① 窗外（N-2）拒，检出侧仍报 kRouteVersionMismatch。
+    // ① Outside-window (N-2) rejection; the detecting side still reports
+    // kRouteVersionMismatch.
     {
         auto [ep_a, ep_b] = make_loopback_pair();
         LinkConfig ca = make_link_config("auth", v_new);
@@ -923,7 +955,8 @@ bool test_link_compat_window_edges() {
                     "outside window flagged");
         TEST_ASSERT(sa.last_reason == LinkDownReason::kPeerClosed, "other sees close");
     }
-    // ② 收敛关窗（无 compat 的本代）对旧代：破坏性形态，原语义不变。
+    // ② Converged closed window (current generation with no compat) against
+    // legacy: the destructive form, original semantics unchanged.
     {
         auto [ep_a, ep_b] = make_loopback_pair();
         InterServerLink a(make_link_config("auth", v_new));
@@ -939,7 +972,7 @@ bool test_link_compat_window_edges() {
         TEST_ASSERT(sb.last_reason == LinkDownReason::kRouteVersionMismatch,
                     "closed window flagged");
     }
-    // ③ 服务端回滚（受理集回落旧代）对已升新代对端：拒。
+    // ③ Server rollback (accepted set falls back to legacy) against an upgraded peer: reject.
     {
         auto [ep_a, ep_b] = make_loopback_pair();
         LinkConfig ca = make_link_config("auth", v_old);
@@ -957,7 +990,7 @@ bool test_link_compat_window_edges() {
         TEST_ASSERT(sb.last_reason == LinkDownReason::kRouteVersionMismatch,
                     "rollback flagged");
     }
-    // ④ 双端同回旧代（回滚收敛）：up。
+    // ④ Both sides back on legacy (rollback converged): up.
     {
         auto [ep_a, ep_b] = make_loopback_pair();
         InterServerLink a(make_link_config("auth", v_old));
@@ -985,7 +1018,8 @@ bool test_link_droppable_cleared_on_down() {
     b.attach(std::move(ep_b), 1000);
     TEST_ASSERT(up_both(a, b, 1100), "up");
 
-    // 排队未刷的 droppable 在断连即弃（§5.7 OneWay 默认丢弃），计数可查。
+    // Queued, unflushed droppables are discarded on disconnect (§5.7 OneWay
+    // defaults to dropping), with a visible count.
     const std::vector<std::uint8_t> body = {'d'};
     for (int i = 0; i < 3; ++i) {
         TEST_ASSERT(a.send(901, body, SendClass::kDroppable) == SendCode::kAccepted,
@@ -998,7 +1032,7 @@ bool test_link_droppable_cleared_on_down() {
     return true;
 }
 
-// ---- 增量 5：TCP 底座（TcpTransport / TcpConnector / TcpListener）----
+// ---- Increment 5: TCP base (TcpTransport / TcpConnector / TcpListener) ----
 
 #if !defined(_WIN32)
 
@@ -1040,7 +1074,7 @@ bool test_tcp_raw_echo() {
     }
     TEST_ASSERT(n == 4 && std::memcmp(buf, "ping", 4) == 0, "client reads echo");
 
-    // EOF 语义：对端 close 后读侧见 -1。
+    // EOF semantics: after the peer closes, the reader sees -1.
     server->close();
     n = 0;
     for (int i = 0; i < 100 && n == 0; ++i) {
@@ -1052,7 +1086,8 @@ bool test_tcp_raw_echo() {
 }
 
 bool test_tcp_connector_refused() {
-    // 占一个端口再关掉：本机无人监听的端口（端口重用窗口内）。
+    // Bind a port then drop it: a port with no local listener (within the
+    // port-reuse window).
     std::uint16_t dead_port = 0;
     {
         TcpListener probe;
@@ -1072,8 +1107,10 @@ bool test_tcp_connector_refused() {
 }
 
 bool test_tcp_connector_timeout() {
-    // RFC1918 非路由地址：SYN 无响应，触发一次性超时（沙箱直接不可达时
-    // 退化为立即 kNoSuchPort——同样收口为类型化失败，两态都算通过）。
+    // RFC1918 non-routable address: SYN gets no reply, triggering a one-shot
+    // timeout (in a sandbox with immediate unreachability it degrades to an
+    // immediate kNoSuchPort — still closed out as a typed failure; both states
+    // count as passing).
     TcpConnector connector;
     TEST_ASSERT(connector.start("10.255.255.1", 81, 100, 1000), "connect started");
     TcpConnector::PumpResult r = TcpConnector::PumpResult::kInProgress;
@@ -1089,10 +1126,12 @@ bool test_tcp_connector_timeout() {
 
 bool test_tcp_connector_bad_host() {
     TcpConnector connector;
-    // 坏主机名负例不依赖解析器行为：沙箱 fake-ip 通配解析任意假域名；
-    // Darwin 把空主机名当本机名解析成功。所以只验「解析不出可用目标 →
-    // 类型化失败，不崩溃不悬挂」：glibc 在 start 同步显形（EAI_NONAME），
-    // Darwin 在 connect 异步显形（解析到本机 → 拒连）。
+    // The bad-hostname negative case does not depend on resolver behavior:
+    // sandboxes fake-ip-resolve any bogus name, and Darwin resolves an empty
+    // hostname to the local machine. So only verify that "no usable target
+    // resolves → typed failure, no crash and no hang": glibc surfaces it
+    // synchronously in start (EAI_NONAME), Darwin surfaces it asynchronously in
+    // connect (resolves to localhost → connection refused).
     if (connector.start("", 80, 1000, 1000)) {
         TcpConnector::PumpResult r = TcpConnector::PumpResult::kInProgress;
         for (int i = 0; i < 300 && r == TcpConnector::PumpResult::kInProgress; ++i) {
@@ -1114,8 +1153,9 @@ bool test_tcp_connector_bad_host() {
 }
 
 bool test_tcp_link_pair_e2e() {
-    // 全链路：listener + connector 产出 TCP 传输 → InterServerLink 握手 →
-    // 可靠业务帧恰一次（真实 socket，非 loopback 缝）。
+    // Full chain: listener + connector produce a TCP transport →
+    // InterServerLink handshake → reliable business frame delivered exactly
+    // once (real sockets, not the loopback seam).
     RouteTable table = make_dispatch_table();
     TcpListener listener;
     TEST_ASSERT(listener.start("127.0.0.1", 0), "listener up");
@@ -1131,8 +1171,9 @@ bool test_tcp_link_pair_e2e() {
 
     TcpConnector connector;
     TEST_ASSERT(connector.start("127.0.0.1", listener.port(), 3000, 1000), "connect started");
-    // 交替泵：连接器、监听器、两侧链路共用一个宿主泵节拍。每拍 sleep ≥2ms
-    // ——裸自旋在 macOS CI 必 flake（内核交付需真实时间，重试循环纪律）。
+    // Alternate pumps: connector, listener and both links share one host pump
+    // tick. Sleep ≥2ms per tick — a bare spin always flakes on macOS CI (kernel
+    // delivery needs real time; retry-loop discipline).
     for (int i = 0; i < 200 && a.state() == LinkState::kIdle; ++i) {
         const std::uint64_t t = 1000 + static_cast<std::uint64_t>(i) * 5;
         connector.pump(t);
@@ -1156,7 +1197,7 @@ bool test_tcp_link_pair_e2e() {
     }
     TEST_ASSERT(a.state() == LinkState::kUp && b.state() == LinkState::kUp, "up over TCP");
 
-    // 正向一帧：恰一次到 B。
+    // Forward one frame: exactly once to B.
     TEST_ASSERT(a.send(901, std::vector<std::uint8_t>{'t', 'c', 'p'}, SendClass::kReliable) ==
                 SendCode::kAccepted, "forward send accepted");
     for (int i = 0; i < 200 && rx.got.empty(); ++i) {
@@ -1167,7 +1208,7 @@ bool test_tcp_link_pair_e2e() {
     }
     TEST_ASSERT(rx.got.size() == 1 && rx.got[0] == "901:tcp", "reliable frame delivered");
 
-    // 反向一帧 + 双向 ack 出队收尾。
+    // Reverse one frame + bidirectional acks draining to close out.
     TEST_ASSERT(b.send(901, std::vector<std::uint8_t>{'o', 'k'}, SendClass::kReliable) ==
                 SendCode::kAccepted, "reverse send accepted");
     for (int i = 0; i < 50; ++i) {
@@ -1184,7 +1225,7 @@ bool test_tcp_link_pair_e2e() {
     return true;
 }
 
-// ---- 增量 5：Link 管理器（具名端点 / 指数退避 / 编队事件联动）----
+// ---- Increment 5: Link manager (named endpoints / exponential backoff / fleet event coupling) ----
 
 bool test_manager_backoff_schedule() {
     std::uint16_t dead_port = 0;
@@ -1204,8 +1245,9 @@ bool test_manager_backoff_schedule() {
     ep.port = dead_port;
     TEST_ASSERT(mgr.add_endpoint(ep), "endpoint added");
 
-    // 拨号失败退避序列：间隔 initial×2^n 封顶（100/200/400/400…）。
-    // 观测口 = 拨号时刻（10ms 步进泵，误差 ≤ 步长 + 拒连落定时延）。
+    // Failed-dial backoff sequence: intervals are initial×2^n capped
+    // (100/200/400/400…). Observation point = the dial instant (10ms stepping
+    // pump; error ≤ step size + refusal-settling latency).
     std::uint64_t t = 1000;
     mgr.pump(t);  // attempt 1
     TEST_ASSERT(mgr.dial_attempts("game") == 1, "first dial");
@@ -1233,7 +1275,7 @@ bool test_manager_fleet_gate() {
     }
     LinkManagerConfig mc;
     mc.self_name = "auth";
-    mc.backoff_initial_ms = 1000;  // 退避窗口大于整个停拨观测段——闸外无次因
+    mc.backoff_initial_ms = 1000;  // backoff window exceeds the whole observation span — the gate is the only dial-governing factor
     mc.backoff_max_ms = 2000;
     LinkManager mgr(mc);
     EndpointConfig ep;
@@ -1245,18 +1287,19 @@ bool test_manager_fleet_gate() {
     std::uint64_t t = 1000;
     mgr.pump(t);
     for (int i = 0; i < 30; ++i) {
-        mgr.pump(t += 10);  // attempt 1 失败落定（回环即时拒连）
+        mgr.pump(t += 10);  // attempt 1 settles as failed (loopback refuses instantly)
     }
     TEST_ASSERT(mgr.dial_attempts("game") == 1, "attempted once");
 
-    // 死亡通知：越过原退避时点的时距里不拨（死了的进程不拨）。
+    // Fleet-down notice: no dialing during a span that crosses the original
+    // backoff moment (do not dial a dead process).
     mgr.notify_fleet_down("game", t);
     for (int i = 0; i < 40; ++i) {
         mgr.pump(t += 100);
     }
     TEST_ASSERT(mgr.dial_attempts("game") == 1, "no dial while fleet down");
 
-    // 复活通知：退避复位 + 立即重拨。
+    // Fleet-up notice: backoff reset + immediate redial.
     mgr.notify_fleet_up("game", t);
     mgr.pump(t + 1);
     TEST_ASSERT(mgr.dial_attempts("game") == 2, "immediate dial on fleet up");
@@ -1264,8 +1307,9 @@ bool test_manager_fleet_gate() {
 }
 
 bool test_manager_pair_e2e() {
-    // 双管理器对拨：passive("game") 监听，active("auth") 拨号——真实 TCP
-    // 全链路握手 + 双向 reliable，事件面齐全。
+    // Two managers dialing each other: passive("game") listens while
+    // active("auth") dials — full-chain real-TCP handshake + bidirectional
+    // reliable, with the full event surface.
     RouteTable table = make_dispatch_table();
     LinkManagerConfig mca;
     mca.self_name = "auth";
@@ -1281,7 +1325,7 @@ bool test_manager_pair_e2e() {
     mgr_b.on_up([&](const std::string&) { ++b_ups; });
 
     EndpointConfig pa;
-    pa.name = "auth";  // passive 侧登记对端名（监听套接字用）
+    pa.name = "auth";  // the passive side registers the peer name (for the listening socket)
     pa.host = "127.0.0.1";
     pa.role = EndpointRole::kPassive;
     TEST_ASSERT(mgr_b.add_endpoint(pa), "passive endpoint bound");
@@ -1294,7 +1338,7 @@ bool test_manager_pair_e2e() {
     TEST_ASSERT(mgr_a.add_endpoint(aa), "active endpoint added");
 
     InterServerLink* la = mgr_a.link("game");
-    InterServerLink* lb = nullptr;  // passive fan-out：上线时由 listener 缀取
+    InterServerLink* lb = nullptr;  // passive fan-out: attached by the listener when it comes up
     TEST_ASSERT(la != nullptr, "active link exposed");
     RxLog rx, rx_a;
     mgr_b.set_peer_listener([&](InterServerLink& peer) {
@@ -1307,7 +1351,8 @@ bool test_manager_pair_e2e() {
     la->dispatcher().allow_domain("internal");
     la->dispatcher().set_handler(901, rx_a.handler());
 
-    // 泵到握手完成（TCP 拨号 + accept + hello 交换，数百拍预算）。
+    // Pump until the handshake completes (TCP dial + accept + hello exchange;
+    // a few hundred beats of budget).
     std::uint64_t t = 1000;
     for (int i = 0; i < 500; ++i) {
         t += 5;
@@ -1324,7 +1369,7 @@ bool test_manager_pair_e2e() {
     TEST_ASSERT(mgr_b.peer_count("auth") == 1, "peer in register");
     TEST_ASSERT(a_ups == 1 && b_ups == 1, "manager events fired");
 
-    // 双向 reliable 各一帧 + 双向 ack 出队。
+    // One reliable frame each direction + bidirectional acks draining.
     TEST_ASSERT(la->send(901, std::vector<std::uint8_t>{'a'}, SendClass::kReliable) ==
                     SendCode::kAccepted,
                 "a send");
@@ -1349,18 +1394,20 @@ bool test_manager_pair_e2e() {
 }
 
 bool test_manager_compat_window() {
-    // 管理器窗口转发：LinkManagerConfig.compat_route_versions 逐链下发
-    // （active 与 passive fan-out 同源）——滚动发布期新代 manager 与旧代
-    // manager 互拨成链，peer 按对端代次入册。
+    // Manager window forwarding: LinkManagerConfig.compat_route_versions is
+    // handed down per link (active and passive fan-out share the source) —
+    // during a rolling release a new-generation manager and a legacy manager
+    // dial each other into a link, and the peer is registered by its
+    // generation.
     RouteTable table = make_dispatch_table();
     LinkManagerConfig mca;
     mca.self_name = "auth";
     mca.route_version = 8;
-    mca.compat_route_versions = {7};  // 新代进程开窗
+    mca.compat_route_versions = {7};  // new-generation process opens a window
     LinkManagerConfig mcb = mca;
     mcb.self_name = "game";
     mcb.route_version = 7;
-    mcb.compat_route_versions = {8};  // 旧代进程开窗
+    mcb.compat_route_versions = {8};  // legacy-generation process opens a window
     LinkManager mgr_a(mca), mgr_b(mcb);
 
     EndpointConfig pb;
@@ -1403,10 +1450,12 @@ bool test_manager_compat_window() {
 }
 
 bool test_manager_fanout_two_peers() {
-    // passive fan-out（L4 collector 形态）：一个 passive 端点收两个 active
-    // 对端（不同自报名）——各自成链、独立分发（按对端归账）；其一重拨 =
-    // 同名替换旧链（listener 复挂、down 出账）；握手期坏链 = staging 丢弃
-    // + handshake_failures 计数显形。端点名 ≠ 对端名的解析差异一并覆盖。
+    // Passive fan-out (L4 collector form): one passive endpoint takes two
+    // active peers (different self-reported names) — each forms its own link
+    // with independent dispatch (accounted per peer); one redials = replaces
+    // the old link under the same name (listener re-attaches, down accounted);
+    // a bad link during handshake = staging drop + visible handshake_failures
+    // count. The endpoint-name ≠ peer-name resolution difference is covered too.
     RouteTable table = make_dispatch_table();
 
     LinkManagerConfig mp;
@@ -1421,7 +1470,7 @@ bool test_manager_fanout_two_peers() {
     LinkManager m_a(ma), m_b(mb);
 
     EndpointConfig pp;
-    pp.name = "apps";  // 本端监听键（≠ 对端自报名，解析面按对端名直查）
+    pp.name = "apps";  // local listening key (≠ peer self-reported name; resolution looks up peer names directly)
     pp.host = "127.0.0.1";
     pp.role = EndpointRole::kPassive;
     TEST_ASSERT(mpassive.add_endpoint(pp), "passive endpoint bound");
@@ -1438,7 +1487,7 @@ bool test_manager_fanout_two_peers() {
     std::vector<std::string> down_names;
     InterServerLink* p_a = nullptr;
     InterServerLink* p_b = nullptr;
-    int a_installs = 0;  // 重连替换计数（指针同一性不可判新旧——堆址可复用）
+    int a_installs = 0;  // reconnect replacement count (pointer identity cannot tell old from new — heap addresses get reused)
     RxLog rx_a, rx_b;
     mpassive.on_up([&](const std::string& n) { up_names.push_back(n); });
     mpassive.on_down([&](const std::string& n, LinkDownReason) { down_names.push_back(n); });
@@ -1477,7 +1526,7 @@ bool test_manager_fanout_two_peers() {
                 "endpoint name ambiguous at fan-out > 1");
     TEST_ASSERT(m_a.link("collector") != nullptr, "active side resolution unchanged");
 
-    // 双向独立分发：各自 reliable 一帧，按对端归账。
+    // Independent dispatch in both directions: one reliable frame each, accounted per peer.
     TEST_ASSERT(m_a.link("collector")
                         ->send(901, std::vector<std::uint8_t>{'a'}, SendClass::kReliable) ==
                     SendCode::kAccepted,
@@ -1499,7 +1548,8 @@ bool test_manager_fanout_two_peers() {
     TEST_ASSERT(rx_a.got.size() == 1 && rx_a.got[0] == "901:a", "app_a delivered to own log");
     TEST_ASSERT(rx_b.got.size() == 1 && rx_b.got[0] == "901:b", "app_b delivered to own log");
 
-    // 重拨替换：A 端主动断——passive 侧 down 出账，重连后新链重过装配。
+    // Replacement on redial: side A disconnects on purpose — the passive side
+    // accounts the down event, and the new link is assembled again on reconnect.
     m_a.link("collector")->close();
     for (int i = 0; i < 800; ++i) {
         t += 5;
@@ -1518,8 +1568,9 @@ bool test_manager_fanout_two_peers() {
                 "retired link down by peer name");
     TEST_ASSERT(up_names.size() == 3, "reconnect re-fired listener path");
 
-    // 握手期坏链：合法帧壳 + 载荷尾校验破坏 → fatal（协议级，非重同步可
-    // 容）→ staging 丢弃 + 计数显形（不出 up/down 账）。
+    // Bad link during handshake: a valid frame shell with a corrupted payload
+    // tail checksum → fatal (protocol level, not resync-tolerable) → staging
+    // drop + visible count (no up/down accounting).
     const std::size_t downs_before = down_names.size();
     {
         TcpConnector junk;
@@ -1533,14 +1584,14 @@ bool test_manager_fanout_two_peers() {
         auto transport = junk.take_transport();
         std::vector<std::uint8_t> bad_frame;
         append_frame(bad_frame, 1, 0, std::vector<std::uint8_t>{'x'});
-        bad_frame.back() ^= 0xFF;  // 尾校验破坏 → fatal
+        bad_frame.back() ^= 0xFF;  // corrupt the tail checksum → fatal
         TEST_ASSERT(transport->write(bad_frame.data(), bad_frame.size()) ==
                         static_cast<int>(bad_frame.size()),
                     "corrupt frame written");
         for (int i = 0; i < 50 && mpassive.handshake_failures("apps") == 0; ++i) {
             t += 5;
             mpassive.pump(t);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));  // 裸自旋在 macOS 上快过 accept 队列交付
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));  // a bare spin outruns accept-queue delivery on macOS
         }
     }
     TEST_ASSERT(mpassive.handshake_failures("apps") == 1, "handshake failure counted");
@@ -1550,10 +1601,12 @@ bool test_manager_fanout_two_peers() {
 }
 
 bool test_manager_fanout_same_endpoint_name() {
-    // 端点名与对端自报名同链路名（world M1 面：端点 "gateway"，对端
-    // gateway + fleetctl 同拨）：link("gateway") 须按名精确消歧回 gateway
-    // 链，不得因多 peer 落「端点名歧义拒答」吞掉全部按名回执（P4 排空批
-    // 回归——world 929/939 回执经此路径）。
+    // Endpoint name and peer self-reported name coincide with a link name
+    // (world M1 face: endpoint "gateway", peers gateway + fleetctl dialing the
+    // same endpoint): link("gateway") must disambiguate by name exactly to the
+    // gateway link, and must not swallow all name-based receipts behind an
+    // "endpoint name ambiguous" refusal (P4 drain-batch regression — world
+    // 929/939 receipts travel this path).
     RouteTable table = make_dispatch_table();
 
     LinkManagerConfig mp;
@@ -1568,7 +1621,7 @@ bool test_manager_fanout_same_endpoint_name() {
     LinkManager m_gw(ma), m_ops(mb);
 
     EndpointConfig pp;
-    pp.name = "gateway";  // 端点名 = 其一対端自报名（world M1 面形态）
+    pp.name = "gateway";  // endpoint name = one peer's self-reported name (world M1 face form)
     pp.host = "127.0.0.1";
     pp.role = EndpointRole::kPassive;
     TEST_ASSERT(mpassive.add_endpoint(pp), "passive endpoint bound");
@@ -1584,8 +1637,9 @@ bool test_manager_fanout_same_endpoint_name() {
     InterServerLink* p_gw = nullptr;
     InterServerLink* p_ops = nullptr;
     RxLog rx_gw;
-    // gateway 侧分发面（active 端点链路自己的 dispatcher——world→gateway
-    // 回执的收面；route 表 + 白名单 + 901 收账）
+    // Gateway-side dispatch face (the active endpoint link's own dispatcher —
+    // the receiving face for world→gateway receipts; route table + whitelist +
+    // 901 accounting)
     {
         auto& d = m_gw.link("world")->dispatcher();
         d.set_route_table(&table);
@@ -1618,7 +1672,8 @@ bool test_manager_fanout_same_endpoint_name() {
                 "endpoint-name lookup disambiguated by handshake name");
     TEST_ASSERT(mpassive.link("fleetctl") == p_ops, "peer-name lookup hits directly");
 
-    // 按端点名回执路径真打通：world→gateway reliable 一帧送达 gateway 链。
+    // The name-based reply path really works: one world→gateway reliable frame
+    // reaches the gateway link.
     TEST_ASSERT(mpassive.link("gateway")
                         ->send(901, std::vector<std::uint8_t>{'g'}, SendClass::kReliable) ==
                     SendCode::kAccepted,

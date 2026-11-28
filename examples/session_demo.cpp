@@ -1,8 +1,8 @@
 /**
  * @file session_demo.cpp
- * @brief 会话管理示例
+ * @brief Session management demo
  *
- * 演示如何使用 SessionManager 管理网络连接
+ * Shows how to use SessionManager to manage network connections
  */
 
 #include <iostream>
@@ -18,7 +18,7 @@
 namespace apollo {
 namespace utils {
 
-/// 简单的 ID 池实现
+/// Simple ID pool implementation
 class IdPool {
 public:
     IdPool(uint32_t minId, uint32_t maxId)
@@ -32,7 +32,7 @@ public:
     }
 
     void release(uint32_t id) {
-        // 简化实现，不实际回收
+        // Simplified: does not actually recycle IDs
     }
 
 private:
@@ -47,7 +47,7 @@ namespace net {
 
 using utils::IdPool;
 
-/// 会话状态
+/// Session state
 enum class SessionState : uint8_t {
     Disconnected = 0,
     Connecting = 1,
@@ -56,7 +56,7 @@ enum class SessionState : uint8_t {
     Closing = 4
 };
 
-/// 会话事件
+/// Session events
 enum class SessionEvent : uint8_t {
     Connected = 1,
     Disconnected = 2,
@@ -67,7 +67,7 @@ enum class SessionEvent : uint8_t {
     Authenticated = 7
 };
 
-/// 会话信息
+/// Session information
 struct SessionInfo {
     uint64_t sessionId;
     uint64_t playerId;
@@ -89,7 +89,7 @@ struct SessionInfo {
         , recvPackets(0), sentPackets(0) {}
 };
 
-/// 会话监听器
+/// Session listener
 class ISessionListener {
 public:
     virtual ~ISessionListener() = default;
@@ -97,7 +97,7 @@ public:
                         const void* data = nullptr, size_t length = 0) {}
 };
 
-/// 连接接口
+/// Connection interface
 class IConnection {
 public:
     virtual ~IConnection() = default;
@@ -109,7 +109,7 @@ public:
     virtual uint16_t getRemotePort() const = 0;
 };
 
-/// 模拟连接
+/// Mock connection
 class MockConnection : public IConnection {
 public:
     MockConnection(const std::string& addr, uint16_t port)
@@ -124,7 +124,7 @@ public:
     }
     int receive(void* buffer, size_t size) override {
         if (!connected_) return -1;
-        // 模拟没有数据
+        // Simulate having no data available
         return 0;
     }
     void close() override { connected_ = false; }
@@ -142,7 +142,7 @@ private:
     uint32_t sentPackets_ = 0;
 };
 
-/// 会话接口
+/// Session interface
 class ISession {
 public:
     virtual ~ISession() = default;
@@ -155,7 +155,7 @@ public:
     virtual const SessionInfo& getInfo() const = 0;
 };
 
-/// 会话实现
+/// Session implementation
 class Session : public ISession {
 public:
     Session(uint64_t sessionId, std::unique_ptr<IConnection> connection,
@@ -220,7 +220,7 @@ private:
     SessionInfo info_;
 };
 
-/// 会话管理器
+/// Session manager
 class SessionManager : public ISessionListener {
 public:
     static SessionManager& instance() {
@@ -284,7 +284,7 @@ public:
         auto it = sessions_.find(sessionId);
         if (it == sessions_.end()) return;
 
-        // 移除玩家映射
+        // Remove the player mapping
         uint64_t playerId = it->second->getPlayerId();
         if (playerId != 0) {
             playerIdToSessionId_.erase(playerId);
@@ -348,7 +348,7 @@ public:
 
     void setListener(ISessionListener* listener) { listener_ = listener; }
 
-    // ISessionListener 实现
+    // ISessionListener implementation
     void onEvent(SessionEvent event, uint64_t sessionId,
                 const void* data, size_t length) override {
         if (listener_) {
@@ -380,7 +380,7 @@ private:
 } // namespace apollo
 
 //==============================================================================
-// 会话事件监听器
+// Session event listener
 //==============================================================================
 
 class GameSessionListener : public apollo::net::ISessionListener {
@@ -408,7 +408,7 @@ public:
 };
 
 //==============================================================================
-// 示例场景
+// Example scenarios
 //==============================================================================
 
 void example1_CreateSessions() {
@@ -420,7 +420,7 @@ void example1_CreateSessions() {
     GameSessionListener listener;
     manager.setListener(&listener);
 
-    // 创建多个会话（模拟玩家连接）
+    // Create several sessions (simulating player connections)
     for (int i = 0; i < 5; ++i) {
         auto addr = "192.168.1." + std::to_string(100 + i);
         auto connection = std::make_unique<apollo::net::MockConnection>(addr, 12345);
@@ -474,7 +474,7 @@ void example4_BroadcastMessage() {
 
     std::cout << "  Broadcast sent to " << sent << " sessions" << std::endl;
 
-    // 查看统计
+    // Inspect statistics
     auto ids = manager.getAllSessionIds();
     for (auto id : ids) {
         auto* session = manager.getSession(id);
@@ -514,7 +514,7 @@ void example6_Cleanup() {
 }
 
 //==============================================================================
-// 主程序
+// Main program
 //==============================================================================
 
 int main() {

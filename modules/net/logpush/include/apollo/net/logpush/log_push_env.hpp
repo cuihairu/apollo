@@ -1,13 +1,18 @@
 #pragma once
 
-// APOLLO_LOG_PUSH_ADDR 环境接线面（L4 批③：app main 一处调用全接）。
+// APOLLO_LOG_PUSH_ADDR environment wiring surface (L4 batch 3: one call from
+// app main wires everything up).
 //
-// 语义（logging.md §5）：变量未设/空 = push 关（v1 单出口不变）；坏值或
-// 装配失败 = 降级本地-only（本地结构化文件恒为真相源，收集永不构成运行
-// 依赖）。返回非空 = config.pushSink 可绑；句柄由 pushSink 捕获持有
-// （进程期存活），返回值仅供判空与提前接线。
+// Semantics (logging.md §5): variable unset/empty = push off (the v1 single
+// outlet is unchanged); bad value or assembly failure = degrade to local-only
+// (the local structured file is always the source of truth; collection never
+// constitutes a runtime dependency). A non-null return means config.pushSink
+// can be bound; the handle is held by the pushSink capture (alive for the
+// process lifetime), and the return value is only used for null checks and
+// early wiring.
 //
-// Windows：link TCP 底座不进本批（POSIX only）——恒 nullptr，调用面无 #if。
+// Windows: the link TCP base is not part of this batch (POSIX only) — always
+// nullptr, no #if at call sites.
 
 #include <cstdlib>
 #include <memory>
@@ -21,7 +26,8 @@
 
 namespace apollo::net::logpush {
 
-// "host:port" 解析（host = IPv4 字面量/主机名；IPv6 字面量不在 dev 面）
+// "host:port" parsing (host = IPv4 literal or hostname; IPv6 literals are out
+// of scope for the dev surface)
 inline bool parse_host_port(const char* addr, std::string& host,
                             std::uint16_t& port) {
     const std::string s(addr);
@@ -48,8 +54,9 @@ inline bool parse_host_port(const char* addr, std::string& host,
     return true;
 }
 
-// 环境装配：APOLLO_LOG_PUSH_ADDR（host:port）非空 → 起 LogPushClient
-// （路由表 = 构建期契约路径）。未设/坏值/装配失败 = nullptr（关/降级）。
+// Environment assembly: a non-empty APOLLO_LOG_PUSH_ADDR (host:port) starts a
+// LogPushClient (route table = build-time contract path). Unset/bad value/
+// assembly failure = nullptr (off / degraded).
 inline std::shared_ptr<LogPushClient> make_log_push_from_env(
     std::string self_name) {
 #if defined(_WIN32)
@@ -72,7 +79,7 @@ inline std::shared_ptr<LogPushClient> make_log_push_from_env(
     config.self_name = std::move(self_name);
     auto client = std::make_shared<LogPushClient>(std::move(config));
     if (!client->start()) {
-        return nullptr;  // 路由表缺失/坏 = 降级本地-only
+        return nullptr;  // Missing/bad route table = degrade to local-only
     }
     return client;
 #endif

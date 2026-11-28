@@ -1,4 +1,4 @@
-// 按 id 分发器实现（net M1 内核 · 增量 2）。
+// By-id dispatcher implementation (net M1 core, increment 2).
 
 #include "apollo/net/link/dispatcher.hpp"
 
@@ -9,7 +9,8 @@ namespace apollo::net::link {
 DispatchResult Dispatcher::dispatch(std::uint16_t id, const std::uint8_t* data,
                                     std::size_t size) {
     if (table_ == nullptr) {
-        // 未装配路由表 = 未完成装配：按未知 id 拒（不猜）。
+        // No route table installed = assembly incomplete: reject as an unknown
+        // id (no guessing).
         ++stats_.unknown_id;
         return DispatchResult::kUnknownId;
     }
@@ -27,9 +28,13 @@ DispatchResult Dispatcher::dispatch(std::uint16_t id, const std::uint8_t* data,
         try {
             it->second(id, data, size);
         } catch (const std::exception&) {
-            // 错误是数据不是控制流（正确性内核纪律）：handler 抛异常（坏 JSON/
-            // 残帧——audit P1#11 原裸调 handler 无捕获，客户端残帧炸进程）不
-            // 冒泡到传输层，帧按异常拒收计数，由调用方（link 收线）统计落地。
+            // Errors are data, not control flow (the correctness-core
+            // discipline): a handler exception (bad JSON / truncated frame —
+            // audit P1#11: the original bare handler call had no catch, so a
+            // client's truncated frame could take down the process) must not
+            // bubble up to the transport layer. The frame is counted as
+            // rejected-by-exception and the statistics land with the caller
+            // (the link receive path).
             ++stats_.handler_error;
             return DispatchResult::kHandlerError;
         }

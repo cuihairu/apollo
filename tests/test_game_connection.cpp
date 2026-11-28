@@ -1,16 +1,16 @@
-// GameConnection 门面测试（net-abstraction.md §2/§3/§4 L2+L3）。
+// GameConnection facade tests (net-abstraction.md §2/§3/§4 L2+L3).
 //
-// 覆盖：
-//   - 会话状态映射（kHandshaking→kActive→kClosed；kResuming 恢复窗口）
-//   - 四通道队列（§4.1）：movement 只发最新 / attributes trim 分级 /
-//     events 满拒 / control 独立预算
-//   - 三返回码（§2）：kAccepted / kTrimmedLow / kBackPressured
-//   - 场景线程投递（§3 线程模型）：pump 只入队，drain_inbound 执行
-//   - Resuming（§2/§3）：missing_seq 范围 / TTL 过期 / 对端重启不恢复
-//   - 背压（§4.2）：环水位 ok/soft/hard/cut 行为表
-//   - 断连
+// Coverage:
+//   - Session state mapping (kHandshaking→kActive→kClosed; kResuming recovery window)
+//   - Four-channel queues (§4.1): movement latest-value-only / attributes tiered trim /
+//     events reject when full / control independent budget
+//   - Three return codes (§2): kAccepted / kTrimmedLow / kBackPressured
+//   - Scene-thread dispatch (§3 threading model): pump only enqueues; drain_inbound executes
+//   - Resuming (§2/§3): missing_seq range / TTL expiry / no recovery after peer restart
+//   - Backpressure (§4.2): ring watermark behavior table for ok/soft/hard/cut
+//   - Disconnect
 //
-// 用 loopback 传输对：A 发 B 收，验证门面会话语义。
+// Use a loopback transport pair: A sends, B receives, to verify the facade session semantics.
 
 #include <cstdint>
 #include <memory>
@@ -53,7 +53,7 @@ RouteTable make_table() {
     return t;
 }
 
-// 收端记录器（handler 由 owning 线程 drain_inbound() 执行）
+// Receiver recorder (handlers are executed by the owning thread in drain_inbound())
 struct RxLog {
     std::vector<std::string> got;
     Dispatcher::Handler handler() {
@@ -64,7 +64,7 @@ struct RxLog {
     }
 };
 
-// 握手完成 + 双泵
+// Complete the handshake and pump both sides
 bool up_both(GameConnection& a, GameConnection& b, std::uint64_t start) {
     for (std::uint64_t t = start; t < start + 200; t += 10) {
         a.pump(t);
@@ -73,7 +73,7 @@ bool up_both(GameConnection& a, GameConnection& b, std::uint64_t start) {
     return a.state() == SessionState::kActive && b.state() == SessionState::kActive;
 }
 
-// 双泵 N 轮 + 双端投递（场景线程投递语义：handler 在 drain 中执行）
+// Pump both sides N rounds and dispatch on both ends (scene-thread dispatch semantics: handlers run in drain)
 void pump_rounds(GameConnection& a, GameConnection& b, std::uint64_t start, int rounds) {
     for (int i = 0; i < rounds; ++i) {
         a.pump(start + i);
@@ -85,7 +85,7 @@ void pump_rounds(GameConnection& a, GameConnection& b, std::uint64_t start, int 
 
 }  // namespace
 
-// ── 会话状态 ──────────────────────────────────────────────
+// ── Session state ──────────────────────────────────────────────
 
 TEST(GameConnection, InitialStateClosed) {
     GameConnection a(make_config("a", 1));
@@ -120,7 +120,7 @@ TEST(GameConnection, CloseTransitionsToClosed) {
     EXPECT_EQ(a.state(), SessionState::kClosed);
 }
 
-// ── 发送与订阅 ────────────────────────────────────────────
+// ── Send and subscribe ────────────────────────────────────────────
 
 TEST(GameConnection, SendReliableDispatchesToSubscriber) {
     auto table = make_table();
@@ -179,7 +179,7 @@ TEST(GameConnection, DomainGateRejectsForbidden) {
     GameConnection b(make_config("b", 1));
     a.set_route_table(&table);
     b.set_route_table(&table);
-    // b 只允许 internal 域；901 在 internal，但若发 client 域 id 应拒
+    // b only allows the internal domain; 901 is internal, but a client-domain id must be rejected
     b.allow_domain("internal");
 
     RxLog rx;
@@ -190,16 +190,16 @@ TEST(GameConnection, DomainGateRejectsForbidden) {
     EXPECT_TRUE(up_both(a, b, 1100));
 
     const std::vector<std::uint8_t> body = {'x'};
-    // 901 是 internal 域 → 通过
+    // 901 is in the internal domain → accepted
     a.send(901, body, Channel::kAttributes, Priority::kNormal);
     pump_rounds(a, b, 2000, 3);
     EXPECT_EQ(rx.got.size(), 1u);
 
-    // 5 是 client 域 id（表里有 client 域定义但 b 只允许 internal）
+    // 5 is a client-domain id (the table defines a client domain, but b allows only internal)
     a.send(5, body, Channel::kAttributes, Priority::kNormal);
     pump_rounds(a, b, 3000, 3);
-    EXPECT_EQ(rx.got.size(), 1u);  // 未新增
-    EXPECT_EQ(b.stats().dispatch_rejected, 1u);  // 域越权在收端计数
+    EXPECT_EQ(rx.got.size(), 1u);  // No new entry
+    EXPECT_EQ(b.stats().dispatch_rejected, 1u);  // Domain overreach is counted on the receiving side
 }
 
 TEST(GameConnection, SendPointerOverload) {
@@ -227,10 +227,10 @@ TEST(GameConnection, SendPointerOverload) {
     EXPECT_EQ(rx.got[0], "901:point");
 }
 
-// ── 断连排队与重连续发 ────────────────────────────────────
+// ── Disconnect queueing and resend on reconnect ────────────────────────────────────
 
-// 未挂传输（kIdle）：四通道均受理入环；movement 留环（链路拒易弃），
-// attributes 转入链路可靠队列（断连排队）；重连后一并送达。
+// No transport attached (kIdle): all four channels are accepted into the ring; movement stays in the ring (the link may reject and drop it),
+// attributes move to the link reliable queue (disconnect queueing); they are delivered after reconnection.
 TEST(GameConnection, SendQueuedAtIdleFlushesAfterUp) {
     auto table = make_table();
     GameConnection a(make_config("a", 1));
@@ -248,8 +248,8 @@ TEST(GameConnection, SendQueuedAtIdleFlushesAfterUp) {
               SendCode::kAccepted);
     EXPECT_EQ(a.send(902, body, Channel::kMovement, Priority::kNormal),
               SendCode::kAccepted);
-    a.pump(100);  // kIdle → false，但环/队列保持
-    // attributes 已转入链路可靠队列（断连排队）；movement 留环
+    a.pump(100);  // kIdle → false, but the ring/queue is retained
+    // attributes have moved to the link reliable queue (disconnect queueing); movement stays in the ring
     EXPECT_EQ(a.channel_bytes(Channel::kAttributes), 0u);
     EXPECT_GT(a.channel_bytes(Channel::kMovement), 0u);
     EXPECT_EQ(a.link().reliable_pending(), 1u);
@@ -265,9 +265,9 @@ TEST(GameConnection, SendQueuedAtIdleFlushesAfterUp) {
     EXPECT_EQ(rx.got[1], "902:x");
 }
 
-// ── 四通道队列（§4.1） ────────────────────────────────────
+// ── Four-channel queues (§4.1) ────────────────────────────────────
 
-// movement 同 id 只发最新：覆盖队内未发送旧帧，最新值必达。
+// movement sends only the latest value per id: unsent older frames are overwritten, so the newest value always arrives.
 TEST(GameConnection, MovementLatestWins) {
     auto table = make_table();
     auto [ep_a, ep_b] = make_loopback_pair();
@@ -286,7 +286,7 @@ TEST(GameConnection, MovementLatestWins) {
 
     const std::vector<std::uint8_t> v1 = {'v', '1'};
     const std::vector<std::uint8_t> v2 = {'v', '2'};
-    // 两次发送之间不泵：同 id 旧帧在环内被覆盖
+    // No pumping between the two sends: the older frame with the same id is overwritten in the ring
     EXPECT_EQ(a.send(902, v1, Channel::kMovement, Priority::kNormal),
               SendCode::kAccepted);
     EXPECT_EQ(a.send(902, v2, Channel::kMovement, Priority::kNormal),
@@ -298,11 +298,11 @@ TEST(GameConnection, MovementLatestWins) {
     EXPECT_EQ(rx.got[0], "902:v2");
 }
 
-// attributes 环满腾位：丢最旧 LOW 帧，返回 kTrimmedLow，计数上报。
+// attributes ring frees space when full: drops the oldest LOW frame, returns kTrimmedLow, and reports the count.
 TEST(GameConnection, AttributesTrimLowReturnsTrimmed) {
     auto table = make_table();
     SessionConfig sc;
-    sc.attributes_capacity_bytes = 120;  // 5 帧（24B/帧）
+    sc.attributes_capacity_bytes = 120;  // 5 frames (24B each)
     auto [ep_a, ep_b] = make_loopback_pair();
     GameConnection a(make_config("a", 1), sc);
     GameConnection b(make_config("b", 1));
@@ -327,23 +327,23 @@ TEST(GameConnection, AttributesTrimLowReturnsTrimmed) {
               SendCode::kAccepted);
     EXPECT_EQ(a.send(901, small, Channel::kAttributes, Priority::kLow),
               SendCode::kAccepted);
-    // 96 + 62 > 120 → 连丢两个 LOW 腾位
+    // 96 + 62 > 120 → two LOW frames are dropped in a row to free space
     EXPECT_EQ(a.send(901, big, Channel::kAttributes, Priority::kLow),
               SendCode::kTrimmedLow);
     EXPECT_EQ(a.session_stats().trimmed_low_dropped, 2u);
 
     pump_rounds(a, b, 2000, 3);
     ASSERT_EQ(rx.got.size(), 3u);
-    EXPECT_EQ(rx.got[0], "901:n");    // 两个 NORM 保全
+    EXPECT_EQ(rx.got[0], "901:n");    // Both NORM frames are preserved
     EXPECT_EQ(rx.got[1], "901:n");
     EXPECT_EQ(rx.got[2], "901:" + std::string(40, 'B'));
 }
 
-// attributes 水位分级（§4.2）：hard 起 NORM 拒收、HIGH 放行；cut 全冻结。
+// attributes watermark tiers (§4.2): from hard onward NORM is rejected and HIGH passes; cut freezes everything.
 TEST(GameConnection, AttributesHardRejectsNormalAdmitsHigh) {
     auto table = make_table();
     SessionConfig sc;
-    sc.attributes_capacity_bytes = 96;  // 4 帧（24B/帧）
+    sc.attributes_capacity_bytes = 96;  // 4 frames (24B each)
     auto [ep_a, ep_b] = make_loopback_pair();
     GameConnection a(make_config("a", 1), sc);
     GameConnection b(make_config("b", 1));
@@ -360,24 +360,24 @@ TEST(GameConnection, AttributesHardRejectsNormalAdmitsHigh) {
 
     const std::vector<std::uint8_t> body = {'x', 'x'};
     SendCode rc = SendCode::kAccepted;
-    for (int i = 0; i < 3; ++i) {  // 0/24/48 占用 → ok/ok/soft，均受理
+    for (int i = 0; i < 3; ++i) {  // 0/24/48 occupied → ok/ok/soft, all accepted
         rc = a.send(901, body, Channel::kAttributes, Priority::kNormal);
         EXPECT_EQ(rc, SendCode::kAccepted);
     }
     EXPECT_EQ(a.send(901, body, Channel::kAttributes, Priority::kNormal),
-              SendCode::kBackPressured);  // 72/96 = hard → NORM 拒
+              SendCode::kBackPressured);  // 72/96 = hard → NORM rejected
     EXPECT_EQ(a.send(901, body, Channel::kAttributes, Priority::kHigh),
-              SendCode::kAccepted);       // hard 放行 HIGH → 96（cut）
+              SendCode::kAccepted);       // hard lets HIGH through → 96 (cut)
     EXPECT_EQ(a.send(901, body, Channel::kAttributes, Priority::kNormal),
-              SendCode::kBackPressured);  // cut 冻结
+              SendCode::kBackPressured);  // cut freezes everything
     EXPECT_EQ(a.channel_bytes(Channel::kAttributes), 96u);
 }
 
-// events（可靠不丢）：环满即拒；cut 冻结——无 trim 资格。
+// events (reliable, never dropped): reject when the ring is full; cut freezes it — not eligible for trimming.
 TEST(GameConnection, EventsRejectOnOverflow) {
     auto table = make_table();
     SessionConfig sc;
-    sc.events_capacity_bytes = 40;  // 1 帧
+    sc.events_capacity_bytes = 40;  // 1 frame
     auto [ep_a, ep_b] = make_loopback_pair();
     GameConnection a(make_config("a", 1), sc);
     GameConnection b(make_config("b", 1));
@@ -396,20 +396,20 @@ TEST(GameConnection, EventsRejectOnOverflow) {
     EXPECT_EQ(a.send(902, body, Channel::kEvents, Priority::kHigh),
               SendCode::kAccepted);
     EXPECT_EQ(a.send(902, body, Channel::kEvents, Priority::kHigh),
-              SendCode::kBackPressured);  // 满即拒（不 trim）
+              SendCode::kBackPressured);  // Reject when full (no trimming)
     pump_rounds(a, b, 2000, 3);
     ASSERT_EQ(rx.got.size(), 1u);
-    // 排空后恢复受理
+    // Acceptance resumes after draining
     EXPECT_EQ(a.send(902, body, Channel::kEvents, Priority::kHigh),
               SendCode::kAccepted);
 }
 
-// control 独立小预算：预算内放行、满即拒；attributes cut 时仍可用。
+// control has its own small budget: pass within budget, reject when full; still usable when attributes is cut.
 TEST(GameConnection, ControlOwnBudgetAndNeverFrozen) {
     auto table = make_table();
     SessionConfig sc;
-    sc.attributes_capacity_bytes = 96;  // 4 帧
-    sc.control_capacity_bytes = 40;     // 1 帧
+    sc.attributes_capacity_bytes = 96;  // 4 frames
+    sc.control_capacity_bytes = 40;     // 1 frame
     auto [ep_a, ep_b] = make_loopback_pair();
     GameConnection a(make_config("a", 1), sc);
     GameConnection b(make_config("b", 1));
@@ -426,7 +426,7 @@ TEST(GameConnection, ControlOwnBudgetAndNeverFrozen) {
     EXPECT_TRUE(up_both(a, b, 1100));
 
     const std::vector<std::uint8_t> body = {'c'};
-    // attributes 打满至 cut
+    // Fill attributes up to cut
     for (int i = 0; i < 4; ++i) {
         const std::vector<std::uint8_t> pad(2, 'x');
         EXPECT_EQ(a.send(901, pad, Channel::kAttributes, Priority::kHigh),
@@ -434,16 +434,16 @@ TEST(GameConnection, ControlOwnBudgetAndNeverFrozen) {
     }
     EXPECT_EQ(a.send(901, body, Channel::kAttributes, Priority::kNormal),
               SendCode::kBackPressured);  // attributes cut
-    // control 独立预算：不受 attributes cut 牵连
+    // control has an independent budget: unaffected by an attributes cut
     EXPECT_EQ(a.send(902, body, Channel::kControl, Priority::kHigh),
               SendCode::kAccepted);
     EXPECT_EQ(a.send(902, body, Channel::kControl, Priority::kHigh),
-              SendCode::kBackPressured);  // 自身预算满
+              SendCode::kBackPressured);  // Its own budget is full
     pump_rounds(a, b, 2000, 3);
     ASSERT_EQ(rx.got.size(), 5u);  // 4×attributes pad + 1×control
 }
 
-// ── 场景线程投递（§3 线程模型） ───────────────────────────
+// ── Scene-thread dispatch (§3 threading model) ───────────────────────────
 
 TEST(GameConnection, SceneThreadDeliveryDefersHandler) {
     auto table = make_table();
@@ -464,7 +464,7 @@ TEST(GameConnection, SceneThreadDeliveryDefersHandler) {
     const std::vector<std::uint8_t> body = {'d', 'e', 'f'};
     EXPECT_EQ(a.send(901, body, Channel::kAttributes, Priority::kNormal),
               SendCode::kAccepted);
-    // 只泵不 drain：帧已到收端但 handler 未执行（场景线程投递）
+    // Pump without drain: frames reached the receiver but handlers have not run (scene-thread dispatch)
     for (int i = 0; i < 3; ++i) {
         a.pump(2000 + i);
         b.pump(2000 + i);
@@ -476,7 +476,7 @@ TEST(GameConnection, SceneThreadDeliveryDefersHandler) {
     EXPECT_EQ(rx.got[0], "901:def");
 }
 
-// 投递队列深度：溢出丢最旧（§4.3 上行限流归 IO 线程，此处为兜底闸）。
+// Dispatch queue depth: drop the oldest on overflow (§4.3 upstream throttling belongs to the IO thread; this is a backstop gate).
 TEST(GameConnection, InboundQueueDropsOldest) {
     auto table = make_table();
     SessionConfig sc;
@@ -499,17 +499,17 @@ TEST(GameConnection, InboundQueueDropsOldest) {
         const std::vector<std::uint8_t> body = {c};
         a.send(901, body, Channel::kAttributes, Priority::kNormal);
     }
-    pump_rounds(a, b, 2000, 3);  // b 单泵读入 3 帧 → 队列深度 2 丢最旧
+    pump_rounds(a, b, 2000, 3);  // b pumps in 3 frames in one go → queue depth 2 drops the oldest
     ASSERT_EQ(rx.got.size(), 2u);
     EXPECT_EQ(rx.got[0], "901:2");
     EXPECT_EQ(rx.got[1], "901:3");
     EXPECT_EQ(b.session_stats().inbound_dropped, 1u);
 }
 
-// ── Resuming（§2/§3） ─────────────────────────────────────
+// ── Resuming (§2/§3) ─────────────────────────────────────
 
-// 同 epoch 重连：kResuming 窗口 → on_resume 报 missing_seq 范围 → kActive；
-// 链路续发未确认帧恰一次。
+// Reconnect within the same epoch: kResuming window → on_resume reports the missing_seq range → kActive;
+// The link resends unacknowledged frames exactly once.
 TEST(GameConnection, ResumeCallbackWithMissingRange) {
     auto table = make_table();
     auto [ep_a, ep_b] = make_loopback_pair();
@@ -539,7 +539,7 @@ TEST(GameConnection, ResumeCallbackWithMissingRange) {
     b.attach(std::move(ep_b), 1000);
     EXPECT_TRUE(up_both(a, b, 1100));
 
-    // 发可靠帧并只泵 a（b 不泵 → 无 ack → missing 区间非空）
+    // Send a reliable frame and pump only a (b is not pumped → no ack → nonempty missing range)
     const std::vector<std::uint8_t> body = {'m'};
     EXPECT_EQ(a.send(901, body, Channel::kAttributes, Priority::kNormal),
               SendCode::kAccepted);
@@ -548,12 +548,12 @@ TEST(GameConnection, ResumeCallbackWithMissingRange) {
     EXPECT_EQ(a.link().last_sent_seq(), 1u);
     EXPECT_EQ(a.link().acked_seq(), 0u);
 
-    // 对端断连 → a 检出，记 resume 候选
+    // Peer disconnects → a detects it and records a resume candidate
     b.close("restart");
     pump_rounds(a, b, 2000, 3);
     EXPECT_EQ(a.state(), SessionState::kClosed);
 
-    // 同 epoch 重连 → 恢复
+    // Reconnect within the same epoch → recovery
     auto [ep2_a, ep2_b] = make_loopback_pair();
     a.attach(std::move(ep2_a), 3000);
     b.attach(std::move(ep2_b), 3000);
@@ -566,13 +566,13 @@ TEST(GameConnection, ResumeCallbackWithMissingRange) {
     EXPECT_EQ(a.session_stats().resumes, 1u);
     EXPECT_EQ(a.state(), SessionState::kActive);
 
-    // 链路续发：未确认帧恰一次到达
+    // Link resend: the unacknowledged frame arrives exactly once
     pump_rounds(a, b, 4000, 3);
     ASSERT_EQ(rx.got.size(), 1u);
     EXPECT_EQ(rx.got[0], "901:m");
 }
 
-// resume 窗口过期：同 epoch 但超 TTL → 全新会话，不回调。
+// Resume window expired: same epoch but past TTL → fresh session, no callback.
 TEST(GameConnection, ResumeTtlExpiryFreshSession) {
     auto table = make_table();
     SessionConfig sc;
@@ -605,7 +605,7 @@ TEST(GameConnection, ResumeTtlExpiryFreshSession) {
     b.close("restart");
     pump_rounds(a, b, 2000, 3);
 
-    // 重连时刻距断线 1000ms > TTL 500ms → 全新会话
+    // Reconnection occurs 1000ms after disconnect > TTL 500ms → fresh session
     auto [ep2_a, ep2_b] = make_loopback_pair();
     a.attach(std::move(ep2_a), 3000);
     b.attach(std::move(ep2_b), 3000);
@@ -615,7 +615,7 @@ TEST(GameConnection, ResumeTtlExpiryFreshSession) {
     EXPECT_EQ(a.state(), SessionState::kActive);
 }
 
-// 对端重启（epoch 变）：不恢复——missing 范围与旧代 seq 一起作废。
+// Peer restarted (epoch changed): no recovery — the missing range and old-generation seq are invalidated together.
 TEST(GameConnection, PeerRestartNotResume) {
     auto table = make_table();
     auto [ep_a, ep_b] = make_loopback_pair();
@@ -643,7 +643,7 @@ TEST(GameConnection, PeerRestartNotResume) {
     b.close("restart");
     pump_rounds(a, b, 2000, 3);
 
-    // 新一代对端（epoch 2）→ 无恢复；旧代未确认帧随可靠队列清除
+    // New-generation peer (epoch 2) → no recovery; old-generation unacknowledged frames are cleared with the reliable queue
     auto [ep2_a, ep2_b] = make_loopback_pair();
     GameConnection b2(make_config("b2", 1, /*epoch=*/2));
     b2.set_route_table(&table);
@@ -656,12 +656,12 @@ TEST(GameConnection, PeerRestartNotResume) {
     EXPECT_EQ(a.link().peer_epoch(), 2u);
 }
 
-// ── 背压水位（§4.2，环判据） ──────────────────────────────
+// ── Backpressure watermarks (§4.2, ring criteria) ──────────────────────────────
 
 TEST(GameConnection, WatermarkBackPressure) {
     auto table = make_table();
     SessionConfig sc;
-    sc.attributes_capacity_bytes = 96;  // 4 帧（24B/帧）
+    sc.attributes_capacity_bytes = 96;  // 4 frames (24B each)
     auto [ep_a, ep_b] = make_loopback_pair();
     GameConnection a(make_config("a", 1), sc);
     GameConnection b(make_config("b", 1));
@@ -676,7 +676,7 @@ TEST(GameConnection, WatermarkBackPressure) {
     b.attach(std::move(ep_b), 1000);
     EXPECT_TRUE(up_both(a, b, 1100));
 
-    // 持续发送不泵：ok/soft 受理 → hard 拒 NORM → cut 全冻
+    // Keep sending without pumping: ok/soft accepted → hard rejects NORM → cut freezes everything
     const std::vector<std::uint8_t> body(2, 'x');
     SendCode rc = SendCode::kAccepted;
     for (int i = 0; i < 50; ++i) {
@@ -689,7 +689,7 @@ TEST(GameConnection, WatermarkBackPressure) {
     EXPECT_GT(a.channel_bytes(Channel::kAttributes), 0u);
 }
 
-// ── 对端断连检出 ──────────────────────────────────────────
+// ── Peer disconnect detection ──────────────────────────────────────────
 
 TEST(GameConnection, PeerDownDetectedOnClose) {
     auto [ep_a, ep_b] = make_loopback_pair();
@@ -707,7 +707,7 @@ TEST(GameConnection, PeerDownDetectedOnClose) {
     b.attach(std::move(ep_b), 1000);
     EXPECT_TRUE(up_both(a, b, 1100));
 
-    // b 主动断连 → a 经 EOF 检出
+    // b disconnects proactively → a detects it via EOF
     b.close("peer restart");
     pump_rounds(a, b, 2000, 3);
     EXPECT_EQ(a.state(), SessionState::kClosed);

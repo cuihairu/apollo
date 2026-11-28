@@ -1,11 +1,12 @@
-// WorldApp M1 接收端批测试（M1 上层接线批 2b-ii；bare 退役批改张）：
-// 契约意图族 924-928 真 TCP 上行（客户端 = 裸 LinkManager active 端点，
-// 恒走 932 internal_envelope 信封——bare 924-928 双受理已退役）→ 信封解包 →
-// 契约 wire 解包 → legacy 帧镜像 → 受理队列 → tick 边界执行 → 延时应答
-// 929（request_id 关联，code 0 = 已消费）；拒收面（字段级非法静默计数、
-// 域越权/未知 id 不致命不断连、裸五族帧 = no_handler 静默丢弃）与顶格拒收
-// 即时回执 2101。
-// 无 GTest，plain-assert + main 汇总。
+// WorldApp M1 receive-side batch test (M1 upper-layer wiring batch 2b-ii; bare-retirement batch revision):
+// Contract intent family 924-928 over real TCP uplink (client = bare LinkManager active endpoint,
+// always via a 932 internal_envelope envelope — dual acceptance of bare 924-928 is retired) →
+// envelope unwrap → contract wire decode → legacy frame mirror → acceptance queue → tick-boundary
+// execution → deferred 929 reply (correlated by request_id, code 0 = consumed); rejection surfaces
+// (field-level invalid silently counted, domain violation / unknown id non-fatal and does not drop
+// the link, bare five-family frames silently dropped as no_handler) and the immediate 2101 reply
+// for full-cap rejection.
+// No GTest; plain asserts with a summary in main.
 #include "world_app/world_app.hpp"
 #include "cell_host.hpp"
 #include "apollo/net/link/link_manager.hpp"
@@ -70,7 +71,7 @@ std::uint64_t now_ms() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-// 929 回执日志（客户端 dispatcher handler 捕获；测试串行，指针注入足够）。
+// 929 ack log (captured by a client dispatcher handler; tests are serial, so pointer injection suffices).
 struct AckLog {
     std::mutex mutex;
     std::vector<std::tuple<std::uint64_t, std::int32_t, std::string>> acks;
@@ -115,7 +116,7 @@ struct AckLog {
 
 AckLog* g_acks = nullptr;
 
-// 945 eval 回执日志（scripting-lua §7.1 attach transport 契约面测试）。
+// 945 eval reply log (scripting-lua §7.1 attach transport contract-surface test).
 struct EvalReply {
     std::uint64_t eval_id = 0;
     bool ok = false;
@@ -148,7 +149,7 @@ struct EvalLog {
 
 EvalLog* g_evals = nullptr;
 
-// 953 module rollout 回执日志（P4 仅代码更新批契约面测试；request_id 关联）。
+// 953 module rollout reply log (P4 code-only update batch contract-surface test; correlated by request_id).
 struct RolloutReply {
     std::uint64_t request_id = 0;
     bool ok = false;
@@ -179,14 +180,14 @@ struct RolloutLog {
 
 RolloutLog* g_rollouts = nullptr;
 
-// 模块源（module_rollout 单测同型：健康 / onTick 必炸两型）。
+// Module sources (same pattern as the module_rollout unit tests: healthy / always-throws-onTick variants).
 const char* kModuleGood =
     "return { onTick = function() end, smoke = function() return true end }";
 const char* kModuleBad =
     "return { onTick = function() error('boom') end, smoke = function() return true end }";
 
-// 客户端端（网关投影）：LinkManager active 端点拨入 WorldApp M1 端口，同一路由
-// 表（同 schema_hash → 握手 route_version 一致）。
+// Client side (gateway projection): a LinkManager active endpoint dials the WorldApp M1 port using
+// the same route table (same schema_hash → handshake route_version matches).
 struct ClientEnd {
     std::unique_ptr<link::RouteTable> table;
     std::unique_ptr<link::LinkManager> manager;
@@ -266,7 +267,7 @@ struct ClientEnd {
     link::InterServerLink* cell_link() { return manager->link("world"); }
 };
 
-// 客户端泵等待（服务端由 WorldApp gameThread 自泵；客户端由本测试线程泵）。
+// Client pump-and-wait (the server self-pumps via the WorldApp gameThread; the client is pumped by this test thread).
 bool pump_until(ClientEnd& client, const std::function<bool()>& cond, int timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now()
         + std::chrono::milliseconds(timeout_ms);
@@ -281,21 +282,22 @@ bool pump_until(ClientEnd& client, const std::function<bool()>& cond, int timeou
     return cond();
 }
 
-// 裸帧发送（bare 退役批后仅退役探针用：正路上行恒走信封——见
-// send_wrapped_intent_fields；裸五族帧应被 no_handler 静默丢弃）。
+// Bare-frame send (after the bare-retirement batch used only by the retirement probe: legitimate
+// uplinks always go through an envelope — see send_wrapped_intent_fields; bare five-family frames
+// should be silently dropped as no_handler).
 bool send_intent(ClientEnd& client, std::uint16_t id, std::vector<wire::FieldValue> fields) {
     std::vector<std::uint8_t> payload;
     if (!wire::encode_payload(id, fields, payload)) {
         return false;
     }
-    // InterServerLink::send 自封 u16 id 信封——传裸载荷，勿再包一层
+    // InterServerLink::send wraps its own u16 id envelope — pass the raw payload, do not wrap again
     return client.cell_link()->send(id, payload.data(), payload.size(),
                                     link::SendClass::kReliable)
         == link::SendCode::kAccepted;
 }
 
-// 944 debug_eval_request 裸帧上行（§7.1 attach transport：eval 非意图族，
-// 不走 932 信封——WorldApp 受理面恒裸帧登记）。
+// 944 debug_eval_request bare-frame uplink (§7.1 attach transport: eval is not an intent family,
+// so it does not use a 932 envelope — WorldApp always registers it as a bare frame).
 bool send_debug_eval(ClientEnd& client, std::uint64_t eval_id, std::uint64_t scene_id,
                      const std::string& source) {
     std::vector<wire::FieldValue> f(3);
@@ -311,7 +313,7 @@ bool send_debug_eval(ClientEnd& client, std::uint64_t eval_id, std::uint64_t sce
         == link::SendCode::kAccepted;
 }
 
-// 952 module_rollout_request 裸帧上行（P4 仅代码更新批；受理点同步回 953）。
+// 952 module_rollout_request bare-frame uplink (P4 code-only update batch; the acceptance point replies synchronously with 953).
 bool send_module_rollout(ClientEnd& client, std::uint64_t request_id, std::int32_t op,
                          const std::string& name, std::uint64_t version,
                          const std::string& deps, const std::string& source,
@@ -334,8 +336,8 @@ bool send_module_rollout(ClientEnd& client, std::uint64_t request_id, std::int32
         == link::SendCode::kAccepted;
 }
 
-// 932 internal_envelope 上行（trace 子集载体，P3-3 语义层批）：pack 产物 =
-// 字段载荷（u16 信封由 send 自封）。
+// 932 internal_envelope uplink (trace subset carrier, P3-3 semantic-layer batch): pack produces
+// the field payload (the u16 envelope is wrapped by send).
 bool send_wrapped_intent(ClientEnd& client, const trace::EnvelopeFields& env) {
     std::vector<std::uint8_t> packed;
     if (!trace::pack_envelope(env, packed)) {
@@ -346,9 +348,10 @@ bool send_wrapped_intent(ClientEnd& client, const trace::EnvelopeFields& env) {
         == link::SendCode::kAccepted;
 }
 
-// 信封上行的通用形（bare 退役批）：内层 id + 契约字段恒包 932——镜像
-// gateway m1_egress 发端语义（EnvelopeKind::EntityMethodCall + 内层 u16
-// LE id + 契约载荷）；未采样（sampled 缺省 false）= 零 span 发射干扰。
+// Generic envelope uplink form (bare-retirement batch): inner id + contract fields are always
+// wrapped in 932 — mirroring the gateway m1_egress sender semantics (EnvelopeKind::EntityMethodCall
+// + inner u16 LE id + contract payload); unsampled (sampled defaults to false) = zero span-emission
+// interference.
 bool send_wrapped_intent_fields(ClientEnd& client, std::uint16_t inner_id,
                                 std::uint64_t request_id,
                                 std::vector<wire::FieldValue> fields) {
@@ -384,7 +387,7 @@ wire::FieldValue f32(float v) {
     return f;
 }
 
-// 服务端：tick 速率按需；m1Port 0 = 内核分配（listenPort 查实占）。
+// Server: tick rate as needed; m1Port 0 = kernel-assigned (query listenPort for the actual port).
 struct ServerEnd {
     WorldAppConfig config;
     std::unique_ptr<WorldApp> server;
@@ -402,8 +405,9 @@ struct ServerEnd {
             return false;
         }
         if (host_simulation) {
-            // 切片3：模拟执行端独立——CellHost 注册进 World，管理命令/意图
-            // 经注册连接反向转发（WorldApp 只承载管理面）。
+            // Slice 3: the simulation executor is independent — CellHost registers with the World,
+            // and management commands/intents are reverse-forwarded over the registered connection
+            // (WorldApp carries only the management plane).
             cell = std::make_unique<cell_test::CellHost>();
             cell->config = config;
             if (!cell->start(server->m1Link().listenPort(), 21, 0,
@@ -432,7 +436,7 @@ struct ServerEnd {
     }
 };
 
-// ---------- 工厂烟囱（双平台） ----------
+// ---------- Factory smoke (both platforms) ----------
 
 bool test_factory_smoke() {
     std::cout << "Running: test_factory_smoke..." << std::endl;
@@ -440,7 +444,7 @@ bool test_factory_smoke() {
     TEST_ASSERT(server != nullptr, "factory non-null");
     TEST_ASSERT(!server->gatewayConnected(), "seam default disconnected");
 #if !defined(_WIN32)
-    // POSIX：空路由路径 = 装配失败显形（不带隐式回退）
+    // POSIX: an empty route path makes assembly failure explicit (no implicit fallback)
     TEST_ASSERT(!server->start(), "empty route json rejected at assembly");
 #endif
     std::cout << "  PASSED" << std::endl;
@@ -449,7 +453,7 @@ bool test_factory_smoke() {
 
 #if !defined(_WIN32)
 
-// ---------- 意图族全量 e2e：上行 → 镜像 → 执行 → 延时应答 ----------
+// ---------- Full intent-family e2e: uplink → mirror → execute → deferred ack ----------
 
 bool test_intent_family_deferred_ack() {
     std::cout << "Running: test_intent_family_deferred_ack..." << std::endl;
@@ -461,14 +465,14 @@ bool test_intent_family_deferred_ack() {
     ClientEnd c;
     TEST_ASSERT(c.start(s.server->m1Link().listenPort()), "client endpoint added");
 
-    // 握手完成（客户端 kUp + 服务端见连接）
+    // Handshake complete (client kUp + server sees the connection)
     TEST_ASSERT(pump_until(c, [&] {
         return c.cell_link()->state() == link::LinkState::kUp
             && s.server->m1Link().gatewayConnected();
     }, 10000), "handshake complete");
 
-    // 五族意图各一发（恒走 932 信封，字段序 = 契约表序）；执行语义不崩溃 +
-    // 延时应答全量
+    // One intent per family (always via a 932 envelope, field order = contract table order);
+    // execution semantics must not crash + all deferred acks delivered
     auto create = base_fields(1, 77);
     create.push_back(i64(1001));  // entity_id
     create.push_back(i64(1));     // entity_type PLAYER
@@ -487,7 +491,7 @@ bool test_intent_family_deferred_ack() {
                 "destroy sent");
 
     auto move = base_fields(3, 77);
-    move.push_back(i64(999));      // entity_id（未知实体 = handler 内 no-op 不回错）
+    move.push_back(i64(999));      // entity_id (unknown entity = no-op in handler, no error reply)
     move.push_back(f32(1.0f));     // old pos
     move.push_back(f32(2.0f));
     move.push_back(f32(3.0f));
@@ -501,7 +505,7 @@ bool test_intent_family_deferred_ack() {
     auto border = base_fields(4, 77);
     border.push_back(i64(999));    // entity_id
     border.push_back(i64(1));      // from_space
-    border.push_back(i64(1));      // to_space（同场景 = 无路由转移 no-op 面）
+    border.push_back(i64(1));      // to_space (same scene = no-op surface, no routing transfer)
     border.push_back(f32(7.0f));   // pos
     border.push_back(f32(8.0f));
     border.push_back(f32(9.0f));
@@ -511,7 +515,7 @@ bool test_intent_family_deferred_ack() {
 
     auto skill = base_fields(5, 77);
     skill.push_back(i64(1001));    // caster_id
-    skill.push_back(i64(1002));    // target_id（不在场 = 不结算）
+    skill.push_back(i64(1002));    // target_id (not present = no settlement)
     skill.push_back(i64(7));       // skill_id int32
     skill.push_back(f32(1.0f));    // caster pos
     skill.push_back(f32(2.0f));
@@ -523,7 +527,8 @@ bool test_intent_family_deferred_ack() {
                                            std::move(skill)),
                 "skill sent");
 
-    // 延时应答：五意图逐一回 code 0（执行发生在 tick 边界，含下一拍上线）
+    // Deferred acks: each of the five intents replies with code 0 (execution happens at a tick
+    // boundary, including coming online on the next tick)
     const bool all_acked = pump_until(c, [&] {
         return acks.size() >= 5 && acks.has(1, 0) && acks.has(2, 0) && acks.has(3, 0)
             && acks.has(4, 0) && acks.has(5, 0);
@@ -548,7 +553,7 @@ bool test_intent_family_deferred_ack() {
     return true;
 }
 
-// ---------- 字段级非法：拒收计数、无回执、不断连 ----------
+// ---------- Field-level invalid: rejection counted, no ack, link stays up ----------
 
 bool test_malformed_intent_rejected() {
     std::cout << "Running: test_malformed_intent_rejected..." << std::endl;
@@ -564,8 +569,9 @@ bool test_malformed_intent_rejected() {
             && s.server->m1Link().gatewayConnected();
     }, 10000), "handshake complete");
 
-    // 信封合法、内层 924 载荷截断（request_id 需 8B，只给 3B）→ 内层字段级
-    // 解码失败（bare 退役批：同一拒收语义自裸帧迁入信封内层）
+    // Valid envelope, truncated inner 924 payload (request_id needs 8B, only 3B given) →
+    // inner field-level decode failure (bare-retirement batch: the same rejection semantics moved
+    // from bare frames into the envelope inner layer)
     trace::EnvelopeFields env{};
     env.message_type = trace::EnvelopeKind::EntityMethodCall;
     env.request_id = 70;
@@ -575,7 +581,7 @@ bool test_malformed_intent_rejected() {
     env.payload = wire::append_envelope(id_of(MsgId::cell_create_entity), truncated);
     TEST_ASSERT(send_wrapped_intent(c, env), "truncated inner sent");
 
-    // 无回执面（decode 失败即丢弃，不产生 929）；链路不因字段非法断
+    // No-ack surface (decode failure drops the frame, producing no 929); the link is not dropped for a field error
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
     while (std::chrono::steady_clock::now() < deadline) {
         c.pump();
@@ -593,11 +599,12 @@ bool test_malformed_intent_rejected() {
     return true;
 }
 
-// ---------- bare 924-928 双受理退役（P3-3 移交余件②） ----------
+// ---------- Retirement of dual acceptance for bare 924-928 (P3-3 handover leftover ②) ----------
 //
-// 消费面清零证据：生产发端唯 gateway m1_egress，5bdca27f 起恒包 932 信封
-//（sdk/scripts/examples 零裸发端）。退役后裸五族帧 = dispatcher 无 handler
-// → no_handler 静默丢弃：不受理、不回执、不断连、不计 handler 拒收。
+// Evidence the consumer surface is at zero: the sole production sender is gateway m1_egress, which
+// has always wrapped a 932 envelope since 5bdca27f (no bare senders in sdk/scripts/examples).
+// After retirement bare five-family frames have no dispatcher handler → silent drop as no_handler:
+// not accepted, no ack, link stays up, and not counted as a handler rejection.
 
 bool test_bare_intent_family_retired() {
     std::cout << "Running: test_bare_intent_family_retired..." << std::endl;
@@ -613,7 +620,7 @@ bool test_bare_intent_family_retired() {
             && s.server->m1Link().gatewayConnected();
     }, 10000), "handshake complete");
 
-    // 合法形裸 create（字段序 = 契约表序；双受理若回潮 = 本断言红）
+    // Well-formed bare create (field order = contract table order; if dual acceptance returns, this assertion fails)
     auto create = base_fields(90, 77);
     create.push_back(i64(1001));  // entity_id
     create.push_back(i64(1));     // entity_type PLAYER
@@ -641,7 +648,7 @@ bool test_bare_intent_family_retired() {
     return true;
 }
 
-// ---------- 域越权 / 未知 id：dispatcher 拒收、不致命不断连 ----------
+// ---------- Domain violation / unknown id: dispatcher rejection, non-fatal, link stays up ----------
 
 bool test_forbidden_and_unknown_ids_silent() {
     std::cout << "Running: test_forbidden_and_unknown_ids_silent..." << std::endl;
@@ -657,11 +664,11 @@ bool test_forbidden_and_unknown_ids_silent() {
             && s.server->m1Link().gatewayConnected();
     }, 10000), "handshake complete");
 
-    // 201 login_request：契约内但 domain=client（上行白名单越权）
+    // 201 login_request: in the contract but domain=client (uplink whitelist violation)
     const std::vector<std::uint8_t> junk{0x00};
     TEST_ASSERT(c.cell_link()->send(201, junk, link::SendClass::kReliable)
                     == link::SendCode::kAccepted, "client-domain frame sent");
-    // 0xDEAD：契约外 id
+    // 0xDEAD: out-of-contract id
     TEST_ASSERT(c.cell_link()->send(0xDEAD, junk, link::SendClass::kReliable)
                     == link::SendCode::kAccepted, "unknown-id frame sent");
 
@@ -682,10 +689,10 @@ bool test_forbidden_and_unknown_ids_silent() {
     return true;
 }
 
-// ---------- 顶格拒收：单拍批量 > cap → 即时回执 2101 ----------
+// ---------- Full-cap rejection: batch in one tick > cap → immediate 2101 reply ----------
 
-// ---------- 932 internal_envelope 唯一受理面（P3-3 语义层批 · trace 子集载体；
-// bare 退役批后即唯一上行形） ----------
+// ---------- 932 internal_envelope as the sole acceptance surface (P3-3 semantic-layer batch · trace subset
+// carrier; the only uplink form after the bare-retirement batch) ----------
 
 bool test_wrapped_envelope_intent() {
     std::cout << "Running: test_wrapped_envelope_intent..." << std::endl;
@@ -702,7 +709,7 @@ bool test_wrapped_envelope_intent() {
             && s.server->m1Link().gatewayConnected();
     }, 10000), "handshake complete");
 
-    // 信封全量形：trace 采样命中 + 内层 create entity（与 bare 同族字段序）
+    // Full envelope form: trace sampling hit + inner create entity (same field order as bare)
     trace::EnvelopeFields env{};
     env.message_type = trace::EnvelopeKind::EntityMethodCall;
     env.request_id = 60;
@@ -734,7 +741,7 @@ bool test_wrapped_envelope_intent() {
                                             return p;
                                         }());
 
-    // span 收集器（WorldApp span 发射面：采样命中 + trace 链关联）
+    // Span collector (WorldApp span-emission surface: sampling hit + trace-chain correlation)
     std::vector<trace::SpanRecord> spans;
     trace::set_span_sink([&spans](const trace::SpanRecord& record) {
         spans.push_back(record);
@@ -749,7 +756,7 @@ bool test_wrapped_envelope_intent() {
     TEST_ASSERT(s.server->m1Link().rejectedFrames() == 0, "no rejects on wrapped intent");
     TEST_ASSERT(c.cell_link()->state() == link::LinkState::kUp, "link still up");
 
-    // WorldApp span：parent = 信封发端（gateway span id），trace_id 同链
+    // WorldApp span: parent = envelope sender (gateway span id), trace_id on the same chain
     bool cell_span = false;
     for (const auto& record : spans) {
         if (record.name == "world_intent_execute") {
@@ -785,8 +792,8 @@ bool test_wrapped_non_intent_inner_rejected() {
             && s.server->m1Link().gatewayConnected();
     }, 10000), "handshake complete");
 
-    // 内层 = 非意图族（931 metrics_snapshot）：信封形合法、内层不在本接收
-    // 面装配 → 拒收计数、无回执、不断连
+    // Inner layer = non-intent family (931 metrics_snapshot): envelope form valid, but the inner
+    // message is not wired into this receive surface → rejection counted, no ack, link stays up
     trace::EnvelopeFields env{};
     env.message_type = trace::EnvelopeKind::RouteControl;
     env.request_id = 61;
@@ -826,8 +833,9 @@ bool test_queue_full_backpressure_ack() {
     g_acks = &acks;
 
     ServerEnd s;
-    // 慢拍（1s）：整批在同一拍内到齐（单 pump 排空读侧）→ 顶格拒收确定面；
-    // 偶发拆拍（写读交叠）则本轮全受理，重试轮再压（重试至多 4 轮）。
+    // Slow tick (1s): the whole batch arrives in one tick (a single pump drains the read side) →
+    // deterministic full-cap rejection; if a tick occasionally splits (write/read overlap), this
+    // round is fully accepted and the retry round presses again (at most 4 rounds).
     TEST_ASSERT(s.start(1000), "server started");
     ClientEnd c;
     TEST_ASSERT(c.start(s.server->m1Link().listenPort()), "client endpoint added");
@@ -835,7 +843,7 @@ bool test_queue_full_backpressure_ack() {
         return c.cell_link()->state() == link::LinkState::kUp
             && s.server->m1Link().gatewayConnected();
     }, 10000), "handshake complete");
-    // 首拍 settle：空队列 drain 已过，突发窗口干净
+    // First-tick settle: the empty-queue drain is done, so the burst window is clean
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
     c.pump();
 
@@ -843,7 +851,8 @@ bool test_queue_full_backpressure_ack() {
     bool rejected = false;
     for (int round = 0; round < 4 && !rejected; ++round) {
         const auto base_req = static_cast<std::uint64_t>(100000 + round * 100000);
-        // 全量本地入队（Reliable 队列 < 4MiB 水位），再单拍刷线（恒走信封）
+        // Enqueue the whole burst locally (Reliable queue below the 4MiB watermark), then flush
+        // the wire in one tick (always via envelopes)
         for (int i = 0; i < kBurst; ++i) {
             auto f = base_fields(base_req + static_cast<std::uint64_t>(i),
                                  static_cast<std::uint64_t>(500 + i));
@@ -860,14 +869,14 @@ bool test_queue_full_backpressure_ack() {
         }
         c.pump();
 
-        // 全量回执（受理 0 + 拒收 2101；恰一次 = 链路恰一次投影）
+        // All acks returned (accept 0 + reject 2101; exactly once = exactly one link projection)
         TEST_ASSERT(pump_until(c, [&] { return acks.size() >= static_cast<std::size_t>(kBurst); },
                                20000),
                     "all burst acks returned");
         rejected = acks.count_code(world_app::kIntentAckBackpressure) > 0;
     }
     if (!rejected) {
-        // 迟到回执兜底等待（2101 为受理点即时回执，正常一拍内到）
+        // Backstop wait for late acks (2101 is an immediate acceptance-point reply, normally within one tick)
         pump_until(c, [&] { return acks.count_code(world_app::kIntentAckBackpressure) > 0; }, 5000);
         rejected = acks.count_code(world_app::kIntentAckBackpressure) > 0;
     }
@@ -886,10 +895,11 @@ bool test_queue_full_backpressure_ack() {
     return true;
 }
 
-// ---------- §7.1 attach transport（944/945 debug eval 契约面） ----------
+// ---------- §7.1 attach transport (944/945 debug eval contract surface) ----------
 
-// 全链 e2e：944 裸帧上行 → WorldApp 受理（默认 scene 定位 + enqueue）→ Scene
-// tick 首拍固定调试点执行 → 945 回执（eval_id 关联，ok/result/error 契约字序）。
+// End-to-end: 944 bare-frame uplink → WorldApp acceptance (default scene location + enqueue) →
+// execution at the fixed debug point on the first Scene tick → 945 reply (correlated by eval_id,
+// contract field order ok/result/error).
 bool test_debug_eval_roundtrip() {
     std::cout << "Running: test_debug_eval_roundtrip..." << std::endl;
     EvalLog evals;
@@ -917,8 +927,9 @@ bool test_debug_eval_roundtrip() {
     return true;
 }
 
-// 拒收面：未知 scene = 即时 ok=0 回执（错误原文非空）；eval_id 0 = 关联键
-// 缺位静默（0 保留——连回执都不给，与 sendM1Ack 的 request_id=0 同型）。
+// Rejection surface: unknown scene = immediate ok=0 reply (non-empty error text); eval_id 0 =
+// silent due to a missing correlation key (0 is reserved — not even a reply is sent, same pattern as
+// sendM1Ack with request_id=0).
 bool test_debug_eval_reject_face() {
     std::cout << "Running: test_debug_eval_reject_face..." << std::endl;
     EvalLog evals;
@@ -931,7 +942,7 @@ bool test_debug_eval_reject_face() {
                     return c.cell_link()->state() == link::LinkState::kUp;
                 }, 5000), "link up");
 
-    // 未知 scene：即时 945 ok=0 + 错误原文
+    // Unknown scene: immediate 945 with ok=0 + error text
     TEST_ASSERT(send_debug_eval(c, 78, 9999, "1"), "unknown scene request sent");
     EvalReply r;
     TEST_ASSERT(pump_until(c, [&] { return evals.find(78, r); }, 5000),
@@ -940,11 +951,11 @@ bool test_debug_eval_reject_face() {
     TEST_ASSERT(!r.error.empty(), "reject carries error text");
     TEST_ASSERT(r.result.empty(), "no result field on failure");
 
-    // eval_id 0：静默（若干拍后无任何回执）
+    // eval_id 0: silence (no reply at all after several ticks)
     TEST_ASSERT(send_debug_eval(c, 0, 0, "1"), "zero id request sent");
     const auto before = evals.size();
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    pump_until(c, [] { return false; }, 50);  // 末拍收尾（谓词恒 false）
+    pump_until(c, [] { return false; }, 50);  // final-tick wrap-up (predicate always false)
     TEST_ASSERT(evals.size() == before, "zero eval_id stays silent");
 
     s.stop();
@@ -954,8 +965,9 @@ bool test_debug_eval_reject_face() {
     return true;
 }
 
-// 失败面 + 宿主存活：运行错源 → ok=0 + lua 错误原文（eval_debug 失败面
-// result = 错误原文的契约投影）；失败后宿主继续服务（后续 eval 正常回执）。
+// Failure surface + host liveness: a source that errors at runtime → ok=0 + raw Lua error text
+// (the eval_debug failure surface projects the error text into result per contract); the host keeps
+// serving after failure (later evals get normal replies).
 bool test_debug_eval_failure_surface() {
     std::cout << "Running: test_debug_eval_failure_surface..." << std::endl;
     EvalLog evals;
@@ -976,7 +988,7 @@ bool test_debug_eval_failure_surface() {
     TEST_ASSERT(bad.error.find("boom") != std::string::npos,
                 "error carries lua error text");
 
-    // 宿主仍服务（失败不打断：后续 eval 正常回执）
+    // Host still serving (failure does not interrupt: later evals reply normally)
     TEST_ASSERT(send_debug_eval(c, 80, 0, "'alive'"), "follow-up request sent");
     EvalReply after;
     TEST_ASSERT(pump_until(c, [&] { return evals.find(80, after); }, 5000),
@@ -991,9 +1003,10 @@ bool test_debug_eval_failure_surface() {
     return true;
 }
 
-// 生产 world（无注册 cell）：意图在受理点不被静默
-// 丢弃——M1 面回 2001（不受理即时回执，ADR-017「顶格拒收/不受理即时回」），
-// 与 onM1DebugEval 无模拟宿主显式回 "simulation not hosted" 同型。
+// Production world (no registered cell): intents are not silently dropped at the acceptance
+// point — the M1 surface replies 2001 (immediate not-accepted ack, ADR-017 "full-cap rejection /
+// immediate not-accepted reply"), the same pattern as onM1DebugEval explicitly replying
+// "simulation not hosted" when no simulation host exists.
 bool test_intent_no_simulation_hosted_ack() {
     std::cout << "Running: test_intent_no_simulation_hosted_ack..." << std::endl;
     AckLog acks;
@@ -1033,15 +1046,16 @@ bool test_intent_no_simulation_hosted_ack() {
     return true;
 }
 
-// 切片2 在途关联账清扫：cell 断连（peer-down）即撤账并回「cell link lost」；
-// cell 活着但不回执超 cellExpiryMs 即撤账回「eval reply timeout」。两路径
-// 都验证后续 eval 不再被残留条目占 backlog 额。
+// Slice 2 in-flight correlation-ledger cleanup: on cell disconnect (peer-down), clear the entry
+// and reply "cell link lost"; if the cell is alive but does not reply within cellExpiryMs, clear
+// the entry and reply "eval reply timeout". Both paths verify that later evals are no longer
+// blocked by stale entries occupying backlog quota.
 bool test_cell_reply_account_cleanup() {
     std::cout << "Running: test_cell_reply_account_cleanup..." << std::endl;
     EvalLog evals;
     g_evals = &evals;
 
-    // 路径1：cell 断连 → 撤账 + 显式回「cell link lost」+ 额度释放。
+    // Path 1: cell disconnect → clear ledger + explicit "cell link lost" reply + quota release.
     ServerEnd s;
     s.config.cellExpiryMs = 5000;
     TEST_ASSERT(s.start(10, true), "server started with cell");
@@ -1059,7 +1073,7 @@ bool test_cell_reply_account_cleanup() {
                     return evals.find(8801, r) && !r.ok && r.error == "cell link lost";
                 }, 5000), "cell link lost reply arrived");
 
-    // 断连后新 cell（重注册）→ eval 不被残留条目占额。
+    // A new cell after the disconnect (re-registered) → eval is not blocked by stale entries.
     auto new_cell = std::make_unique<cell_test::CellHost>();
     new_cell->config = s.config;
     TEST_ASSERT(new_cell->start(s.server->m1Link().listenPort(), 22, 0,
@@ -1078,8 +1092,9 @@ bool test_cell_reply_account_cleanup() {
     c.manager.reset();
     evals.replies.clear();
 
-    // 路径2：cell 活着不回执超 cellExpiryMs → 撤账 + 显式回「eval reply timeout」。
-    // 注：cell 的 eval listener 不回执（空函数覆盖）——sweep 超窗兜底面。
+    // Path 2: cell alive but no reply past cellExpiryMs → clear ledger + explicit "eval reply
+    // timeout" reply. Note: the cell's eval listener does not reply (overridden with an empty
+    // function) — the sweep past the window is the backstop surface.
     ServerEnd s2;
     s2.config.cellExpiryMs = 100;
     TEST_ASSERT(s2.start(10, true), "server2 started with cell");
@@ -1106,9 +1121,10 @@ bool test_cell_reply_account_cleanup() {
     return true;
 }
 
-// ---------- P4 仅代码更新批（952/953 module rollout 契约面） ----------
+// ---------- P4 code-only update batch (952/953 module rollout contract surface) ----------
 
-// status 轮询到期望 state（控制面聚合观察；每拍一发，request_id 单调分配）。
+// Poll status until the expected state (aggregated control-plane observation; one send per tick,
+// request_id assigned monotonically).
 std::uint64_t g_rollout_status_id = 5000;
 bool rollout_status_until(ClientEnd& c, RolloutLog& log, const std::string& name,
                           std::uint64_t version, std::int32_t want_state,
@@ -1129,9 +1145,9 @@ bool rollout_status_until(ClientEnd& c, RolloutLog& log, const std::string& name
     return false;
 }
 
-// 全链 e2e：prepare（kCanaryPending，未激活）→ commit（kObserving，版本
-// 激活）→ 观察窗自驱（gameLoop onTick + 窗满判好）→ kPromoted；终态相位
-// 纪律（kPromoted 下 rollback op 拒）。
+// End-to-end: prepare (kCanaryPending, inactive) → commit (kObserving, version active) →
+// observation window self-drives (gameLoop onTick + window-full judgment) → kPromoted; terminal
+// phase discipline (rollback op rejected under kPromoted).
 bool test_module_rollout_happy_path() {
     std::cout << "Running: test_module_rollout_happy_path..." << std::endl;
     RolloutLog rollouts;
@@ -1144,7 +1160,7 @@ bool test_module_rollout_happy_path() {
                     return c.cell_link()->state() == link::LinkState::kUp;
                 }, 5000), "link up");
 
-    // prepare：受理即 kCanaryPending（预备沙盒内——runtime 未激活，version 0）
+    // prepare: acceptance immediately yields kCanaryPending (staging sandbox — runtime inactive, version 0)
     TEST_ASSERT(send_module_rollout(c, 101, 1, "greet", 7, "", kModuleGood, 5, 0),
                 "prepare sent");
     RolloutReply r;
@@ -1154,7 +1170,7 @@ bool test_module_rollout_happy_path() {
     TEST_ASSERT(r.state == 2, "kCanaryPending after prepare");
     TEST_ASSERT(r.version == 0, "not activated at prepare");
 
-    // commit：单目标世界即入观察窗（canary = 自身；版本激活）
+    // commit: a single target world enters the observation window (canary = itself; version activated)
     TEST_ASSERT(send_module_rollout(c, 102, 2, "greet", 7, "", "", 0, 0),
                 "commit sent");
     TEST_ASSERT(pump_until(c, [&] { return rollouts.find(102, r); }, 5000),
@@ -1163,14 +1179,14 @@ bool test_module_rollout_happy_path() {
     TEST_ASSERT(r.state == 3, "kObserving after commit");
     TEST_ASSERT(r.version == 7, "active version after commit");
 
-    // 观察窗自驱 → kPromoted（faults=0 健康窗）
+    // Observation window self-drives → kPromoted (healthy window with faults=0)
     RolloutReply st;
     TEST_ASSERT(rollout_status_until(c, rollouts, "greet", 7, 6, st, 10000),
                 "window promotes");
     TEST_ASSERT(st.version == 7, "promoted version");
     TEST_ASSERT(st.faults == 0, "healthy window zero faults");
 
-    // 相位纪律：kPromoted 终态下 rollback op = 拒（仅 kRollingBack 有义）
+    // Phase discipline: rollback op is rejected in the kPromoted terminal state (only meaningful in kRollingBack)
     TEST_ASSERT(send_module_rollout(c, 103, 3, "greet", 7, "", "", 0, 0),
                 "rollback op sent");
     TEST_ASSERT(pump_until(c, [&] { return rollouts.find(103, r); }, 5000),
@@ -1186,8 +1202,9 @@ bool test_module_rollout_happy_path() {
     return true;
 }
 
-// 故障回滚 e2e：v1 健康铺底 → v2 onTick 必炸（fault 阈 0 = 首 fault 早失败）
-// → gameLoop 自驱回滚 → kRolledBack + active 版本回 v1；宿主仍服务。
+// Fault-rollback e2e: healthy v1 baseline → v2 always throws onTick (fault threshold 0 = early
+// failure on first fault) → gameLoop self-drives rollback → kRolledBack with the active version
+// restored to v1; the host keeps serving.
 bool test_module_rollout_fault_rollback() {
     std::cout << "Running: test_module_rollout_fault_rollback..." << std::endl;
     RolloutLog rollouts;
@@ -1200,7 +1217,7 @@ bool test_module_rollout_fault_rollback() {
                     return c.cell_link()->state() == link::LinkState::kUp;
                 }, 5000), "link up");
 
-    // v1 健康铺底（promoted 后成为回滚冷冻区）
+    // Healthy v1 baseline (after promotion it becomes the rollback freeze zone)
     TEST_ASSERT(send_module_rollout(c, 301, 1, "calc", 7, "", kModuleGood, 5, 0),
                 "v1 prepare sent");
     RolloutReply r;
@@ -1216,7 +1233,7 @@ bool test_module_rollout_fault_rollback() {
     TEST_ASSERT(rollout_status_until(c, rollouts, "calc", 7, 6, st, 10000),
                 "v1 promoted");
 
-    // v2 坏模块：观察窗内 onTick 必炸 → 早失败自驱回滚
+    // Bad v2 module: onTick always throws in the observation window → early-failure self-driven rollback
     TEST_ASSERT(send_module_rollout(c, 401, 1, "calc", 8, "", kModuleBad, 600, 0),
                 "v2 prepare sent");
     TEST_ASSERT(pump_until(c, [&] { return rollouts.find(401, r); }, 5000),
@@ -1229,7 +1246,7 @@ bool test_module_rollout_fault_rollback() {
     TEST_ASSERT(r.ok, "v2 commit ok");
     TEST_ASSERT(r.version == 8, "v2 active after commit");
 
-    // 回滚自驱 → kRolledBack；active 版本回 v1（7）；fault 计账 > 0
+    // Rollback self-drives → kRolledBack; active version returns to v1 (7); fault ledger > 0
     TEST_ASSERT(rollout_status_until(c, rollouts, "calc", 8, 7, st, 10000),
                 "faulted rollout rolls back");
     TEST_ASSERT(st.faults > 0, "window faults counted");
@@ -1241,7 +1258,7 @@ bool test_module_rollout_fault_rollback() {
                 "post status reply arrived");
     TEST_ASSERT(after.version == 7, "rolled back to v1 baseline");
 
-    // 宿主仍服务（回滚不打断：后续 eval 正常回执）
+    // Host still serving (rollback does not interrupt: later evals reply normally)
     EvalLog evals;
     g_evals = &evals;
     TEST_ASSERT(send_debug_eval(c, 555, 0, "1+1"), "liveness eval sent");
@@ -1258,9 +1275,10 @@ bool test_module_rollout_fault_rollback() {
     return true;
 }
 
-// 中止语义（P4 灰度即止的清理面）：kCanaryPending 时 op3 = 丢弃预备轮复位
-//（活跃模块表未被触碰）；复位后 status = 空载 idle 面，commit = 显式拒；下一
-// 轮 prepare 从零重来（不留半开状态阻断发布）。
+// Abort semantics (the stop-the-canary cleanup surface of P4): op3 at kCanaryPending discards the
+// staging round and resets (the active module table is untouched); after reset, status shows the
+// empty idle surface and commit is explicitly rejected; the next prepare starts from scratch (no
+// half-open state is left to block the rollout).
 bool test_module_rollout_abort_idle() {
     std::cout << "Running: test_module_rollout_abort_idle..." << std::endl;
     RolloutLog rollouts;
@@ -1273,7 +1291,7 @@ bool test_module_rollout_abort_idle() {
                     return c.cell_link()->state() == link::LinkState::kUp;
                 }, 5000), "link up");
 
-    // 预备后中止（灰度未提交）
+    // Abort after prepare (canary not committed)
     TEST_ASSERT(send_module_rollout(c, 601, 1, "echo", 3, "", kModuleGood, 5, 0),
                 "prepare sent");
     RolloutReply r;
@@ -1289,7 +1307,7 @@ bool test_module_rollout_abort_idle() {
     TEST_ASSERT(r.state == 0, "aborted to idle");
     TEST_ASSERT(r.version == 0, "nothing activated by the aborted round");
 
-    // 复位后 status = 空载面；commit = 显式拒（不静默）
+    // After reset, status = empty surface; commit = explicit rejection (not silent)
     TEST_ASSERT(send_module_rollout(c, 603, 4, "echo", 3, "", "", 0, 0),
                 "idle status sent");
     TEST_ASSERT(pump_until(c, [&] { return rollouts.find(603, r); }, 5000),
@@ -1304,14 +1322,15 @@ bool test_module_rollout_abort_idle() {
     TEST_ASSERT(r.detail.find("no rollout") != std::string::npos,
                 "orphan commit names the missing rollout");
 
-    // 编排器清尾追到已复位世界：abort 幂等空操作（不得拒绝、不得造对象）
+    // Orchestrator cleanup tail catching up to an already-reset world: abort is an idempotent no-op
+    // (must not reject, must not create objects)
     TEST_ASSERT(send_module_rollout(c, 605, 3, "echo", 3, "", "", 0, 0),
                 "idle abort sent");
     TEST_ASSERT(pump_until(c, [&] { return rollouts.find(605, r); }, 5000),
                 "idle abort reply arrived");
     TEST_ASSERT(r.ok && r.state == 0, "abort is idempotent when idle");
 
-    // 下一轮从零重来：prepare → commit → 观察窗 → kPromoted
+    // Next round starts from scratch: prepare → commit → observation window → kPromoted
     TEST_ASSERT(send_module_rollout(c, 606, 1, "echo", 4, "", kModuleGood, 5, 0),
                 "re-prepare sent");
     TEST_ASSERT(pump_until(c, [&] { return rollouts.find(606, r); }, 5000),

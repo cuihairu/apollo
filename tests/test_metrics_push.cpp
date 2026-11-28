@@ -1,24 +1,32 @@
-// 指标 push 通道测试（MetricsPushTests，P3-3 批）。
+// Metrics push channel tests (MetricsPushTests, P3-3 batch).
 //
-// 覆盖（logging.md §5.1 上行管线 + 采样流语义分工，对比 LogPushTests）：
-//   1. render_exposition：counter/gauge 两型、TYPE 行同名只出一次、
-//      标签随行 + 转义（\ " \n）、proc 转义、空快照零输出；
-//   2. render_histogram：histogram 族展开（_bucket{le} 累计含 +Inf +
-//      _sum + _count）与混排 TYPE 各归其型；
-//   3. snapshot_e2e：hub（LinkManager passive + 931 收集）↔
-//      MetricsPushClient round-trip（proc/body 保真）；
-//   4. periodic_latest_wins：周期推（20ms 档）连发多拍，接收序与发送序
-//      一致（TCP 序）且逐拍新快照（无队列不重放）；
-//   5. down_no_queue：对端缺席期零推面零丢计（kUp 守卫——与日志面
-//      「缺席缓冲补投」相区分的采样流语义），对端上线后快照自然上行；
-//   6. hub_semantics：apps/admin MetricsHub 聚合面（last-wins 覆盖、
-//      逐 proc 名排序、proc_up 陈旧墓碑、体长上限拒收不覆盖、proc_states
-//      存活态同判据出口）；
-//   7. http_metrics_endpoint：apps/admin MetricsHttp 出口面真端口往返
-//      （GET /metrics → 200 text/plain + 聚合文本、其余路径 404、
-//      应答完成连接表清空）。
+// Coverage (logging.md §5.1 uplink pipeline + sampled-stream semantic split, cf.
+// LogPushTests):
+//   1. render_exposition: counter/gauge kinds, TYPE line emitted once per name,
+//      labels carried along + escaping (\ " \n), proc escaping, empty snapshot
+//      yields zero output;
+//   2. render_histogram: histogram family expansion (_bucket{le} cumulative
+//      incl. +Inf + _sum + _count) and mixed layout with each TYPE mapped to
+//      its own family;
+//   3. snapshot_e2e: hub (LinkManager passive + 931 collection) ↔
+//      MetricsPushClient round-trip (proc/body fidelity);
+//   4. periodic_latest_wins: periodic push (20 ms cadence) firing several beats
+//      in a row, receive order matches send order (TCP ordering) and each beat
+//      is a fresh snapshot (no queue, no replay);
+//   5. down_no_queue: while the peer is absent there is zero push face and zero
+//      drop counting (kUp guard — the sampled-stream semantics that distinguish
+//      it from the log face's "buffer while absent, backfill on reconnect"),
+//      and once the peer comes online snapshots naturally go upstream;
+//   6. hub_semantics: apps/admin MetricsHub aggregation face (last-wins
+//      overwrite, per-proc name sort, proc_up stale tombstone, body-length cap
+//      rejects without overwriting, proc_states liveness exit by the same
+//      criterion);
+//   7. http_metrics_endpoint: apps/admin MetricsHttp export face real-port
+//      round-trip (GET /metrics → 200 text/plain + aggregated text, other paths
+//      404, connection table emptied after responses complete).
 //
-// Windows：link TCP 底座 POSIX only——只跑 render 面（纯字符串拼装）。
+// Windows: the link TCP base is POSIX only — only the render face runs (pure
+// string assembly).
 
 #include "apollo/net/metricspush/metrics_push_client.hpp"
 #include "apollo/net/link/link_manager.hpp"
@@ -92,10 +100,10 @@ bool load_table(link::RouteTable& table) {
 bool test_render_exposition() {
     using Sample = apollo::core::metrics::MetricRegistry::Sample;
 
-    // 空快照：零输出
+    // Empty snapshot: zero output
     TEST_ASSERT(metricspush::render_exposition({}, "proc_a").empty(), "空快照零输出");
 
-    // counter + gauge、TYPE 行同名只出一次、标签随行、值域两型
+    // counter + gauge, TYPE line emitted once per name, labels carried along, both value kinds
     std::vector<Sample> samples;
     Sample c0;
     c0.name = "fault_total";
@@ -122,7 +130,7 @@ bool test_render_exposition() {
         "entity_count{proc=\"cell@1\",scene=\"mine\"} -3\n";
     TEST_ASSERT(text == expected, "exposition 文本逐位比对");
 
-    // 标签值转义（\ " \n）+ proc 转义
+    // Label value escaping (\ " \n) + proc escaping
     Sample e0;
     e0.name = "esc_total";
     e0.is_counter = true;
@@ -140,13 +148,13 @@ bool test_render_exposition() {
 bool test_render_histogram() {
     using Sample = apollo::core::metrics::MetricRegistry::Sample;
 
-    // histogram 族：TYPE 行 + _bucket 累计升档（含 +Inf）+ _sum + _count
+    // histogram family: TYPE line + _bucket cumulative promotion (incl. +Inf) + _sum + _count
     std::vector<Sample> samples;
     Sample h;
     h.name = "world_tick_frame_ms";
     h.is_histogram = true;
     h.histogram_bounds = {1.0, 20.0};
-    h.histogram_buckets = {3, 4, 5};  // le=1 / le=20 / +Inf（累计）
+    h.histogram_buckets = {3, 4, 5};  // le=1 / le=20 / +Inf (cumulative)
     h.histogram_sum = 42.5;
     h.histogram_count = 5;
     samples.push_back(h);
@@ -164,7 +172,7 @@ bool test_render_histogram() {
     }
     TEST_ASSERT(text == expected, "histogram exposition 逐位比对");
 
-    // 混排：histogram 后接 gauge，TYPE 行逐族各归其型
+    // Mixed layout: histogram followed by gauge; each TYPE line maps to its own family
     Sample g;
     g.name = "entity_count";
     g.gauge_value = 9;
@@ -179,7 +187,7 @@ bool test_render_histogram() {
 
 #if !defined(_WIN32)
 
-// hub 侧受集体：passive 端点 + 931 handler 收快照（proc/body 保真记账）
+// Hub-side receiving set: passive endpoint + 931 handler collects snapshots (proc/body fidelity accounting)
 struct Hub {
     link::RouteTable table;
     std::unique_ptr<link::LinkManager> manager;
@@ -244,7 +252,7 @@ struct Hub {
     }
 };
 
-// 双面泵到条件成立（10ms 拍，秒级预算）
+// Pump both sides until the condition holds (10 ms tick, seconds-scale budget)
 template <typename Pred>
 bool pump_until(Hub& hub, metricspush::MetricsPushClient& client, Pred&& done,
                 int timeout_ms = 5000) {
@@ -300,7 +308,7 @@ bool test_periodic_latest_wins() {
     Hub hub;
     TEST_ASSERT(hub.start(), "hub assembled");
 
-    // provider 每拍自增：收到的 body 序 = 发送序且逐拍新值（TCP 序 + 无队列）
+    // Provider increments per beat: received body order = send order and each beat is a fresh value (TCP ordering + no queue)
     int tick = 0;
     metricspush::MetricsPushClient client(probe_config(hub.port()), [&tick] {
         return "# tick " + std::to_string(++tick);
@@ -320,8 +328,11 @@ bool test_periodic_latest_wins() {
 }
 
 bool test_down_no_queue() {
-    // 占口即拆（client 拨号期无人受理）：缺席期零推面（kUp 守卫）、零丢计
-    //、零缓冲——与日志面「缺席缓冲重连补投」相区分的采样流语义
+    // Hold the port then tear down immediately (nobody accepts during the
+    // client's dialing phase): while absent, zero push face (kUp guard), zero
+    // drop counting, zero buffering — the sampled-stream semantics that
+    // distinguish it from the log face's "buffer while absent, backfill on
+    // reconnect"
     std::uint16_t port = 0;
     {
         Hub placeholder;
@@ -338,7 +349,7 @@ bool test_down_no_queue() {
     TEST_ASSERT(client.pushed() == 0, "no push attempted while down");
     TEST_ASSERT(client.dropped() == 0, "no drop counted while down (no queue)");
 
-    // 对端同口上线 → 退避重拨 → 快照自然上行（最新者胜）
+    // Peer comes online on the same port → backoff redial → snapshots naturally go upstream (latest wins)
     Hub hub;
     TEST_ASSERT(hub.start(port), "hub rebound on same port");
     TEST_ASSERT(pump_until(hub, client, [&] { return hub.count() >= 1; }),
@@ -349,12 +360,12 @@ bool test_down_no_queue() {
     return true;
 }
 
-// ---- apps/admin 聚合面（MetricsHub）----
+// ---- apps/admin aggregation face (MetricsHub) ----
 
 bool test_hub_semantics() {
     admin::MetricsHub hub;
 
-    // last-wins：同 proc 后到快照覆盖，先到的不再出现
+    // last-wins: a later snapshot for the same proc overwrites; the earlier one never appears again
     hub.ingest("baseapp", "baseapp-body\n", now_ms());
     hub.ingest("baseapp", "baseapp-body-v2\n", now_ms());
     hub.ingest("gateway", "gateway-body\n", now_ms());
@@ -376,7 +387,7 @@ bool test_hub_semantics() {
                     < fresh.find("apollo_proc_up{proc=\"gateway\"}"),
                 "procs sorted by name");
 
-    // 陈旧翻转：超出判据后只出墓碑，样本行不再出
+    // Stale flip: past the criterion only the tombstone is emitted, sample lines disappear
     const std::string stale = hub.render(now_ms() + 30001);
     TEST_ASSERT(stale.find("apollo_proc_up{proc=\"baseapp\"} 0\n") != std::string::npos,
                 "baseapp tombstoned");
@@ -387,7 +398,8 @@ bool test_hub_semantics() {
     TEST_ASSERT(stale.find("gateway-body") == std::string::npos,
                 "stale samples dropped");
 
-    // proc_states 存活态（告警面同判据出口——与 render 的 proc_up 同源）
+    // proc_states liveness (alert face exit by the same criterion — same source
+    // as the render face's proc_up)
     const auto states = hub.proc_states(now_ms());
     TEST_ASSERT(states.size() == 2, "proc_states covers registered procs");
     TEST_ASSERT(states[0].first == "baseapp" && states[0].second,
@@ -402,7 +414,7 @@ bool test_hub_semantics() {
     TEST_ASSERT(empty_hub.proc_states(now_ms()).empty(),
                 "empty hub has no states");
 
-    // 体长上限：超限拒收计数、不覆盖既有快照
+    // Body-length cap: oversize is counted as rejected and does not overwrite the existing snapshot
     admin::MetricsHubConfig cfg;
     cfg.max_body_bytes = 8;
     admin::MetricsHub limited(cfg);
@@ -420,14 +432,14 @@ bool test_hub_semantics() {
     return true;
 }
 
-// ---- apps/admin 出口面（MetricsHttp，真端口往返）----
+// ---- apps/admin export face (MetricsHttp, real-port round-trip) ----
 
 struct HttpReply {
     bool connected = false;
     std::string body;
 };
 
-// 拨号（宿主泵驱动）+ 全量写出 + 读到 EOF（服务端 Connection: close）
+// Dial (driven by the host pump) + full write-out + read to EOF (server sends Connection: close)
 HttpReply http_fetch(admin::MetricsHttp& http, std::uint16_t port,
                      const std::string& request) {
     HttpReply reply;
@@ -477,7 +489,7 @@ HttpReply http_fetch(admin::MetricsHttp& http, std::uint16_t port,
         http.pump(now_ms());
         const int n = transport->read(buf, sizeof buf);
         if (n < 0) {
-            break;  // 对端关闭（Connection: close 后 EOF）
+            break;  // peer closed (EOF after Connection: close)
         }
         if (n > 0) {
             reply.body.append(reinterpret_cast<const char*>(buf),
@@ -503,7 +515,7 @@ bool test_http_metrics_endpoint() {
     const std::uint16_t port = http.port();
     TEST_ASSERT(port != 0, "ephemeral port observed");
 
-    // GET /metrics → 200 text/plain + 聚合文本（proc_up 墓碑面 + 源端样本直拼接）
+    // GET /metrics → 200 text/plain + aggregated text (proc_up tombstone face + source samples concatenated verbatim)
     const HttpReply ok =
         http_fetch(http, port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     TEST_ASSERT(ok.connected, "client connected");
@@ -524,13 +536,13 @@ bool test_http_metrics_endpoint() {
                     != std::string::npos,
                 "source sample verbatim");
 
-    // 其余路径 → 404（exporter 非通用 HTTP 面）
+    // Other paths → 404 (exporter is not a general-purpose HTTP face)
     const HttpReply nf = http_fetch(http, port, "GET /nope HTTP/1.1\r\n\r\n");
     TEST_ASSERT(nf.connected, "second client connected");
     TEST_ASSERT(nf.body.rfind("HTTP/1.1 404 Not Found\r\n", 0) == 0,
                 "404 on other path");
 
-    // 应答完成后连接表清空、计数面正确
+    // After responses complete the connection table is empty and counters are correct
     for (int i = 0; i < 5; ++i) {
         http.pump(now_ms());
         std::this_thread::sleep_for(std::chrono::milliseconds(2));

@@ -15,7 +15,8 @@ std::vector<std::string> parse_bi_cats(const std::string& spec) {
         const std::size_t stop =
             end == std::string::npos ? spec.size() : end;
         std::string item = spec.substr(begin, stop - begin);
-        // 剥段内空白（"trace, script_fault" 同型两段）
+        // Strip whitespace inside each item ("trace, script_fault" is a
+        // two-item spec of the same shape)
         const auto is_space = [](char c) {
             return c == ' ' || c == '\t';
         };
@@ -50,7 +51,7 @@ std::uint32_t parse_bi_sample_rate(const std::string& spec) {
     }
     for (std::size_t i = begin; i < end; ++i) {
         if (spec[i] < '0' || spec[i] > '9') {
-            return 1;  // 坏值归全采
+            return 1;  // malformed value falls back to keeping every line
         }
     }
     const unsigned long long n = std::strtoull(spec.substr(begin, end - begin).c_str(),
@@ -62,7 +63,7 @@ BiTapConfig bi_tap_config_from_env() {
     BiTapConfig cfg;
     const char* dir = std::getenv("APOLLO_LOGGER_BI_DIR");
     if (dir == nullptr || *dir == '\0') {
-        return cfg;  // 未设/空 = 分流关
+        return cfg;  // unset/empty = tap disabled
     }
     cfg.dir = dir;
     const char* cats = std::getenv("APOLLO_LOGGER_BI_CATS");
@@ -80,15 +81,16 @@ BiTap::BiTap(BiTapConfig config) : config_(std::move(config)) {}
 
 bool BiTap::open() {
     if (config_.dir.empty()) {
-        return false;  // 装配缺省 = 分流关
+        return false;  // assembly default = tap disabled
     }
     std::error_code ec;
     std::filesystem::create_directories(config_.dir, ec);
     if (ec) {
         return false;
     }
-    // binary 打开（serve 归档面同款）：原文透传逐位，Windows 文本模式
-    // 不做 '\n'→"\r\n" 翻译
+    // Open in binary mode (same as the serve archive face): the raw line is
+    // passed through byte-identical; Windows text mode would translate
+    // '\n' to "\r\n"
     out_.open(config_.dir + "/bi.log", std::ios::app | std::ios::binary);
     enabled_ = static_cast<bool>(out_);
     return enabled_;
@@ -102,17 +104,19 @@ void BiTap::observe(const std::string& line, const std::string& cat) {
         config_.cats.end()) {
         return;
     }
-    // 确定性采样：每 N 条命中保 1（N=1 全采；取模基准 = 白名单命中序）
+    // Deterministic sampling: keep 1 out of every N hits (N=1 keeps all;
+    // modulo base = whitelist hit sequence)
     if (config_.sample_rate_denom > 1 &&
         counter_++ % config_.sample_rate_denom != 0) {
         ++sampled_out_;
         return;
     }
     out_ << line << '\n';
-    out_.flush();  // 逐行冲刷——与归档面同口径（外挂 tail 即时可见）
+    out_.flush();  // flush per line -- same contract as the archive face (an
+                   // external tail sees new lines immediately)
     if (!out_) {
         ++failed_;
-        broken_ = true;  // 本行丢 + 永久关（无重试风暴）
+        broken_ = true;  // drop this line and disable permanently (no retry storm)
         out_.close();
         return;
     }

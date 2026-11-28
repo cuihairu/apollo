@@ -1,17 +1,21 @@
-// Scene × ScriptRuntime §5.1 钩子窗口适配桥测试（scripting-lua 宿主接线批）。
+// Scene × ScriptRuntime §5.1 hook-window adapter-bridge tests (scripting-lua host wiring batch).
 //
-// 覆盖：
-//   - tick 在 Recalc 尾 / Collect 前执行钩子窗口：修订值经正规写路径入存储，
-//     collect 出修订后 delta（端到端：写 → 窗口 → collect）
-//   - 白名单来自契约表（contract.write_whitelist 喂窗口；白名单外保持原值）
-//   - 帧预算耗尽跳过、BudgetFlush 相位归还后下一 tick 恢复
-//   - 钩子错误保持原值 + fault 事件带 Scene tick 号（set_tick 记账）
-//   - 无 script attach 零开销（原值直通、窗口不开）
-//   - detach_script 停窗（后续写直通）
-//   - attach 次序无关（先 script 后 attrsync 同样架桥）
+// Coverage:
+//   - tick executes the hook window at the end of Recalc / before Collect: revised values enter
+//     storage via the regular write path, and collect emits the post-revision delta
+//     (end-to-end: write → window → collect)
+//   - the whitelist comes from the contract table (contract.write_whitelist feeds the window;
+//     values outside the whitelist keep their original value)
+//   - exhausted frame budget skips; after the BudgetFlush phase returns it, the next tick resumes
+//   - hook errors keep the original value + the fault event carries the Scene tick number
+//     (accounted by set_tick)
+//   - no script attach means zero overhead (original values pass through, no window)
+//   - detach_script stops the window (later writes pass through)
+//   - attach order is irrelevant (script before attrsync bridges identically)
 //
-// 桥接缝：attrsync 注入式钩子（HookChange）→ ScriptRuntime::run_attr_hook_window
-// （AttrChange 快照拷贝）→ 修订值写回 HookChange（attrsync 正规写路径落账）。
+// Bridge seam: attrsync's injected hook (HookChange) → ScriptRuntime::run_attr_hook_window
+// (AttrChange snapshot copies) → revised values written back into HookChange (recorded through
+// attrsync's regular write path).
 
 #include <cstdint>
 #include <string>
@@ -35,7 +39,8 @@ namespace {
 constexpr std::uint64_t kViewer = 8201;
 constexpr std::uint64_t kSubject = 8202;
 
-// 契约：白名单只放行 attr 3（attr 7 白名单外，供保留原值对照）。
+// Contract: the whitelist only admits attr 3 (attr 7 sits outside it, as a control that keeps
+// its original value).
 constexpr const char* kContract = R"lua(
 return {
   version = 7,
@@ -62,14 +67,16 @@ protected:
     }
 
     void boot(const std::string& hook_src, const std::string& contract = kContract) {
-        // 契约路由完整性闸（§3.4）要求 routes 里的 handler 可达——一并载入。
+        // The contract route-integrity gate (§3.4) requires handlers in routes to be reachable —
+        // load them together.
         const std::string src = "function onPing() end\n" + hook_src;
         ASSERT_TRUE(rt.call_string("boot", src));
         ASSERT_TRUE(rt.set_attr_hook("onAttrChanged"));
         ASSERT_TRUE(rt.load_contract(contract));
     }
 
-    // 建视野（ViewerState）供 collect 出 delta；绕开 AOI 布局，聚焦桥行为。
+    // Builds a view (ViewerState) so collect can emit a delta; bypasses the AOI layout to focus
+    // on bridge behavior.
     void attach_both() {
         mgr.register_entity(kSubject);
         mgr.on_viewer_enter(kViewer, kSubject);
@@ -85,7 +92,7 @@ protected:
     }
 };
 
-// ── 窗口时序：Recalc 尾执行、collect 出修订值 ────────────────
+// ── window timing: executed at the end of Recalc, collect emits revised values ──
 
 TEST_F(SceneScriptBridgeTest, TickAppliesRevisionBeforeCollect) {
     boot("function onAttrChanged(e, a, old, new) return new + 5 end");
@@ -94,9 +101,9 @@ TEST_F(SceneScriptBridgeTest, TickAppliesRevisionBeforeCollect) {
     mgr.set_attribute(kSubject, 3, 40);
     scene.tick(0.016);
 
-    // 修订经正规写路径落存储
+    // The revision reaches storage through the regular write path.
     EXPECT_EQ(mgr.get_attribute(kSubject, 3), 45);
-    // collect（Collect 相位语义）拿到修订后 delta
+    // collect (Collect-phase semantics) receives the post-revision delta.
     const auto frames = mgr.collect(kViewer, kSubject);
     ASSERT_EQ(frames.size(), 1u);
     ASSERT_EQ(frames[0].deltas.size(), 1u);
@@ -117,20 +124,20 @@ TEST_F(SceneScriptBridgeTest, WhitelistOutsideKeepsOriginal) {
     EXPECT_EQ(rt.stats().attr_hook_skipped_whitelist, 1u);
 }
 
-// ── 帧预算：耗尽跳过、BudgetFlush 归还后下一 tick 恢复 ────────
+// ── frame budget: exhausted skips, restored by BudgetFlush so the next tick resumes ──
 
 TEST_F(SceneScriptBridgeTest, FrameBudgetSkipsThenNextTickRestores) {
     boot("function onAttrChanged(e, a, old, new) return new + 5 end");
     attach_both();
-    scene.set_attr_hook_frame_budget(0);  // 预算 0 = 窗口全跳过
+    scene.set_attr_hook_frame_budget(0);  // budget 0 = the window is skipped entirely
 
     mgr.set_attribute(kSubject, 3, 40);
     scene.tick(0.016);
-    EXPECT_EQ(mgr.get_attribute(kSubject, 3), 40);  // 原值保持
+    EXPECT_EQ(mgr.get_attribute(kSubject, 3), 40);  // original value kept
     EXPECT_EQ(rt.stats().attr_hook_skipped_budget, 1u);
     EXPECT_EQ(rt.stats().attr_hook_calls, 0u);
 
-    // 预算恢复（tick 1 的 BudgetFlush 相位已归还帧账）
+    // Budget restored (the BudgetFlush phase of tick 1 already returned the frame account).
     scene.set_attr_hook_frame_budget(200000);
     mgr.set_attribute(kSubject, 3, 41);
     scene.tick(0.016);
@@ -138,7 +145,7 @@ TEST_F(SceneScriptBridgeTest, FrameBudgetSkipsThenNextTickRestores) {
     EXPECT_EQ(rt.stats().attr_hook_calls, 1u);
 }
 
-// ── 错误隔离 + set_tick 记账（fault 事件 tick 字段 = Scene tick 号）──
+// ── error isolation + set_tick accounting (fault event tick field = Scene tick number) ──
 
 TEST_F(SceneScriptBridgeTest, HookFaultKeepsOriginalAndCarriesSceneTick) {
     boot("function onAttrChanged(e, a, old, new) error('hook fault') end");
@@ -147,21 +154,21 @@ TEST_F(SceneScriptBridgeTest, HookFaultKeepsOriginalAndCarriesSceneTick) {
     mgr.set_attribute(kSubject, 3, 40);
     scene.tick(0.016);
 
-    EXPECT_EQ(mgr.get_attribute(kSubject, 3), 40);  // 原值保持
+    EXPECT_EQ(mgr.get_attribute(kSubject, 3), 40);  // original value kept
     ASSERT_EQ(rt.stats().attr_hook_faults, 1u);
     ASSERT_EQ(faults.size(), 1u);
     EXPECT_EQ(faults[0].kind, ScriptFaultEvent::Kind::kRuntime);
     EXPECT_EQ(faults[0].chunk, "onAttrChanged");
-    EXPECT_EQ(faults[0].tick, 1u);  // Scene set_tick 记账（首 tick = 1）
+    EXPECT_EQ(faults[0].tick, 1u);  // accounted via Scene set_tick (first tick = 1)
 }
 
-// ── 空载与停窗 ──────────────────────────────────────────────
+// ── no-op load and stopped window ─────────────────────────────────────────
 
 TEST_F(SceneScriptBridgeTest, NoScriptAttachedZeroOverhead) {
     boot("function onAttrChanged(e, a, old, new) return new + 5 end");
     mgr.register_entity(kSubject);
     mgr.on_viewer_enter(kViewer, kSubject);
-    scene.attach_attrsync(mgr);  // 无 attach_script：桥未架、窗口不开
+    scene.attach_attrsync(mgr);  // no attach_script: no bridge, no window
 
     mgr.set_attribute(kSubject, 3, 40);
     scene.tick(0.016);
@@ -169,7 +176,7 @@ TEST_F(SceneScriptBridgeTest, NoScriptAttachedZeroOverhead) {
     EXPECT_FALSE(scene.script_attached());
     EXPECT_EQ(mgr.get_attribute(kSubject, 3), 40);
     EXPECT_EQ(rt.stats().attr_hook_calls, 0u);
-    // collect 面不受影响（直通值）
+    // The collect surface is unaffected (values pass through).
     const auto frames = mgr.collect(kViewer, kSubject);
     ASSERT_EQ(frames.size(), 1u);
     EXPECT_EQ(frames[0].deltas[0].value, 40);
@@ -188,13 +195,13 @@ TEST_F(SceneScriptBridgeTest, DetachScriptStopsWindow) {
 
     mgr.set_attribute(kSubject, 3, 60);
     scene.tick(0.016);
-    EXPECT_EQ(mgr.get_attribute(kSubject, 3), 60);  // 直通
-    EXPECT_EQ(rt.stats().attr_hook_calls, 1u);      // 不再新增
+    EXPECT_EQ(mgr.get_attribute(kSubject, 3), 60);  // pass-through
+    EXPECT_EQ(rt.stats().attr_hook_calls, 1u);      // no new calls
 }
 
 TEST_F(SceneScriptBridgeTest, AttachOrderIndependent) {
     boot("function onAttrChanged(e, a, old, new) return new + 5 end");
-    attach_reversed();  // 先 script 后 attrsync
+    attach_reversed();  // script first, then attrsync
 
     mgr.set_attribute(kSubject, 3, 40);
     scene.tick(0.016);

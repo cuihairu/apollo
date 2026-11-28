@@ -1,15 +1,21 @@
--- contract_handlers.lua — 契约路由 handler 面（占位模块，玩法批填充）。
+-- contract_handlers.lua — contract-routing handler surface (placeholder module,
+-- filled in by the gameplay batch).
 --
--- 为什么是全局函数：load_contract 的路由完整性闸走 resolve_handler——裸名
--- （无点）解析为 Lua 全局，点路径仅支持一层 module.func（scripting-lua
--- §3.4）。契约 routes 的 handler 名是消息名（apollo_gen 吐），故逐条落成
--- 全局。装载闸只验存在性，不验语义。
+-- Why global functions: load_contract's route-integrity gate goes through
+-- resolve_handler — a bare name (no dot) resolves as a Lua global, while a
+-- dotted path supports only one level, module.func (scripting-lua §3.4).
+-- Contract route handler names are message names (emitted by apollo_gen), so
+-- each one is defined as a global. The load gate checks existence only, not
+-- semantics.
 --
--- 同步纪律：apollo_gen 新增 reflect 消息即新 route，本文件必须同步补行——
--- tests/test_contract_handlers.cpp 读 golden 契约 + 本文件全装载路径跑闸，
--- 缺行即红。玩法批按消息语义填实体（当前全为无操作占位）。
--- 迁移面：全局名是装载闸的裸名解析面；模块表化（模块私有状态进模块表、
--- 不进 _G，§3.1）随 §3.1 模块装载器批。
+-- Sync discipline: every reflect message apollo_gen adds is a new route, and
+-- this file must gain a matching line — tests/test_contract_handlers.cpp reads
+-- the golden contract plus this file over the full load path to run the gate,
+-- so a missing line turns it red. The gameplay batch fills in bodies by message
+-- semantics (currently all are no-op placeholders).
+-- Migration surface: global names are the load gate's bare-name resolution
+-- surface; moving to module tables (module-private state lives in the module
+-- table, not _G, §3.1) comes with the §3.1 module loader batch.
 session_up = function() end
 session_down = function() end
 session_moved = function() end

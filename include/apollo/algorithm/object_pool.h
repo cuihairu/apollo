@@ -1,20 +1,20 @@
 /**
  * @file object_pool.h
- * @brief 高性能对象池实现
+ * @brief High-performance object pool implementation
  *
- * 对象池用于重用对象，减少频繁的内存分配/释放开销。
+ * Object pools reuse objects to reduce the overhead of frequent allocation/deallocation.
  *
- * 适用场景：
- * - 定时器对象复用
- * - 网络包缓冲区
- * - 游戏实体（子弹、特效等）
- * - 临时事件对象
+ * Typical use cases:
+ * - Timer object reuse
+ * - Network packet buffers
+ * - Game entities (bullets, effects, etc.)
+ * - Short-lived event objects
  *
- * 特性：
- * - 线程安全（可选）
- * - 自动扩容
- * - 对象构造/析构控制
- * - 统计信息
+ * Features:
+ * - Thread safety (optional)
+ * - Automatic growth
+ * - Control over object construction/destruction
+ * - Statistics
  */
 
 #pragma once
@@ -35,22 +35,22 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// 对象池配置
+// Object pool configuration
 //==============================================================================
 
 /**
- * @brief 对象池配置
+ * @brief Object pool configuration
  */
 struct ObjectPoolConfig {
-    size_t initialCapacity = 16;      // 初始容量
-    size_t maxCapacity = 1024;        // 最大容量
-    size_t growthFactor = 2;          // 扩容因子
-    bool threadSafe = true;           // 是否线程安全
-    bool enableStats = false;         // 启用统计
+    size_t initialCapacity = 16;      // Initial capacity
+    size_t maxCapacity = 1024;        // Maximum capacity
+    size_t growthFactor = 2;          // Growth factor
+    bool threadSafe = true;           // Whether the pool is thread-safe
+    bool enableStats = false;         // Enable statistics
 };
 
 //==============================================================================
-// 空互斥锁（用于单线程版本）
+// Empty mutex (for the single-threaded version)
 //==============================================================================
 
 struct EmptyMutex {
@@ -59,14 +59,14 @@ struct EmptyMutex {
 };
 
 //==============================================================================
-// 基础对象池
+// Base object pool
 //==============================================================================
 
 /**
- * @brief 通用对象池
+ * @brief General-purpose object pool
  *
- * @tparam T 对象类型
- * @tparam ThreadSafe 是否线程安全
+ * @tparam T Object type
+ * @tparam ThreadSafe Whether the pool is thread-safe
  */
 template <
     typename T,
@@ -79,18 +79,18 @@ public:
     using Pointer = std::unique_ptr<T, std::function<void(T*)>>;
 
     //==========================================================================
-    // 构造函数
+    // Constructors
     //==========================================================================
 
     /**
-     * @brief 默认构造
+     * @brief Default construction
      */
     ObjectPool()
         : ObjectPool(ObjectPoolConfig{}) {
     }
 
     /**
-     * @brief 使用配置构造
+     * @brief Construction from a config
      */
     explicit ObjectPool(const ObjectPoolConfig& config)
         : config_(config)
@@ -99,7 +99,7 @@ public:
         , hitCount_(0)
         , missCount_(0) {
 
-        // 预分配对象
+        // Pre-allocate objects
         for (size_t i = 0; i < config_.initialCapacity; ++i) {
             free_.push(createObject());
         }
@@ -107,14 +107,14 @@ public:
     }
 
     /**
-     * @brief 析构函数
+     * @brief Destructor
      */
     ~ObjectPool() {
         clear();
     }
 
     //==========================================================================
-    // 禁止拷贝和移动
+    // Copy and move are disabled
     //==========================================================================
 
     ObjectPool(const ObjectPool&) = delete;
@@ -124,30 +124,30 @@ public:
     ObjectPool& operator=(ObjectPool&&) noexcept = delete;
 
     //==========================================================================
-    // 对象获取
+    // Object acquisition
     //==========================================================================
 
     /**
-     * @brief 获取一个对象（使用智能指针自动归还）
+     * @brief Acquire an object (automatically returned via a smart pointer)
      *
-     * 使用示例：
+     * Example usage:
      * @code
      * auto obj = pool.acquire();
      * obj->doSomething();
-     * // obj 离开作用域时自动归还
+     * // obj is returned to the pool when it goes out of scope
      * @endcode
      */
     Pointer acquire() {
         T* raw = allocate();
 
-        // 创建自定义删除器，自动归还对象到池
+        // Create a custom deleter that automatically returns the object to the pool
         return Pointer(raw, [this](T* ptr) {
             deallocate(ptr);
         });
     }
 
     /**
-     * @brief 获取原始指针（需要手动归还）
+     * @brief Acquire a raw pointer (must be returned manually)
      */
     T* allocate() {
         T* obj = nullptr;
@@ -169,20 +169,20 @@ public:
     }
 
     //==========================================================================
-    // 对象归还
+    // Object return
     //==========================================================================
 
     /**
-     * @brief 归还对象到池
+     * @brief Return an object to the pool
      */
     void deallocate(T* obj) {
         if (!obj) {
             return;
         }
 
-        // 可选：重置对象状态
+        // Optional: reset the object state
         if constexpr (std::is_same_v<T, void>) {
-            // 无法重置 void
+            // void cannot be reset
         } else if constexpr (requires { obj->reset(); }) {
             obj->reset();
         }
@@ -196,11 +196,11 @@ public:
     }
 
     //==========================================================================
-    // 容量管理
+    // Capacity management
     //==========================================================================
 
     /**
-     * @brief 清空对象池
+     * @brief Clear the pool
      */
     void clear() {
         if constexpr (ThreadSafe) {
@@ -212,7 +212,7 @@ public:
     }
 
     /**
-     * @brief 预分配更多对象
+     * @brief Pre-allocate more objects
      */
     void reserve(size_type count) {
         if constexpr (ThreadSafe) {
@@ -224,7 +224,7 @@ public:
     }
 
     /**
-     * @brief 收缩到当前使用量
+     * @brief Shrink to the current usage level
      */
     void shrink() {
         if constexpr (ThreadSafe) {
@@ -236,11 +236,11 @@ public:
     }
 
     //==========================================================================
-    // 状态查询
+    // State queries
     //==========================================================================
 
     /**
-     * @brief 获取当前空闲对象数量
+     * @brief Get the number of currently free objects
      */
     size_type freeCount() const {
         if constexpr (ThreadSafe) {
@@ -251,14 +251,14 @@ public:
     }
 
     /**
-     * @brief 获取总分配对象数量
+     * @brief Get the total number of allocated objects
      */
     size_type allocCount() const {
         return allocCount_.load(std::memory_order_relaxed);
     }
 
     /**
-     * @brief 获取命中率
+     * @brief Get the hit rate
      */
     double hitRate() const {
         size_type hits = hitCount_.load(std::memory_order_relaxed);
@@ -269,7 +269,7 @@ public:
     }
 
     /**
-     * @brief 统计信息
+     * @brief Statistics
      */
     struct Stats {
         size_type totalAllocated = 0;
@@ -293,11 +293,11 @@ public:
 
 private:
     //==========================================================================
-    // 内部实现（不加锁）
+    // Internal implementation (no locking)
     //==========================================================================
 
     T* allocateImpl() {
-        // 尝试从空闲队列获取
+        // Try to take an object from the free stack
         if (!free_.empty()) {
             T* obj = free_.top();
             free_.pop();
@@ -305,14 +305,14 @@ private:
             return obj;
         }
 
-        // 检查是否可以扩容
+        // Check whether the pool can grow
         if (allocCount_.load(std::memory_order_relaxed) < config_.maxCapacity) {
             T* obj = createObject();
             allocCount_.fetch_add(1, std::memory_order_relaxed);
             return obj;
         }
 
-        // 达到最大容量，返回 nullptr
+        // Capacity limit reached: return nullptr
         return nullptr;
     }
 
@@ -321,7 +321,7 @@ private:
             free_.push(obj);
             freeCount_.store(free_.size(), std::memory_order_relaxed);
         } else {
-            // 超过最大容量，直接删除
+            // Over the capacity limit: delete outright
             delete obj;
             allocCount_.fetch_sub(1, std::memory_order_relaxed);
         }
@@ -366,7 +366,7 @@ private:
     }
 
     /**
-     * @brief 创建新对象
+     * @brief Create a new object
      */
     T* createObject() {
         return new T();
@@ -384,14 +384,14 @@ private:
 };
 
 //==============================================================================
-// 专用对象池（带自定义构造函数）
+// Specialized object pool (with a custom constructor)
 //==============================================================================
 
 /**
- * @brief 支持自定义构造函数的对象池
+ * @brief Object pool with a custom factory
  *
- * @tparam T 对象类型
- * @tparam ThreadSafe 是否线程安全
+ * @tparam T Object type
+ * @tparam ThreadSafe Whether the pool is thread-safe
  */
 template <
     typename T,
@@ -403,10 +403,10 @@ public:
     using Resetter = std::function<void(T*)>;
 
     /**
-     * @brief 构造函数
-     * @param factory 对象工厂函数
-     * @param resetter 对象重置函数
-     * @param config 池配置
+     * @brief Constructor
+     * @param factory Object factory function
+     * @param resetter Object reset function
+     * @param config Pool configuration
      */
     CustomObjectPool(
         Factory factory,
@@ -422,14 +422,14 @@ public:
     }
 
     /**
-     * @brief 析构函数
+     * @brief Destructor
      */
     ~CustomObjectPool() {
         clear();
     }
 
     /**
-     * @brief 获取对象
+     * @brief Acquire an object
      */
     std::unique_ptr<T, std::function<void(T*)>> acquire() {
         T* raw = allocate();
@@ -523,17 +523,17 @@ private:
 };
 
 //==============================================================================
-// 定长对象池（无锁、高性能）
+// Fixed-capacity object pool (lock-free, high performance)
 //==============================================================================
 
 /**
- * @brief 定长环形对象池
+ * @brief Fixed-capacity ring object pool
  *
- * 适用于容量固定、性能要求极高的场景。
- * 使用环形缓冲区实现，无锁（仅适用于单生产者单消费者或单线程场景）。
+ * Suited to fixed-capacity scenarios with very demanding performance requirements.
+ * Implemented with a ring buffer; lock-free (only valid for single-producer/single-consumer or single-threaded use).
  *
- * @tparam T 对象类型
- * @tparam Capacity 固定容量（必须是 2 的幂）
+ * @tparam T Object type
+ * @tparam Capacity Fixed capacity (must be a power of 2)
  */
 template <
     typename T,
@@ -547,14 +547,14 @@ public:
     static constexpr size_t capacity = Capacity;
 
     FixedObjectPool() : head_(0), tail_(0) {
-        // 预构造所有对象
+        // Pre-construct all objects
         for (size_t i = 0; i < Capacity; ++i) {
             free_[i] = new (&storage_[i]) T();
         }
     }
 
     ~FixedObjectPool() {
-        // 析构所有对象
+        // Destroy all objects
         for (size_t i = 0; i < Capacity; ++i) {
             if (free_[i]) {
                 free_[i]->~T();
@@ -563,14 +563,14 @@ public:
     }
 
     /**
-     * @brief 获取对象
+     * @brief Acquire an object
      */
     T* allocate() {
         size_t h = head_.load(std::memory_order_acquire);
         size_t t = tail_.load(std::memory_order_acquire);
 
         if (h - t >= Capacity) {
-            return nullptr;  // 池已空
+            return nullptr;  // Pool is empty
         }
 
         T* obj = free_[h & (Capacity - 1)];
@@ -579,14 +579,14 @@ public:
     }
 
     /**
-     * @brief 归还对象
+     * @brief Return an object
      */
     void deallocate(T* obj) {
         size_t t = tail_.load(std::memory_order_acquire);
         size_t h = head_.load(std::memory_order_acquire);
 
         if (h - t >= Capacity) {
-            return;  // 池已满，丢弃
+            return;  // Pool is full: discard
         }
 
         free_[t & (Capacity - 1)] = obj;
@@ -594,7 +594,7 @@ public:
     }
 
     /**
-     * @brief 获取可用对象数量
+     * @brief Get the number of available objects
      */
     size_t available() const {
         size_t h = head_.load(std::memory_order_acquire);
@@ -607,19 +607,19 @@ private:
 
     Storage storage_[Capacity];
     T* free_[Capacity];
-    std::atomic<size_t> head_;  // 分配位置
-    std::atomic<size_t> tail_;  // 释放位置
+    std::atomic<size_t> head_;  // Allocation position
+    std::atomic<size_t> tail_;  // Release position
 };
 
 //==============================================================================
-// 辅助别名
+// Helper aliases
 //==============================================================================
 
-// 线程安全版本
+// Thread-safe version
 template<typename T>
 using ThreadPool = ObjectPool<T, true>;
 
-// 单线程版本
+// Single-threaded version
 template<typename T>
 using LocalPool = ObjectPool<T, false>;
 

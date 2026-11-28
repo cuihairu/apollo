@@ -163,8 +163,9 @@ bool test_timer_elapsed() {
 
     double elapsed = timer.elapsed();
     TEST_ASSERT(elapsed >= 0.05, "At least 50ms elapsed");
-    // 上界只防调度尖峰误报（macOS CI 实证 50ms sleep 可被推迟 >150ms，
-    // test_timer_reset 同族已加宽一次）——正确性面在下界
+    // The upper bound only guards against false failures from scheduling spikes
+    // (macOS CI has shown a 50ms sleep can be deferred >150ms; the sibling test
+    // test_timer_reset was already widened once) — correctness rests on the lower bound
     TEST_ASSERT(elapsed < 1.0, "Less than 1000ms");
 
     std::cout << "  PASSED" << std::endl;
@@ -179,7 +180,7 @@ bool test_timer_elapsed_millis() {
 
     double millis = timer.elapsed_millis();
     TEST_ASSERT(millis >= 50.0, "At least 50ms");
-    TEST_ASSERT(millis < 1000.0, "Less than 1000ms");  // 上界防调度尖峰（同上）
+    TEST_ASSERT(millis < 1000.0, "Less than 1000ms");  // Upper bound guards against scheduling spikes (as above)
 
     std::cout << "  PASSED" << std::endl;
     return true;
@@ -201,9 +202,10 @@ bool test_timer_elapsed_micros() {
 bool test_timer_reset() {
     std::cout << "Running: test_timer_reset..." << std::endl;
 
-    // 断言窗口 200ms→10ms（原 50→10ms）：只比较两端 sleep 后的读数，t2 与 t1
-    // 之间若被调度尖峰/NTP 跳变撑过基线即倒挂——CI macOS 高负载实红一次，
-    // 加宽基线把容限从 ~40ms 提到 ~190ms，代价 +150ms。
+    // Assertion window 200ms→10ms (originally 50→10ms): compare only the readings
+    // taken after each sleep; if a scheduling spike or NTP jump between t1 and t2
+    // exceeds the baseline, the comparison inverts — CI macOS failed once under load,
+    // so widening the baseline raised the tolerance from ~40ms to ~190ms at a cost of +150ms.
     Timer timer;
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     double t1 = timer.elapsed_millis();
@@ -324,9 +326,11 @@ bool test_fps_calculator_custom_interval() {
     }
 
     float fps = fps_calc.fps();
-    // sleep_for 只保证"至少"休眠：共享 CI runner 上过度超时会让实测 FPS
-    // 向下偏离（本环物理上限 20 帧 / 0.32s = 62.5fps）。下界放宽到 2
-    // （容忍整轮从 320ms 抖到 10s）；上界拦截单位错置类计算缺陷。
+    // sleep_for guarantees only a minimum sleep: excessive overruns on shared CI
+    // runners bias the measured FPS downward (this loop's physical ceiling is
+    // 20 frames / 0.32s = 62.5fps). The lower bound is relaxed to 2 (tolerating the
+    // whole round jittering from 320ms to 10s); the upper bound catches unit-placement
+    // calculation defects.
     TEST_ASSERT(fps > 2.0f && fps < 100.0f, "FPS in reasonable range");
 
     std::cout << "  PASSED" << std::endl;

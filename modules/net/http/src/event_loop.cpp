@@ -1,6 +1,6 @@
 /**
  * @file event_loop.cpp
- * @brief 增强版事件循环实现
+ * @brief Enhanced event loop implementation
  */
 
 #include "apollo/net/event_loop.h"
@@ -26,9 +26,10 @@ namespace apollo {
 namespace net {
 
 #ifdef _WIN32
-// EventLoop 依赖 Winsock（WSAPoll/socket/recv/send）。测试目标仅引用
-// event_loop.o，http.o 的静态初始化不保证被链接，因此在本翻译单元内
-// 显式初始化/清理 Winsock，保证任何 EventLoop 使用者都能安全建 socket。
+// EventLoop depends on Winsock (WSAPoll/socket/recv/send). The test target only
+// links event_loop.o, so http.o's static initialization is not guaranteed to be
+// pulled in; initialize/clean up Winsock explicitly in this translation unit so
+// any EventLoop user can safely create sockets.
 namespace {
 struct WinSockGuard {
     WinSockGuard() {
@@ -43,7 +44,7 @@ struct WinSockGuard {
 #endif
 
 //==============================================================================
-// 线程本地事件循环
+// Thread-local event loop
 //==============================================================================
 
 static thread_local EventLoop* g_currentEventLoop = nullptr;
@@ -57,7 +58,7 @@ void setCurrentEventLoop(EventLoop* loop) {
 }
 
 //==============================================================================
-// Socket 信息
+// Socket info
 //==============================================================================
 
 struct SocketInfo {
@@ -67,17 +68,18 @@ struct SocketInfo {
 };
 
 //==============================================================================
-// 事件循环实现
+// Event loop implementation
 //==============================================================================
 
 class net::EventLoop::Impl {
 public:
     explicit Impl(EventLoop& outer) : outer_(outer), running_(false), nextTimerId_(1) {
 #ifdef _WIN32
-        // Windows 唤醒必须用真实 Winsock socket：WSAPoll 只接受 SOCKET，
-        // 若把 CreatePipe 的 HANDLE 强转后传入，是非法 socket → UB/SEGFAULT
-        // （CI 41907458774 EventLoopReentrantTests 实证）。回环 TCP pair 是
-        // 最小可轮询对：读端 = accept，写端 = connect。
+        // Windows wakeup must use a real Winsock socket: WSAPoll only accepts
+        // SOCKET. Casting a CreatePipe HANDLE into one yields an invalid socket
+        // -> UB/SEGFAULT (proven by CI 41907458774 EventLoopReentrantTests).
+        // A loopback TCP pair is the smallest pollable pair: read end = accept,
+        // write end = connect.
         SOCKET ls = INVALID_SOCKET, conn = INVALID_SOCKET, acc = INVALID_SOCKET;
         SOCKADDR_IN addr{};
         addr.sin_family = AF_INET;
@@ -100,7 +102,7 @@ public:
         wakeupRead_ = acc;
         wakeupWrite_ = conn;
 #else
-        // Unix 使用 pipe
+        // Unix uses a pipe
         int pipefds[2];
         if (pipe(pipefds) != 0) {
             // Handle error
@@ -145,17 +147,17 @@ public:
 #endif
 
         while (running_) {
-            // 准备 pollfd
+            // Prepare pollfd entries
             std::vector<PollFd> fds;
             fds.reserve(sockets_.size() + 1);  // +1 for wakeup fd
 
-            // 添加唤醒 fd
+            // Add the wakeup fd
             PollFd wakeupPfd{};
             wakeupPfd.fd = wakeupFd();
             wakeupPfd.events = kReadEvent;
             fds.push_back(wakeupPfd);
 
-            // 添加所有 socket
+            // Add all sockets
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 for (const auto& [fd, info] : sockets_) {
@@ -174,7 +176,7 @@ public:
                 }
             }
 
-            // 计算超时
+            // Compute the timeout
             int timeout = config_.timeoutMs;
             if (config_.enableTimer) {
                 int timerTimeout = calculateNextTimeout();
@@ -183,7 +185,7 @@ public:
                 }
             }
 
-            // 等待事件
+            // Wait for events
 #ifdef _WIN32
             int ready = WSAPoll(fds.data(), static_cast<ULONG>(fds.size()), timeout);
 #else
@@ -192,24 +194,24 @@ public:
 
             stats_.loopCount++;
 
-            // 处理定时器
+            // Process timers
             if (config_.enableTimer) {
                 processTimers();
             }
 
-            // 处理任务
+            // Process pending tasks
             processPendingTasks();
 
             if (ready <= 0) {
                 continue;
             }
 
-            // 处理事件
+            // Process events
             for (size_t i = 0; i < fds.size(); ++i) {
                 const auto& pfd = fds[i];
                 if (pfd.revents == 0) continue;
 
-                // 处理唤醒事件
+                // Handle the wakeup event
                 if (i == 0) {
                     char buf[128];
 #ifdef _WIN32
@@ -221,7 +223,7 @@ public:
                     continue;
                 }
 
-                // 处理 socket 事件
+                // Handle socket events
                 EventType fired = EventType::NONE;
                 if (pfd.revents & kReadEvent) {
                     fired |= EventType::READ;
@@ -370,7 +372,7 @@ private:
                     }
                 }
             }
-            // 一次性定时器出列（出锁后触发）
+            // Dequeue one-shot timers (fire after releasing the lock)
             if (!oneShotIds.empty()) {
                 auto it = std::remove_if(timers_.begin(), timers_.end(),
                     [&](const auto& t) {
@@ -430,7 +432,7 @@ private:
 };
 
 //==============================================================================
-// EventLoop 实现
+// EventLoop implementation
 //==============================================================================
 
 net::EventLoop::EventLoop() : impl_(new Impl(*this)) {}
@@ -524,21 +526,21 @@ void net::EventLoop::resetStats() {
 }
 
 //==============================================================================
-// HeartbeatManager 实现
+// HeartbeatManager implementation
 //==============================================================================
 
 net::HeartbeatManager::HeartbeatManager(EventLoop* loop)
     : loop_(loop) {
 
-    // 启动定时检查
+    // Start the periodic check timer
     checkTimerId_ = loop_->addPeriodicTimer(1000, [this]() {
         onCheckTimer();
     });
 }
 
 net::HeartbeatManager::~HeartbeatManager() {
-    // 移除周期检查定时器：回调捕获 this，manager 先死则回调打悬空 this
-    // （audit P0#3）
+    // Remove the periodic check timer: the callback captures this; if the
+    // manager dies first the callback would touch a dangling this (audit P0#3)
     if (loop_) {
         loop_->removeTimer(checkTimerId_);
     }
@@ -589,32 +591,34 @@ void net::HeartbeatManager::onCheckTimer() {
                 now - info.lastBeat).count();
             const uint64_t elapsedMs = static_cast<uint64_t>(elapsed);
 
-            // 发送心跳
+            // Send a heartbeat
             if (elapsedMs >= info.intervalMs && info.heartbeatCallback) {
                 info.lastBeat = now;
                 beatCallbacks.emplace_back(sockfd, info.heartbeatCallback);
             }
 
-            // 检查超时 (3倍心跳间隔)
+            // Check for timeout (3x the heartbeat interval)
             if (elapsedMs >= info.intervalMs * 3) {
                 timeoutCallbacks.emplace_back(sockfd, info.timeoutCallback);
                 timedOut.push_back(sockfd);
             }
         }
-        // 超时 fd 出锁回调前先删除——原实现在遍历体内 erase(sockfd) 致迭代器
-        // 失效 UB（audit P0#3）
+        // Remove timed-out fds before firing callbacks outside the lock -- the
+        // original erased(sockfd) inside the iteration body, invalidating the
+        // iterator (UB, audit P0#3)
         for (const auto fd : timedOut) {
             heartbeats_.erase(fd);
         }
     }
 
-    // 心跳回调出锁触发（回调可能重入 addHeartbeat/updateHeartbeat）
+    // Fire heartbeat callbacks outside the lock (a callback may re-enter
+    // addHeartbeat/updateHeartbeat)
     for (auto& [sockfd, cb] : beatCallbacks) {
         if (cb) {
             cb(sockfd);
         }
     }
-    // 超时回调出锁触发
+    // Fire timeout callbacks outside the lock
     for (auto& [sockfd, cb] : timeoutCallbacks) {
         if (cb) {
             cb(sockfd);
@@ -623,7 +627,7 @@ void net::HeartbeatManager::onCheckTimer() {
 }
 
 //==============================================================================
-// ReconnectManager 实现
+// ReconnectManager implementation
 //==============================================================================
 
 net::ReconnectManager::ReconnectManager(EventLoop* loop)
@@ -631,8 +635,9 @@ net::ReconnectManager::ReconnectManager(EventLoop* loop)
 }
 
 net::ReconnectManager::~ReconnectManager() {
-    // 移除全部活跃重连定时器：每个定时器回调捕获 (this, id)，manager 先死
-    // 则回调打悬空 this（audit P0#3）
+    // Remove all active reconnect timers: each callback captures (this, id), so
+    // if the manager dies first the callback would touch a dangling this
+    // (audit P0#3)
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& [id, info] : reconnects_) {
         (void)id;
@@ -658,7 +663,7 @@ uint64_t net::ReconnectManager::addReconnect(const std::string& address, uint16_
     info.callback = std::move(callback);
     info.active = true;
 
-    // 设置定时器
+    // Set up the timer
     info.timerId = loop_->addPeriodicTimer(intervalMs, [this, id]() {
         onReconnectTimer(id);
     });
@@ -686,8 +691,9 @@ bool net::ReconnectManager::triggerReconnect(uint64_t reconnectId) {
         callback = it->second.callback;
     }
 
-    // 回调在出锁后触发（同 CR-06 onReconnectTimer）：回调可重入
-    // removeReconnect/addReconnect，持锁触发即自锁死锁。
+    // Fire the callback after releasing the lock (same as CR-06
+    // onReconnectTimer): it may re-enter removeReconnect/addReconnect, and
+    // invoking it under the lock would deadlock on itself.
     return callback ? callback() : false;
 }
 

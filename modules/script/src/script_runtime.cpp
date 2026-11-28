@@ -1,4 +1,4 @@
-// ScriptRuntime 沙盒宿主实现（scripting-lua.md §2/§4/§6 第一批）。
+// ScriptRuntime sandbox host implementation (scripting-lua.md §2/§4/§6 first batch).
 
 #include "apollo/script/script_runtime.hpp"
 
@@ -19,38 +19,46 @@ namespace script {
 
 namespace {
 
-// 指令 hook 粗检步进（§6：粗检每 10k 指令）。
+// Instruction hook coarse-check step (§6: coarse check every 10k instructions).
 constexpr lua_Integer kHookStep = 10000;
 
-// §6.1 WARN 去抖窗（同 chunk 每 256 tick 至多一条）。
+// §6.1 WARN debounce window (at most one per chunk every 256 ticks).
 constexpr std::uint64_t kWarnDebounceTicks = 256;
 
-// §7.2 热替换审计环上限（超限丢最旧——防热更循环无界增长）。
+// §7.2 hot-swap audit ring cap (drop oldest when over — prevents unbounded
+// growth during hot-reload loops).
 constexpr std::size_t kReloadHistoryCap = 64;
 
-// §7.2 env 快照单值字节上限（超长截断——顶层字符串可能是大块内容）。
+// §7.2 env snapshot per-value byte cap (truncate when too long — top-level
+// strings may be large blobs).
 constexpr std::size_t kEnvValueCap = 512;
 
-// §7.3 超标事件环上限（同 reload 审计环——防热更循环无界增长）。
+// §7.3 over-budget event ring cap (same as the reload audit ring — prevents
+// unbounded growth during hot-reload loops).
 constexpr std::size_t kOverBudgetCap = 64;
 
-// §3.2 Phase C canary 观察流水保留上限（per module）。canary 窗 N 是控制面
-// 参数（默认 100 tick）——8192 覆盖「每 tick 一 fault」的极端窗至约 8k tick；
-// 超长按最旧截断，保证流水不随 fault 速率无界增长。
+// §3.2 Phase C canary observation log retention cap (per module). The canary
+// window N is a control-plane parameter (default 100 ticks) — 8192 covers the
+// extreme "one fault per tick" window up to about 8k ticks; longer spans are
+// truncated oldest-first so the log never grows unboundedly with fault rate.
 constexpr std::size_t kModuleFaultLogCap = 8192;
 
-// 装载路径结构探测 raw 读：模块/契约自带字段不经元表继承，裸 lua_getfield
-// 会在 __index error 时把错误抛出保护区（崩进程，违 §2 纪律）——同栈效果
-// 换 raw 读取，__index/__pairs/__tostring 恶意表全程不触元方法。
+// Raw read for structural probing on load paths: module/contract own fields are
+// not inherited through metatables, and a bare lua_getfield would throw an
+// __index error out of the protected region (crashing the process, violating
+// §2 discipline) — same stack effect, so use raw reads instead; hostile tables
+// with __index/__pairs/__tostring never reach metamethods.
 void raw_getfield(lua_State* L, int idx, const char* k) {
     const int t = lua_absindex(L, idx);
     lua_pushstring(L, k);
     lua_rawget(L, t);
 }
 
-// global raw 读/写：_ENV 可被脚本运行期挂 __index/__newindex（setmetatable
-// 在任何 call_string 里都能跑），宿主侧 global 访问一律 raw——恶意元表不再
-// 把错误抛出保护区（栈效果同 lua_getglobal/lua_setglobal，无元表时行为一致）。
+// Raw global read/write: _ENV can have __index/__newindex attached by the script
+// at runtime (setmetatable can run inside any call_string), so all host-side
+// global access is raw — hostile metatables can no longer throw errors out of
+// the protected region (same stack effect as lua_getglobal/lua_setglobal;
+// identical behavior when no metatable is present).
 void raw_getglobal(lua_State* L, const char* name) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);  // [globals]
     lua_pushstring(L, name);
@@ -63,12 +71,13 @@ void raw_setglobal(lua_State* L, const char* name) {
     lua_pushstring(L, name);                              // [value, globals, key]
     lua_pushvalue(L, -3);                                 // [.., key, value]
     lua_rawset(L, -3);                                    // [value, globals]
-    lua_pop(L, 2);                                        // [] —— 同 lua_setglobal 弹出值
+    lua_pop(L, 2);  // [] — same as lua_setglobal, pop the value
 }
 
-// §7.2 只读取值：字符串拷贝、数值自格式化（不走 lua_tolstring——它会把
-// 栈上数值就地转字符串，破坏只读纪律）、其余只出类型名。不调用任何
-// Lua 函数、不触任何元方法。
+// §7.2 read-only values: strings are copied, numbers are self-formatted (not
+// via lua_tolstring — it converts the on-stack number in place, breaking the
+// read-only discipline); everything else yields only the type name. Calls no
+// Lua functions and touches no metamethods.
 std::string read_plain_value(lua_State* L, int idx) {
     auto clipped = [](std::string v) -> std::string {
         if (v.size() > kEnvValueCap) {
@@ -94,7 +103,7 @@ std::string read_plain_value(lua_State* L, int idx) {
         }
         case LUA_TSTRING: {
             std::size_t len = 0;
-            const char* s = lua_tolstring(L, idx, &len);  // 已是字符串，无转换
+            const char* s = lua_tolstring(L, idx, &len);  // already a string, no conversion
             return clipped(std::string(s ? s : "", len));
         }
         default:
@@ -102,7 +111,8 @@ std::string read_plain_value(lua_State* L, int idx) {
     }
 }
 
-// §7.2 审计 reason 截断（编译错误原文可能很长，账面保可读性）。
+// §7.2 audit reason truncation (raw compile errors can be very long; keep the
+// ledger readable).
 std::string clip_reason(std::string reason) {
     if (reason.size() > 256) {
         reason.resize(256);
@@ -118,7 +128,8 @@ std::uint64_t wall_now_ms() {
             .count());
 }
 
-// §7.3 归因墙钟（steady——单调，不受系统时间回拨影响；微秒粒度）。
+// §7.3 attribution wall clock (steady — monotonic, immune to system clock
+// rollbacks; microsecond granularity).
 std::uint64_t steady_now_us() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -126,13 +137,14 @@ std::uint64_t steady_now_us() {
             .count());
 }
 
-// §8.3 超时清点墙钟（steady-ms）。
+// §8.3 timeout sweep wall clock (steady-ms).
 std::uint64_t steady_now_ms() {
     return steady_now_us() / 1000;
 }
 
-// §8.2 异步交接物取值（只读 API，不触元方法；数值/串分型，无就地转换——
-// 栈上必是字符串才走 tolstring）。
+// §8.2 async handoff value extraction (read-only API, no metamethods; numeric
+// and string typed, no in-place conversion — tolstring is used only when the
+// stack slot is definitely a string).
 LuaValue read_async_arg(lua_State* L, int idx) {
     switch (lua_type(L, idx)) {
         case LUA_TBOOLEAN:
@@ -149,11 +161,11 @@ LuaValue read_async_arg(lua_State* L, int idx) {
             return LuaValue::of_string(std::string(s ? s : "", len));
         }
         default:
-            return LuaValue::nil();  // nil/table/function 等 → nil（单值语义）
+            return LuaValue::nil();  // nil/table/function etc. → nil (single-value semantics)
     }
 }
 
-// §8.2 完成注入（typed push）。
+// §8.2 completion injection (typed push).
 void push_async_value(lua_State* L, const LuaValue& v) {
     switch (v.type) {
         case LuaValue::Type::kNil: lua_pushnil(L); break;
@@ -168,10 +180,10 @@ void push_async_value(lua_State* L, const LuaValue& v) {
     }
 }
 
-// registry 存 this 的固定 key（静态地址唯一）。
+// registry fixed key holding this (static address is unique).
 const char kSelfKey = 0;
 
-// 内存上限分配器（§6：超限 → 拒绝新分配请求）。
+// Memory-limit allocator (§6: over limit → refuse new allocation requests).
 void* script_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
     auto* self = static_cast<ScriptRuntime*>(ud);
     if (nsize == 0) {
@@ -183,7 +195,7 @@ void* script_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
     }
     const std::size_t held = ptr ? osize : 0;
     if (nsize < held) {
-        // 缩容：直接 realloc，计数减少（无符号差安全）。
+        // Shrink: plain realloc, count decreases (unsigned difference is safe).
         void* p = std::realloc(ptr, nsize);
         if (p) {
             self->release_bytes(held - nsize);
@@ -202,7 +214,7 @@ void* script_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
     return p;
 }
 
-// 指令预算 hook（§6：超预算 → 中止当前脚本调用）。
+// Instruction budget hook (§6: over budget → abort the current script call).
 void script_hook(lua_State* L, lua_Debug* /*ar*/) {
     lua_pushlightuserdata(L, const_cast<char*>(&kSelfKey));
     lua_gettable(L, LUA_REGISTRYINDEX);
@@ -214,7 +226,8 @@ void script_hook(lua_State* L, lua_Debug* /*ar*/) {
     self->tick_instructions(L, kHookStep);
 }
 
-// base 库 load 替换（§2：运行期一切字节串按源码处理；mode "t" 拒二进制）。
+// base library load replacement (§2: all byte strings at runtime are treated
+// as source; mode "t" rejects binary).
 int sandbox_load(lua_State* L) {
     size_t len = 0;
     const char* s = luaL_checklstring(L, 1, &len);
@@ -227,10 +240,11 @@ int sandbox_load(lua_State* L) {
 
 void disable_global(lua_State* L, const char* name) {
     lua_pushnil(L);
-    raw_setglobal(L, name);  // raw：_ENV 元表纪律全局统一
+    raw_setglobal(L, name);  // raw: _ENV metatable discipline, uniformly applied
 }
 
-// §3.5 缓存产物读取（只读；运行期不写——产物归构建管线）。
+// §3.5 cached artifact read (read-only; the runtime never writes — artifacts
+// belong to the build pipeline).
 bool read_bytes_file(const std::string& path, std::vector<std::uint8_t>& out) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -243,8 +257,9 @@ bool read_bytes_file(const std::string& path, std::vector<std::uint8_t>& out) {
     return true;
 }
 
-// 标准库白名单（§2：base/string/table/math/bit32 → 5.5 线落点：
-// bit32 已并入语言内建，代之 utf8；coroutine 供 §8 协程异步模型）。
+// Standard library whitelist (§2: base/string/table/math/bit32 → the 5.5 line
+// landing point: bit32 has been folded into the language builtins, replaced by
+// utf8; coroutine serves the §8 coroutine async model).
 struct LibEntry {
     const char* name;
     lua_CFunction open;
@@ -262,32 +277,36 @@ constexpr LibEntry kWhitelist[] = {
 }  // namespace
 
 ScriptRuntime::ScriptRuntime(ScriptConfig config) : config_(config) {
-    L_ = lua_newstate(script_alloc, this, 0);  // 5.5 签名：第三参 seed（默认语义 0）
+    // 5.5 signature: third param is the seed (default semantics 0)
+    L_ = lua_newstate(script_alloc, this, 0);
     for (const auto& lib : kWhitelist) {
         luaL_requiref(L_, lib.name, lib.open, 1);
         lua_pop(L_, 1);
     }
-    // base 危险面清除（§4.2 评审红线：脚本不得触文件系统/GC 控制）。
+    // Base dangerous-surface removal (§4.2 review hard line: scripts must not
+    // touch the file system or GC control).
     disable_global(L_, "dofile");
     disable_global(L_, "loadfile");
     disable_global(L_, "collectgarbage");
     lua_pushcfunction(L_, sandbox_load);
     raw_setglobal(L_, "load");
-    // this 入 registry（hook 回调取用）。
+    // this enters the registry (taken by the hook callback).
     lua_pushlightuserdata(L_, const_cast<char*>(&kSelfKey));
     lua_pushlightuserdata(L_, static_cast<void*>(this));
     lua_settable(L_, LUA_REGISTRYINDEX);
     lua_sethook(L_, script_hook, LUA_MASKCOUNT, static_cast<int>(kHookStep));
 
-    // §3.5 字节码缓存（env 门控；空/未设 = 关，装载面恒走源码编译）
+    // §3.5 bytecode cache (env-gated; empty/unset = disabled, the load face
+    // always compiles from source)
     if (const char* dir = std::getenv(kBytecodeCacheEnv)) {
         if (*dir != '\0') {
             bytecode_cache_dir_ = dir;
         }
     }
 
-    // §8 异步底座面：apollo.async 模块 + coroutine.create/wrap 登记（协程
-    // 登记表 = §7.2 协程清单数据源）。
+    // §8 async base face: the apollo.async module plus coroutine.create/wrap
+    // registration (the coroutine registry is the data source for the §7.2
+    // coroutine listing).
     install_async_surface_();
 }
 
@@ -307,8 +326,9 @@ void ScriptRuntime::register_module(const char* name, const luaL_Reg* funcs) {
 }
 
 void ScriptRuntime::register_module_ctx(const char* name, const luaL_Reg* funcs, void* ctx) {
-    // 同 register_module，但逐函数包一层 lightuserdata upvalue——模块函数
-    // 经 lua_upvalueindex(1) 取宿主句柄，无进程级全局态（§4.1 注入唯一通道）。
+    // Same as register_module, but each function is wrapped in a lightuserdata
+    // upvalue — module functions fetch the host handle via lua_upvalueindex(1),
+    // with no process-level global state (the only §4.1 injection channel).
     lua_createtable(L_, 0, 0);
     for (; funcs->name != nullptr; ++funcs) {
         lua_pushlightuserdata(L_, ctx);
@@ -318,11 +338,13 @@ void ScriptRuntime::register_module_ctx(const char* name, const luaL_Reg* funcs,
     raw_setglobal(L_, name);
 }
 
-// ---- §3.2 热替换：编译 + 冒烟在影子栈完成，通过才原子换 _G[name] ----
+// ---- §3.2 hot swap: compile + smoke test run on the shadow stack; only on
+// success is _G[name] atomically replaced ----
 
 namespace {
 
-// §3.5 manifest 同口径（fnv1a64）：预备产物交接完整性校验用。
+// §3.5 manifest, same contract (fnv1a64): used for prepared-artifact handover
+// integrity checking.
 std::uint64_t prepared_hash(const std::uint8_t* data, std::size_t size) {
     std::uint64_t h = 1469598103934665603ULL;
     for (std::size_t i = 0; i < size; ++i) {
@@ -346,8 +368,9 @@ int prepared_dump_writer(lua_State*, const void* data, std::size_t size, void* u
 }  // namespace
 
 bool ScriptRuntime::swap_module(const ModuleSpec& spec, const std::string& source) {
-    const std::uint64_t prev_version = module_version(spec.name);  // 0 = 首次
-    // 依赖校验（依赖图拓扑序由装载器保证，本层只查已装载）。
+    const std::uint64_t prev_version = module_version(spec.name);  // 0 = first install
+    // Dependency check (the dependency graph's topological order is guaranteed
+    // by the loader; this layer only checks what is already loaded).
     for (const auto& dep : spec.deps) {
         if (module_refs_.find(dep) == module_refs_.end()) {
             ++stats_.reload_failed;
@@ -356,8 +379,9 @@ bool ScriptRuntime::swap_module(const ModuleSpec& spec, const std::string& sourc
             return false;
         }
     }
-    // 编译（§3.5 缓存面：manifest 校验过的自家产物走 "b"，其余回退源码 "t"；
-    // 红线不变——沙盒 `load` 对运行期字符串仍拒 bytecode）。
+    // Compile (§3.5 cache face: manifest-validated own artifacts go through "b",
+    // the rest fall back to source "t"; the hard line is unchanged — the sandbox
+    // `load` still rejects bytecode for runtime strings).
     bool swap_from_cache = false;
     if (load_source(spec.name.c_str(), source, swap_from_cache) != LUA_OK) {
         const std::string msg = lua_tostring(L_, -1) ? lua_tostring(L_, -1) : "";
@@ -368,7 +392,7 @@ bool ScriptRuntime::swap_module(const ModuleSpec& spec, const std::string& sourc
                       "compile error: " + msg);
         return false;
     }
-    // 求值（失败 → 旧表不动）。
+    // Evaluate (on failure → the old table stays untouched).
     const int rc = lua_pcall(L_, 0, 1, 0);
     stats_.instructions += used_instructions_;
     used_instructions_ = 0;
@@ -390,7 +414,8 @@ bool ScriptRuntime::swap_module(const ModuleSpec& spec, const std::string& sourc
                       "module did not return a table");
         return false;
     }
-    // 冒烟闸：新表带 smoke() 则须返回 true（§3.2 Phase A 自检用例集）。
+    // Smoke gate: a new table carrying smoke() must return true (§3.2 Phase A
+    // self-test case set).
     raw_getfield(L_, -1, "smoke");
     if (lua_isfunction(L_, -1)) {
         const int src = lua_pcall(L_, 0, 1, 0);
@@ -398,9 +423,9 @@ bool ScriptRuntime::swap_module(const ModuleSpec& spec, const std::string& sourc
         const std::string smsg =
             src == LUA_OK ? "module smoke check failed"
                           : (lua_tostring(L_, -1) ? lua_tostring(L_, -1) : "smoke error");
-        lua_pop(L_, 1);  // 冒烟结果
+        lua_pop(L_, 1);  // smoke result
         if (!passed) {
-            lua_pop(L_, 1);  // 新表（未过闸，不进活跃引用）
+            lua_pop(L_, 1);  // new table (failed the gate, not promoted to active ref)
             ++stats_.reload_failed;
             fault(ScriptFaultEvent::Kind::kRuntime, spec.name.c_str(), smsg);
             record_reload(spec.name, prev_version, spec.version, false, smsg);
@@ -414,11 +439,13 @@ bool ScriptRuntime::swap_module(const ModuleSpec& spec, const std::string& sourc
 
 bool ScriptRuntime::finish_module_swap_(const ModuleSpec& spec,
                                         std::uint64_t prev_version) {
-    // 入参栈顶 = 已验证新表。registry ref（luaL_ref 自弹栈顶）+ 原子换表。
+    // Input stack top = verified new table. registry ref (luaL_ref pops the top
+    // itself) + atomic table swap.
     lua_pushvalue(L_, -1);
-    const int new_ref = luaL_ref(L_, LUA_REGISTRYINDEX);  // [新表]
+    const int new_ref = luaL_ref(L_, LUA_REGISTRYINDEX);  // [new table]
     raw_setglobal(L_, spec.name.c_str());                 // []
-    // 旧活跃表 → 冷冻区（§3.2 冷冻区语义：rollback 依赖；只留最近一份）。
+    // Old active table → cold zone (§3.2 cold-zone semantics: rollback depends
+    // on it; only the most recent copy is kept).
     const auto it = module_refs_.find(spec.name);
     if (it != module_refs_.end()) {
         const auto fit = module_frozen_.find(spec.name);
@@ -429,14 +456,16 @@ bool ScriptRuntime::finish_module_swap_(const ModuleSpec& spec,
     }
     module_refs_[spec.name] = new_ref;
     module_versions_[spec.name] = spec.version;
-    breaker_clear(spec.name, "hot swap cleared quarantine");  // §6.1 热更新账
+    breaker_clear(spec.name, "hot swap cleared quarantine");  // §6.1 hot-reload ledger entry
     ++stats_.reload_success;
     record_reload(spec.name, prev_version, spec.version, true, "");
     if (reload_listener_) {
         reload_listener_(spec.name.c_str(), spec.version);
     }
-    // onReload 钩子（§3.2 Phase B 事件钩子：脚本侧重挂订阅）。失败不回滚
-    // （换表已原子完成，观察期由 Phase C 处理），记 fault。
+    // onReload hook (§3.2 Phase B event hook: script side re-attaches
+    // subscriptions). Failure does not roll back (the table swap already
+    // completed atomically; observation is handled by Phase C), just record a
+    // fault.
     lua_rawgeti(L_, LUA_REGISTRYINDEX, new_ref);
     raw_getfield(L_, -1, "onReload");
     if (lua_isfunction(L_, -1)) {
@@ -455,8 +484,9 @@ bool ScriptRuntime::finish_module_swap_(const ModuleSpec& spec,
     } else {
         lua_pop(L_, 1);
     }
-    lua_pop(L_, 1);  // 新表
-    // §3.2 current 版本指针回写（换表成功即「最新已知健康版本」；回滚同路）。
+    lua_pop(L_, 1);  // new table
+    // §3.2 current version pointer write-back (a successful table swap means
+    // "latest known healthy version"; rollback takes the same path).
     persist_current_version_(spec.name, spec.version);
     return true;
 }
@@ -469,28 +499,33 @@ PreparedModule ScriptRuntime::prepare_module(const ModuleSpec& spec,
     out.deps = spec.deps;
     if (!preparer_) {
         ScriptConfig pc = config_;
-        pc.version_store_path.clear();  // 预备面不持久化（版本尚未激活）
+        pc.version_store_path.clear();  // prepare face does not persist (version not yet activated)
         preparer_ = std::make_unique<ScriptRuntime>(pc);
     }
     ScriptRuntime* p = preparer_.get();
-    // 依赖拓扑序（§3.1）：预备镜像内须已装齐——预备面只镜像经 prepare 的
-    // 模块，跨预备面 swap 的模块不在镜像内（控制面纪律，见 docs/zh/modules/script.md）。
+    // Dependency topological order (§3.1): must already be installed in the
+    // preparer mirror — the prepare face only mirrors modules that went through
+    // prepare; modules swapped outside the prepare face are not in the mirror
+    // (control-plane discipline, see docs/zh/modules/script.md).
     for (const auto& dep : spec.deps) {
         if (!p->has_module(dep.c_str())) {
             out.error = "missing dependency on preparer: " + dep;
             return out;
         }
     }
-    // 编译 + 求值 + 冒烟：预备沙盒走完整换表协议（装表 → 预备镜像更新，供
-    // 后续依赖方的拓扑校验）。失败原因取自预备面审计环。
+    // Compile + evaluate + smoke test: the preparer sandbox runs the full
+    // table-swap protocol (install table → preparer mirror updates, feeding the
+    // topological checks of later dependents). Failure reasons come from the
+    // prepare-face audit ring.
     if (!p->swap_module(spec, source)) {
         const std::deque<LuaReloadRecord>& history = p->reload_history();
         out.error = history.empty() ? "prepare rejected"
                                     : history.back().reason;
         return out;
     }
-    // dump 自家管线产物（strip=0 同 lua_precompile 口径）。预备面刚验过同一份
-    // 源，此步失败属内部错误。
+    // Dump our own pipeline artifact (strip=0, same contract as lua_precompile).
+    // The prepare face just validated the very same source, so a failure here is
+    // an internal error.
     if (luaL_loadbufferx(p->L_, source.data(), source.size(), spec.name.c_str(),
                          "t") != LUA_OK) {
         lua_pop(p->L_, 1);
@@ -512,10 +547,12 @@ PreparedModule ScriptRuntime::prepare_module(const ModuleSpec& spec,
 
 bool ScriptRuntime::commit_module(const PreparedModule& prepared) {
     if (!prepared.ok()) {
-        return false;  // 预备面未通过：host 应先读 error
+        return false;  // prepare face did not pass: host should read error first
     }
-    // 交接完整性：产物被调包/串位即拒（字节内容变化必然改 hash；Lua 自身
-    // 另校产物头签名——两关，任一不过即拒，不回退源码路径）。
+    // Handover integrity: an artifact swapped out of place or tampered with is
+    // rejected (any byte change necessarily changes the hash; Lua itself
+    // separately checks the artifact header signature — two gates; failing
+    // either rejects, no fallback to the source path).
     const std::string tampered = "prepared bytecode tampered";
     if (prepared.bytecode.empty() ||
         prepared_hash(prepared.bytecode.data(), prepared.bytecode.size()) !=
@@ -538,8 +575,9 @@ bool ScriptRuntime::commit_module(const PreparedModule& prepared) {
             return false;
         }
     }
-    // 装载预备产物（"b"：自家管线产物，不经沙盒 `load`；§3.5 缓存路径只服务
-    // 构建管线，预备产物不计 cache_hits/misses）。
+    // Load the prepared artifact ("b": our own pipeline artifact, not routed
+    // through the sandbox `load`; the §3.5 cache path serves only the build
+    // pipeline, prepared artifacts do not count toward cache_hits/misses).
     if (luaL_loadbufferx(L_,
                          reinterpret_cast<const char*>(prepared.bytecode.data()),
                          prepared.bytecode.size(), spec.name.c_str(), "b") != LUA_OK) {
@@ -550,7 +588,7 @@ bool ScriptRuntime::commit_module(const PreparedModule& prepared) {
         record_reload(spec.name, prev_version, spec.version, false, "bytecode load error: " + msg);
         return false;
     }
-    // 求值（失败 → 旧表不动）。
+    // Evaluate (on failure → the old table stays untouched).
     const int rc = lua_pcall(L_, 0, 1, 0);
     stats_.instructions += used_instructions_;
     used_instructions_ = 0;
@@ -571,8 +609,9 @@ bool ScriptRuntime::commit_module(const PreparedModule& prepared) {
                       "module did not return a table");
         return false;
     }
-    // 冒烟不重跑：预备面已验（重复自检把 Phase A 省下的成本搬回 Phase B，
-    // 还引入二次执行差异面）。
+    // Smoke test not re-run: already validated on the prepare face (re-running
+    // the self-check would move the cost Phase A saved back into Phase B, and
+    // introduce a second-execution divergence face).
     return finish_module_swap_(spec, prev_version);
 }
 
@@ -586,7 +625,8 @@ bool ScriptRuntime::rollback_module(const std::string& name) {
         lua_pop(L_, 1);
         return false;
     }
-    // 回滚 = 撤销最近一次替换：坏版本表丢弃（unref 交 GC），冷冻区清空。
+    // Rollback = undo the most recent swap: the bad version's table is discarded
+    // (unref, left to GC) and the cold zone is emptied.
     const int restored_ref = fit->second.ref;
     const std::uint64_t restored_version = fit->second.version;
     const auto it = module_refs_.find(name);
@@ -598,13 +638,16 @@ bool ScriptRuntime::rollback_module(const std::string& name) {
     raw_setglobal(L_, name.c_str());
     const std::uint64_t from_version = module_version(name);
     module_versions_[name] = restored_version;
-    breaker_clear(name, "rollback cleared quarantine");  // §6.1 回滚同热更：新账
+    // §6.1 rollback is like a hot reload: fresh ledger entry
+    breaker_clear(name, "rollback cleared quarantine");
     record_reload(name, from_version, restored_version, true, "rollback");
     if (reload_listener_) {
-        reload_listener_(name.c_str(), restored_version);  // §3.2 reload 伪事件
+        reload_listener_(name.c_str(), restored_version);  // §3.2 reload pseudo-event
     }
-    // §3.2 current 版本指针回写：回滚把「最新已知健康版本」改回上一版本——
-    // 崩溃循环防护的落点（回滚前崩溃会让重启重新装载已判坏版本）。
+    // §3.2 current version pointer write-back: rollback resets the "latest
+    // known healthy version" to the previous one — the landing point of crash-loop
+    // protection (a crash before rollback would make the restart reload the
+    // already-judged-bad version).
     persist_current_version_(name, restored_version);
     return true;
 }
@@ -622,15 +665,17 @@ std::map<std::string, std::uint64_t> ScriptRuntime::active_modules() const {
     return module_versions_;
 }
 
-// ---- §3.2 current 版本指针持久化（防坏版本崩溃循环） ----
+// ---- §3.2 current version pointer persistence (crash-loop protection against
+// bad versions) ----
 
 std::map<std::string, std::uint64_t> ScriptRuntime::current_version_manifest() const {
     std::map<std::string, std::uint64_t> out;
     if (config_.version_store_path.empty()) {
-        return out;  // 空路径 = 关闭
+        return out;  // empty path = disabled
     }
     for (const auto& e : load_version_manifest(config_.version_store_path)) {
-        out[e.name] = e.version;  // 后行覆盖前行（重复条目取末次）
+        // later lines override earlier ones (duplicate entries take the last)
+        out[e.name] = e.version;
     }
     return out;
 }
@@ -638,14 +683,15 @@ std::map<std::string, std::uint64_t> ScriptRuntime::current_version_manifest() c
 void ScriptRuntime::persist_current_version_(const std::string& name,
                                             std::uint64_t version) {
     if (config_.version_store_path.empty()) {
-        return;  // 空路径 = 关闭
+        return;  // empty path = disabled
     }
-    // 整表读改写：保留其余模块的 current 指针（本清单跨模块共享，非单模块文件）。
+    // Whole-table read-modify-write: preserve the current pointers of other
+    // modules (this manifest is shared across modules, not a per-module file).
     std::vector<VersionEntry> entries;
     bool found = false;
     for (auto e : load_version_manifest(config_.version_store_path)) {
         if (e.name == name) {
-            e.version = version;  // 同名覆盖（后写胜）
+            e.version = version;  // same-name override (later write wins)
             found = true;
         }
         entries.push_back(std::move(e));
@@ -661,13 +707,14 @@ void ScriptRuntime::set_reload_listener(
     reload_listener_ = std::move(listener);
 }
 
-// ---- §7.2 Lua 状态面只读内省（owning 线程；不经 Lua 可调函数） ----
+// ---- §7.2 read-only introspection of the Lua state face (owning thread; no
+// calls through Lua-callable functions) ----
 
 void ScriptRuntime::record_reload(const std::string& name, std::uint64_t from_version,
                                   std::uint64_t to_version, bool success,
                                   std::string reason) {
     if (reload_history_.size() == kReloadHistoryCap) {
-        reload_history_.pop_front();  // 环形上限：丢最旧
+        reload_history_.pop_front();  // ring cap: drop the oldest
     }
     reload_history_.push_back(LuaReloadRecord{name, from_version, to_version, tick_,
                                               success, clip_reason(std::move(reason))});
@@ -675,10 +722,11 @@ void ScriptRuntime::record_reload(const std::string& name, std::uint64_t from_ve
 
 LuaGcState ScriptRuntime::gc_state() const {
     LuaGcState s;
-    s.used_bytes = allocated_;                       // allocf 执法真值
+    s.used_bytes = allocated_;                       // authoritative value enforced by allocf
     s.limit_bytes = config_.memory_limit_bytes;
     s.lua_gc_kib = static_cast<std::size_t>(lua_gc(L_, LUA_GCCOUNT));
-    // LUA_GCPARAM：value 传 -1 = 只读返回当前参数值（百分位标度）。
+    // LUA_GCPARAM: passing -1 for value = read-only return of the current
+    // parameter value (percentile scale).
     s.gc_pause =
         static_cast<std::size_t>(lua_gc(L_, LUA_GCPARAM, LUA_GCPPAUSE, -1));
     s.gc_stepmul =
@@ -695,12 +743,13 @@ LuaEnvSnapshot ScriptRuntime::env_snapshot(const char* module,
     if (module == nullptr || *module == '\0' || max_entries == 0) {
         return snap;  // found = false
     }
-    // 只读纪律：lua_next 裸遍历（不走 __pairs/__index），值经
-    // read_plain_value 类型化取值（不走 lua_tolstring 就地转换、不调函数）。
+    // Read-only discipline: bare lua_next traversal (no __pairs/__index), values
+    // typed via read_plain_value (no in-place lua_tolstring conversion, no
+    // function calls).
     raw_getglobal(L_, module);
     if (!lua_istable(L_, -1)) {
         lua_pop(L_, 1);
-        return snap;  // 模块名不在全局面 = 未找到
+        return snap;  // module name absent from the global face = not found
     }
     snap.found = true;
     lua_pushnil(L_);
@@ -713,13 +762,14 @@ LuaEnvSnapshot ScriptRuntime::env_snapshot(const char* module,
         std::string k = read_plain_value(L_, -2);
         std::string v = read_plain_value(L_, -1);
         snap.entries.emplace_back(std::move(k), std::move(v));
-        lua_pop(L_, 1);  // value（key 留作 lua_next 续行）
+        lua_pop(L_, 1);  // value (keep key for lua_next to continue)
     }
-    lua_pop(L_, 1);  // module 表
+    lua_pop(L_, 1);  // module table
     return snap;
 }
 
-// ---- §7.3 归因分桶：调用边界入账（hook 指令计数已付成本上分桶） ----
+// ---- §7.3 attribution buckets: accounted at call boundaries (hook instruction
+// counting has already paid the cost for bucketing) ----
 
 void ScriptRuntime::profile_record(const char* chunk, std::uint64_t instructions,
                                    std::uint64_t wall_us) {
@@ -743,7 +793,8 @@ void ScriptRuntime::profile_reset() {
     profile_.clear();
 }
 
-// ---- §5.1/§5.2 属性钩子窗口：重算后广播前，同步修订值 ----
+// ---- §5.1/§5.2 attribute hook window: values are revised synchronously after
+// recomputation, before broadcast ----
 
 bool ScriptRuntime::set_attr_hook(const char* global_name) {
     raw_getglobal(L_, global_name);
@@ -752,10 +803,10 @@ bool ScriptRuntime::set_attr_hook(const char* global_name) {
         return false;
     }
     if (hook_ref_ != LUA_NOREF) {
-        luaL_unref(L_, LUA_REGISTRYINDEX, hook_ref_);  // 重挂换引用
+        luaL_unref(L_, LUA_REGISTRYINDEX, hook_ref_);  // re-hook swaps the reference
     }
-    hook_ref_ = luaL_ref(L_, LUA_REGISTRYINDEX);  // 自弹栈顶
-    hook_name_ = global_name;                    // §7.3 归因键
+    hook_ref_ = luaL_ref(L_, LUA_REGISTRYINDEX);  // self-pops the stack top
+    hook_name_ = global_name;                    // §7.3 attribution key
     return true;
 }
 
@@ -770,7 +821,7 @@ void ScriptRuntime::run_attr_hook_window(std::vector<AttrChange>& changes,
                                          const std::vector<std::uint64_t>& whitelist,
                                          std::uint64_t frame_instruction_budget) {
     if (hook_ref_ == LUA_NOREF) {
-        return;  // §5.2 空载零调用（无钩子窗口零开销）
+        return;  // §5.2 zero calls when idle (zero overhead with no hook window)
     }
     for (auto& ch : changes) {
         if (std::find(whitelist.begin(), whitelist.end(), ch.attr_id) ==
@@ -779,7 +830,7 @@ void ScriptRuntime::run_attr_hook_window(std::vector<AttrChange>& changes,
             continue;
         }
         if (frame_hook_used_ >= frame_instruction_budget) {
-            ++stats_.attr_hook_skipped_budget;  // §5.2 帧级预算：剩余跳过
+            ++stats_.attr_hook_skipped_budget;  // §5.2 frame-level budget: skip the remainder
             continue;
         }
         lua_rawgeti(L_, LUA_REGISTRYINDEX, hook_ref_);
@@ -797,29 +848,33 @@ void ScriptRuntime::run_attr_hook_window(std::vector<AttrChange>& changes,
             const std::string msg = lua_tostring(L_, -1) ? lua_tostring(L_, -1) : "";
             lua_pop(L_, 1);
             ++stats_.attr_hook_faults;
-            fault(classify(rc, msg), "onAttrChanged", msg);  // 原值保持
+            fault(classify(rc, msg), "onAttrChanged", msg);  // original value kept
             continue;
         }
         ++stats_.attr_hook_calls;
         if (lua_isinteger(L_, -1)) {
             ch.new_value = static_cast<std::int64_t>(lua_tointeger(L_, -1));
         }
-        lua_pop(L_, 1);  // nil = 不修饰，丢弃
+        lua_pop(L_, 1);  // nil = no modification, discard
     }
 }
 
 void ScriptRuntime::reset_attr_frame() { frame_hook_used_ = 0; }
 
-// ---- §6.1 模块熔断：滑窗 W 计 FAULT → 隔离 Q，半开翻倍，热更新账 ----
+// ---- §6.1 module circuit breaker: sliding window W counts FAULT → quarantine
+// Q, half-open doubles the span, hot-reload ledger entries ----
 
 bool ScriptRuntime::call_module(const std::string& module, const char* func) {
     auto bit = breakers_.find(module);
     if (bit != breakers_.end() && bit->second.quarantined_until != 0 &&
         tick_ < bit->second.quarantined_until) {
-        ++stats_.circuit_rejects;  // 隔离期短路，不进 Lua（实体回退默认行为）
+        // short-circuit during quarantine, never enters Lua (entity falls back
+        // to default behavior)
+        ++stats_.circuit_rejects;
         return false;
     }
-    // 走到这里 = 正常调用，或隔离期满的半开探针（成败定销账/翻倍）。
+    // Reaching here = a normal call, or a half-open probe once quarantine has
+    // expired (its outcome settles the ledger or doubles the span).
     const bool probing = bit != breakers_.end() && bit->second.quarantined_until != 0;
     ++stats_.calls;
     used_instructions_ = 0;
@@ -835,7 +890,7 @@ bool ScriptRuntime::call_module(const std::string& module, const char* func) {
             fault(ScriptFaultEvent::Kind::kRuntime, module.c_str(),
                   "handler not a function");
         } else {
-            lua_remove(L_, -2);  // 栈顶 handler（模块函数无 self）
+            lua_remove(L_, -2);  // handler on top (module functions take no self)
             const auto t0 = steady_now_us();
             const int rc = lua_pcall(L_, 0, 0, 0);
             stats_.instructions += used_instructions_;
@@ -860,8 +915,10 @@ bool ScriptRuntime::call_module(const std::string& module, const char* func) {
 }
 
 void ScriptRuntime::breaker_on_fault(const std::string& module, bool probing) {
-    // §3.2 Phase C：模块级 fault 先入观察流水（canary 面消费；独立于熔断
-    // 滑窗——不随后续 breaker 清账，窗口语义归观察方）。封顶截断最旧。
+    // §3.2 Phase C: module-level faults enter the observation log first
+    // (consumed by the canary face; independent of the breaker sliding window —
+    // it is not cleared by later breaker resets, window semantics belong to the
+    // observer). Capped, oldest entries truncated.
     auto& log = module_fault_log_[module];
     log.push_back(tick_);
     while (log.size() > kModuleFaultLogCap) {
@@ -869,7 +926,8 @@ void ScriptRuntime::breaker_on_fault(const std::string& module, bool probing) {
     }
     auto& br = breakers_[module];
     if (probing) {
-        // §6.1 半开探针再 FAULT → 隔离跨度翻倍（封顶 max）。
+        // §6.1 half-open probe faults again → quarantine span doubles (capped at
+        // max).
         br.quarantine_span = std::min(br.quarantine_span * 2,
                                       config_.breaker_max_quarantine_ticks);
         br.quarantined_until = tick_ + br.quarantine_span;
@@ -879,7 +937,7 @@ void ScriptRuntime::breaker_on_fault(const std::string& module, bool probing) {
                                   std::to_string(br.quarantine_span) + " ticks"});
         return;
     }
-    // 滑窗 W：窗外 FAULT 时间戳到期弹出。
+    // Sliding window W: pop expired out-of-window FAULT timestamps.
     while (!br.fault_ticks.empty() &&
            br.fault_ticks.front() + config_.breaker_window_ticks <= tick_) {
         br.fault_ticks.pop_front();
@@ -898,7 +956,7 @@ void ScriptRuntime::breaker_on_fault(const std::string& module, bool probing) {
 void ScriptRuntime::breaker_on_success(const std::string& module) {
     auto bit = breakers_.find(module);
     if (bit != breakers_.end() && bit->second.quarantined_until != 0) {
-        breakers_.erase(bit);  // §6.1 半开探针成功 → 销账解除
+        breakers_.erase(bit);  // §6.1 half-open probe succeeded → ledger settled and released
         send(ScriptFaultEvent{ScriptFaultEvent::Kind::kCircuitRecovered, module,
                               "half-open probe succeeded"});
     }
@@ -916,7 +974,8 @@ void ScriptRuntime::breaker_clear(const std::string& module, const char* reason)
     breakers_.erase(bit);
 }
 
-// §3.2 Phase C canary 观察面：观察流水内自 since_tick 起的模块归因 fault 数。
+// §3.2 Phase C canary observation face: number of module-attributed faults in
+// the observation log since since_tick.
 std::uint64_t ScriptRuntime::module_faults_since(const std::string& module,
                                                  std::uint64_t since_tick) const {
     auto it = module_fault_log_.find(module);
@@ -958,8 +1017,9 @@ std::map<std::string, std::uint64_t> ScriptRuntime::quarantined_modules() const 
     return out;
 }
 
-// §6.1 熔断/去抖状态持久化：小端 TLV（魔数 APLB + 版本 + 隔离条目 + 去抖账）。
-// 只持久化隔离中条目（未隔离的滑窗计数器不跨重启延续）。
+// §6.1 breaker/debounce state persistence: little-endian TLV (magic APLB +
+// version + quarantine entries + debounce ledger). Only quarantined entries are
+// persisted (non-quarantined sliding-window counters do not survive restarts).
 namespace {
 constexpr std::uint8_t kStateMagic[4] = {'A', 'P', 'L', 'B'};
 constexpr std::uint8_t kStateVersion = 1;
@@ -971,7 +1031,7 @@ struct BlobReader {
 
     bool bytes(std::size_t k, const std::uint8_t** out) {
         if (size < off + k) {
-            return false;  // 截断
+            return false;  // truncated
         }
         *out = data + off;
         off += k;
@@ -1049,7 +1109,7 @@ void ScriptRuntime::put_u64(std::vector<std::uint8_t>& out, std::uint64_t v) {
 
 void ScriptRuntime::put_str(std::vector<std::uint8_t>& out, const std::string& s) {
     if (s.size() > 0xFFFF) {
-        return;  // 编码位宽受限；模块名/路径名远小于此上限
+        return;  // encoded width is limited; module names / paths are far below this cap
     }
     put_u16(out, static_cast<std::uint16_t>(s.size()));
     const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
@@ -1127,15 +1187,19 @@ bool ScriptRuntime::import_breaker_state(const std::vector<std::uint8_t>& blob) 
     }
 
     if (r.off != r.size) {
-        return false;  // 尾随字节 = 格式不符（拒，防截断/拼接）
+        // trailing bytes = format mismatch (reject, guards against
+        // truncation/splicing)
+        return false;
     }
 
-    breakers_ = std::move(breakers);  // 原子换面：解析全过才生效
+    // atomic face swap: takes effect only if parsing fully succeeded
+    breakers_ = std::move(breakers);
     warn_ticks_ = std::move(warns);
     return true;
 }
 
-// ---- §3.4 契约表装载：编译 → 结构校验 → 路由完整性闸 → 原子提交 ----
+// ---- §3.4 contract table load: compile → structural validation → route
+// integrity gate → atomic commit ----
 
 bool ScriptRuntime::resolve_handler(const std::string& handler) {
     const std::size_t dot = handler.find('.');
@@ -1150,7 +1214,7 @@ bool ScriptRuntime::resolve_handler(const std::string& handler) {
     const std::string mod = handler.substr(0, dot);
     const std::string fn = handler.substr(dot + 1);
     if (fn.empty() || fn.find('.') != std::string::npos) {
-        return false;  // 仅支持一层 module.func 点路径
+        return false;  // only a single module.func dot path is supported
     }
     raw_getglobal(L_, mod.c_str());
     if (!lua_istable(L_, -1)) {
@@ -1167,8 +1231,9 @@ bool ScriptRuntime::resolve_handler(const std::string& handler) {
 }
 
 bool ScriptRuntime::load_contract(const std::string& source) {
-    // 编译（§3.5 缓存面同 swap_module）+ 求值；任一步失败旧表/旧数据面不动
-    // （§3.4 同 §3.2 协议）。
+    // Compile (same §3.5 cache face as swap_module) + evaluate; failure at any
+    // step leaves the old table / old data face untouched (§3.4 follows the same
+    // protocol as §3.2).
     bool contract_from_cache = false;
     if (load_source("contract", source, contract_from_cache) != LUA_OK) {
         const std::string msg = lua_tostring(L_, -1) ? lua_tostring(L_, -1) : "";
@@ -1188,7 +1253,7 @@ bool ScriptRuntime::load_contract(const std::string& source) {
               "contract did not return a table");
         return false;
     }
-    // routes 必备：msg_id → handler 名。
+    // routes is required: msg_id → handler name.
     raw_getfield(L_, -1, "routes");  // [table, routes]
     if (!lua_istable(L_, -1)) {
         lua_pop(L_, 2);
@@ -1200,7 +1265,8 @@ bool ScriptRuntime::load_contract(const std::string& source) {
     while (lua_next(L_, -2) != 0) {  // [table, routes, key, value]
         const bool keyed = lua_isinteger(L_, -2) && lua_isstring(L_, -1);
         std::string handler = keyed ? lua_tostring(L_, -1) : "";
-        bool ok = keyed && resolve_handler(handler);  // 完整性闸：Lua 无 handler 即拒换
+        // integrity gate: no Lua handler = reject swap
+        bool ok = keyed && resolve_handler(handler);
         if (ok) {
             lua_pop(L_, 1);  // func
             routes.emplace(static_cast<std::uint32_t>(lua_tointeger(L_, -2)),
@@ -1217,7 +1283,7 @@ bool ScriptRuntime::load_contract(const std::string& source) {
         }
     }
     lua_pop(L_, 1);  // routes → [table]
-    // write_whitelist 可选：attr id 数组（§3.4 写白名单数据化）。
+    // write_whitelist is optional: array of attr ids (§3.4 whitelist as data).
     std::vector<std::uint64_t> whitelist;
     raw_getfield(L_, -1, "write_whitelist");  // [table, wl]
     if (!lua_isnil(L_, -1)) {
@@ -1229,7 +1295,7 @@ bool ScriptRuntime::load_contract(const std::string& source) {
         }
         const lua_Integer n = static_cast<lua_Integer>(lua_rawlen(L_, -1));
         for (lua_Integer i = 1; i <= n; ++i) {
-            lua_rawgeti(L_, -1, i);  // raw 数组读（lua_geti 亦走 __index）
+            lua_rawgeti(L_, -1, i);  // raw array read (lua_geti also goes through __index)
             if (lua_isinteger(L_, -1)) {
                 whitelist.push_back(static_cast<std::uint64_t>(lua_tointeger(L_, -1)));
             }
@@ -1237,14 +1303,15 @@ bool ScriptRuntime::load_contract(const std::string& source) {
         }
     }
     lua_pop(L_, 1);  // wl → [table]
-    // version 可选。
+    // version is optional.
     std::uint64_t version = 0;
     raw_getfield(L_, -1, "version");
     if (lua_isinteger(L_, -1)) {
         version = static_cast<std::uint64_t>(lua_tointeger(L_, -1));
     }
     lua_pop(L_, 1);
-    // 全部通过 → 原子提交：表与 C++ 数据面同拍生效。
+    // Everything passed → atomic commit: table and C++ data face take effect in
+    // the same beat.
     raw_setglobal(L_, "contract");  // []
     contract_routes_ = std::move(routes);
     contract_whitelist_ = std::move(whitelist);
@@ -1262,7 +1329,8 @@ bool ScriptRuntime::call_route_args(std::uint32_t msg_id, const std::vector<LuaV
         return false;
     }
     if (!resolve_handler(it->second)) {
-        // 契约装载后 handler 随热替换丢失（新版本未带）→ 拒调记 fault。
+        // Handler lost after contract load due to a hot swap (not present in the
+        // new version) → refuse the call and record a fault.
         fault(ScriptFaultEvent::Kind::kRuntime, "contract",
               "route handler missing: " + it->second);
         return false;
@@ -1294,23 +1362,26 @@ bool ScriptRuntime::call_route_args(std::uint32_t msg_id, const std::vector<LuaV
     return true;
 }
 
-// ---- §7.1 attach eval：tick 边界沙盒执行，admin 通道面归宿主 ----
+// ---- §7.1 attach eval: sandboxed execution at tick boundaries, admin channel
+// face retained by the host ----
 
 bool ScriptRuntime::eval_debug(const std::string& source, std::string& result) {
-    // 同 tick 限流（防误操作打爆控制通道；0 = 不限）。
+    // Same-tick rate limiting (prevents accidental ops from flooding the control
+    // channel; 0 = unlimited).
     if (tick_ != debug_eval_tick_) {
         debug_eval_tick_ = tick_;
         debug_eval_count_ = 0;
     }
     if (config_.debug_eval_max_per_tick != 0 &&
         debug_eval_count_ >= config_.debug_eval_max_per_tick) {
-        result = "rate limited";  // 失败面 result = 错误原文（回执/审计消费）
+        result = "rate limited";  // on failure result = raw error text (consumed by receipts/audit)
         fault(ScriptFaultEvent::Kind::kRuntime, "debug_eval", "rate limited");
         return false;
     }
     ++debug_eval_count_;
     ++stats_.debug_evals;
-    // 表达式优先（REPL 惯例），编译失败回退语句执行。
+    // Expression first (REPL convention), falling back to statement execution on
+    // compile failure.
     ++stats_.calls;
     used_instructions_ = 0;
     const auto t0 = steady_now_us();
@@ -1319,13 +1390,13 @@ bool ScriptRuntime::eval_debug(const std::string& source, std::string& result) {
     if (luaL_loadbufferx(L_, expr.data(), expr.size(), "debug_eval", "t") == LUA_OK) {
         rc = lua_pcall(L_, 0, 1, 0);
     } else {
-        lua_pop(L_, 1);  // 表达式编译错误 → 回退
+        lua_pop(L_, 1);  // expression compile error → fall back
         if (luaL_loadbufferx(L_, source.data(), source.size(), "debug_eval", "t") !=
             LUA_OK) {
             const std::string msg =
                 lua_tostring(L_, -1) ? lua_tostring(L_, -1) : "";
             lua_pop(L_, 1);
-            result = msg;  // 失败面 result = 错误原文
+            result = msg;  // on failure result = raw error text
             fault(ScriptFaultEvent::Kind::kSyntax, "debug_eval", msg);
             return false;
         }
@@ -1336,11 +1407,12 @@ bool ScriptRuntime::eval_debug(const std::string& source, std::string& result) {
     if (rc != LUA_OK) {
         const std::string msg = lua_tostring(L_, -1) ? lua_tostring(L_, -1) : "";
         lua_pop(L_, 1);
-        result = msg;  // 失败面 result = 错误原文
+        result = msg;  // on failure result = raw error text
         fault(classify(rc, msg), "debug_eval", msg);
         return false;
     }
-    // 结果序列化：表达式路径才有返回值（nil/无值 = 空串；不可转换给类型名）。
+    // Result serialization: only the expression path has a return value (nil/no
+    // value = empty string; non-convertible values give the type name).
     if (lua_gettop(L_) > 0 && !lua_isnil(L_, -1)) {
         std::size_t len = 0;
         const char* s = lua_tolstring(L_, -1, &len);
@@ -1353,7 +1425,7 @@ bool ScriptRuntime::eval_debug(const std::string& source, std::string& result) {
     } else {
         result.clear();
         if (lua_gettop(L_) > 0) {
-            lua_pop(L_, 1);  // 表达式路径的 nil
+            lua_pop(L_, 1);  // nil from the expression path
         }
     }
     warn_check("debug_eval", used_instructions_);
@@ -1389,13 +1461,16 @@ bool ScriptRuntime::call_global(const char* func) {
     return true;
 }
 
-// §3.5 缓存装载：manifest 三元组三重校验全过才走 "b" 分支。失效规则只有三条
-// （Lua 版本变 / 源变 / 装载器逻辑变）在构建期重跑管线；运行期任一校验
-// 不过（含产物缺失/损坏、清单未命中）= 回退源码编译，装载永不因缓存失败。
+// §3.5 cache load: the "b" branch is taken only when all three manifest-triple
+// checks pass. Only three invalidation rules (Lua version change / source
+// change / loader logic change) re-run the pipeline at build time; at runtime
+// any failing check (artifact missing/corrupt, manifest miss) = fall back to
+// source compilation, so loading never fails because of the cache.
 int ScriptRuntime::load_source(const char* chunk, const std::string& source,
                                bool& used_cache) {
-    // 未命中面统一回退：计 miss 后源码 "t" 编译（缓存关闭不计数——统计只
-    // 反映缓存面本身）。
+    // Miss face falls back uniformly: count a miss, then compile from source "t"
+    // (counts only while the cache is enabled — stats reflect the cache face
+    // itself).
     auto fallback = [&]() -> int {
         ++stats_.cache_misses;
         return luaL_loadbufferx(L_, source.data(), source.size(), chunk, "t");
@@ -1413,13 +1488,15 @@ int ScriptRuntime::load_source(const char* chunk, const std::string& source,
         if (e.name != chunk) {
             continue;
         }
-        // 规则①源变：manifest 源 hash 与当前源不符 = 回退（管线应重跑）。
+        // Rule 1, source changed: manifest source hash differs from the current
+        // source = fall back (the pipeline should re-run).
         if (e.source_hash !=
             fnv1a64(reinterpret_cast<const std::uint8_t*>(source.data()),
                     source.size())) {
             return fallback();
         }
-        // 规则③版本变：格式签名（版本 + 尺寸集）不符 = 回退源码编译。
+        // Rule 3, version changed: format signature (version + size set)
+        // mismatch = fall back to source compilation.
         if (e.format_sig != bytecode_format_signature()) {
             return fallback();
         }
@@ -1428,7 +1505,8 @@ int ScriptRuntime::load_source(const char* chunk, const std::string& source,
                              bytes)) {
             return fallback();
         }
-        // 产物损坏（整块 hash 不符）= 回退，不加载可疑字节码。
+        // Artifact corrupt (whole-block hash mismatch) = fall back; never load
+        // suspicious bytecode.
         if (e.bytecode_hash != fnv1a64(bytes.data(), bytes.size())) {
             return fallback();
         }
@@ -1442,7 +1520,7 @@ int ScriptRuntime::load_source(const char* chunk, const std::string& source,
         ++stats_.cache_hits;
         return rc;
     }
-    return fallback();  // 清单无该 chunk 条目（未预编译）
+    return fallback();  // manifest has no entry for this chunk (not precompiled)
 }
 
 bool ScriptRuntime::run_chunk(const char* chunk, const std::string& source) {
@@ -1463,7 +1541,7 @@ bool ScriptRuntime::run_chunk(const char* chunk, const std::string& source) {
         fault(classify(rc, msg), chunk, msg);
         return false;
     }
-    warn_check(chunk, used_instructions_);  // §6.1 WARN：≥80% 预算完成
+    warn_check(chunk, used_instructions_);  // §6.1 WARN: ≥80% of budget used
     return true;
 }
 
@@ -1475,7 +1553,7 @@ void ScriptRuntime::set_global_string(const char* name, const std::string& value
 std::string ScriptRuntime::get_global_string(const char* name) {
     raw_getglobal(L_, name);
     size_t len = 0;
-    const char* s = lua_tolstring(L_, -1, &len);  // 布尔转换失败返回空
+    const char* s = lua_tolstring(L_, -1, &len);  // boolean conversion failure returns empty
     std::string out(s ? s : "", s ? len : 0u);
     lua_pop(L_, 1);
     return out;
@@ -1506,7 +1584,8 @@ void ScriptRuntime::fault(ScriptFaultEvent::Kind kind, const char* chunk,
                           const std::string& msg) {
     ++stats_.faults;
     if (kind == ScriptFaultEvent::Kind::kInstructionBudget) {
-        // §7.3 超标事件进状态面（哪个 chunk 触发、当次消耗；事件面同拍仍发）。
+        // §7.3 over-budget events enter the state face (which chunk triggered,
+        // this call's consumption; the event face still fires in the same beat).
         if (over_budget_history_.size() == kOverBudgetCap) {
             over_budget_history_.pop_front();
         }
@@ -1530,7 +1609,7 @@ void ScriptRuntime::fault(ScriptFaultEvent::Kind kind, const char* chunk,
         case ScriptFaultEvent::Kind::kWarnBudget:
         case ScriptFaultEvent::Kind::kCircuitTripped:
         case ScriptFaultEvent::Kind::kCircuitRecovered:
-            break;  // 非 fault 级（走 send 直出，不经本函数计数）
+            break;  // not fault-level (emitted directly via send, not counted here)
     }
     send(ScriptFaultEvent{kind, chunk, msg});
 }
@@ -1549,13 +1628,14 @@ void ScriptRuntime::warn_check(const char* chunk, std::uint64_t consumed) {
     const std::uint32_t pct = config_.warn_threshold_percent;
     if (pct == 0 || config_.instruction_budget == 0 ||
         consumed * 100 < config_.instruction_budget * pct) {
-        return;  // 阈值下/关闭/不限预算：静默
+        return;  // under threshold / disabled / unlimited budget: silent
     }
     const auto it = warn_ticks_.find(chunk);
-    // 存 tick+1（0 = 从未 WARN），tick 0 首警不被误判为已警。
+    // Store tick+1 (0 = never WARNed) so a first warning at tick 0 is not
+    // misjudged as already warned.
     const std::uint64_t stamp = it != warn_ticks_.end() ? it->second : 0;
     if (stamp != 0 && tick_ - (stamp - 1) < kWarnDebounceTicks) {
-        return;  // §6.1 去抖：同 chunk 256 tick 内至多一条
+        return;  // §6.1 debounce: at most one per chunk within 256 ticks
     }
     warn_ticks_[chunk] = tick_ + 1;
     ++stats_.budget_warns;
@@ -1563,13 +1643,16 @@ void ScriptRuntime::warn_check(const char* chunk, std::uint64_t consumed) {
                           "instruction budget near limit"});
 }
 
-// ---- §8 异步底座（L1 交接 + L2 协程面） ----
+// ---- §8 async base (L1 handoff + L2 coroutine face) ----
 
 void ScriptRuntime::install_async_surface_() {
-    // coroutine.create/wrap/resume 替换：stdlib 原件不登记——脚本自建协程
-    // 必须进登记表（§7.2 清单 + 指令 hook），且首跑须打 started（终态懒清扫
-    // 判据），否则清单有盲区/永挂 ready。status/yield 沿用 stdlib（同一
-    // thread 对象，宿主只加登记）。stdlib 表无元表，raw set 亦安全。
+    // coroutine.create/wrap/resume replacement: the stdlib originals do not
+    // register — script-created coroutines must enter the registry (§7.2 listing
+    // + instruction hook), and the first run must mark started (the lazy
+    // terminal-sweep criterion), otherwise the listing has blind spots or
+    // entries stuck ready forever. status/yield stay stdlib (the same thread
+    // object; the host only adds registration). The stdlib table has no
+    // metatable, so raw set is safe too.
     raw_getglobal(L_, "coroutine");                  // [coro]
     lua_pushstring(L_, "create");                    // [coro, "create"]
     lua_pushcfunction(L_, coroutine_create_impl_);   // [coro, "create", fn]
@@ -1582,8 +1665,9 @@ void ScriptRuntime::install_async_surface_() {
     lua_rawset(L_, -3);                              // [coro]
     lua_pop(L_, 1);                                  // []
 
-    // apollo.async = { call = ... }（嵌套全局表；apollo 缺则先建——ctor 期
-    // 无脚本运行，raw 建/取即安全）。
+    // apollo.async = { call = ... } (nested global table; apollo is created
+    // first if absent — during the ctor no script is running, so raw
+    // create/fetch is safe).
     lua_newtable(L_);                                // [async]
     lua_pushcfunction(L_, async_call_impl_);
     lua_setfield(L_, -2, "call");                    // [async]
@@ -1612,7 +1696,8 @@ void ScriptRuntime::set_async_validator(
 
 std::uint64_t ScriptRuntime::register_coroutine_(lua_State* T, std::string origin,
                                                  std::string module) {
-    // T 须在 L_ 栈顶：registry anchor（挂起协程不被 GC 回收），随后弹栈。
+    // T must be at the top of the L_ stack: registry anchor (a suspended
+    // coroutine is then not GC'd), popped afterwards.
     const int ref = luaL_ref(L_, LUA_REGISTRYINDEX);
     const std::uint64_t handle = next_coroutine_handle_++;
     CoroutineEntry e;
@@ -1637,7 +1722,7 @@ bool ScriptRuntime::call_coroutine(const std::string& module, const char* func) 
     auto bit = breakers_.find(module);
     if (bit != breakers_.end() && bit->second.quarantined_until != 0 &&
         tick_ < bit->second.quarantined_until) {
-        ++stats_.circuit_rejects;  // 隔离期短路，不进 Lua
+        ++stats_.circuit_rejects;  // short-circuit during quarantine, never enters Lua
         return false;
     }
     ++stats_.calls;
@@ -1655,7 +1740,8 @@ bool ScriptRuntime::call_coroutine(const std::string& module, const char* func) 
               "handler not a function");
         return false;
     }
-    // [module, func] → 新协程线程承载（§8.2：跨 yield 业务以协程形态运行）
+    // [module, func] → carried by a new coroutine thread (§8.2: business that
+    // spans yields runs in coroutine form)
     lua_newthread(L_);                            // [module, func, T]
     lua_sethook(lua_tothread(L_, -1), script_hook, LUA_MASKCOUNT,
                 static_cast<int>(kHookStep));
@@ -1663,7 +1749,7 @@ bool ScriptRuntime::call_coroutine(const std::string& module, const char* func) 
     lua_State* T = lua_tothread(L_, -2);
     lua_xmove(L_, T, 1);                          // func → T；L_: [module, T]
     const std::uint64_t handle =
-        register_coroutine_(T, module + ":" + func, module);  // 弹 T → [module]
+        register_coroutine_(T, module + ":" + func, module);  // pops T → [module]
     lua_pop(L_, 1);
     auto& e = coroutines_[handle];
     e.started = true;
@@ -1683,7 +1769,9 @@ bool ScriptRuntime::finalize_resume_(std::uint64_t handle, int rc, int nres,
     }
     CoroutineEntry& e = eit->second;
     if (rc == LUA_OK) {
-        lua_settop(e.thread, 0);  // 结果已交付（wrap 由脚本取），栈面清零
+        // results delivered (wrap fetches them on the script side), stack face
+        // cleared
+        lua_settop(e.thread, 0);
         if (!e.module.empty()) {
             breaker_on_success(e.module);
         }
@@ -1693,16 +1781,21 @@ bool ScriptRuntime::finalize_resume_(std::uint64_t handle, int rc, int nres,
     }
     if (rc == LUA_YIELD) {
         if (!e.awaiting) {
-            e.reason = "yield";  // 裸 yield（脚本自管挂起）；await 已在 call impl 记因
+            // bare yield (script-managed suspension); await already recorded
+            // its reason in the call impl
+            e.reason = "yield";
         }
         return true;
     }
-    // 执行错误：协程终止（§8.3 纪律 2——脚本侧 pcall 可捕获，此处走 §6 审计）。
+    // Execution error: the coroutine terminates (§8.3 rule 2 — catchable by a
+    // script-side pcall; here it goes through §6 auditing).
     const std::string msg = lua_tostring(e.thread, -1) ? lua_tostring(e.thread, -1) : "";
     lua_settop(e.thread, 0);
     fault(classify(rc, msg), e.origin.c_str(), msg);
-    // 注入错误（超时/取消/失效）是宿主发起的运营终态，不计模块熔断——
-    // 否则停机取消会把全部业务模块打进隔离；仅真实执行错误归因熔断。
+    // Injected errors (timeout/cancel/invalidated) are host-initiated
+    // operational terminal states and do not count toward the module breaker —
+    // otherwise a shutdown cancel would push every business module into
+    // quarantine; only real execution errors are attributed to the breaker.
     if (!injected_error && !e.module.empty()) {
         breaker_on_fault(e.module, false);
     }
@@ -1732,16 +1825,19 @@ void ScriptRuntime::resume_with_completion_(std::uint64_t handle,
     const int rc = lua_resume(e.thread, L_, 0, &nres);
     stats_.instructions += used_instructions_;
     profile_record(e.origin.c_str(), used_instructions_, steady_now_us() - t0);
-    async_delivered_.erase(rid);  // cont 已消费；防御性清残留
+    async_delivered_.erase(rid);  // cont consumed it; defensive cleanup of leftovers
     finalize_resume_(handle, rc, nres, injected);
 }
 
 int ScriptRuntime::async_call_impl_(lua_State* L) {
-    // 本函数是 luaL_error longjmp 的必经 C++ 帧——帧上只留平凡局部（指针/
-    // 迭代器），与同文件其余错误宿主（sandbox_load、coroutine_wrap_resume_
-    // 等）同一纪律；RAII 交接物全部下沉 submit_，其正常返回后方才 yield。
-    // MSVC 的 longjmp 走 SEH 展开咨询 C++ EH 状态机，vector/string 析构状态
-    // 与其共帧即崩（Windows Release 实测 0xc0000005）。
+    // This function is a mandatory C++ frame on the luaL_error longjmp path —
+    // only trivial locals (pointers/iterators) live on the frame, the same
+    // discipline as the other error hosts in this file (sandbox_load,
+    // coroutine_wrap_resume_, etc.); all RAII handoff objects sink into
+    // submit_, and only after it returns normally do we yield. MSVC's longjmp
+    // performs SEH unwinding by consulting the C++ EH state machine; sharing a
+    // frame with vector/string destructor state crashes (observed 0xc0000005 in
+    // Windows Release).
     lua_pushlightuserdata(L, const_cast<char*>(&kSelfKey));
     lua_gettable(L, LUA_REGISTRYINDEX);
     auto* self = static_cast<ScriptRuntime*>(lua_touserdata(L, -1));
@@ -1792,9 +1888,11 @@ std::uint64_t ScriptRuntime::async_call_submit_(lua_State* L, const char* svc,
     async_pending_[rid] = handle;
     ++stats_.async_requests;
     {
-        // 受理即返回（L0 纪律：不阻塞 owning 线程）。本 helper 整体先于
-        // yield 正常返回——实参 vector 的析构随返回走常规 C++ 路径，挂起点
-        // （lua_yieldk 跳栈不走 C++ 析构）绝不横跨任何 RAII 帧。
+        // Accept and return (L0 discipline: never block the owning thread).
+        // This helper as a whole returns normally before the yield — the args
+        // vector's destruction follows the regular C++ path on return, and the
+        // suspension point (lua_yieldk skips the stack without C++ destruction)
+        // never straddles any RAII frame.
         std::vector<LuaValue> handler_args = std::move(args);
         service.handler(rid, handler_args);
     }
@@ -1818,10 +1916,13 @@ int ScriptRuntime::async_cont_(lua_State* L, int /*status*/, lua_KContext ctx) {
     AsyncCompletion comp = std::move(it->second);
     self->async_delivered_.erase(it);
     if (comp.cause != AsyncCause::kDone) {
-        // 超时/取消/失败/失效 → 协程以错误终止（§8.3 纪律 2/3；脚本侧
-        // pcall 捕获，走 §6 错误审计）。错误串先复制进 Lua，再以 swap 释放
-        // 宿主侧副本——lua_error 跳栈不走 C++ 析构，且 string move-assign
-        // 对 SSO 右值不释放左值堆缓冲，必须显式换出。
+        // timeout/cancel/failure/invalidated → the coroutine terminates with an
+        // error (§8.3 rules 2/3; caught by a script-side pcall, routed through
+        // §6 error auditing). The error string is copied into Lua first, then
+        // the host-side copy is released via swap — lua_error skips the stack
+        // without C++ destruction, and string move-assign does not free the
+        // left-hand heap buffer for an SSO rvalue, so it must be swapped out
+        // explicitly.
         lua_pushlstring(L, comp.error.data(), comp.error.size());
         std::string().swap(comp.error);
         return lua_error(L);
@@ -1866,10 +1967,10 @@ int ScriptRuntime::coroutine_wrap_impl_(lua_State* L) {
     lua_State* T = lua_tothread(L, -2);
     lua_xmove(L, T, 1);                            // f → T；L: [T]
     const std::uint64_t handle =
-        self->register_coroutine_(T, "coroutine.wrap", "");  // 弹 T
+        self->register_coroutine_(T, "coroutine.wrap", "");  // pops T
     lua_rawgeti(L, LUA_REGISTRYINDEX,
-                self->coroutines_[handle].thread_ref);   // 重压 T
-    lua_pushcclosure(L, coroutine_wrap_resume_, 1);  // T 作 upvalue
+                self->coroutines_[handle].thread_ref);   // re-push T
+    lua_pushcclosure(L, coroutine_wrap_resume_, 1);  // T as upvalue
     return 1;
 }
 
@@ -1885,13 +1986,14 @@ int ScriptRuntime::coroutine_wrap_resume_(lua_State* L) {
     auto tit = self->coroutine_by_thread_.find(T);
     const std::uint64_t handle =
         tit != self->coroutine_by_thread_.end() ? tit->second : 0;
-    // 指针直取（map 内串，函数期有效）：lua_error 跳栈不走 C++ 析构，
-    // 错误路径不得横跨堆串局部。
+    // Take the pointer directly (string inside the map, valid for the function's
+    // lifetime): lua_error skips the stack without C++ destruction, so the
+    // error path must not straddle heap-string locals.
     const char* origin = "coroutine.wrap";
     if (handle != 0) {
         auto eit = self->coroutines_.find(handle);
         if (eit != self->coroutines_.end()) {
-            eit->second.started = true;  // 首跑打点（懒清扫判据）
+            eit->second.started = true;  // mark the first run (lazy-sweep criterion)
             origin = eit->second.origin.c_str();
         }
     }
@@ -1909,13 +2011,14 @@ int ScriptRuntime::coroutine_wrap_resume_(lua_State* L) {
         if (rc == LUA_YIELD && handle != 0) {
             auto eit = self->coroutines_.find(handle);
             if (eit != self->coroutines_.end() && !eit->second.awaiting) {
-                eit->second.reason = "yield";  // 裸 yield 记因
+                eit->second.reason = "yield";  // bare yield: record the reason
             }
         }
         lua_xmove(T, L, nres);
         return nres;
     }
-    // wrap 语义：错误抛给调用者（pcall 捕获面）；终态懒清扫归 snapshot。
+    // wrap semantics: the error is thrown to the caller (pcall catch face);
+    // terminal-state lazy sweeping belongs to snapshot.
     lua_xmove(T, L, 1);
     return lua_error(L);
 }
@@ -1936,10 +2039,10 @@ int ScriptRuntime::coroutine_resume_impl_(lua_State* L) {
     if (handle != 0) {
         auto eit = self->coroutines_.find(handle);
         if (eit != self->coroutines_.end()) {
-            eit->second.started = true;  // 首跑打点（懒清扫判据）
+            eit->second.started = true;  // mark the first run (lazy-sweep criterion)
         }
     }
-    const int n = lua_gettop(L) - 1;               // 除 co 外全是实参
+    const int n = lua_gettop(L) - 1;               // everything besides co is an argument
     for (int i = 2; i <= n + 1; ++i) {             // [co, a1..an]
         lua_pushvalue(L, i);
         lua_xmove(L, T, 1);
@@ -1961,11 +2064,11 @@ int ScriptRuntime::coroutine_resume_impl_(lua_State* L) {
         }
     }
     if (rc == LUA_OK || rc == LUA_YIELD) {
-        lua_pushboolean(L, 1);                     // stdlib 语义：true + 结果
+        lua_pushboolean(L, 1);                     // stdlib semantics: true + results
         lua_xmove(T, L, nres);
         return nres + 1;
     }
-    lua_pushboolean(L, 0);                         // false + 错误对象
+    lua_pushboolean(L, 0);                         // false + error object
     lua_xmove(T, L, 1);
     return 2;
 }
@@ -1993,7 +2096,8 @@ void ScriptRuntime::cancel_pending(const char* reason) {
 }
 
 void ScriptRuntime::drain_async() {
-    // 1) 超时清点（§8.3 纪律 3：超时先到 → 超时错误 resume，迟到结果丢弃+计数）。
+    // 1) Timeout sweep (§8.3 rule 3: a timeout arriving first resumes the
+    // coroutine with the timeout error; the late result is dropped and counted).
     const std::uint64_t now = steady_now_ms();
     {
         std::lock_guard<std::mutex> guard(async_mtx_);
@@ -2005,19 +2109,21 @@ void ScriptRuntime::drain_async() {
             }
         }
     }
-    // 2) 取走完成队列（含 cancel 合成的；complete_async 期间新到 → 下拍）。
+    // 2) Take the completion queue (including cancel-synthesized ones;
+    // completions arriving during complete_async wait for the next beat).
     std::deque<AsyncCompletion> queue;
     {
         std::lock_guard<std::mutex> guard(async_mtx_);
         queue.swap(completions_);
     }
-    // 3) 逐条投递：无主丢弃计数 → validator → resume。
+    // 3) Deliver one by one: ownerless completions are dropped and counted →
+    // validator → resume.
     while (!queue.empty()) {
         AsyncCompletion comp = std::move(queue.front());
         queue.pop_front();
         auto pit = async_pending_.find(comp.request_id);
         if (pit == async_pending_.end()) {
-            ++stats_.async_late;  // 迟到/重复/无主完成：丢弃 + 计数
+            ++stats_.async_late;  // late/duplicate/ownerless completion: drop + count
             continue;
         }
         const std::uint64_t handle = pit->second;
@@ -2055,8 +2161,9 @@ std::vector<LuaCoroutineInfo> ScriptRuntime::coroutine_snapshot() {
     for (auto it = coroutines_.begin(); it != coroutines_.end();) {
         CoroutineEntry& e = it->second;
         const int st = lua_status(e.thread);
-        // 懒清扫：已启动且非挂起且已结束（LUA_OK = 跑完；错误码 = 脚本侧
-        // resume 收尾失败）——清单只呈现活体。
+        // Lazy sweep: started, not suspended, and finished (LUA_OK = ran to
+        // completion; an error code = script-side resume wrap-up failed) — the
+        // listing only shows live entries.
         if (e.started && !e.awaiting &&
             (st == LUA_OK || (st != LUA_OK && st != LUA_YIELD))) {
             it = drop_coroutine_(it);
@@ -2073,7 +2180,7 @@ std::vector<LuaCoroutineInfo> ScriptRuntime::coroutine_snapshot() {
             info.pending_request = e.request_id;
             info.timeout_ms = e.timeout_ms;
         } else if (!e.started) {
-            info.status = "ready";  // 已登记未首跑（脚本 create 后未 resume）
+            info.status = "ready";  // registered but never run (script created it without resuming)
         } else {
             info.status = "suspended";
             info.suspend_reason = e.reason.empty() ? "yield" : e.reason;
@@ -2083,10 +2190,10 @@ std::vector<LuaCoroutineInfo> ScriptRuntime::coroutine_snapshot() {
         out.push_back(std::move(info));
         ++it;
     }
-    return out;  // map 迭代 = handle 升序
+    return out;  // map iteration = handles in ascending order
 }
 
-// ---- alloc/hook 回调桥（friend 面最小化：单字段访问器） ----
+// ---- alloc/hook callback bridge (minimal friend face: single-field accessors) ----
 
 void ScriptRuntime::release_bytes(std::size_t n) { allocated_ -= n; }
 
@@ -2100,9 +2207,11 @@ bool ScriptRuntime::exceeds_limit(std::size_t delta) const {
 std::uint64_t& ScriptRuntime::fault_memory_counter() { return stats_.fault_memory; }
 
 void ScriptRuntime::tick_instructions(lua_State* L, lua_Integer step) {
-    // L = 触发 hook 的运行态（主 state 或协程线程）：超预算错误必须在
-    // 触发态上抛（resume 的保护上下文挂在协程线程；固定抛 L_ 会在协程
-    // 执行中命中无保护 longjmp → panic abort）。
+    // L = the runtime that triggered the hook (main state or coroutine thread):
+    // the over-budget error must be raised on the triggering state (the resume's
+    // protected context lives on the coroutine thread; raising on a fixed L_
+    // during coroutine execution would hit an unprotected longjmp → panic
+    // abort).
     used_instructions_ += static_cast<std::uint64_t>(step);
     if (config_.instruction_budget != 0 &&
         used_instructions_ >= config_.instruction_budget) {

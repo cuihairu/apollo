@@ -54,7 +54,7 @@ bool SettlementRecordStore::write(const SettlementRecord& record) const {
         (std::string(kPrefix) + std::to_string(record.settlement_id) +
          std::string(kSuffix) + ".tmp");
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);  // binary：不落 CRLF
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);  // binary: never write CRLF
         if (!out) {
             return false;
         }
@@ -78,7 +78,8 @@ bool SettlementRecordStore::write(const SettlementRecord& record) const {
             return false;
         }
     }
-    // 覆盖 rename：Windows 对已存在目标必败——先删后替
+    // Replace via rename: Windows rename onto an existing target always fails -
+    // remove first, then rename
     std::error_code ec2;
     fs::remove(target, ec2);
     fs::rename(tmp, target, ec2);
@@ -96,8 +97,9 @@ std::optional<SettlementRecord> SettlementRecordStore::read(const std::string& p
         return std::nullopt;
     }
     SettlementRecord record;
-    // 结算 ID 由文件名派生（settlement_<id>.rec）——文件体不重复携带，
-    // 与 SettlementCredentialStore 的 party 键同口径（读取侧按文件名归键）。
+    // Settlement ID derived from the filename (settlement_<id>.rec) - the file body
+    // does not repeat it; same contract as SettlementCredentialStore's party key
+    // (the read side keys by filename).
     const std::string name = fs::path(path).filename().string();
     if (name.size() > kPrefix.size() + kSuffix.size() &&
         name.compare(0, kPrefix.size(), std::string(kPrefix)) == 0 &&
@@ -108,7 +110,7 @@ std::optional<SettlementRecord> SettlementRecordStore::read(const std::string& p
         try {
             record.settlement_id = std::stoull(digits);
         } catch (const std::exception&) {
-            return std::nullopt;  // id 超范围 = 脏文件名
+            return std::nullopt;  // id out of range = dirty filename
         }
     }
     bool has_lifecycle = false;
@@ -122,7 +124,7 @@ std::optional<SettlementRecord> SettlementRecordStore::read(const std::string& p
             probe >> token;
             const auto lc = parse_lifecycle(token);
             if (!lc) {
-                return std::nullopt;  // 未知生命周期 = 脏记录
+                return std::nullopt;  // Unknown lifecycle = dirty record
             }
             record.lifecycle = *lc;
             has_lifecycle = true;
@@ -150,11 +152,11 @@ std::optional<SettlementRecord> SettlementRecordStore::read(const std::string& p
                 record.confirmed[player] = score;
             }
         } else {
-            return std::nullopt;  // 未知键 = 脏记录
+            return std::nullopt;  // Unknown key = dirty record
         }
     }
     if (!has_lifecycle) {
-        return std::nullopt;  // 缺生命周期头 = 脏记录
+        return std::nullopt;  // Missing lifecycle header = dirty record
     }
     return record;
 }
@@ -165,7 +167,7 @@ bool SettlementRecordStore::open(std::uint64_t settlement_id, std::uint64_t part
     const auto path = path_for(settlement_id);
     auto existing = read(path);
     if (existing) {
-        // 幂等：同 id 已存在（重启装载后重入）——确认位/终局态原样保留。
+        // Idempotent: same id already exists (re-entry after restart load) - confirmation bits / terminal state preserved as-is.
         return true;
     }
     SettlementRecord record;
@@ -183,7 +185,7 @@ bool SettlementRecordStore::confirm(std::uint64_t settlement_id, std::uint64_t p
     const auto path = path_for(settlement_id);
     auto record = read(path);
     if (!record) {
-        return false;  // 无意图记录——确认无主（不应发生；调用面据此不撤账本标记）
+        return false;  // No intent record - confirmation is unowned (should not happen; caller does not retract ledger marks on this basis)
     }
     record->confirmed[player_id] = score;
     return write(*record);
@@ -195,7 +197,7 @@ bool SettlementRecordStore::set_intent(std::uint64_t settlement_id,
     const auto path = path_for(settlement_id);
     auto record = read(path);
     if (!record) {
-        return false;  // 无意图记录（open 未落/已终局回收）——调用面忽略
+        return false;  // No intent record (open never landed / already terminal-reclaimed) - caller ignores
     }
     record->intent[player_id] = score;
     return write(*record);
@@ -205,13 +207,15 @@ bool SettlementRecordStore::complete(std::uint64_t settlement_id) {
     const auto path = path_for(settlement_id);
     auto record = read(path);
     if (!record) {
-        return true;  // 记录已不在 = 已回收
+        return true;  // Record gone = already reclaimed
     }
     if (record->lifecycle == SettlementLifecycle::Cancelled) {
-        return true;  // 已取消——终局态不回退（done 不覆盖 cancelled）
+        return true;  // Cancelled - terminal state does not regress (done does not overwrite cancelled)
     }
-    // 只有全部所需持久确认完成才删除唯一记录：此处调用面须已确证全量确认
-    // （本存储不代裁——账本 snapshot().complete 是权威）。写完 done 头即删。
+    // Delete the sole record only after all required persistent confirmations are
+    // done: the caller here must already have proof of full confirmation (this store
+    // does not adjudicate - the ledger's snapshot().complete is authoritative). Once
+    // the done header is written, delete it.
     record->lifecycle = SettlementLifecycle::Done;
     if (!write(*record)) {
         return false;
@@ -225,10 +229,10 @@ bool SettlementRecordStore::cancel(std::uint64_t settlement_id) {
     const auto path = path_for(settlement_id);
     auto record = read(path);
     if (!record) {
-        return true;  // 记录已不在——无可取消（终局已回收）
+        return true;  // Record gone - nothing to cancel (terminal already reclaimed)
     }
     if (record->lifecycle == SettlementLifecycle::Done) {
-        return true;  // 已完成——取消不回退已发奖励
+        return true;  // Done - cancellation does not roll back already-paid rewards
     }
     record->lifecycle = SettlementLifecycle::Cancelled;
     return write(*record);
@@ -239,7 +243,7 @@ std::vector<SettlementRecord> SettlementRecordStore::load_all() const {
     std::error_code ec;
     fs::directory_iterator it(dir_, ec);
     if (ec) {
-        return out;  // 目录不可读（未建/被占位）= 无记录
+        return out;  // Directory unreadable (never created / occupied) = no records
     }
     while (!ec && it != fs::directory_iterator()) {
         const std::string name = it->path().filename().string();
@@ -297,8 +301,10 @@ std::vector<SettlementCancelledPartial> SettlementRecordStore::cancelled_partial
         partial.party_id = record.party_id;
         partial.world_id = record.world_id;
         partial.instance_id = record.instance_id;
-        // 已发部分 = 取消前已持久确认的成员与分值（确认位是已发生事实——
-        // 记录保留供后续处理状态，本面点名供核对；不裁决不改账）。
+        // The already-paid part = the members and scores persistently confirmed before
+        // the cancel (confirmation bits are facts that already happened - the record is
+        // kept for the follow-up processing state; this face names them for checking;
+        // it neither adjudicates nor adjusts the books).
         partial.granted = record.confirmed;
         out.push_back(std::move(partial));
     }
@@ -310,22 +316,23 @@ bool SettlementRecordStore::adjudicate(std::uint64_t settlement_id,
     const auto path = path_for(settlement_id);
     auto record = read(path);
     if (!record) {
-        return false;  // 记录不存在（未开账/已回收）——修复无主
+        return false;  // Record does not exist (never opened / already reclaimed) - the repair is unowned
     }
     if (record->lifecycle != SettlementLifecycle::Pending) {
-        // 终局态不做裁决：done 已回收、cancelled 的已发部分走后续处理状态，
-        // 裁决会复活失败取消的奖励发放。
+        // No adjudication in terminal states: done is already reclaimed, and cancelled's
+        // already-paid part goes through the follow-up processing state - adjudicating
+        // would revive rewards paid under a failed cancellation.
         return false;
     }
     if (record->confirmed.count(player_id) > 0) {
-        // 确认位是权威事实——人工裁决不覆写已发记录。
+        // Confirmation bits are authoritative facts - manual adjudication does not overwrite already-paid records.
         return false;
     }
     const bool in_roster =
         std::find(record->members.begin(), record->members.end(), player_id) !=
         record->members.end();
     if (!in_roster) {
-        return false;  // 名册外玩家——无结算资格
+        return false;  // Player outside the roster - no settlement eligibility
     }
     record->intent[player_id] = score;
     return write(*record);

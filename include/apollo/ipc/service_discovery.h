@@ -16,50 +16,50 @@ namespace apollo {
 namespace ipc {
 
 //==============================================================================
-// 服务端点信息
+// Service endpoint info
 //==============================================================================
 
 struct ServiceEndpoint {
-    std::string id;              // 唯一标识
+    std::string id;              // unique identifier
     std::string host;
     uint16_t port = 0;
     std::string protocol = "tcp";  // tcp, udp, unix
-    std::map<std::string, std::string> metadata;  // 自定义元数据
+    std::map<std::string, std::string> metadata;  // custom metadata
 
-    int64_t lastHeartbeat = 0;   // 最后心跳时间 (unix timestamp ms)
+    int64_t lastHeartbeat = 0;   // last heartbeat time (unix timestamp ms)
     bool healthy = true;
-    int weight = 1;              // 负载均衡权重
+    int weight = 1;              // load-balancing weight
 
-    // 构造函数
+    // constructor
     ServiceEndpoint() = default;
     ServiceEndpoint(std::string id, std::string host, uint16_t port)
         : id(std::move(id)), host(std::move(host)), port(port) {}
 
-    // 序列化为 JSON
+    // serialize to JSON
     std::string toJson() const;
 
-    // 从 JSON 反序列化
+    // deserialize from JSON
     static ServiceEndpoint fromJson(const std::string& json);
 
-    // 获取地址字符串
+    // get address string
     std::string address() const { return host + ":" + std::to_string(port); }
 
-    // 比较操作
+    // comparison operator
     bool operator==(const ServiceEndpoint& other) const {
         return id == other.id;
     }
 };
 
 //==============================================================================
-// 服务发现事件
+// Service discovery events
 //==============================================================================
 
 enum class DiscoveryEvent : uint8_t {
-    Added,      // 新服务上线
-    Removed,    // 服务下线
-    Updated,    // 元数据变更
-    Healthy,    // 恢复健康
-    Unhealthy   // 不健康
+    Added,      // new service online
+    Removed,    // service offline
+    Updated,    // metadata changed
+    Healthy,    // back to healthy
+    Unhealthy   // unhealthy
 };
 
 struct DiscoveryEventInfo {
@@ -69,41 +69,41 @@ struct DiscoveryEventInfo {
 };
 
 //==============================================================================
-// 负载均衡策略
+// Load-balancing strategies
 //==============================================================================
 
 enum class LoadBalanceStrategy : uint8_t {
-    RoundRobin,       // 轮询
-    Random,           // 随机
-    LeastConnection,  // 最少连接
-    Weighted,         // 加权随机
-    ConsistentHash,   // 一致性哈希
-    FirstAvailable,   // 第一个可用
-    Priority          // 按优先级
+    RoundRobin,       // round robin
+    Random,           // random
+    LeastConnection,  // least connections
+    Weighted,         // weighted random
+    ConsistentHash,   // consistent hashing
+    FirstAvailable,   // first available
+    Priority          // by priority
 };
 
 //==============================================================================
-// 服务发现配置
+// Service discovery configuration
 //==============================================================================
 
 struct ServiceDiscoveryConfig {
-    // 心跳配置
-    uint32_t heartbeatIntervalMs = 10000;     // 心跳间隔
-    uint32_t heartbeatTimeoutMs = 30000;      // 心跳超时
-    uint32_t cleanupIntervalMs = 60000;       // 清理过期服务间隔
+    // heartbeat settings
+    uint32_t heartbeatIntervalMs = 10000;     // heartbeat interval
+    uint32_t heartbeatTimeoutMs = 30000;      // heartbeat timeout
+    uint32_t cleanupIntervalMs = 60000;       // expired-service cleanup interval
 
-    // 缓存配置
+    // cache settings
     bool enableCache = true;
-    uint32_t cacheTtlMs = 5000;               // 本地缓存过期时间
+    uint32_t cacheTtlMs = 5000;               // local cache TTL
 
-    // 重试配置
+    // retry settings
     uint32_t maxRetries = 3;
     uint32_t retryDelayMs = 1000;
 
-    // SQLite 特定配置
+    // SQLite-specific settings
     std::string dbPath = "./services.db";
 
-    // Redis 特定配置
+    // Redis-specific settings
     std::string redisHost = "127.0.0.1";
     uint16_t redisPort = 6379;
     std::string redisPassword;
@@ -112,14 +112,14 @@ struct ServiceDiscoveryConfig {
 };
 
 //==============================================================================
-// 服务回调类型
+// Service callback types
 //==============================================================================
 
 using ServiceChangeCallback = std::function<void(const DiscoveryEventInfo&)>;
 using ServiceListCallback = std::function<void(const std::vector<ServiceEndpoint>&)>;
 
 //==============================================================================
-// 服务发现抽象接口
+// Service discovery abstract interface
 //==============================================================================
 
 class IServiceDiscovery {
@@ -127,125 +127,125 @@ public:
     virtual ~IServiceDiscovery() = default;
 
     //==========================================================================
-    // 客户端接口：服务发现
+    // Client interface: service discovery
     //==========================================================================
 
-    // 同步获取服务端点列表
+    // get service endpoint list synchronously
     virtual std::vector<ServiceEndpoint> discover(const std::string& serviceName) = 0;
 
-    // 异步获取服务端点列表
+    // get service endpoint list asynchronously
     virtual void discoverAsync(const std::string& serviceName, ServiceListCallback callback) = 0;
 
-    // 订阅服务变化
+    // subscribe to service changes
     virtual bool watch(const std::string& serviceName, ServiceChangeCallback callback) = 0;
 
-    // 取消订阅
+    // unsubscribe
     virtual void unwatch(const std::string& serviceName) = 0;
 
-    // 选择一个端点（带负载均衡）
+    // select one endpoint (with load balancing)
     virtual ServiceEndpoint selectOne(const std::string& serviceName,
                                      LoadBalanceStrategy strategy = LoadBalanceStrategy::RoundRobin) = 0;
 
     //==========================================================================
-    // 服务端接口：服务注册
+    // Server interface: service registration
     //==========================================================================
 
-    // 注册服务
+    // register a service
     virtual bool registerService(const std::string& serviceName,
                                 const ServiceEndpoint& endpoint) = 0;
 
-    // 注销服务
+    // deregister a service
     virtual bool deregister(const std::string& serviceName,
                            const std::string& id) = 0;
 
-    // 发送心跳
+    // send a heartbeat
     virtual bool heartbeat(const std::string& serviceName,
                           const std::string& id) = 0;
 
-    // 更新服务元数据
+    // update service metadata
     virtual bool updateService(const std::string& serviceName,
                               const std::string& id,
                               const std::map<std::string, std::string>& metadata) = 0;
 
     //==========================================================================
-    // 生命周期
+    // Lifecycle
     //==========================================================================
 
-    // 启动服务发现
+    // start service discovery
     virtual bool start() = 0;
 
-    // 停止服务发现
+    // stop service discovery
     virtual void stop() = 0;
 
-    // 是否运行中
+    // whether running
     virtual bool isRunning() const = 0;
 
-    // 获取配置
+    // get the configuration
     virtual const ServiceDiscoveryConfig& getConfig() const = 0;
 
     //==========================================================================
-    // 健康检查
+    // Health checks
     //==========================================================================
 
-    // 标记服务为不健康
+    // mark a service unhealthy
     virtual bool markUnhealthy(const std::string& serviceName,
                                const std::string& id) = 0;
 
-    // 标记服务为健康
+    // mark a service healthy
     virtual bool markHealthy(const std::string& serviceName,
                              const std::string& id) = 0;
 
-    // 获取所有服务名称
+    // get all service names
     virtual std::vector<std::string> getServiceNames() const = 0;
 };
 
 //==============================================================================
-// 服务发现工厂
+// Service discovery factory
 //==============================================================================
 
 class ServiceDiscoveryFactory {
 public:
-    // 创建类型
+    // creation types
     enum class Type : uint8_t {
-        SQLite,    // 轻量级本地存储
-        Redis,     // Redis 存储中心
-        Memory,    // 内存存储（测试用）
-        Consul,    // 预留
-        Etcd,      // 预留
-        Nacos      // 预留
+        SQLite,    // lightweight local storage
+        Redis,     // Redis storage hub
+        Memory,    // in-memory storage (for tests)
+        Consul,    // reserved
+        Etcd,      // reserved
+        Nacos      // reserved
     };
 
-    // 创建服务发现实例
+    // create a service discovery instance
     static std::unique_ptr<IServiceDiscovery> create(
         Type type,
         const ServiceDiscoveryConfig& config = ServiceDiscoveryConfig{}
     );
 
-    // 从配置字符串创建 (格式: "sqlite:./services.db" 或 "redis:localhost:6379")
+    // create from a config string (format: "sqlite:./services.db" or "redis:localhost:6379")
     static std::unique_ptr<IServiceDiscovery> createFromString(
         const std::string& connectionString,
         const ServiceDiscoveryConfig& config = ServiceDiscoveryConfig{}
     );
 
-    // 获取类型名称
+    // get the type name
     static const char* typeName(Type type);
     static Type typeFromName(const std::string& name);
 };
 
 //==============================================================================
-// 负载均衡器
+// Load balancers
 //==============================================================================
 
 class LoadBalancer {
 public:
-    // 选择一个端点
+    // select one endpoint
     static ServiceEndpoint select(
         const std::vector<ServiceEndpoint>& endpoints,
         LoadBalanceStrategy strategy,
-        const std::string& key = ""  // 用于一致性哈希的 key
+        const std::string& key = ""  // key for consistent hashing
     );
 
-    // 创建带状态的负载均衡器（用于轮询等）
+    // create a stateful load balancer (round robin etc.)
     static std::unique_ptr<class ILoadBalancer> create(
         LoadBalanceStrategy strategy,
         const std::vector<ServiceEndpoint>& endpoints
@@ -253,25 +253,25 @@ public:
 };
 
 //==============================================================================
-// 有状态的负载均衡器接口
+// Stateful load-balancer interface
 //==============================================================================
 
 class ILoadBalancer {
 public:
     virtual ~ILoadBalancer() = default;
 
-    // 选择下一个端点
+    // select the next endpoint
     virtual ServiceEndpoint next() = 0;
 
-    // 更新端点列表
+    // update the endpoint list
     virtual void updateEndpoints(const std::vector<ServiceEndpoint>& endpoints) = 0;
 
-    // 获取当前策略
+    // get the current strategy
     virtual LoadBalanceStrategy getStrategy() const = 0;
 };
 
 //==============================================================================
-// 轮询负载均衡器
+// Round-robin load balancer
 //==============================================================================
 
 class RoundRobinBalancer : public ILoadBalancer {
@@ -289,7 +289,7 @@ private:
 };
 
 //==============================================================================
-// 随机负载均衡器
+// Random load balancer
 //==============================================================================
 
 class RandomBalancer : public ILoadBalancer {
@@ -307,7 +307,7 @@ private:
 };
 
 //==============================================================================
-// 最少连接负载均衡器
+// Least-connections load balancer
 //==============================================================================
 
 class LeastConnectionBalancer : public ILoadBalancer {
@@ -317,7 +317,7 @@ public:
     ServiceEndpoint next() override;
     void updateEndpoints(const std::vector<ServiceEndpoint>& endpoints) override;
 
-    // 记录连接数
+    // record connection counts
     void increment(const std::string& id);
     void decrement(const std::string& id);
 
@@ -330,11 +330,11 @@ private:
     };
 
     std::vector<std::shared_ptr<EndpointWithConn>> endpoints_;
-    mutable std::shared_mutex mutex_;  // 读写锁
+    mutable std::shared_mutex mutex_;  // reader-writer lock
 };
 
 //==============================================================================
-// 加权随机负载均衡器
+// Weighted-random load balancer
 //==============================================================================
 
 class WeightedRandomBalancer : public ILoadBalancer {
@@ -354,7 +354,7 @@ private:
 };
 
 //==============================================================================
-// 一致性哈希负载均衡器
+// Consistent-hash load balancer
 //==============================================================================
 
 class ConsistentHashBalancer : public ILoadBalancer {
@@ -364,7 +364,7 @@ public:
 
     ServiceEndpoint next(const std::string& key);
 
-    // ILoadBalancer 接口（使用默认 key）
+    // ILoadBalancer interface (uses the default key)
     ServiceEndpoint next() override {
         return next(defaultKey_);
     }
@@ -372,7 +372,7 @@ public:
     void updateEndpoints(const std::vector<ServiceEndpoint>& endpoints) override;
     LoadBalanceStrategy getStrategy() const override { return LoadBalanceStrategy::ConsistentHash; }
 
-    // 设置默认 key
+    // set the default key
     void setDefaultKey(const std::string& key) { defaultKey_ = key; }
 
 private:
@@ -390,17 +390,17 @@ private:
 };
 
 //==============================================================================
-// 辅助函数
+// Helper functions
 //==============================================================================
 
-// 生成唯一服务 ID
+// generate a unique service ID
 inline std::string generateServiceId(const std::string& serviceName,
                                     const std::string& host,
                                     uint16_t port) {
     return serviceName + "@" + host + ":" + std::to_string(port);
 }
 
-// 获取当前时间戳 (毫秒)
+// get the current timestamp (milliseconds)
 inline int64_t currentTimeMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()

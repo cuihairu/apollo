@@ -18,11 +18,13 @@ namespace apollo {
 namespace core {
 namespace log {
 
-// 兼容别名（P0-6 双树收敛）：旧内存版 LogLevel 有 Warn，活树是 Warning
+// Compatibility alias (P0-6 dual-tree convergence): the legacy in-memory
+// LogLevel had Warn, the live tree uses Warning
 inline constexpr LogLevel Warn = LogLevel::Warning;
 
-// 旧内存版 API 面（P0-6 并入）：to_string 自由函数（log_level.h 提供驼峰
-// toString，这里补 snake_case 拼写）
+// Legacy in-memory API surface (folded in by P0-6): the to_string free
+// function (log_level.h provides the camelCase toString; this adds the
+// snake_case spelling)
 inline std::string_view to_string(LogLevel level) {
     return toString(level);
 }
@@ -43,13 +45,16 @@ struct LogManagerConfig {
     bool fileEnabled = false;
     FileAppenderConfig fileConfig;
 
-    /// 进程标识（§5.1 结构化行 proc= 键，启动期注入一次；空 = 不设）
+    /// Process identity (§5.1 structured line proc= key, injected once at
+    /// startup; empty = not set)
     std::string processIdentity;
 
-    /// push 出口（L4：logging.md §5 双出口第二出口）。非空 = 默认 logger
-    /// 挂 PushAppender，每条结构化行回调一次；传输适配器（链路客户端）
-    /// 注入，断连降级语义归适配器。空 = 关（v1 语义）。仅 builtin 分支
-    /// 生效（spdlog 分支未接，环境无 spdlog）。
+    /// Push outlet (L4: second outlet of logging.md §5's dual-outlet design).
+    /// Non-empty = attach a PushAppender to the default logger, called once
+    /// per structured line; the transport adapter (link client) is injected,
+    /// and disconnected-degradation terms belong to the adapter. Empty = off
+    /// (v1 terms). Effective on the builtin branch only (spdlog branch not
+    /// wired, no spdlog in this environment).
     std::function<void(const std::string&)> pushSink;
 
     static LogManagerConfig createDefault() {
@@ -115,12 +120,14 @@ public:
     void flushAll();
     void write(LogLevel level, std::string logger, std::string message);
 
-    // ---- 收敛面（P0-6）：旧内存版四方法并入活实现，ODR 消除 ----
-    // write() 的控制台镜像开关（不改变 appender 链；默认关）
+    // ---- Convergence surface (P0-6): four legacy in-memory methods folded
+    // ---- into the live implementation, ODR violation eliminated ----
+    // Console mirror switch for write() (does not change the appender chain;
+    // off by default)
     void set_console_enabled(bool enabled);
-    // 清空快照环形缓冲
+    // Clear the snapshot ring buffer
     void clear();
-    // 近期条目快照（环形上限 1024，drop-oldest）
+    // Snapshot of recent entries (ring cap 1024, drop-oldest)
     std::vector<LogEntry> snapshot() const;
 
 private:
@@ -143,8 +150,9 @@ private:
     IAppenderPtr createFileAppender(const FileAppenderConfig& config);
 };
 
-// 全局单例入口（P0-6 补声明：此前只有 .cpp 定义、头无声明——链接全靠旧头
-// 的 ODR 撞名撑着）
+// Global singleton entry point (P0-6 added the declaration: previously only
+// the .cpp definition existed with no header declaration — linking held up
+// only by the legacy header's ODR name collision)
 LogManager& global_log_manager();
 
 } // namespace log

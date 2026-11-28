@@ -1,7 +1,9 @@
 #pragma once
 
-// 迁移快照拉取客户端（P0-2 路 2 五步②：新 zone → 老 zone，契约 935/936）。
-// 拨号底座 = StoreDial（同目录）——本件只承载 935/936 请求应答语义。
+// Migration snapshot pull client (P0-2 route 2, five-step step ②: new zone → old zone,
+// contracts 935/936).
+// The dialing base is StoreDial (same directory) — this file carries only the 935/936
+// request/reply semantics.
 
 #include "player_store/migration_wire.hpp"
 #include "player_store/store_dial.hpp"
@@ -21,7 +23,7 @@ public:
     bool waitUp() const { return dial_.waitUp(); }
     void shutdown() { dial_.shutdown(); }
 
-    // 935 → 936：快照拉取（解码/超时/断链统一收为 success=false）
+    // 935 → 936: snapshot pull (decode/timeout/disconnect all normalize to success=false)
     SnapshotData pull(std::uint64_t player_id, std::uint64_t request_id) {
         SnapshotData out;
         if (!dial_.ready()) {

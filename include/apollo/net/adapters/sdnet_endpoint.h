@@ -10,7 +10,7 @@ namespace net {
 namespace adapters {
 
 /**
- * @brief SDNet 监听器实现
+ * @brief SDNet listener implementation
  */
 class SDNetListener : public Listener {
 public:
@@ -28,7 +28,7 @@ public:
         stop();
     }
 
-    // Listener 接口实现
+    // Listener interface implementation
     bool start(const std::string& ip, uint16_t port) override {
         if (!nativeListener_) return false;
 
@@ -52,7 +52,7 @@ public:
     uint16_t getListenPort() const override { return listenPort_; }
 
     uint32_t getConnectionCount() const override {
-        // 需要维护连接计数
+        // Connection counting still needs to be maintained
         return 0;
     }
 
@@ -65,7 +65,7 @@ public:
     void setSessionFactory(SessionFactoryPtr factory) override {
         sessionFactory_ = std::move(factory);
         if (nativeListener_ && sessionFactory_) {
-            // 创建适配的 SDNet 工厂
+            // Create the adapted SDNet factory
             auto* sdnetFactory = createSDNetFactory(sessionFactory_);
             nativeListener_->SetSessionFactory(sdnetFactory);
         }
@@ -74,7 +74,7 @@ public:
     void setPacketParser(PacketParserPtr parser) override {
         packetParser_ = std::move(parser);
         if (nativeListener_ && packetParser_) {
-            // 创建适配的 SDNet 解析器
+            // Create the adapted SDNet parser
             auto* sdnetParser = createSDNetParser(packetParser_);
             nativeListener_->SetPacketParser(sdnetParser);
         }
@@ -87,7 +87,7 @@ public:
     bool disconnectConnection(uint64_t connectionId, const char* reason) override {
         (void)connectionId;
         (void)reason;
-        // SDNet 通过 ISSConnection::Disconnect() 断开连接
+        // SDNet disconnects via ISSConnection::Disconnect()
         return false;
     }
 
@@ -111,7 +111,7 @@ public:
         sendBufferSize_ = size;
     }
 
-    // SDNet 特定方法
+    // SDNet-specific methods
     SSCP::ISSListener* getNativeListener() const { return nativeListener_; }
     void setNativeListener(SSCP::ISSListener* listener) {
         nativeListener_ = listener;
@@ -119,12 +119,12 @@ public:
 
 private:
     virtual SSCP::ISSSessionFactory* createSDNetFactory(const SessionFactoryPtr&) {
-        // 子类需要重写此方法创建具体的 SDNet 工厂
+        // Subclasses override this to create the concrete SDNet factory
         return nullptr;
     }
 
     virtual SSCP::ISSPacketParser* createSDNetParser(const PacketParserPtr&) {
-        // 子类需要重写此方法创建具体的 SDNet 解析器
+        // Subclasses override this to create the concrete SDNet parser
         return nullptr;
     }
 
@@ -142,7 +142,7 @@ private:
 };
 
 /**
- * @brief SDNet 连接器实现
+ * @brief SDNet connector implementation
  */
 class SDNetConnector : public Connector {
 public:
@@ -156,7 +156,7 @@ public:
         stop();
     }
 
-    // Connector 接口实现
+    // Connector interface implementation
     int32_t connect(const ConnectConfig& config) override {
         config_ = config;
         return connect(config.host, config.port);
@@ -223,7 +223,7 @@ public:
     void setPacketParser(PacketParserPtr parser) override {
         packetParser_ = std::move(parser);
         if (nativeConnector_ && packetParser_) {
-            // 创建适配的 SDNet 解析器
+            // Create the adapted SDNet parser
             auto* sdnetParser = createSDNetParser(packetParser_);
             nativeConnector_->SetPacketParser(sdnetParser);
         }
@@ -238,7 +238,7 @@ public:
                state_ == ConnectorState::Reconnecting;
     }
 
-    // SDNet 特定方法
+    // SDNet-specific methods
     SSCP::ISSConnector* getNativeConnector() const { return nativeConnector_; }
     void setNativeConnector(SSCP::ISSConnector* connector) {
         nativeConnector_ = connector;

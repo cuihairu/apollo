@@ -31,8 +31,8 @@ int set_nonblocking(int fd) {
     return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-// 对端地址：与 tcp_transport.cpp 同源的端点捕获（fd 级一次性读数；
-// 失败留空，传输语义不受影响）。
+// Peer address: endpoint capture shared with tcp_transport.cpp (one-shot
+// read at fd level; left empty on failure, transport semantics unaffected).
 void read_peer_endpoint(int fd, std::string& address, std::uint16_t& port) {
     ::sockaddr_storage ss{};
     ::socklen_t slen = sizeof ss;
@@ -55,8 +55,9 @@ void read_peer_endpoint(int fd, std::string& address, std::uint16_t& port) {
     }
 }
 
-// 握手态传输：read/write 两个方向都在推进 SSL_accept（缝无握手专用
-// 入口，宿主泵只能经这两条缝步进）。
+// Handshake-state transport: both the read and write directions advance
+// SSL_accept (the seam has no dedicated handshake entry, so the host pump can
+// only step it through these two seams).
 class TlsTransport final : public link::ILinkTransport {
 public:
     TlsTransport(int fd, SSL_CTX* ctx, std::uint32_t handshake_timeout_ms)
@@ -70,8 +71,10 @@ public:
         ssl_ = SSL_new(ctx);
         if (ssl_ != nullptr) {
             SSL_set_fd(ssl_, fd_);
-            // 链路层余量重试语义要求「已发余量重试时换缓冲指针 + 允许
-            // 部分写」——两个模式都开，否则 OpenSSL 报 bad write retry。
+            // The link layer's leftover-retry semantics require both "allow a
+            // different buffer pointer when retrying the unsent remainder"
+            // and "allow partial writes" — enable both modes, otherwise
+            // OpenSSL reports a bad write retry.
             SSL_set_mode(ssl_, SSL_MODE_ENABLE_PARTIAL_WRITE |
                                    SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         }
@@ -92,10 +95,10 @@ public:
                 return -1;
             }
             if (!handshake_done_) {
-                return 0;  // 握手未完：暂无明文
+                return 0;  // handshake unfinished: no plaintext yet
             }
         }
-        ERR_clear_error();  // 只按返回码分流，不消费 OpenSSL 错误队列
+        ERR_clear_error();  // branch on the return code; do not consume the OpenSSL error queue
         const int n = SSL_read(ssl_, buf, static_cast<int>(cap));
         if (n > 0) {
             return n;
@@ -105,13 +108,13 @@ public:
             case SSL_ERROR_WANT_WRITE:
                 return 0;
             case SSL_ERROR_SYSCALL:
-                // EAGAIN 归暂无（个别版本未归入 WANT_READ）；其余归 fatal。
+                // Treat EAGAIN as "nothing yet" (some versions don't fold it into WANT_READ); everything else is fatal.
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     return 0;
                 }
                 return -1;
             default:
-                return -1;  // close_notify / 协议错 / 对端断
+                return -1;  // close_notify / protocol error / peer dropped
         }
     }
 
@@ -124,7 +127,7 @@ public:
                 return -1;
             }
             if (!handshake_done_) {
-                return 0;  // 握手未完：本批留到下个泵周期
+                return 0;  // handshake unfinished: defer this batch to the next pump cycle
             }
         }
         if (size == 0) {
@@ -133,7 +136,7 @@ public:
         ERR_clear_error();
         const int n = SSL_write(ssl_, data, static_cast<int>(size));
         if (n > 0) {
-            return n;  // 可短写——余量由链路层重试
+            return n;  // short write allowed — the link layer retries the remainder
         }
         return (SSL_get_error(ssl_, n) == SSL_ERROR_WANT_READ ||
                 SSL_get_error(ssl_, n) == SSL_ERROR_WANT_WRITE)
@@ -159,7 +162,7 @@ public:
     std::uint16_t peerPort() const override { return peer_port_; }
 
 private:
-    // false = fatal（已作废连接）。
+    // false = fatal (connection is voided).
     bool step_handshake() {
         if (handshake_done_) {
             return true;
@@ -177,13 +180,13 @@ private:
         switch (err) {
             case SSL_ERROR_WANT_READ:
             case SSL_ERROR_WANT_WRITE:
-                return true;  // 未 fatal，宿主下个泵周期再步进
+                return true;  // not fatal; the host steps again next pump cycle
             case SSL_ERROR_SYSCALL:
                 return (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                            ? true
                            : fail();
             default:
-                return fail();  // 协议错/对端断：不重试，断连记账归上层
+                return fail();  // protocol error / peer dropped: no retry; disconnect accounting belongs to the upper layer
         }
     }
 
@@ -219,7 +222,8 @@ TlsServerContext::~TlsServerContext() {
 TlsServerContext::LoadResult TlsServerContext::load(const std::string& cert_path,
                                                     const std::string& key_path) {
     LoadResult out;
-    // 先装进临时上下文，全部通过再替换既有装载——失败不动已装载凭据。
+    // Load into a temporary context first and swap it in only after all checks
+    // pass — on failure, leave the already-loaded credentials untouched.
     SSL_CTX* fresh = SSL_CTX_new(TLS_server_method());
     if (fresh == nullptr) {
         out.error = "tls context unavailable";
@@ -238,7 +242,8 @@ TlsServerContext::LoadResult TlsServerContext::load(const std::string& cert_path
         return out;
     }
     ERR_clear_error();
-    // 钥证匹配单独校验：装载成功但不匹配是静默配置错误，必须当场判死。
+    // Check key/certificate matching separately: a successful load with a
+    // mismatch is a silent configuration error and must be rejected on the spot.
     if (SSL_CTX_check_private_key(fresh) != 1) {
         out.error = "certificate and private key do not match";
         SSL_CTX_free(fresh);
@@ -290,15 +295,16 @@ void TlsListener::close() {
     port_ = 0;
 }
 
-// ---- link 管理器 accept 装配工厂 ----
+// ---- link manager accept assembly factory ----
 
 std::function<std::unique_ptr<link::ILinkTransport>(int, const link::EndpointConfig&)>
 make_tls_accept_factory(TlsServerContext& ctx, std::uint32_t handshake_timeout_ms) {
     SSL_CTX* borrowed = static_cast<SSL_CTX*>(ctx.ctx_);
     return [borrowed, handshake_timeout_ms](
                int fd, const link::EndpointConfig&) -> std::unique_ptr<link::ILinkTransport> {
-        // 与 TlsListener::accept 同语义：记录层 fatal（对端不握手/坏流/
-        // 截止）由缝读写 -1 显形，不在此吞。
+        // Same semantics as TlsListener::accept: record-layer fatals (peer
+        // doesn't handshake / bad stream / deadline) surface as -1 from seam
+        // reads and writes; do not swallow them here.
         return std::make_unique<TlsTransport>(fd, borrowed, handshake_timeout_ms);
     };
 }

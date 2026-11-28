@@ -1,6 +1,6 @@
 /**
  * @file test_crypto.cpp
- * @brief Crypto/Hash/Checksum/URLCodec 单元测试
+ * @brief Unit tests for Crypto/Hash/Checksum/URLCodec
  */
 
 #include "apollo/utils/crypto.h"
@@ -178,7 +178,7 @@ static bool test_password_hash() {
     TEST_ASSERT(parsed.salt == hashed.salt, "parse salt");
     TEST_ASSERT(parsed.hash == hashed.hash, "parse hash");
 
-    // 空/坏输入不崩溃
+    // Empty/malformed input must not crash
     TEST_ASSERT(PasswordHash::verify("x", "$bogus") == false, "verify malformed");
     TEST_ASSERT(PasswordHash::parse("nope").hash.empty(), "parse malformed");
 

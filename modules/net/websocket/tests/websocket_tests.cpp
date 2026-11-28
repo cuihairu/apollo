@@ -1,12 +1,19 @@
-// WebSocket 回归（audit P1#6 修复 2026-11-12）。
-// ①handleReceive 原 receiveBuffer_ 无上限（帧声明长度攻击者可控，未完成的
-//   帧无限累积可打 OOM）+ 每帧 erase(begin) 首部搬移 O(n²)——改为偏移消费
-//   分摊 O(1)、超限断连（服务端与客户端同构修复）；
-// ②服务器握手原单次 recv，请求分片到达即判定无效握手断开——改循环收至
-//   \r\n\r\n；
-// ③getConnection 原返回裸指针，连接表 erase 后调用方悬空——改返回
-//   shared_ptr（接口+实现同步，仓内无其他实现/调用方）。
-// 测试经回环 TCP 直连服务端：正常文本帧往返、分片握手、声明超长帧断连。
+// WebSocket regression tests (audit P1#6 fix, 2026-11-12).
+// (1) handleReceive's receiveBuffer_ used to be unbounded (the declared frame
+//     length is attacker-controlled, so an unfinished frame could accumulate
+//     without limit and cause OOM) and each frame did erase(begin), shifting
+//     the head at O(n²) — now offset-based consumption for amortized O(1) and
+//     disconnect on overflow (the same fix applied on server and client);
+// (2) the server handshake used a single recv, so a fragmented request was
+//     treated as an invalid handshake and dropped — now it loops until
+//     \r\n\r\n;
+// (3) getConnection used to return a raw pointer, which dangled in callers
+//     after the connection map erased the entry — now it returns shared_ptr
+//     (interface and implementation updated together; no other
+//     implementations or callers in the repo).
+// The tests connect directly to the server over loopback TCP: normal text
+// frame round-trip, fragmented handshake, and disconnect on an oversized
+// declared frame.
 #include "apollo/net/websocket.h"
 
 #include <atomic>
@@ -39,8 +46,9 @@ using apollo::net::websocket::createServer;
 #define TEST_ASSERT(cond, msg) \
     do { if (!(cond)) { std::cerr << "FAIL: " << msg << " (" << __FILE__ << ":" << __LINE__ << ")" << std::endl; return false; } } while (0)
 
-// 回环 TCP 客户端连接（POSIX）。各用例独立端口（相邻号），规避前例连接
-// TIME_WAIT 残留导致后例 bind/accept 竞争；ctest 串行无冲突
+// Loopback TCP client connection (POSIX). Each test uses its own port
+// (consecutive numbers) to avoid bind/accept races from lingering TIME_WAIT
+// state of the previous test's connection; ctest runs serially, so no conflict.
 constexpr uint16_t kPortBase = 19231;
 
 #ifndef _WIN32
@@ -60,14 +68,14 @@ int connectTcp(uint16_t port) {
 }
 
 #ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0  // macOS/BSD 无此标志（进程已 ignore SIGPIPE，兜底）
+#define MSG_NOSIGNAL 0  // macOS/BSD has no such flag (the process ignores SIGPIPE as a backstop)
 #endif
 
 void sendAll(int fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) return;  // 对端关闭/错误，停止
+        if (n <= 0) return;  // peer closed or error: stop
         sent += static_cast<size_t>(n);
     }
 }
@@ -81,7 +89,8 @@ bool waitFor(const std::function<bool()>& pred, int timeoutMs) {
     return pred();
 }
 
-// 正常文本帧往返：偏移消费重构后单帧仍须完整送达并触发 onMessage
+// Normal text frame round-trip: after the offset-consumption refactor, a
+// single frame must still arrive intact and trigger onMessage.
 bool test_normal_text_frame_roundtrip() {
     auto server = createServer();
     Callbacks cb;
@@ -103,7 +112,7 @@ bool test_normal_text_frame_roundtrip() {
     sendAll(fd, req.data(), req.size());
     TEST_ASSERT(waitFor([&]() { return opens.load() == 1; }, 2000), "handshake established");
 
-    // 未掩码文本帧 "hello"
+    // Unmasked text frame carrying the payload "hello"
     const uint8_t frame[] = {0x81, 0x05, 'h', 'e', 'l', 'l', 'o'};
     sendAll(fd, reinterpret_cast<const char*>(frame), sizeof(frame));
     TEST_ASSERT(waitFor([&]() {
@@ -116,8 +125,10 @@ bool test_normal_text_frame_roundtrip() {
     return true;
 }
 
-// 分片握手：请求拆两段发送（间隔 50ms）。原单次 recv 只拿到首段无结束符，
-// parseClientRequest 失败即断开；修复后循环收至 \r\n\r\n 建立连接
+// Fragmented handshake: the request is sent in two parts (50ms apart). The
+// old single recv only got the first part with no terminator, so
+// parseClientRequest failed and the connection was dropped; after the fix,
+// it loops until \r\n\r\n and the connection is established.
 bool test_fragmented_handshake() {
     auto server = createServer();
     Callbacks cb;
@@ -132,9 +143,9 @@ bool test_fragmented_handshake() {
     const std::string req = Handshake::generateClientRequest("/chat", "127.0.0.1");
     size_t mid = req.find("\r\n\r\n");
     TEST_ASSERT(mid != std::string::npos, "request has header terminator");
-    sendAll(fd, req.data(), mid);          // 首段（无结束符）
+    sendAll(fd, req.data(), mid);          // first part (no terminator)
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    sendAll(fd, req.data() + mid, req.size() - mid);  // 尾段（含结束符）
+    sendAll(fd, req.data() + mid, req.size() - mid);  // last part (with terminator)
 
     TEST_ASSERT(waitFor([&]() { return opens.load() == 1; }, 2000), "fragmented handshake established");
 
@@ -143,16 +154,18 @@ bool test_fragmented_handshake() {
     return true;
 }
 
-// 声明超长帧断连：帧头 8 字节扩展长声明 256MB，随后流式灌入数据直至超过
-// maxMessageSize。原 receiveBuffer_ 无上限无限累积（OOM 面）且不断连；修复后
-// 超限即关闭连接
+// Disconnect on an oversized declared frame: the frame header's 8-byte
+// extended length declares 256MB, then data is streamed in until it exceeds
+// maxMessageSize. The old receiveBuffer_ accumulated without limit (an OOM
+// surface) and never disconnected; after the fix, exceeding the cap closes
+// the connection.
 bool test_oversize_frame_closes_connection() {
     auto server = createServer();
     Callbacks cb;
     std::atomic<int> opens{0};
     cb.onOpen = [&]() { opens++; };
     Config cfg;
-    cfg.maxMessageSize = 128 * 1024;  // 缩小阈值加速用例
+    cfg.maxMessageSize = 128 * 1024;  // shrink the threshold to speed the test up
     TEST_ASSERT(server->start("127.0.0.1", kPortBase + 2, cb, cfg), "server start");
 
     int fd = connectTcp(kPortBase + 2);
@@ -163,7 +176,7 @@ bool test_oversize_frame_closes_connection() {
     TEST_ASSERT(waitFor([&]() { return opens.load() == 1; }, 2000), "handshake established");
     TEST_ASSERT(server->getConnectionCount() == 1, "one connection");
 
-    // 帧头：FIN|Binary, 8 字节扩展长，声明 0x10000000（256MB）
+    // Frame header: FIN|Binary, 8-byte extended length, declaring 0x10000000 (256MB)
     char header[10];
     header[0] = 0x82;
     header[1] = 0x7F;
@@ -172,7 +185,7 @@ bool test_oversize_frame_closes_connection() {
     sendAll(fd, header, sizeof(header));
 
     std::vector<char> chunk(4096, 0);
-    for (int i = 0; i < 64; ++i) {  // 64 × 4KB = 256KB > 128KB 上限
+    for (int i = 0; i < 64; ++i) {  // 64 x 4KB = 256KB > the 128KB cap
         sendAll(fd, chunk.data(), chunk.size());
         if (server->getConnectionCount() == 0) break;
     }
@@ -187,8 +200,9 @@ bool test_oversize_frame_closes_connection() {
 
 #endif  // !_WIN32
 
-// 接口面：getConnection 返回 shared_ptr（编译期证明接口一致），
-// 未启动服务端时取连接为 nullptr
+// Interface surface: getConnection returns shared_ptr (compile-time proof the
+// interface is consistent), and fetching a connection before the server
+// starts yields nullptr.
 bool test_get_connection_null_when_stopped() {
     auto server = createServer();
     auto conn = server->getConnection(1);
@@ -200,8 +214,9 @@ bool test_get_connection_null_when_stopped() {
 
 int main() {
 #ifndef _WIN32
-    // macOS Release：超限帧用例对端已关仍继续 send → SIGPIPE 默认杀进程
-    // （linux 用 MSG_NOSIGNAL，macOS 无该标志）——进程忽略之
+    // macOS Release: in the oversize-frame test the peer is already gone, so a
+    // further send raises SIGPIPE whose default action kills the process
+    // (linux uses MSG_NOSIGNAL, which macOS lacks) — the process ignores it.
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     int passed = 0, total = 0;

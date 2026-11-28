@@ -26,19 +26,24 @@ public:
     virtual void shutdown() = 0;
 };
 
-// 世界宿主：固定步长全序推进（clock-and-time §3 口径）。
+// World host: fixed-step, total-order advancement (clock-and-time §3 contract).
 //
-// 设计口径（docs/zh/design/clock-and-time.md §3 与 term-contract §1.5）：
-// - 固定步长 100ms（10Hz）默认，与 BW DEFAULT_GAME_UPDATE_HERTZ=10 / KBE gameUpdateHertz=10 一致；
-// - 追赶有界：单次 tick() 调用最多连跑 kCatchUpMaxSteps 步补齐积压，超出跳拍 + 告警 + 计 dropped_ticks；
-// - tick 号进程内单调、重启归零、0 保留为「未启动/无效」哨兵，首个完整 tick 计 1。
+// Design contract (docs/zh/design/clock-and-time.md §3 and term-contract §1.5):
+// - Fixed 100ms step (10Hz) by default, matching BW DEFAULT_GAME_UPDATE_HERTZ=10 /
+//   KBE gameUpdateHertz=10;
+// - Bounded catch-up: a single tick() call runs at most kCatchUpMaxSteps steps to
+//   make up backlog; beyond that, skip beats + warn + count dropped_ticks;
+// - Tick numbers are monotonic within a process, reset to zero on restart, with 0
+//   reserved as the "not started/invalid" sentinel; the first complete tick is 1.
 //
-// 时间源可注入（now_fn 构造参数），便于确定性单测；默认 steady_clock。
+// The time source is injectable (now_fn constructor argument) for deterministic
+// unit tests; steady_clock by default.
 class WorldHost final : public IHostedService {
 public:
     using NowFn = std::chrono::steady_clock::time_point (*)();
 
-    // 契约/文档口径：10Hz（clock-and-time §3，BW/KBE 同型）；配置化就绪点见 P3-1
+    // Contract/docs terms: 10Hz (clock-and-time §3, same shape as BW/KBE); the
+    // configuration readiness point is P3-1
     static constexpr std::uint32_t kDefaultTickRate = 10;
 
     explicit WorldHost(std::uint32_t tick_rate_hz = kDefaultTickRate,
@@ -58,11 +63,13 @@ public:
     const WorldTickContext& tick_context() const;
     std::size_t world_service_count() const;
 
-    // 跳拍计数（不满足有界追赶而丢弃的完整 tick 步数）
+    // Skipped-beat counter (complete tick steps discarded because bounded catch-up
+    // could not absorb them)
     std::uint64_t dropped_ticks() const;
 
 private:
-    // 有界追赶上限（10Hz 下 5 步 = 500ms 积压预算）；配置化就绪点：P3-1 配置统一批次接入 core::config
+    // Bounded catch-up limit (5 steps at 10Hz = a 500ms backlog budget);
+    // configuration readiness point: P3-1 configuration unification batch wiring core::config
     static constexpr std::size_t kCatchUpMaxSteps = 5;
 
     void advance_one_tick(std::chrono::steady_clock::time_point now);
@@ -75,8 +82,9 @@ private:
     std::uint64_t dropped_ticks_ = 0;
     bool warned_ = false;
     bool running_ = false;
-    // 首帧标记：显式布尔而非 time_point==0 判定（注入时钟下 epoch-0 时刻是合法输入，
-    // 且语义上「未开始」必须与「恰好停在 epoch」可区分；start() 归零）
+    // First-frame flag: an explicit boolean rather than a time_point==0 check (with
+    // an injected clock, the epoch-0 instant is a valid input, and "not started" must
+    // be distinguishable from "exactly at epoch"; reset by start())
     bool tick_started_ = false;
     NowFn now_fn_ = nullptr;
 };

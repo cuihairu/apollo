@@ -27,9 +27,9 @@ using apollo::contract::gen::MsgId;
 
 constexpr std::uint16_t id_of(MsgId id) { return static_cast<std::uint16_t>(id); }
 
-// 服务注册受理面真实现（POSIX）：InterServerLink passive 端点 + 964 裸帧
-// dispatch（同 World 侧 M1LinkServer 960 面）。泵线程单写者——受理/裁决/
-// 回执全在泵拍（handler 链内），registry 由宿主持有，本面只受理不拥有。
+// Service-register intake face, real implementation (POSIX): InterServerLink passive endpoint + 964 raw frames
+// dispatch (same as the World-side M1LinkServer 960 face). Single writer on the pump thread -- intake/verdict/
+// reply all happen on the pump tick (inside the handler chain); the registry is owned by the host, and this face only accepts, it does not own.
 class M1ServiceRegisterServerImpl final : public M1ServiceRegisterServer {
 public:
     M1ServiceRegisterServerImpl(M1ServiceRegisterConfig config,
@@ -50,7 +50,7 @@ public:
         route_table_ = std::make_unique<link::RouteTable>();
         if (!load_route_table(*route_table_)) {
             route_table_.reset();
-            return false;  // 装配错误显形（空路径/坏 JSON = 拒起，不带隐式回退）
+            return false;  // Assembly errors surface explicitly (empty path/bad JSON = refuse to start, no implicit fallback)
         }
 
         link::LinkManagerConfig mc;
@@ -60,7 +60,7 @@ public:
         manager_ = std::make_unique<link::LinkManager>(mc);
 
         link::EndpointConfig ep;
-        ep.name = "services";  // 本端把手名（对端按地址拨入，身份 = 握手自报名）
+        ep.name = "services";  // Local handle name (peers dial in by address; identity = self-reported name in the handshake)
         ep.host = config_.host;
         ep.port = config_.port;
         ep.role = link::EndpointRole::kPassive;
@@ -70,12 +70,12 @@ public:
             return false;
         }
 
-        // 受理装配随 peer 上线（fan-out 面：Base/World 各自拨入；重连 = 同名
-        // 新链重新过此装配）。peer 自报名 = 链路名（回执按名查链路）。
+        // Intake assembly follows peer bring-up (fan-out face: Base/World each dial in; reconnect = same name
+        // new link re-runs this assembly). The peer self-reported name = link name (replies look up the link by name).
         manager_->set_peer_listener([this](link::InterServerLink& peer) {
             auto& dispatcher = peer.dispatcher();
             dispatcher.set_route_table(route_table_.get());
-            dispatcher.allow_domain("internal");  // 964/968 internal 域白名单
+            dispatcher.allow_domain("internal");  // 964/968 internal domain whitelist
             dispatcher.set_handler(id_of(MsgId::service_register_request),
                                    [&peer, this](std::uint16_t,
                                                  const std::uint8_t* data,
@@ -83,8 +83,8 @@ public:
                                        handle_register_frame(peer.peer_name(),
                                                              data, size);
                                    });
-            // 968 执行位置投影受理（L115，装配随 projection_registry 注入）：
-            // 同 peer 链路逐条落水位裁决——无回执（水位幂等即裁决载体）。
+            // 968 execution-position projection intake (L115; assembly injected along with projection_registry):
+            // per-entry watermark verdicts on the same peer link -- no reply (watermark idempotence is itself the verdict carrier).
             if (projection_registry_ != nullptr) {
                 dispatcher.set_handler(
                     id_of(MsgId::space_position_projection),
@@ -100,9 +100,9 @@ public:
             while (running_.load(std::memory_order_acquire)) {
                 const auto now = now_ms();
                 manager_->pump(now);
-                // 心跳失效窗与受理同泵线程（registry 单写者纪律）；扫拍取
-                // 泵后现值（受理在泵内记账，时戳不早于本扫拍）。扫出显形
-                // 日志——目录收缩是运维可见事件，静默丢弃不可诊断。
+                // Heartbeat expiry window runs on the same pump thread as intake (registry single-writer discipline); the sweep tick takes
+                // the post-pump current value (intake books entries inside the pump, timestamps are not earlier than this sweep tick). Sweeps surface
+                // in logs -- directory shrink is an ops-visible event; silently dropping it would be undiagnosable.
                 const auto swept =
                     registry_->sweep_expired(now_ms(), config_.heartbeat_timeout_ms);
                 if (swept != 0) {
@@ -124,7 +124,7 @@ public:
         if (pump_thread_.joinable()) {
             pump_thread_.join();
         }
-        // 先摘泵线程再拆链路（handler 悬垂面随管理器析构一并消失）。
+        // Detach the pump thread before tearing down links (dangling handler faces disappear with the manager destructor).
         manager_.reset();
         route_table_.reset();
     }
@@ -138,8 +138,8 @@ public:
     }
 
 private:
-    // 964 受理：契约 wire 解包 → registry 同步裁决 → 965 按名回链路。
-    // request_id = 0 保留（无回执无登记，同 960 惯例）；残帧拒收计数。
+    // 964 intake: contract wire unpack -> synchronous registry verdict -> 965 reply back to the link by name.
+    // request_id = 0 reserved (no reply, no registration, same as the 960 convention); truncated frames counted as rejected.
     void handle_register_frame(const std::string& peer, const std::uint8_t* data,
                                std::size_t size) {
         std::vector<wire::FieldValue> fields;
@@ -151,7 +151,7 @@ private:
         }
         const auto request_id = static_cast<std::uint64_t>(fields[0].integer);
         if (request_id == 0) {
-            return;  // 保留语义：无回执无登记
+            return;  // Reserved semantics: no reply, no registration
         }
         ServiceRegistration reg;
         reg.service_kind = static_cast<std::int32_t>(fields[1].integer);
@@ -174,8 +174,8 @@ private:
         send_reply(peer, request_id, verdict, reg);
     }
 
-    // 965 回执（kReliable 同 961 面）：按 peer 自报名查链路；未知 peer =
-    // 尽力面（调用方超时面重发裁决）。
+    // 965 reply (kReliable same as the 961 face): look up the link by peer self-reported name; unknown peer =
+    // best-effort face (the caller's timeout face re-sends the verdict).
     void send_reply(const std::string& peer, std::uint64_t request_id,
                     const ServiceRegisterVerdict& verdict,
                     const ServiceRegistration& reg) {
@@ -199,11 +199,11 @@ private:
                          payload.size(), link::SendClass::kReliable);
     }
 
-    // 968 受理：契约 wire 解包 → 水位裁决就地落表。request_id 语义不存在
-    //（无回执）；残帧拒收计数同 964 面。断言事实源 = registry 裁决计数。
-    // 九字段（L120 拓扑生产者接线 +topology_version；L122 网关直连端点发现
-    // +cell_host/+cell_port）：残帧/旧版帧（八字段）同样拒收计数——拓扑与端点
-    // 均为承载域，残帧不猜缺省。
+    // 968 intake: contract wire unpack -> watermark verdict applied in place. request_id semantics do not exist
+    // (no reply); truncated frames counted as rejected same as the 964 face. Assertion source of truth = registry verdict count.
+    // Nine fields (L120 topology producer wiring adds +topology_version; L122 gateway direct-connect endpoint discovery
+    // adds +cell_host/+cell_port): truncated frames/old-version frames (eight fields) are likewise counted as rejected -- topology and endpoint
+    // are both carrier fields; do not guess defaults for truncated frames.
     void handle_projection_frame(const std::uint8_t* data, std::size_t size) {
         std::vector<wire::FieldValue> fields;
         if (!wire::decode_payload(id_of(MsgId::space_position_projection), data,
@@ -290,8 +290,8 @@ std::unique_ptr<M1ServiceRegisterServer> makeM1ServiceRegisterServer(
 std::unique_ptr<M1ServiceRegisterServer> makeM1ServiceRegisterServer(
     M1ServiceRegisterConfig /*config*/, ServiceRegistry* /*registry*/,
     PositionProjectionRegistry* /*projection_registry*/) {
-    // link TCP 底座不进本批（POSIX only）：Windows 退 null 桩（start false
-    // = 面关，宿主装配面无 #if）。
+    // The link TCP substrate is not in this batch (POSIX only): Windows falls back to a null stub (start false
+    // = face off; host assembly face has no #if).
     class NullServiceRegisterServer final : public M1ServiceRegisterServer {
     public:
         bool start() override { return false; }

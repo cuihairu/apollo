@@ -8,20 +8,20 @@ namespace core {
 namespace log {
 
 /**
- * @brief 日志级别枚举
+ * @brief Log level enumeration
  */
 enum class LogLevel : uint32_t {
-    None     = 0x0000,  ///< 禁用日志
-    Debug    = 0x0001,  ///< 调试信息
-    Info     = 0x0002,  ///< 一般信息
-    Warning  = 0x0004,  ///< 警告信息
-    Error    = 0x0008,  ///< 错误信息
-    Critical = 0x0010,  ///< 严重错误
-    All      = 0xFFFF   ///< 所有级别
+    None     = 0x0000,  ///< logging disabled
+    Debug    = 0x0001,  ///< debug information
+    Info     = 0x0002,  ///< general information
+    Warning  = 0x0004,  ///< warning information
+    Error    = 0x0008,  ///< error information
+    Critical = 0x0010,  ///< critical error
+    All      = 0xFFFF   ///< all levels
 };
 
 /**
- * @brief 日志级别转换为字符串
+ * @brief Convert a log level to string
  */
 inline const char* toString(LogLevel level) {
     switch (level) {
@@ -37,7 +37,7 @@ inline const char* toString(LogLevel level) {
 }
 
 /**
- * @brief 字符串转换为日志级别
+ * @brief Convert a string to a log level
  */
 inline LogLevel fromString(const std::string& str) {
     if (str == "DEBUG")    return LogLevel::Debug;
@@ -49,7 +49,7 @@ inline LogLevel fromString(const std::string& str) {
 }
 
 /**
- * @brief 位运算支持（用于组合多个级别）
+ * @brief Bitwise operator support (for combining multiple levels)
  */
 inline LogLevel operator|(LogLevel a, LogLevel b) {
     return static_cast<LogLevel>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));

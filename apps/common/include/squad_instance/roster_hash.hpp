@@ -1,13 +1,13 @@
 #pragma once
 
-// 名册摘要（序无关 FNV-1a 64 → 16 位十六进制串）：签发侧与准入侧同算法
-// 同口径的单一事实源。从 admission_credential.cpp 迁出为 inline 头（D11
-// issuer=Base 批③）——Base 侧资格盖章（972→973/976 roster_hash）与 cell
-// 侧 enter 核验共用同函数；Base 目标不链 apollo_squad_instance（重游戏
-// 库），inline 头让两侧零链接依赖同值。
+// Roster digest (order-independent FNV-1a 64 -> 16-character hex string): the single source of truth for the
+// issuer and admission sides using the same algorithm and contract. Migrated out of admission_credential.cpp
+// into an inline header (D11 issuer=Base batch 3) -- Base's eligibility stamping (972 -> 973/976 roster_hash)
+// and the cell-side enter verification share this function; the Base target does not link apollo_squad_instance
+// (a heavy game library), and the inline header lets both sides obtain the same value with no link dependency.
 //
-// 成员作集合处理（排序后逐字节折叠），与入队次序无关——名册变更即摘要
-// 变化。
+// Members are treated as a set (sorted, then folded byte by byte), so the result does not depend on queueing
+// order -- any roster change changes the digest.
 
 #include <algorithm>
 #include <array>
@@ -41,7 +41,8 @@ inline std::string to_hex(std::uint64_t value) {
 
 }  // namespace roster_hash_detail
 
-// 名册摘要：受理快照成员的可复算指纹。members 顺序不影响结果。
+// Roster digest: a reproducible fingerprint of the accepted-snapshot members. The order of `members` does
+// not affect the result.
 inline std::string roster_hash_of(const std::vector<std::uint64_t>& members) {
     std::vector<std::uint64_t> sorted(members);
     std::sort(sorted.begin(), sorted.end());

@@ -7,25 +7,33 @@ WorldSessionManager::SessionPtr WorldSessionManager::create_session(
     WorldSession::PlayerId player_id) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // 同玩家顶号（D10 case 4 唯一资料写入者）：新会话号落表前撤销已被顶替
-    // 的旧会话——旧会话号从此 find_session 归 null，其迟到模拟输入/结算
-    // 不再解析到玩家（「旧会话撤销后仅新会话可写」）。
+    // Same-player takeover (D10 case 4, sole writer of player data): before the
+    // new session id lands in the table, evict the old session it displaces.
+    // From then on find_session returns null for the old id, so its late
+    // simulated inputs/settlement no longer resolve to the player ("after the
+    // old session is evicted, only the new session may write").
     if (const auto it = player_index_.find(player_id);
         it != player_index_.end() && it->second != session_id) {
         evict_superseded_session(it->second);
     }
 
-    // 会话号复用（网关重启归基址重发旧号）：同号已属其他玩家——撤销旧行，
-    // 不静默覆写（跨玩家串号破坏「一行一号/一行一玩家」双不变量）。复用
-    // 既有顶号 helper：旧会话置终态并摘除其玩家索引，随后本号可安全接管。
+    // Session id reuse (gateway restart: the base address re-sends an old id):
+    // the same id already belongs to another player — evict the old row rather
+    // than silently overwriting it (cross-player id mixups break the twin
+    // invariants "one row per id / one row per player"). Reuse the existing
+    // takeover helper: the old session is driven to a terminal state and its
+    // player index entry removed, after which this id can safely take over.
     if (const auto it = sessions_.find(session_id);
         it != sessions_.end() && it->second->player_id() != player_id) {
         evict_superseded_session(session_id);
     }
 
-    // 同号同玩家重入（顶号后旧号仍驻表、或调用方重复声明）：幂等返回既有
-    // 会话行，不新建不覆写（避免调用方持有旧对象与新行脱节）；索引同步
-    // 写回，防未来顶号路径漂移导致「号在表、玩家索引失准」。
+    // Re-entry with the same id and player (the old id is still in the table
+    // after a takeover, or the caller declares it twice): return the existing
+    // row idempotently — do not create or overwrite (so a caller holding the
+    // old object cannot drift apart from the new row). Write back the index as
+    // well, to keep future takeover paths from drifting into a state where the
+    // id is in the table but the player index is stale.
     if (const auto it = sessions_.find(session_id); it != sessions_.end()) {
         player_index_[player_id] = session_id;
         return it->second;
@@ -43,11 +51,15 @@ void WorldSessionManager::evict_superseded_session(WorldSession::SessionId old_s
         return;
     }
     const auto session = it->second;
-    // 顶号撤销：旧会话无条件置终态并摘除索引（set_state 为公开面，终态对
-    // 任何状态迁移方法均拒绝；调用方持 shared_ptr 观察 Closed 即知已撤销）。
+    // Takeover eviction: unconditionally drive the old session to a terminal
+    // state and remove its index entry (set_state is a public surface; a
+    // terminal state rejects every transition method, so a caller holding the
+    // shared_ptr can tell it was evicted by observing Closed).
     session->set_state(WorldSessionState::Closed);
     sessions_.erase(it);
-    // 摘除玩家索引：仅当仍指向旧会话——新会话接管后不得误删新条目。
+    // Remove the player index entry only while it still points at the old
+    // session — a new session may have taken over, and its entry must not be
+    // deleted by mistake.
     if (const auto pi = player_index_.find(session->player_id());
         pi != player_index_.end() && pi->second == old_session_id) {
         player_index_.erase(pi);
@@ -81,7 +93,8 @@ WorldSessionManager::SessionPtr WorldSessionManager::suspend_session(WorldSessio
         return nullptr;
     }
 
-    // 态校验（P0-4）：非 Active 会话不可挂起（返回 nullptr，状态不变）
+    // State check (P0-4): a non-Active session cannot be suspended (returns
+    // nullptr; state unchanged)
     if (!it->second->suspend()) {
         return nullptr;
     }
@@ -130,7 +143,8 @@ std::vector<WorldSession::SessionId> WorldSessionManager::sweep_suspended(
         }
     }
 
-    // 窗口满终结走 P0-4 收口链：close（Leaving）→ finalize（Closed+摘除索引）
+    // Window expiry terminates via the P0-4 close-out chain:
+    // close (Leaving) -> finalize (Closed + index entry removed)
     std::vector<WorldSession::SessionId> swept;
     swept.reserve(expired.size());
     for (const auto session_id : expired) {
@@ -149,8 +163,8 @@ WorldSessionManager::SessionPtr WorldSessionManager::resume_session(WorldSession
         return nullptr;
     }
 
-    // 态校验（P0-4）：Suspended 恢复 / Entering 激活——Closed/Leaving 会话
-    // 不可直接 resume
+    // State check (P0-4): Suspended resumes / Entering activates — a
+    // Closed/Leaving session cannot be resumed directly
     if (!it->second->resume()) {
         return nullptr;
     }
@@ -171,8 +185,9 @@ WorldSessionManager::SessionPtr WorldSessionManager::transfer_session(
         return nullptr;
     }
 
-    // 态校验（P0-4）：准入 = Active；转移后进入可观察的 Transferring 窗口
-    // （complete/abort 之前不再瞬时），期间路由版本推进。
+    // State check (P0-4): admission = Active; after the transfer begins the
+    // session enters an observable Transferring window (no longer transient
+    // until complete/abort), during which the route version advances.
     if (!it->second->begin_transfer(target_world_id, target_map_instance_id, target_space_id, inbound)) {
         return nullptr;
     }
@@ -188,7 +203,7 @@ WorldSessionManager::SessionPtr WorldSessionManager::complete_transfer(WorldSess
         return nullptr;
     }
 
-    // 态校验（P0-4）：仅转移中可确认
+    // State check (P0-4): only a session mid-transfer can be confirmed
     if (!it->second->complete_transfer()) {
         return nullptr;
     }
@@ -204,7 +219,8 @@ WorldSessionManager::SessionPtr WorldSessionManager::suspend_transfer_session(
         return nullptr;
     }
 
-    // 断线在转移中（P1-1，lifecycle §2.3 差距 ④）：进挂机窗口而非瞬时消亡
+    // Disconnect mid-transfer (P1-1, lifecycle §2.3 gap 4): enter the
+    // suspension window instead of vanishing instantly
     if (!it->second->suspend_from_transfer()) {
         return nullptr;
     }
@@ -219,7 +235,8 @@ WorldSessionManager::SessionPtr WorldSessionManager::abort_transfer(WorldSession
         return nullptr;
     }
 
-    // 失败回滚分支（P0-4）：目标不可达/对端拒绝时清 pending、回到转移前态
+    // Failure rollback branch (P0-4): if the target is unreachable or the peer
+    // refuses, clear the pending state and return to the pre-transfer state
     if (!it->second->abort_transfer()) {
         return nullptr;
     }
@@ -234,10 +251,12 @@ WorldSessionManager::SessionPtr WorldSessionManager::close_session(WorldSession:
         return nullptr;
     }
 
-    // close 流程修正（P0-4，lifecycle §2 审计）：置 Leaving 后会话仍驻留
-    // 可查（可观察窗口），由 finalize_session 显式终结；不再一步吞进 Closed。
+    // Close flow fix (P0-4, lifecycle §2 audit): after transitioning to
+    // Leaving the session remains resident and findable (an observable
+    // window), terminated explicitly by finalize_session; it is no longer
+    // swallowed straight into Closed in one step.
     if (!it->second->begin_leave()) {
-        return nullptr;  // 已在 Leaving/Closed
+        return nullptr;  // already Leaving/Closed
     }
     return it->second;
 }
@@ -250,7 +269,7 @@ WorldSessionManager::SessionPtr WorldSessionManager::finalize_session(WorldSessi
         return nullptr;
     }
 
-    // 终结校验（P0-4）：仅 Leaving 可进入 Closed（终态）
+    // Terminal check (P0-4): only Leaving may transition into Closed (terminal)
     if (it->second->state() != WorldSessionState::Leaving) {
         return nullptr;
     }

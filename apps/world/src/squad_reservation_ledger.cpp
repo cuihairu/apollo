@@ -1,4 +1,4 @@
-// 小队容量预留账本实现（D11 批②）：语义/线程口径见头注。
+// Squad capacity reservation ledger implementation (D11 batch 2): semantics and threading contract are in the header notes.
 #include "world_app/squad_reservation_ledger.hpp"
 
 namespace world_app {
@@ -13,25 +13,26 @@ SquadCapacityGrant SquadReservationLedger::request(const SquadCapacityRequest& r
     reply.request_id = req.request_id;
 
     if (!view_->instance_known(req.instance_id)) {
-        reply.code = 2;  // 实例未知
+        reply.code = 2;  // unknown instance
         return reply;
     }
     if (view_->instance_draining(req.instance_id)) {
-        reply.code = 3;  // 排空中
+        reply.code = 3;  // draining
         return reply;
     }
 
     const std::int32_t need = req.slots;
     if (need <= 0) {
-        reply.code = 1;  // 无容量（非法申请不记账）
+        reply.code = 1;  // no capacity (invalid requests are not accounted)
         return reply;
     }
 
-    // 有效余量 = 视图原值 − 本账 hold（hold 是本账本自铸的占用，视图不知）。
+    // Effective free slots = raw view value minus this ledger's holds (holds are
+    // accounted internally; the view is unaware of them).
     const std::int32_t held = held_slots(req.cell_id);
     const std::int32_t free = view_->free_slots(req.cell_id) - held;
     if (need > free) {
-        reply.code = 1;  // 无容量
+        reply.code = 1;  // no capacity
         return reply;
     }
 
@@ -48,7 +49,7 @@ SquadCapacityGrant SquadReservationLedger::request(const SquadCapacityRequest& r
     holds_[req.cell_id] = held + need;
 
     reply.granted = true;
-    reply.code = 0;  // 已预留
+    reply.code = 0;  // reserved
     reply.reservation_id = entry.view.reservation_id;
     reply.expires_at = entry.view.expires_at;
     return reply;
@@ -70,14 +71,15 @@ bool SquadReservationLedger::consume(const std::string& reservation_id,
         return false;
     }
     if (now_ms >= it->second.view.expires_at) {
-        // 过期触达即回收（签发窗已过的凭证消费不成立）。
+        // Reclaim immediately on expiry touch (consuming a credential past its
+        // issuance window is not valid).
         holds_[it->second.view.cell_id] -= it->second.view.held;
         reservations_.erase(it);
         return false;
     }
     Entry& entry = it->second;
     if (entry.view.held <= 0) {
-        return false;  // 已销账（防御：正常路径 hold 清零即 erase）
+        return false;  // already consumed (defensive: on normal paths the erase follows the hold reaching zero)
     }
     entry.view.held -= 1;
     holds_[entry.view.cell_id] -= 1;

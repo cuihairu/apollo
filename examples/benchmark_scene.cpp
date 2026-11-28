@@ -1,6 +1,6 @@
 /**
  * @file benchmark_scene.cpp
- * @brief 场景对象基准段（AOI 模拟 + 消息处理编码）
+ * @brief Scene object benchmark section (AOI simulation plus message handling encoding)
  */
 
 #include "benchmark_sections.h"
@@ -32,7 +32,7 @@
 using namespace std;
 using namespace std::chrono;
 //==============================================================================
-// 模拟 AOI 测试
+// Simulated AOI test
 //==============================================================================
 
 void benchmarkAOI() {
@@ -49,7 +49,7 @@ void benchmarkAOI() {
 
     vector<Entity> entities(entityCount);
 
-    // 初始化实体
+    // Initialize entities
     for (int i = 0; i < entityCount; ++i) {
         entities[i].x = static_cast<float>(rand() % 10000);
         entities[i].y = 0;
@@ -57,7 +57,7 @@ void benchmarkAOI() {
         entities[i].id = i;
     }
 
-    // 查询附近实体（简单距离判断）
+    // Query nearby entities (simple distance check)
     Benchmark::run("AOI Query (Distance Check)", queryCount, [&]() {
         Entity& center = entities[rand() % entityCount];
         int count = 0;
@@ -69,20 +69,20 @@ void benchmarkAOI() {
             float dz = e.z - center.z;
             float distSq = dx * dx + dz * dz;
 
-            if (distSq < 2500.0f) {  // 50米范围
+            if (distSq < 2500.0f) {  // 50-meter range
                 ++count;
             }
         }
     }).print();
 
-    // 网格优化版本
+    // Grid-optimized version
     const int gridSize = 100;
     const int gridCount = 100;  // 10000 / 100
 
     vector<vector<vector<uint32_t>>> grid(gridCount,
         vector<vector<uint32_t>>(gridCount));
 
-    // 建立网格
+    // Build the grid
     for (uint32_t i = 0; i < entities.size(); ++i) {
         int gx = static_cast<int>(entities[i].x) / gridSize;
         int gz = static_cast<int>(entities[i].z) / gridSize;
@@ -97,7 +97,7 @@ void benchmarkAOI() {
         int gz = static_cast<int>(center.z) / gridSize;
         int count = 0;
 
-        // 只检查相邻网格
+        // Check only adjacent cells
         for (int dx = -1; dx <= 1; ++dx) {
             for (int dz = -1; dz <= 1; ++dz) {
                 int nx = gx + dx;
@@ -122,14 +122,14 @@ void benchmarkAOI() {
 }
 
 //==============================================================================
-// 模拟消息处理测试
+// Simulated message handling test
 //==============================================================================
 
 void benchmarkMessageProcessing() {
     cout << "\n=== Message Processing ===" << endl;
     Benchmark::printHeader();
 
-    // 小消息 (16B)
+    // Small message (16B)
     struct SmallMessage {
         uint32_t type;
         uint32_t id;
@@ -137,7 +137,7 @@ void benchmarkMessageProcessing() {
         char data[8];
     };
 
-    // 中等消息 (128B)
+    // Medium message (128B)
     struct MediumMessage {
         uint32_t type;
         uint32_t id;
@@ -145,7 +145,7 @@ void benchmarkMessageProcessing() {
         char data[112];
     };
 
-    // 大消息 (1024B)
+    // Large message (1024B)
     struct LargeMessage {
         uint32_t type;
         uint32_t id;
@@ -155,7 +155,7 @@ void benchmarkMessageProcessing() {
 
     const int N = 1000000;
 
-    // 小消息处理
+    // Small message handling
     Benchmark::run("Process Small Message (16B)", N, []() {
         SmallMessage msg{};
         volatile uint32_t type = msg.type;
@@ -163,7 +163,7 @@ void benchmarkMessageProcessing() {
         (void)type; (void)id;
     }).print();
 
-    // 中等消息处理
+    // Medium message handling
     Benchmark::run("Process Medium Message (128B)", N, []() {
         MediumMessage msg{};
         volatile uint32_t type = msg.type;
@@ -171,7 +171,7 @@ void benchmarkMessageProcessing() {
         (void)type; (void)id;
     }).print();
 
-    // 大消息处理
+    // Large message handling
     Benchmark::run("Process Large Message (1KB)", N / 10, []() {
         LargeMessage msg{};
         volatile uint32_t type = msg.type;
@@ -179,16 +179,16 @@ void benchmarkMessageProcessing() {
         (void)type; (void)id;
     }).print();
 
-    // 消息拷贝
+    // Message copy
     vector<uint8_t> buffer(1024);
 
     Benchmark::run("Message Copy (1KB)", N, [&]() {
         vector<uint8_t> copy = buffer;
     }).print();
 
-    // 消息序列化模拟
+    // Simulated message serialization
     Benchmark::run("Message Serialization (1KB)", N / 10, [&]() {
-        // 模拟将数据写入缓冲区
+        // Simulate writing data into a buffer
         uint8_t output[1024];
         memcpy(output, buffer.data(), 1024);
     }).print();

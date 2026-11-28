@@ -19,8 +19,10 @@ std::uint64_t steady_ms() {
                                           .count());
 }
 
-// span id 种子（进程生命期一次）+ 原子计数经 splitmix64 混淆——进程内
-// 唯一性由计数单调保证，混淆位防跨进程同刻碰撞成习惯性同值。
+// span id seed (once per process lifetime) + atomic counter obfuscated via
+// splitmix64 — in-process uniqueness is guaranteed by the monotonic counter;
+// the obfuscation bits prevent cross-process collisions at the same instant
+// from becoming routinely identical values.
 std::uint64_t span_seed() {
     static const std::uint64_t seed = [] {
         std::random_device rd;
@@ -42,7 +44,7 @@ std::mutex& sink_mutex() {
 }
 
 SpanSink& sink_slot() {
-    static SpanSink sink;  // 空 = 默认行出口
+    static SpanSink sink;  // Empty = default line outlet
     return sink;
 }
 
@@ -86,7 +88,7 @@ void set_span_sink(SpanSink sink) {
 }
 
 std::string span_log_line(const SpanRecord& record) {
-    // parent 全零 = 根，行面记 '-'（与信封 bytes 空载体同义）
+    // All-zero parent = root, recorded as '-' on the line face (same meaning as the envelope's empty bytes carrier)
     bool has_parent = false;
     for (std::uint8_t b : record.ctx.parent_span_id) {
         if (b != 0) {
@@ -112,7 +114,9 @@ std::string span_log_line(const SpanRecord& record) {
 }
 
 void emit_span(const SpanRecord& record) {
-    // 观测面三禁同源：未采样零开销直返；默认出口抛异常吞掉不外溢
+    // Same source as the observation face's three prohibitions: an unsampled
+    // record returns immediately at zero cost; exceptions from the default
+    // outlet are swallowed and never leak out
     if (!record.ctx.sampled || !record.ctx.has_trace()) return;
 
     SpanSink snapshot;

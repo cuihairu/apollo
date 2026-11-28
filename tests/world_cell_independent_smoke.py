@@ -1,12 +1,12 @@
-"""L156 验证：World/cell 无同机 machined 独立注册与运行。
-验证点：
-1. login（--service-register-port 面）+ world（--m1-port + 拨 login 注册）+ cellServer
-   （--m1-port + 拨 world 注册）均不经 machined 拉起，独立启动。
-2. world 经 964/965 直接注册到 login（machined 未参与）。
-3. cellServer 经 960/961 直接注册到 world（machined 未参与）。
-4. 生产 cellServer module rollout（952/953 转发链）：健康 promote 与故障回滚
-   全链驱动真实 cell_main.cpp（非 tests/cell_host.hpp 平行实现）。
-5. machined 不启动、不参与任何业务注册；machined 不知道资料位置/跨服去向。
+"""L156 verification: World/cell register and run independently without a co-located machined.
+Verification points:
+1. login (--service-register-port face) + world (--m1-port + dialing login to register) + cellServer
+   (--m1-port + dialing world to register) all start independently, not launched via machined.
+2. world registers directly to login via 964/965 (machined not involved).
+3. cellServer registers directly to world via 960/961 (machined not involved).
+4. Production cellServer module rollout (952/953 forwarding chain): healthy promote and fault rollback
+   drive the real cell_main.cpp end to end (not the tests/cell_host.hpp parallel implementation).
+5. machined is not started and takes part in no business registration; machined knows nothing of asset locations / cross-server destinations.
 """
 import pathlib
 import os
@@ -41,7 +41,7 @@ def append_frame(payload, seq, flags):
 
 
 class RolloutM1Client:
-    """仅覆盖本 smoke 需要的 M1 握手 + 952/953 平铺契约面。"""
+    """Covers only the M1 handshake + 952/953 flat contract surface this smoke needs."""
 
     def __init__(self, host, port, self_name, route_json, timeout=5.0):
         with open(route_json, encoding="utf-8") as file:
@@ -140,7 +140,7 @@ class RolloutM1Client:
 
 
 def running_machined_pids():
-    """返回当前 machined 进程 pid 集合。None 表示 pgrep 不可用（跳过进程级检测）。"""
+    """Return the pid set of current machined processes. None means pgrep unavailable (skip process-level check)."""
     try:
         out = subprocess.run(["pgrep", "-x", "machined"], capture_output=True,
                              text=True, check=False)
@@ -202,7 +202,7 @@ try:
         for d in (login_dir, world_dir, cell_dir):
             d.mkdir()
 
-        # ---- 1. login：端口 0 内核分配（无 machined），从日志读回实际端口 ----
+        # ---- 1. login: port 0 kernel-assigned (no machined), read actual port back from log ----
         login_args = [
             "--host", "127.0.0.1",
             "--directory-port", "0",
@@ -215,7 +215,7 @@ try:
             ["service register listening on"], port_marker="service register listening on",
             timeout=15)
 
-        # ---- 2. world：--m1-port 0 内核分配 + 拨 login 注册（无 machined）----
+        # ---- 2. world: --m1-port 0 kernel-assigned + dial login to register (no machined) ----
         world_args = [
             "--world-id", "1",
             "--m1-port", "0",
@@ -228,8 +228,8 @@ try:
             ["Service register: dialing", "Server is running"],
             port_marker="WorldApp M1 link listening on", timeout=15)
 
-        # world 注册到 login：login 日志出现 "service registered: kind=1 id=1"
-        # 轮询 login 输出
+        # world registers to login: login log shows "service registered: kind=1 id=1"
+        # poll login output
         world_registered = False
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -237,7 +237,7 @@ try:
                 world_registered = True
                 break
             time.sleep(0.2)
-            # 继续读 login 输出
+            # keep reading login output
             import select as _sel
             if _sel.select([login.stdout], [], [], 0.1)[0]:
                 chunk = os.read(login.stdout.fileno(), 65536).decode(errors="replace")
@@ -247,7 +247,7 @@ try:
                     break
         assert world_registered, f"world did not register to login: {login_out[-2000:]}"
 
-        # ---- 3. cellServer：--m1-port 0 内核分配 + 拨 world 注册（无 machined）----
+        # ---- 3. cellServer: --m1-port 0 kernel-assigned + dial world to register (no machined) ----
         cell_args = [
             "--world-id", "1",
             "--m1-port", "0",
@@ -262,7 +262,7 @@ try:
             ["Cell registration: dialing", "Server is running"],
             port_marker="Cell M1 link listening on", timeout=15)
 
-        # cell 注册到 world：world 日志出现 "cell registered: id=21"
+        # cell registers to world: world log shows "cell registered: id=21"
         cell_registered = False
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -279,8 +279,8 @@ try:
                     break
         assert cell_registered, f"cell did not register to world: {world_out[-2000:]}"
 
-        # ---- 3b. 967 自报对账（独立 cell 真链路证明面）：cell 在 961 受理后
-        # 上发 967 cell_space_report（自有归属），world 对账匹配记 reconciled 行。
+        # ---- 3b. 967 self-report reconciliation (proof surface of the independent cell's real link): after cell
+        # is accepted on 961 it sends up a 967 cell_space_report (its own spaces), world reconciles the match and records a reconciled line.
         space_reconciled = False
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -298,9 +298,9 @@ try:
         assert space_reconciled, (
             f"cell 967 report not reconciled by world: {world_out[-2000:]}")
 
-        # ---- 3c. 管理命令转发（切片2 L104）：fleetctl 经 956 drain 到 world
-        # M1，world（无内嵌内核）转发到独立 cell，cell 受理并在日志落
-        # "cell drain begun"；957 回执经 world 回传（fleetctl exit 0）。
+        # ---- 3c. Administrative command forwarding (slice 2 L104): fleetctl drains via 956 to world
+        # M1, world (no embedded kernel) forwards to the independent cell, cell accepts and logs
+        # "cell drain begun"; the 957 reply returns via world (fleetctl exit 0).
         drain = subprocess.Popen(
             [fleetctl_binary, "drain", "--target",
              f"127.0.0.1:{world_m1_port}", "--peer", "world",
@@ -319,8 +319,8 @@ try:
                     break
             if drain.poll() is not None:
                 break
-        # fleetctl drain exit 0 = 957 回执经 world 回传成功；cell 日志落
-        # "cell drain begun" = world 转发到独立 cell 成功。
+        # fleetctl drain exit 0 = 957 reply returned via world successfully; cell log line
+        # "cell drain begun" = world forwarded to the independent cell successfully.
         try:
             drain.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -344,27 +344,27 @@ try:
                     break
         assert cell_drained, f"cell did not accept forwarded drain: {cell_out[-2000:]}"
 
-        # ---- 3d. 生产 cellServer module rollout（审核发现 351：ok-flag 与驱动名
-        # 登记修复缺生产路径测试——WorldAppM1LinkTests/UpdateContinuityTests 只
-        # 驱动 tests/cell_host.hpp 平行实现）。这里经 world 的 952/953 转发链对
-        # 真实 cellServer 驱动完整一轮：prepare → commit（kObserving，驱动名在
-        # commit 成功才登记——观察窗 onTick 只打在已激活版本）→ 观察窗自驱 →
-        # kPromoted。回执断言 ok 与终态；cell 日志出现 committed 行（生产分支）。
+        # ---- 3d. Production cellServer module rollout (audit finding 351: the ok-flag and drive-name
+        # registration fix lacked a production-path test -- WorldAppM1LinkTests/UpdateContinuityTests only
+        # drive the tests/cell_host.hpp parallel implementation). Here we drive one full round against the
+        # real cellServer via world's 952/953 forwarding chain: prepare -> commit (kObserving, drive name
+        # registered only after commit succeeds -- observation-window onTick hits only the activated version) -> self-driven
+        # observation window -> kPromoted. Assert ok and terminal state in reply; cell log shows committed line (production branch).
         module_good = ("return { onTick = function() end, "
                        "smoke = function() return true end }")
         m1 = RolloutM1Client("127.0.0.1", world_m1_port, "smoke-rollout", routes)
         try:
             m1.handshake()
-            # prepare：受理即 kCanaryPending（版本未激活）。
+            # prepare: acceptance means kCanaryPending (version not activated).
             r = m1.request(91001, 1, "prodgreet", 7, module_good, 5, 0)
             assert r["ok"] and r["state"] == 2, f"prepare not kCanaryPending: {r}"
             assert r["version"] == 0, f"prepare must not activate: {r}"
-            # 负边界（审核发现 3d/3e）：kCanaryPending 期驱动名必须尚未登记。
-            # 若回归为 prepare 即登记（原 bug 形态），post_tick 会
-            # call_module(name,"onTick") 落「module not a table」fault，且该
-            # fault 记于 tick < begin_tick，被 module_faults_since 排除——
-            # 观察窗仍零 fault 照常 promote。故在 commit 前等待几个 tick，
-            # 断言 cell 日志无该模块的「module not a table」fault 行。
+            # Negative boundary (audit findings 3d/3e): during kCanaryPending the drive name must not yet be registered.
+            # If it regresses to registering at prepare (the original bug shape), post_tick will
+            # call_module(name,"onTick") and hit a "module not a table" fault, and that
+            # fault is recorded at tick < begin_tick, excluded by module_faults_since --
+            # the observation window still shows zero faults and promotes as usual. So wait a few ticks before commit and
+            # assert the cell log has no "module not a table" fault line for this module.
             pre_commit_fault = False
             for _ in range(5):
                 time.sleep(0.2)
@@ -379,11 +379,11 @@ try:
             assert not pre_commit_fault, \
                 "kCanaryPending must not register drive name (module not a table " \
                 f"fault observed): {cell_out[-2000:]}"
-            # commit：kObserving，版本激活，驱动名登记（生产 cell_last_rollout_name）。
+            # commit: kObserving, version activated, drive name registered (production cell_last_rollout_name).
             r = m1.request(91002, 2, "prodgreet", 7, "", 5, 0)
             assert r["ok"] and r["state"] == 3, f"commit not kObserving: {r}"
             assert r["version"] == 7, f"commit must activate version 7: {r}"
-            # 观察窗自驱到 kPromoted（健康窗零 fault）。
+            # Observation window self-drives to kPromoted (healthy window, zero faults).
             promoted = False
             for _ in range(30):
                 r = m1.request(91003, 4, "prodgreet", 7, "", 5, 0)
@@ -394,16 +394,16 @@ try:
                     break
                 time.sleep(0.2)
             assert promoted, f"healthy module did not promote: {r}"
-            # 终态相位纪律：kPromoted 下 rollback op = 拒（仅 kRollingBack 有义）——
-            # 生产 cellServer op3 非 kCanaryPending 分支必须按 state==kRolledBack 判定。
+            # Terminal-phase discipline: under kPromoted the rollback op = reject (only meaningful in kRollingBack) --
+            # production cellServer op3 non-kCanaryPending branch must judge by state==kRolledBack.
             r = m1.request(91004, 3, "prodgreet", 7, "", 5, 0)
             assert not r["ok"], f"rollback outside kRollingBack must be rejected: {r}"
         finally:
             m1.close()
 
-        # 驱动名登记（生产面）：cell 日志出现 committed 行 = commit 成功才登记，
-        # post_tick 的 onTick 只对已激活版本调用——不产生「module not a table」
-        # 污染观察窗。健康窗零 fault（回执 faults=0）直接证明。
+        # Drive-name registration (production face): cell log committed line = registration only after commit succeeds,
+        # post_tick calls onTick only on the activated version -- no "module not a table"
+        # polluting the observation window. Healthy window zero faults (reply faults=0) proves it directly.
         committed = False
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -421,8 +421,8 @@ try:
         assert committed, "cellServer did not log committed rollout (drive-name path): " \
                           f"{cell_out[-2000:]}"
 
-        # ---- 3e. 故障回滚（生产 cellServer op3 ok-flag）：v2 onTick 必炸 → 观察窗
-        # 早失败自驱回滚 → kRolledBack + 回执 ok（生产分支 state==kRolledBack）。
+        # ---- 3e. Fault rollback (production cellServer op3 ok-flag): v2 onTick must blow up -> observation window
+        # early-fails and self-drives rollback -> kRolledBack + reply ok (production branch state==kRolledBack).
         module_bad = ("return { onTick = function() error('boom') end, "
                       "smoke = function() return true end }")
         m2 = RolloutM1Client("127.0.0.1", world_m1_port, "smoke-rollout-2", routes)
@@ -440,11 +440,11 @@ try:
                     break
                 time.sleep(0.2)
             assert rolled_back, f"bad module did not roll back: {r}"
-            # 故障回执真实携带窗口 fault（fault sink 日志佐证）：
-            # 生产 op4 status 回执 faults = statuses window_faults 合计，非恒 0。
+            # Fault reply really carries window faults (backed by the fault-sink log):
+            # production op4 status reply faults = sum of statuses window_faults, not constant zero.
             assert r["faults"] > 0, \
                 f"failed module must report window faults: {r}"
-            # fault sink 已把「boom」运行时错误落 cell 日志（观测面真实工作）。
+            # fault sink has logged the "boom" runtime error to the cell log (observation face really works).
             fault_seen = False
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
@@ -460,10 +460,10 @@ try:
         finally:
             m2.close()
 
-        # ---- 4. machined 未参与：进程级检测 ----
-        # 仅检查已捕获输出缓冲不足：若 machined 以独立进程运行，其输出不在任何
-        # 缓冲中。用 pgrep 对比测试前后 machined pid 集，证明无新增 machined 进程
-        # （本地预先存在的不算）。pgrep 不可用时退回输出文本检查并打印警告。
+        # ---- 4. machined not involved: process-level check ----
+        # Checking captured output buffers alone is insufficient: if machined runs as a separate process, its output is in no
+        # buffer. Use pgrep to compare the machined pid set before and after the test, proving no new machined process
+        # (pre-existing local ones don't count). If pgrep is unavailable, fall back to output-text check and print a warning.
         machined_seen = "machined" in (world_out + cell_out + login_out).lower()
         machined_after = running_machined_pids()
         if machined_before is not None and machined_after is not None:

@@ -16,22 +16,29 @@ namespace apollo::game::world {
 
 class Scene;
 
-// Instance：几名玩家组队创建的临时副本；进入后完成刷怪等玩法目标，
-// 结算并退出，最终销毁副本、临时场景与资源。应用层负责接通创建与清理流程。
+// Instance: a temporary dungeon created by a party of players; after entry the
+// group completes gameplay goals such as monster spawns, settles, and exits,
+// and the instance, its temporary scene, and its resources are finally
+// destroyed. The application layer wires up creation and cleanup.
 //
-// 八态生命周期（任务书 §9 / improvement-plan P0-3，逐态落字段 + 转换校验表）：
+// Eight-state lifecycle (task brief §9 / improvement-plan P0-3, fields per
+// state + a transition validation table):
 //
-//   Create ──initialize──▶ Initialize ──ready──▶ Waiting ──start──▶ Running
-//   Running ──finish──▶ Finishing ──settle──▶ Rewarding ──drain──▶ Draining
-//   Draining ──destroy──▶ Destroyed（终态，不可逆）
+//   Create --initialize--> Initialize --ready--> Waiting --start--> Running
+//   Running --finish--> Finishing --settle--> Rewarding --drain--> Draining
+//   Draining --destroy--> Destroyed (terminal state, irreversible)
 //
-// 校验表（is_transition_valid）：只有上表相邻推进合法；任何回退/跳段均拒绝
-// （八态是单向生命周期，异常通过显式 cancel 入口收尾）。Destroyed 后所有转换拒绝。
-// Instance 是「Scene 的玩法生命周期载体」：Scene 是空间运行时（P0-3 拆分后），
-// Instance 管玩法起止与在场玩家集合。
+// Validation table (is_transition_valid): only adjacent forward moves in the
+// table above are legal; any regression/skip is rejected (the eight states are
+// a one-way lifecycle; failures close out through the explicit cancel entry).
+// After Destroyed every transition is rejected.
+// Instance is "Scene's gameplay lifecycle carrier": Scene is the spatial
+// runtime (after the P0-3 split), while Instance governs gameplay start/stop
+// and the set of players present.
 class Instance {
 public:
-    using InstanceId = std::uint64_t;  // P0-3 起由 Instance 自持（原 MapInstance::InstanceId）
+    using InstanceId = std::uint64_t;  // held by Instance itself since P0-3
+                                       // (formerly MapInstance::InstanceId)
 
     enum class State : std::uint8_t {
         Create = 0,
@@ -44,7 +51,8 @@ public:
         Destroyed,
     };
 
-    // 转换校验表：仅相邻推进合法（含 Destroyed 终态封死）
+    // Transition validation table: only adjacent forward moves are legal
+    // (including the Destroyed terminal seal)
     static bool is_transition_valid(State from, State to);
 
     static std::string_view to_string(State state);
@@ -56,41 +64,51 @@ public:
     [[nodiscard]] const std::string& name() const noexcept;
     [[nodiscard]] State state() const noexcept;
 
-    // 状态推进（走校验表；非法转换返回 false 且状态不变——可观察可校验）
+    // State advance (goes through the validation table; an illegal transition
+    // returns false with the state unchanged -- observable and verifiable)
     bool initialize();
     bool ready();
     bool start();
     bool finish();
-    // 取消/失败：进入 Finishing 收尾，不发放成功奖励。
-    // 正常状态转换表保持相邻推进；取消是显式的异常终止入口。
+    // Cancel/failure: enter Finishing to close out without granting success
+    // rewards. The normal transition table keeps adjacent-forward moves only;
+    // cancel is the explicit abnormal-termination entry.
     bool cancel();
     bool settle();
     bool drain();
     bool destroy();
     [[nodiscard]] bool is_destroyed() const noexcept;
 
-    // ---- 玩家进出（instance.enter / instance.leave——任务书 §27 API 段）----
-    // enter：仅 Waiting/Running 两态放行（等待可预进、运行中可进；其余态拒绝）。
-    // 返回 false（含重复进入）不产生副作用。
+    // ---- Player enter/leave (instance.enter / instance.leave -- task brief
+    // §27 API section) ----
+    // enter: admitted only in Waiting/Running (pre-entry while waiting, join
+    // while running; all other states refuse). A false return (including
+    // duplicate entry) has no side effects.
     bool enter(apollo::game::core::PlayerId player_id);
     bool leave(apollo::game::core::PlayerId player_id);
     [[nodiscard]] bool has_player(apollo::game::core::PlayerId player_id) const noexcept;
     [[nodiscard]] std::size_t player_count() const noexcept;
     [[nodiscard]] const std::vector<apollo::game::core::PlayerId>& players() const noexcept;
 
-    // ---- 玩法负载挂接（P2-2，任务书 §16「Scene └─ BattleRuntime」持有树）----
-    // Instance 是玩法生命周期载体（八态），BattleRuntime 是其玩法负载（五段）；
-    // 一 Instance 至多一 battle。挂接窗口 = Create/Initialize/Waiting（开局装载；
-    // Running 起拒绝）。奖励经 battle 的 IRewardSink 单向落账，Instance 不经手。
+    // ---- Gameplay payload attachment (P2-2, task brief §16 "Scene
+    // └─ BattleRuntime" ownership tree) ----
+    // Instance is the gameplay lifecycle carrier (eight states);
+    // BattleRuntime is its gameplay payload (five stages); one Instance holds
+    // at most one battle. Attachment window = Create/Initialize/Waiting (load
+    // at game start; refused from Running onward). Rewards are booked one-way
+    // through the battle's IRewardSink; Instance never touches them.
     bool attach_battle(std::unique_ptr<apollo::game::battle::BattleRuntime> battle);
     [[nodiscard]] apollo::game::battle::BattleRuntime* battle() noexcept;
     [[nodiscard]] const apollo::game::battle::BattleRuntime* battle() const noexcept;
 
-    // ---- tick 计数（玩法节奏观察点；Running 态才累加）----
+    // ---- Tick counting (gameplay cadence observation point; accumulated
+    // only while Running) ----
     void tick(double delta_seconds) noexcept;
-    // 带 battle 输入的推进（P2 真实上行：客户端意图随 tick 进入 battle 输入
-    // 序——tick_index 用累加后的 tick_count_，输入序不影响确定性：battle
-    // 侧按 (player_id, opcode) 规范序排序）。非 Running/battle 缺席时输入丢弃。
+    // Advance with battle input (the real P2 upstream: client intent enters
+    // the battle input sequence with each tick -- tick_index uses the
+    // post-increment tick_count_; input order does not affect determinism:
+    // the battle side sorts into canonical (player_id, opcode) order). Input
+    // is dropped when not Running or when the battle is absent.
     void tick(double delta_seconds,
               const std::vector<apollo::game::battle::BattleInput>& battle_inputs) noexcept;
     [[nodiscard]] std::uint64_t tick_count() const noexcept;
@@ -103,7 +121,7 @@ private:
     std::uint64_t scene_id_ = 0;
     std::string name_;
     State state_ = State::Create;
-    std::vector<apollo::game::core::PlayerId> players_;  // 保序（进场顺序可观察）
+    std::vector<apollo::game::core::PlayerId> players_;  // order-preserving (entry order observable)
     std::unordered_set<std::uint64_t> player_index_;
     std::unique_ptr<apollo::game::battle::BattleRuntime> battle_;
     std::uint64_t tick_count_ = 0;

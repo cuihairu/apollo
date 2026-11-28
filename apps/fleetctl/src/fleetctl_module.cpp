@@ -4,7 +4,8 @@ namespace fleetctl {
 
 namespace {
 
-// 953 回执捕获（泵线程写 / 主线程读；request_id 关联——stale 回执忽略）。
+// 953 reply capture (pump thread writes / main thread reads; correlated by
+// request_id — stale replies are ignored).
 struct RolloutCapture {
     std::mutex m;
     struct Reply {
@@ -17,8 +18,9 @@ struct RolloutCapture {
     std::map<std::uint64_t, Reply> replies;
 };
 
-// 编排目标（一个 World 一条拨号）：canary 先行旗 + 裸帧面（952 发 / 953
-// 收）；拨号失败 ready false = 目标不可达（exit 3）。
+// Orchestration target (one dial per World): canary-first flag + raw-frame
+// face (952 sends / 953 receives); a failed dial leaves ready false = target
+// unreachable (exit 3).
 struct RolloutPeer {
     std::string label;  // H:P
     bool canary = false;
@@ -26,11 +28,12 @@ struct RolloutPeer {
     RolloutCapture capture;
 };
 
-std::atomic<std::uint64_t> next_rollout_id{1};  // 0 保留（对端静默面）
+std::atomic<std::uint64_t> next_rollout_id{1};  // 0 reserved (the peer's silent face)
 
-// 单发 952 + 等 953（受理点同步回执——M1 泵在 world gameThread_，kRpcTimeout
-// 含其 tick 一拍）。ok=false 时 detail 带回。source = 解析后的模块源
-//（--source-file 已读入 / --source 原文）。
+// One-shot 952 send + 953 wait (the admission point replies synchronously
+// — the M1 pump is on the world gameThread_, and kRpcTimeout includes one
+// tick of it). When ok=false, detail carries the reason. source = the
+// resolved module source (read from --source-file / verbatim --source).
 bool rollout_call(RolloutPeer& p, std::int32_t op, const Options& opt,
                   const std::string& source, RolloutCapture::Reply& out) {
     const std::uint64_t request_id = next_rollout_id.fetch_add(1, std::memory_order_relaxed);
@@ -63,8 +66,9 @@ bool rollout_call(RolloutPeer& p, std::int32_t op, const Options& opt,
     return false;
 }
 
-// 状态轮询到终态（kPromoted=6 / kRolledBack=7；rollout_timeout_s 上限）。
-// 回 false = 超时未终态（exit 3 面）。out = 末次 status 快照。
+// Poll status until a terminal state (kPromoted=6 / kRolledBack=7; capped by
+// rollout_timeout_s). Returning false = timed out before terminal (exit 3
+// face). out = the last status snapshot.
 bool rollout_wait_terminal(RolloutPeer& p, const Options& opt,
                            const std::string& source, RolloutCapture::Reply& out) {
     const auto deadline = Clock::now() + std::chrono::seconds(opt.rollout_timeout_s);
@@ -77,7 +81,7 @@ bool rollout_wait_terminal(RolloutPeer& p, const Options& opt,
         if (snap.state == 6 || snap.state == 7) {
             return true;
         }
-        std::this_thread::sleep_for(100ms);  // 观察窗 tick 量级，轮询不必密
+        std::this_thread::sleep_for(100ms);  // Observation-window tick scale; no need to poll densely
     }
     return false;
 }
@@ -94,10 +98,13 @@ void rollout_print_target(const RolloutPeer& p, const RolloutCapture::Reply& r,
 }
 } // namespace
 
-// 跨 World 模块编排（P4 仅代码更新；eval 944 同型裸帧面，一套 conductor 对
-// N 个 World 各开一条拨号）：canary 集先行 prepare+commit，观察窗终态裁决
-// ——kRolledBack 即止（余下目标未触碰，故障半径=灰度集）；kPromoted 再推
-// 余下目标逐个到终态。源码默认从 --source-file 读，其次 --source。
+// Cross-World module orchestration (P4 code-only update; the same type of
+// raw-frame face as eval 944, with one conductor opening a separate dial to
+// each of N Worlds): the canary set runs prepare+commit first and the
+// observation window rules on the terminal state — kRolledBack stops at once
+// (remaining targets untouched, blast radius = the canary set); kPromoted
+// then advances the remaining targets to terminal one by one. Source is read
+// from --source-file by default, then --source.
 int runModule(const Options& opt) {
     if (opt.targets.empty() || opt.module_name.empty() || opt.module_version == 0) {
         std::cerr << "fleetctl: module requires --target H:P (repeatable), --name,"
@@ -122,7 +129,8 @@ int runModule(const Options& opt) {
         return 1;
     }
 
-    // unique_ptr 持有（RolloutCapture 含 mutex 不可移动；vector 扩容需移动）
+    // Held by unique_ptr (RolloutCapture contains a mutex and cannot be
+    // moved; vector growth requires movability)
     std::vector<std::unique_ptr<RolloutPeer>> peers;
     for (const auto& label : opt.targets) {
         const auto colon = label.rfind(':');
@@ -150,7 +158,7 @@ int runModule(const Options& opt) {
         }
         peers.push_back(std::move(p));
     }
-    // 灰度子集（旗标按 target 顺序落；缺省 = 首个 target）
+    // Canary subset (flags land in target order; default = first target)
     std::size_t canary_count = opt.canaries.empty() ? 1 : opt.canaries.size();
     if (canary_count > peers.size()) {
         canary_count = peers.size();
@@ -159,7 +167,8 @@ int runModule(const Options& opt) {
         peers[i]->canary = i < canary_count;
     }
 
-    // 953 回执挂接（kUp 前挂——先挂后发无竞速窗，runEval 同理）
+    // Attach the 953 handler (before kUp — attaching before sending leaves
+    // no race window; runEval does the same)
     for (auto& peer : peers) {
         RolloutCapture* cap = &peer->capture;
         peer->dial->set_frame_handler(
@@ -190,7 +199,8 @@ int runModule(const Options& opt) {
         }
     }
 
-    // ① prepare 全量（受理即 kCanaryPending；任一败 = 零目标被触碰即止）
+    // ① prepare all (admission sets kCanaryPending; any failure stops with
+    // zero targets touched)
     for (auto& peer : peers) {
         RolloutPeer& p = *peer;
         RolloutCapture::Reply r;
@@ -205,7 +215,7 @@ int runModule(const Options& opt) {
         }
     }
 
-    // ② canary 集提交 + 观察窗到终态
+    // ② Commit the canary set + observe the window to a terminal state
     for (auto& peer : peers) {
         if (!peer->canary) {
             continue;
@@ -235,8 +245,10 @@ int runModule(const Options& opt) {
         if (terminal[i].state == 7) {
             rollout_print_target(*peers[i], terminal[i], "MODULE_TARGET_ROLLED_BACK");
             std::cout << "MODULE_ROLLED_BACK canary=" << peers[i]->label << std::endl;
-            // 灰度即止 = 故障半径收口：其余目标只预备未提交，清理其预备轮
-            //（世界侧 op3 abort 复位），不留半开状态阻断下一轮发布。
+            // Stop at the canary = close out the blast radius: the other
+            // targets are only prepared, not committed; clean up their
+            // prepare round (world-side op3 abort reset) so no half-open
+            // state blocks the next release.
             for (auto& peer : peers) {
                 if (peer->canary) {
                     continue;
@@ -252,7 +264,7 @@ int runModule(const Options& opt) {
         rollout_print_target(*peers[i], terminal[i], "MODULE_TARGET_OK");
     }
 
-    // ③ 灰度全绿 → 余下目标逐个提交到终态
+    // ③ Canary all green → commit remaining targets to terminal one by one
     for (std::size_t i = 0; i < peers.size(); ++i) {
         if (peers[i]->canary) {
             continue;

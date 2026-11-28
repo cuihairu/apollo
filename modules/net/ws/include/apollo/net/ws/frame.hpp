@@ -1,22 +1,27 @@
 #pragma once
 
-// WebSocket 帧编解码（RFC 6455 §5；服务端面，纯编解码——零 socket 零
-// 线程，增量 feed 语义同 link FrameParser：喂任意长度字节流，攒够整帧
-// 即产出）。
+// WebSocket frame codec (RFC 6455 §5; server side, pure codec — no sockets,
+// no threads; incremental feed semantics mirror the link FrameParser: feed
+// any-length byte streams and frames are produced once complete).
 //
-// 方向语义：本解析器解析「客户端 → 服务端」帧，强制掩码（无掩码即
-// 协议错误 fatal）；encode 产出「服务端 → 客户端」帧，不掩码（RFC §5.1）。
+// Direction semantics: this parser reads client → server frames and enforces
+// masking (unmasked means a fatal protocol error); encode produces
+// server → client frames, unmasked (RFC §5.1).
 //
-// 错误纪律与链路帧层一致：协议错即 fatal，语义 = 断连，无重同步
-// （ws 流无 magic 锚点，静默跳过会永久错位）：
-//   RSV 位非零 / 客户端帧无掩码 / 控制帧被分片 / 控制帧载荷 > 125 /
-//   保留 opcode / 声明长度超上限 / 分片序列错乱（孤立 continuation、
-//   分片中途换新 data 帧）/ close 载荷恰 1 字节。
+// Error discipline matches the link frame layer: a protocol error is fatal,
+// meaning disconnect, with no resynchronization (a ws stream has no magic
+// anchor; silently skipping would misalign it permanently):
+//   nonzero RSV bits / unmasked client frames / fragmented control frames /
+//   control frame payload > 125 / reserved opcodes / declared length over
+//   the cap / broken fragment sequences (orphan continuation, a new data
+//   frame mid-fragmentation) / a close payload of exactly 1 byte.
 //
-// 控制帧不进入业务消息：ping → 回执 pong 排队（原载荷回）；pong →
-// 静默受理；close → peer_closed 置位 + 回执 close 排队（echo code）。
-// 业务帧（text/binary，含分片拼装结果）才进 messages——宿主据此把载荷
-// 当作上层应用帧字节流喂给链路帧解析器。
+// Control frames never enter application messages: ping → a pong reply is
+// queued (payload echoed back); pong → accepted silently; close →
+// peer_closed is set and a close reply is queued (echoing the code).
+// Only application frames (text/binary, including reassembled fragments)
+// enter messages — the host feeds the payload onward as the upper-layer
+// application frame byte stream to the link frame parser.
 
 #include <cstddef>
 #include <cstdint>
@@ -34,11 +39,12 @@ enum class OpCode : std::uint8_t {
 };
 
 struct Message {
-    OpCode opcode = OpCode::kBinary;  // 分片消息取首片 opcode
+    OpCode opcode = OpCode::kBinary;  // a fragmented message takes the first fragment's opcode
     std::vector<std::uint8_t> payload;
 };
 
-// 消息上限（默认 2 MiB：链路帧上限 1 MiB + 20B 头尾余量 + 分片容忍）。
+// Message size cap (2 MiB by default: link frame cap of 1 MiB + 20B of
+// header/trailer headroom + tolerance for fragmentation).
 inline constexpr std::size_t kDefaultMaxMessage = 2 * 1024 * 1024;
 
 class FrameParser {
@@ -47,13 +53,13 @@ public:
         : max_message_(max_message_bytes) {}
 
     struct Outcome {
-        // 完整业务消息（分片拼装后）。
+        // Complete application messages (after fragment reassembly).
         std::vector<Message> messages;
-        // 协议错误：true 时不得再信任本帧流，宿主必须断连。
+        // Protocol error: when true, this frame stream must no longer be trusted and the host must disconnect.
         bool fatal = false;
-        // 对端发起关闭：宿主 echo 回执（pending_control）后断。
+        // The peer initiated the close: the host echoes the reply (pending_control) and then disconnects.
         bool peer_closed = false;
-        // 控制帧回执（pong / close echo），宿主原样发回对端。
+        // Control-frame replies (pong / close echo); the host sends them back to the peer verbatim.
         std::vector<std::uint8_t> pending_control;
     };
 
@@ -73,7 +79,7 @@ private:
     std::size_t max_message_;
 };
 
-// 服务端出帧（FIN=1，无掩码）。支持 len7 / ext16 / ext64 全路径。
+// Server-to-client frame emission (FIN=1, unmasked). Supports all len7 / ext16 / ext64 paths.
 void append_frame(std::vector<std::uint8_t>& out, OpCode opcode,
                   const std::uint8_t* payload, std::size_t size);
 inline void append_frame(std::vector<std::uint8_t>& out, OpCode opcode,
@@ -81,7 +87,7 @@ inline void append_frame(std::vector<std::uint8_t>& out, OpCode opcode,
     append_frame(out, opcode, payload.data(), payload.size());
 }
 
-// close 回执（0x88 + code + 原因，无掩码）。
+// Close reply (0x88 + code + reason, unmasked).
 void append_close(std::vector<std::uint8_t>& out, std::uint16_t code,
                   const char* reason);
 

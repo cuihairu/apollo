@@ -1,6 +1,6 @@
 /**
  * @file crypto_digest.cpp
- * @brief SHA-256/SHA-1/MD5 增量摘要实现（detail 族）
+ * @brief SHA-256/SHA-1/MD5 incremental digest implementation (detail family)
  */
 
 #include "apollo/utils/crypto.h"
@@ -11,13 +11,13 @@ namespace apollo {
 namespace utils {
 
 //==============================================================================
-// SHA-256 实现
+// SHA-256 implementation
 //==============================================================================
 
 namespace detail {
 
 SHA256::SHA256() : totalSize_(0), bufferLen_(0) {
-    // 初始状态
+    // Initial state
     state[0] = 0x6a09e667;
     state[1] = 0xbb67ae85;
     state[2] = 0x3c6ef372;
@@ -48,7 +48,7 @@ void SHA256::update(const void* data, size_t size) {
 }
 
 void SHA256::finish(uint8_t hash[HASH_SIZE]) {
-    // 填充
+    // Padding
     uint64_t totalBits = totalSize_ * 8;
     buffer[bufferLen_++] = 0x80;
 
@@ -64,14 +64,14 @@ void SHA256::finish(uint8_t hash[HASH_SIZE]) {
         buffer[bufferLen_++] = 0;
     }
 
-    // 长度（大端序）
+    // Length (big-endian)
     for (int i = 7; i >= 0; --i) {
         buffer[bufferLen_++] = (totalBits >> (i * 8)) & 0xFF;
     }
 
     transform(buffer);
 
-    // 输出
+    // Output
     for (int i = 0; i < 8; ++i) {
         hash[i * 4 + 0] = (state[i] >> 24) & 0xFF;
         hash[i * 4 + 1] = (state[i] >> 16) & 0xFF;
@@ -149,7 +149,7 @@ void SHA256::transform(const uint8_t block[BLOCK_SIZE]) {
 }
 
 //==============================================================================
-// SHA-1 实现
+// SHA-1 implementation
 //==============================================================================
 
 SHA1::SHA1() : totalSize_(0), bufferLen_(0) {
@@ -261,7 +261,7 @@ void SHA1::transform(const uint8_t block[BLOCK_SIZE]) {
 }
 
 //==============================================================================
-// MD5 实现
+// MD5 implementation
 //==============================================================================
 
 MD5::MD5() : totalSize_(0), bufferLen_(0) {

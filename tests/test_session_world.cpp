@@ -42,7 +42,7 @@ bool test_avatar_manager_activate_and_find() {
     avatar->mark_dirty("load");
     TEST_ASSERT(avatar->needs_save(), "dirty tracked");
 
-    // snapshot（P0-4）：flush 遍历面
+    // snapshot (P0-4): the flush iteration surface
     const auto snapshot = manager.snapshot();
     TEST_ASSERT(snapshot.size() == 1, "snapshot size");
     TEST_ASSERT(snapshot[0] == avatar, "snapshot carries avatar");
@@ -97,7 +97,8 @@ bool test_world_session_manager_lifecycle() {
     TEST_ASSERT(session->map_instance_id() == 12, "instance assigned");
     TEST_ASSERT(session->space_id() == 21, "space assigned");
 
-    // 态校验（P0-4）：非本态迁移拒绝且状态不变
+    // State validation (P0-4): transitions from a foreign state are rejected
+    // with state unchanged
     TEST_ASSERT(manager.resume_session(3001) == nullptr, "resume on Active rejected");
     TEST_ASSERT(session->state() == apollo::game::world::WorldSessionState::Active,
                 "state unchanged after rejected resume");
@@ -115,7 +116,8 @@ bool test_world_session_manager_lifecycle() {
     TEST_ASSERT(session->pending_map_instance_id() == 13, "pending instance assigned");
     TEST_ASSERT(session->pending_space_id() == 22, "pending space assigned");
 
-    // 失败回滚分支（P0-4）：清 pending、回到转移前态
+    // Failure rollback branch (P0-4): clear pending, restore the
+    // pre-transfer state
     TEST_ASSERT(manager.abort_transfer(3001) != nullptr, "abort accepted in transferring");
     TEST_ASSERT(session->state() == apollo::game::world::WorldSessionState::Active,
                 "state rolled back to Active");
@@ -124,7 +126,7 @@ bool test_world_session_manager_lifecycle() {
                 "pending cleared on abort");
     TEST_ASSERT(manager.abort_transfer(3001) == nullptr, "abort outside transferring rejected");
 
-    // 重发转移后确认：字段切换
+    // Re-issue transfer then confirm: fields switch over
     TEST_ASSERT(manager.transfer_session(3001, 10, 13, 22, false) != nullptr, "re-transfer accepted");
     manager.complete_transfer(3001);
     TEST_ASSERT(session->state() == apollo::game::world::WorldSessionState::Active, "session active after transfer");
@@ -133,7 +135,8 @@ bool test_world_session_manager_lifecycle() {
     TEST_ASSERT(session->space_id() == 22, "space switched after transfer");
     TEST_ASSERT(manager.complete_transfer(3001) == nullptr, "complete outside transferring rejected");
 
-    // close 流程修正（P0-4）：Leaving 可观察窗口——会话仍驻留可查
+    // close flow fix (P0-4): Leaving is an observable window - the session
+    // remains resident and findable
     TEST_ASSERT(manager.close_session(3001) != nullptr, "close accepted");
     TEST_ASSERT(session->state() == apollo::game::world::WorldSessionState::Leaving,
                 "Leaving observable");
@@ -142,7 +145,7 @@ bool test_world_session_manager_lifecycle() {
     TEST_ASSERT(manager.close_session(3001) == nullptr, "double close rejected");
     TEST_ASSERT(manager.resume_session(3001) == nullptr, "resume on Leaving rejected");
 
-    // 显式终结：Leaving → Closed 并摘除索引
+    // Explicit finalization: Leaving -> Closed, with the index removed
     TEST_ASSERT(manager.finalize_session(3001) != nullptr, "finalize accepted");
     TEST_ASSERT(session->state() == apollo::game::world::WorldSessionState::Closed, "Closed terminal");
     TEST_ASSERT(manager.session_count() == 0, "session removed");
@@ -159,14 +162,16 @@ bool test_world_session_manager_relogin_supersedes() {
     apollo::game::world::WorldSessionManager manager;
     const auto player = apollo::game::core::PlayerId(4001);
 
-    // 首登：会话 A 绑定玩家
+    // First login: session A binds the player
     auto session_a = manager.create_session(3001, player);
     session_a->set_state(apollo::game::world::WorldSessionState::Active);
     TEST_ASSERT(manager.find_by_player(player) == session_a, "first session bound");
     TEST_ASSERT(manager.session_count() == 1, "one session after first login");
 
-    // 重登顶号（D10 case 4 唯一资料写入者）：同玩家新会话 B 落表——旧会话
-    // A 撤销，旧会话号不再解析（其迟到模拟输入/结算不得再写）
+    // Re-login supersession (D10 case 4, sole profile writer): the same
+    // player's new session B lands in the table - old session A is revoked and
+    // the old session id no longer resolves (its late simulated input and
+    // settlement must not write anymore)
     auto session_b = manager.create_session(3002, player);
     TEST_ASSERT(manager.find_by_player(player) == session_b, "new session supersedes");
     TEST_ASSERT(manager.find_session(3001) == nullptr, "superseded session no longer resolves");
@@ -175,13 +180,15 @@ bool test_world_session_manager_relogin_supersedes() {
     TEST_ASSERT(manager.find_session(3002) == session_b, "new session resolves");
     TEST_ASSERT(manager.session_count() == 1, "old session evicted");
 
-    // 顶号后再顶：会话 C 顶 B——单活跃会话不变量持续
+    // Supersede after supersede: session C supersedes B - the single-live
+    // session invariant holds
     auto session_c = manager.create_session(3003, player);
     TEST_ASSERT(manager.find_session(3002) == nullptr, "second supersession evicts prior");
     TEST_ASSERT(manager.find_by_player(player) == session_c, "latest session bound");
     TEST_ASSERT(manager.session_count() == 1, "single live session invariant");
 
-    // 跨玩家同号不受影响：另一玩家新会话独立落表
+    // Cross-player same-id reuse is unaffected: another player's new session
+    // lands independently
     auto other = manager.create_session(3001, apollo::game::core::PlayerId(4002));
     TEST_ASSERT(other != nullptr, "different player new session independent");
     TEST_ASSERT(manager.find_session(3001) == other, "cross-player session resolves");
@@ -198,14 +205,15 @@ bool test_world_session_manager_session_id_reuse() {
     const auto player_a = apollo::game::core::PlayerId(4001);
     const auto player_b = apollo::game::core::PlayerId(4002);
 
-    // 玩家 A 持号 3001（活跃）
+    // Player A holds id 3001 (active)
     auto session_a = manager.create_session(3001, player_a);
     session_a->set_state(apollo::game::world::WorldSessionState::Active);
     TEST_ASSERT(manager.find_session(3001) == session_a, "A owns 3001");
     TEST_ASSERT(manager.find_by_player(player_a) == session_a, "A indexed");
 
-    // 会话号复用（网关重启归基址重发旧号）：玩家 B 拿同一号 3001——撤销
-    // A 的旧行，不静默覆写（跨玩家串号禁）
+    // Session-id reuse (gateway restart returns to its base and reissues old
+    // ids): player B takes the same id 3001 - revoke A's old row, do not
+    // silently overwrite (cross-player id hijacking is forbidden)
     auto session_b = manager.create_session(3001, player_b);
     TEST_ASSERT(session_b != nullptr, "B takes the reused id");
     TEST_ASSERT(manager.find_session(3001) == session_b, "id now resolves to B");
@@ -215,14 +223,16 @@ bool test_world_session_manager_session_id_reuse() {
                 "reclaimed session terminal Closed");
     TEST_ASSERT(manager.session_count() == 1, "one row per id");
 
-    // 同号同玩家重入：幂等返回既有行，不新建不覆写
+    // Same-id same-player re-entry: idempotently return the existing row,
+    // neither create nor overwrite
     auto same = manager.create_session(3001, player_b);
     TEST_ASSERT(same == session_b, "same-player same-id is idempotent");
     TEST_ASSERT(manager.find_session(3001) == session_b, "row unchanged");
     TEST_ASSERT(manager.find_by_player(player_b) == session_b, "index kept");
     TEST_ASSERT(manager.session_count() == 1, "no duplicate row");
 
-    // 换号顶替仍成立：B 新号 3002 顶 3001——旧号撤销
+    // Id-switch supersession still holds: B's new id 3002 supersedes 3001 -
+    // the old id is revoked
     auto session_b2 = manager.create_session(3002, player_b);
     TEST_ASSERT(manager.find_session(3002) == session_b2, "new id bound");
     TEST_ASSERT(manager.find_session(3001) == nullptr, "old id evicted");
@@ -250,7 +260,7 @@ bool test_world_create_scene_and_instance() {
     TEST_ASSERT(world.scene_count() == 1, "scene count");
     TEST_ASSERT(world.find_scene(scene->scene_id()) == scene, "find scene");
 
-    // 无效 descriptor 拒绝建场
+    // Invalid descriptor: scene creation rejected
     apollo::game::world::SceneDescriptor invalid;
     TEST_ASSERT(world.create_scene(invalid) == nullptr, "invalid descriptor rejected");
 
@@ -261,10 +271,10 @@ bool test_world_create_scene_and_instance() {
     TEST_ASSERT(world.instance_count() == 1, "instance count");
     TEST_ASSERT(world.find_instance(instance->id()) == instance.get(), "find instance");
 
-    // 不存在的 scene 拒绝建实例
+    // Missing scene: instance creation rejected
     TEST_ASSERT(world.create_instance(99999) == nullptr, "instance on missing scene rejected");
 
-    // 全场 tick 推进 scene
+    // A whole-world tick advances the scene
     world.tick(0.1);
     TEST_ASSERT(scene->tick_count() == 1, "world tick advances scene");
 
@@ -279,8 +289,10 @@ bool test_world_create_scene_and_instance() {
     TEST_ASSERT(world.find_instance(instance_id) == nullptr && world.instance_count() == 0, "Instance registry cleared");
     TEST_ASSERT(!world.destroy_instance(instance_id), "repeated reclamation rejected");
     TEST_ASSERT(world.scene_count() == 0, "scene destroyed");
-    // 摘除后顺序表同步干净（destroy 次序错即悬垂指针 use-after-free，
-    // sanitizer 树实抓）——重建场后 tick 必须在干净顺序表上推进
+    // The order list is cleanly synced after removal (a wrong destroy order
+    // means a dangling pointer use-after-free, actually caught on the
+    // sanitizer tree) - after re-creating a scene, the tick must advance over
+    // a clean order list
     TEST_ASSERT(world.scenes().empty(), "order list cleared with map");
     auto* again = world.create_scene(descriptor);
     TEST_ASSERT(again != nullptr, "re-create after destroy");
@@ -296,7 +308,8 @@ bool test_world_create_scene_and_instance() {
 
 namespace {
 
-// 双场最小布景（P1-1 换幕端到端）：两 scene + 各一 instance（推进至 Running）
+// Minimal two-scene fixture (P1-1 scene-transfer end to end): two scenes, one
+// instance each (advanced to Running)
 struct TwoSceneFixture {
     apollo::game::world::World world;
     apollo::game::world::WorldSessionManager sessions;
@@ -337,7 +350,8 @@ bool test_scene_transfer_end_to_end() {
     auto session = fx.sessions.create_session(6001, player);
     TEST_ASSERT(session != nullptr, "session created");
 
-    // 进 A 场（attach 面与 world_app 同构：Avatar 重建 + instance.enter）
+    // Enter scene A (attach side isomorphic with world_app: Avatar rebuild +
+    // instance.enter)
     const auto entity = apollo::game::core::EntityId(9001);
     auto avatar = std::make_shared<apollo::game::cell::Avatar>(player, entity);
     TEST_ASSERT(fx.scene_a->enter(avatar, {1.0f, 2.0f, 3.0f}), "avatar entered scene a");
@@ -348,13 +362,14 @@ bool test_scene_transfer_end_to_end() {
     session->bind_avatar(entity);
     session->set_state(apollo::game::world::WorldSessionState::Active);
 
-    // 投影源 = 只读玩法快照（值语义；跨界不传 Avatar 指针，todo L84）
+    // Projection source = read-only gameplay snapshot (value semantics; no
+    // Avatar pointer crosses the boundary, todo L84)
     apollo::game::base::GameplaySnapshot snapshot;
     snapshot.home_zone_id = 42;
     snapshot.max_hp = 120;
     snapshot.hp = 90;
 
-    // ---- 换幕：A → B ----
+    // ---- Scene switch: A -> B ----
     apollo::game::world::SceneTransferRequest request;
     request.player_id = player;
     request.target_scene_id = fx.scene_b->scene_id();
@@ -367,7 +382,8 @@ bool test_scene_transfer_end_to_end() {
     TEST_ASSERT(outcome.result == apollo::game::world::SceneTransferResult::Ok, "result ok");
     TEST_ASSERT(outcome.source_scene_id == fx.scene_a->scene_id(), "source scene recorded");
 
-    // 差距 ②：对象投影——B 场重建 Avatar（新对象、AOI 入列、投影完成）
+    // Gap 2: object projection - Avatar rebuilt in scene B (new object, AOI
+    // registration, projection complete)
     TEST_ASSERT(fx.scene_a->avatar_count() == 0, "source scene emptied");
     TEST_ASSERT(fx.scene_b->avatar_count() == 1, "target scene holds avatar");
     const auto rebuilt = fx.scene_b->get_avatar(player);
@@ -381,14 +397,15 @@ bool test_scene_transfer_end_to_end() {
     TEST_ASSERT(rebuilt->max_hp() == 120 && rebuilt->hp() == 90,
                 "gameplay attributes seeded from read-only snapshot");
 
-    // 差距 ⑤：AOI 重建——AOI 出入列随 enter/leave 完成
+    // Gap 5: AOI rebuild - AOI registration/deregistration completes with
+    // enter/leave
     TEST_ASSERT(fx.scene_b->aoi().contains(entity), "aoi re-registered in target");
 
-    // instance 成员随迁
+    // Instance membership migrates with the player
     TEST_ASSERT(fx.instance_a->has_player(player) == false, "left source instance");
     TEST_ASSERT(fx.instance_b->has_player(player) == true, "joined target instance");
 
-    // 会话面：Active + 字段切换（state sync）
+    // Session side: Active + field switchover (state sync)
     TEST_ASSERT(session->state() == apollo::game::world::WorldSessionState::Active,
                 "session active after transfer");
     TEST_ASSERT(session->map_instance_id() == fx.instance_b->id(), "session instance switched");
@@ -410,7 +427,8 @@ bool test_scene_transfer_prepare_rejections() {
     session->assign_space(fx.scene_a->scene_id());
     session->set_state(apollo::game::world::WorldSessionState::Active);
 
-    // 差距 ⑥：目标 scene 不存在显式驳回（不再静默同场搬运）
+    // Gap 6: explicitly reject a nonexistent target scene (no more silent
+    // same-scene relocation)
     apollo::game::world::SceneTransferRequest missing;
     missing.player_id = player;
     missing.target_scene_id = 99999;
@@ -421,7 +439,7 @@ bool test_scene_transfer_prepare_rejections() {
     TEST_ASSERT(session->state() == apollo::game::world::WorldSessionState::Active,
                 "state unchanged on rejection");
 
-    // 准入：非 Active 会话驳回（差距 ①）
+    // Admission: non-Active sessions are rejected (gap 1)
     TEST_ASSERT(fx.sessions.suspend_session(6002) != nullptr, "suspended");
     apollo::game::world::SceneTransferRequest rejected;
     rejected.player_id = player;
@@ -431,7 +449,7 @@ bool test_scene_transfer_prepare_rejections() {
                 "non-active session rejected");
     TEST_ASSERT(fx.scene_a->avatar_count() == 1, "still in source scene");
 
-    // 未知会话驳回
+    // Unknown session rejected
     apollo::game::world::SceneTransferRequest ghost;
     ghost.player_id = apollo::game::core::PlayerId(8888);
     ghost.target_scene_id = fx.scene_b->scene_id();
@@ -439,7 +457,8 @@ bool test_scene_transfer_prepare_rejections() {
     TEST_ASSERT(outcome.result == apollo::game::world::SceneTransferResult::UnknownSession,
                 "unknown session rejected");
 
-    // 目标 instance 非入场态驳回（Finishing 后不放行）
+    // Target instance not in an admitting state: rejected (no admission after
+    // Finishing)
     TEST_ASSERT(fx.sessions.resume_session(6002) != nullptr, "resumed");
     fx.instance_b->finish();
     apollo::game::world::SceneTransferRequest closed;
@@ -467,7 +486,8 @@ bool test_scene_transfer_rollback_on_attach_failure() {
     session->assign_space(fx.scene_a->scene_id());
     session->set_state(apollo::game::world::WorldSessionState::Active);
 
-    // 预占目标：B 场已有同名 Avatar → attach 必败（重复进入拒绝）
+    // Pre-occupy the target: scene B already holds an Avatar of the same
+    // player -> attach must fail (duplicate entry rejected)
     auto blocker = std::make_shared<apollo::game::cell::Avatar>(player, apollo::game::core::EntityId(9004));
     TEST_ASSERT(fx.scene_b->enter(blocker, {}), "blocker pre-entered target");
 
@@ -483,7 +503,8 @@ bool test_scene_transfer_rollback_on_attach_failure() {
     TEST_ASSERT(outcome.failed_at == apollo::game::world::SceneTransferStep::Attach,
                 "failed at attach step");
 
-    // 差距 ③：回滚——原 scene 原落点重进 + instance 成员还原 + 会话回 Active
+    // Gap 3: rollback - re-enter the original scene at the original landing +
+    // restore instance membership + session back to Active
     const auto restored = fx.scene_a->get_avatar(player);
     TEST_ASSERT(restored != nullptr, "avatar restored in source scene");
     TEST_ASSERT(restored != avatar, "restored avatar is a fresh object");
@@ -517,11 +538,13 @@ bool test_scene_migration_runtime_preserved() {
     session->bind_avatar(entity);
     session->set_state(apollo::game::world::WorldSessionState::Active);
 
-    // cell 权威运行态（血量/序号水位）——迁移应随迁的载荷
+    // Cell-authoritative runtime state (hp / sequence watermark) - the payload
+    // that must migrate with the player
     avatar->set_hp(37, 80);
     TEST_ASSERT(avatar->reconcile(12, {4.0f, 5.0f, 6.0f}), "runtime seq advanced");
 
-    // 快照只管长期属性；运行态必须覆盖快照播种值（hp 90/120 不得胜出）
+    // The snapshot only carries long-term attributes; runtime state must
+    // override snapshot-seeded values (hp 90/120 must not win)
     apollo::game::base::GameplaySnapshot snapshot;
     snapshot.home_zone_id = 42;
     snapshot.max_hp = 120;
@@ -538,7 +561,8 @@ bool test_scene_migration_runtime_preserved() {
     TEST_ASSERT(outcome.ok(), "migration ok");
     TEST_ASSERT(outcome.source_scene_id == fx.scene_a->scene_id(), "source recorded");
 
-    // 五步逐步确认（D16：源冻结→目标准备→条件提交→路由投影→激活/清理）
+    // Five-step confirmation trail (D16: source freeze -> target prepare ->
+    // conditional commit -> route projection -> activation/cleanup)
     using SM = apollo::game::world::SceneMigrationStep;
     TEST_ASSERT(outcome.step_confirmed(SM::SourceFreeze), "step 1 confirmed");
     TEST_ASSERT(outcome.step_confirmed(SM::TargetPrepare), "step 2 confirmed");
@@ -546,7 +570,8 @@ bool test_scene_migration_runtime_preserved() {
     TEST_ASSERT(outcome.step_confirmed(SM::RouteProject), "step 4 confirmed");
     TEST_ASSERT(outcome.step_confirmed(SM::ActivateAndCleanup), "step 5 confirmed");
 
-    // 运行态随迁：实体 ID 稳定、血量为 cell 模拟态（非快照播种值）
+    // Runtime state migrates: entity id stable, hp is the cell-simulated value
+    // (not the snapshot seed)
     const auto rebuilt = fx.scene_b->get_avatar(player);
     TEST_ASSERT(rebuilt != nullptr, "avatar rebuilt in target");
     TEST_ASSERT(rebuilt->entity_id() == entity, "entity id stable across migration");
@@ -557,7 +582,8 @@ bool test_scene_migration_runtime_preserved() {
                 "landing applied (坐标仍是易失态)");
     TEST_ASSERT(rebuilt->home_zone_id() == 42, "long-term projection kept");
 
-    // 水位门随迁：旧包重放拒绝、新序号受理（迁移清零即反作弊门失效）
+    // The watermark gate migrates: stale replays rejected, new sequence
+    // accepted (zeroing it on migration would defeat the anti-cheat gate)
     TEST_ASSERT(!rebuilt->reconcile(5, {7.0f, 7.0f, 7.0f}), "stale replay rejected");
     TEST_ASSERT(rebuilt->reconcile(13, {7.0f, 7.0f, 7.0f}), "new seq accepted");
     TEST_ASSERT(rebuilt->apply_damage(7) == false && rebuilt->hp() == 30,
@@ -594,7 +620,8 @@ bool test_scene_migration_commit_cancel_unfreezes_source() {
     avatar->set_hp(55, 90);
     TEST_ASSERT(avatar->reconcile(7, {8.0f, 8.0f, 8.0f}), "runtime seq advanced");
 
-    // 预占目标：B 场已有同玩家 Avatar → 条件提交必败（重复进入拒绝）
+    // Pre-occupy the target: scene B already holds an Avatar of the same
+    // player -> conditional commit must fail (duplicate entry rejected)
     auto blocker = std::make_shared<apollo::game::cell::Avatar>(player,
                                                                 apollo::game::core::EntityId(9007));
     TEST_ASSERT(fx.scene_b->enter(blocker, {}), "blocker pre-entered target");
@@ -611,7 +638,8 @@ bool test_scene_migration_commit_cancel_unfreezes_source() {
     TEST_ASSERT(outcome.failed_at == apollo::game::world::SceneMigrationStep::Commit,
                 "failed at commit step");
 
-    // 取消确认轨迹：只确认前两步，提交位不得置位
+    // Cancelled confirmation trail: only the first two steps confirmed, the
+    // commit bit must not be set
     using SM = apollo::game::world::SceneMigrationStep;
     TEST_ASSERT(outcome.step_confirmed(SM::SourceFreeze), "freeze confirmed");
     TEST_ASSERT(outcome.step_confirmed(SM::TargetPrepare), "prepare confirmed");
@@ -619,8 +647,10 @@ bool test_scene_migration_commit_cancel_unfreezes_source() {
     TEST_ASSERT(!outcome.step_confirmed(SM::RouteProject), "route not confirmed on cancel");
     TEST_ASSERT(!outcome.step_confirmed(SM::ActivateAndCleanup), "cleanup not confirmed on cancel");
 
-    // 源解冻（非重建）：原对象未离场，运行态无损（D16 序反转——目标激活
-    // 才源清理，提交失败即源解冻，区别于 D15 的快照重建回滚）
+    // Source unfrozen (not rebuilt): the original object never left, runtime
+    // state intact (D16 order inversion - source cleanup only after target
+    // activation, so a failed commit unfreezes the source, unlike D15's
+    // snapshot-rebuild rollback)
     const auto restored = fx.scene_a->get_avatar(player);
     TEST_ASSERT(restored == avatar, "source avatar never left scene (same object)");
     TEST_ASSERT(restored->state() == apollo::game::cell::AvatarState::Active,
@@ -641,9 +671,11 @@ bool test_scene_migration_commit_cancel_unfreezes_source() {
     return true;
 }
 
-// D21 §3 项 6「随机」等价表示验收：RNG 无可变游标——任意 (world_seed, tick,
-// stream) 由纯函数派生子流。在真实迁移路径前后按同一三元组取样，断言逐值
-// 相等：迁移不需要搬运随机状态，也不产生调用次序/进程替换漂移。
+// D21 §3 item 6 "randomness" equivalence acceptance: the RNG has no mutable
+// cursor - every (world_seed, tick, stream) derives its substream by a pure
+// function. Sampling the same triple before and after a real migration path,
+// values must match one-by-one: migration needs no random-state transport and
+// causes no call-order / process-replacement drift.
 bool test_scene_migration_rng_equivalence() {
     std::cout << "Running: test_scene_migration_rng_equivalence..." << std::endl;
 
@@ -676,7 +708,8 @@ bool test_scene_migration_rng_equivalence() {
     session->bind_avatar(entity);
     session->set_state(apollo::game::world::WorldSessionState::Active);
 
-    // 先消费一次其它流（次序无关，证明不靠全局游标续流）
+    // Consume another stream once first (order-independent: proves no global
+    // cursor is used to continue a stream)
     auto interleaved = derive_substream(kWorldSeed, 37, StreamId::AiDecision);
     (void)interleaved.next_uint32();
 
@@ -693,7 +726,8 @@ bool test_scene_migration_rng_equivalence() {
     TEST_ASSERT(combat_after == combat_before, "combat substream identical across migration");
     TEST_ASSERT(drop_after == drop_before, "drop substream identical across migration");
     TEST_ASSERT(combat_before != drop_before, "stream domains stay isolated");
-    // 后续 tick 仍可独立重放（迁移不推进任何随机游标）
+    // Later ticks remain independently replayable (migration advances no
+    // random cursor)
     const auto next_tick = sample(38, StreamId::CombatRoll);
     TEST_ASSERT(next_tick != combat_before, "next tick derives a distinct sequence");
     TEST_ASSERT(sample(37, StreamId::CombatRoll) == combat_before,
@@ -703,12 +737,17 @@ bool test_scene_migration_rng_equivalence() {
     return true;
 }
 
-// D21 立即执行动作：样本玩法在真实迁移路径前后记录状态与事件序列，迁移中
-// 触发计时/击杀/结算；未满足的状态列缺口（见 06-update-continuity §3 记录）。
-// 结构事实：可用迁移面只有玩家级 execute_migration_transfer——活动（副本
-// Instance、怪、目标、玩法时钟）不随迁、留源场继续走。本样本证明的是「成员
-// 迁移不扰活动、结算按名册不按在场」，不是活动级连续：D21 项 1/3/4/5/7 的
-// 跨活动快照协议未设计（主行缺口），此处只钉住现有面上的行为事实。
+// D21 immediate action item: a sample gameplay run records state and event
+// sequences before and after a real migration path, with tick/kill/settlement
+// triggered during migration; unmet status-column gaps are recorded in
+// 06-update-continuity §3. Structural fact: the only available migration
+// surface is the player-level execute_migration_transfer - activities (squad
+// Instance, monsters, goals, gameplay clock) do not migrate and keep running
+// in the source scene. This sample pins down "member migration does not
+// disturb the activity; settlement follows the roster, not presence", not
+// activity-level continuity: the cross-activity snapshot protocol for D21
+// items 1/3/4/5/7 is not designed (main-line gap), so only behavior facts on
+// the existing surface are nailed down here.
 bool test_scene_migration_activity_gameplay_sample() {
     std::cout << "Running: test_scene_migration_activity_gameplay_sample..." << std::endl;
 
@@ -724,7 +763,8 @@ bool test_scene_migration_activity_gameplay_sample() {
     squad_instance::SquadInstanceService service(parties, &world, /*local_world_id=*/3);
     service.register_world(3, 4);
 
-    // 结算缝（launch 前装配）：记录 958 落账调用（事件序列 S4 面）
+    // Settlement seam (assembled before launch): record 958 credit calls
+    // (event-sequence S4 surface)
     struct SinkCall {
         std::uint64_t player = 0;
         std::int64_t score = 0;
@@ -750,7 +790,7 @@ bool test_scene_migration_activity_gameplay_sample() {
     auto* activity = world.find_instance(launch.instance_id);
     TEST_ASSERT(activity != nullptr, "activity instance exists");
 
-    // 成员进入 + 队长启动（Waiting→Running）
+    // Members enter + leader starts gameplay (Waiting -> Running)
     TEST_ASSERT(service.enter(1, kLeader) ==
                     squad_instance::SquadInstanceService::EnterError::Ok,
                 "leader entered");
@@ -763,7 +803,8 @@ bool test_scene_migration_activity_gameplay_sample() {
     TEST_ASSERT(activity->state() == apollo::game::world::Instance::State::Running,
                 "activity Running");
 
-    // 目标 + 刷怪（配额 2；超时 60 tick 本样本不触线）
+    // Goal + monster spawn (quota 2; 60-tick timeout not reached in this
+    // sample)
     squad_instance::GameplayGoal goal;
     goal.monsters_to_defeat = 2;
     goal.timeout_ticks = 60;
@@ -779,7 +820,8 @@ bool test_scene_migration_activity_gameplay_sample() {
     const auto monster_a = progress->monsters_alive[0];
     const auto monster_b = progress->monsters_alive[1];
 
-    // 迁移目标场（普通场 + 普通实例，同 TwoSceneFixture 形）
+    // Migration target scene (plain scene + plain instance, same shape as
+    // TwoSceneFixture)
     apollo::game::world::SceneDescriptor plain;
     plain.map_id = 9;
     plain.map_name = "plain-b";
@@ -791,7 +833,8 @@ bool test_scene_migration_activity_gameplay_sample() {
     plain_instance->ready();
     plain_instance->start();
 
-    // 队长会话入副本场（attach 面与 world_app 同构）
+    // Leader session enters the squad scene (attach side isomorphic with
+    // world_app)
     const auto leader_id = apollo::game::core::PlayerId(kLeader);
     auto session = sessions.create_session(6100, leader_id);
     TEST_ASSERT(session != nullptr, "leader session created");
@@ -805,7 +848,8 @@ bool test_scene_migration_activity_gameplay_sample() {
     session->bind_avatar(entity);
     session->set_state(apollo::game::world::WorldSessionState::Active);
 
-    // ---- S1 迁移前（活动 Running 中）：计时走 4 拍 + 击杀 1（队长归属）----
+    // ---- S1 pre-migration (activity Running): timer 4 ticks + kill 1
+    // (attributed to leader) ----
     TEST_ASSERT(service.advance_tick(1, 3) ==
                     squad_instance::SquadInstanceService::GameplayError::Ok,
                 "timer advanced");
@@ -824,7 +868,8 @@ bool test_scene_migration_activity_gameplay_sample() {
               << " defeated=" << progress->monsters_defeated
               << " alive=" << progress->monsters_alive.size() << std::endl;
 
-    // ---- S2 迁移中：Running 期队长真迁移（五步 D16 路径）----
+    // ---- S2 during migration: real leader migration while Running (five-step
+    // D16 path) ----
     apollo::game::world::SceneTransferRequest migration;
     migration.player_id = leader_id;
     migration.target_scene_id = plain_scene->scene_id();
@@ -839,18 +884,20 @@ bool test_scene_migration_activity_gameplay_sample() {
                     outcome.step_confirmed(SM::RouteProject) &&
                     outcome.step_confirmed(SM::ActivateAndCleanup),
                 "all five steps confirmed");
-    // 玩家面：世界级成员随迁移换场
+    // Player side: world-level membership changes scene with migration
     TEST_ASSERT(activity->has_player(leader_id) == false, "left activity instance");
     TEST_ASSERT(plain_instance->has_player(leader_id) == true, "joined plain instance");
     TEST_ASSERT(world.find_scene(binding->scene_id)->avatar_count() == 0,
                 "activity scene emptied of leader avatar");
     TEST_ASSERT(plain_scene->avatar_count() == 1, "leader avatar rebuilt in target");
-    // 活动面：副本/怪/目标/时钟原地不动（迁移不触活动）
+    // Activity side: squad/monsters/goal/clock stay put (migration does not
+    // touch the activity)
     const auto* binding_after = service.find_by_party(1);
     TEST_ASSERT(binding_after->instance_id == launch.instance_id &&
                     binding_after->scene_id == binding->scene_id,
                 "activity binding untouched");
-    // 名册不感知迁移（D21 项 1 缺口的行为证据）：队长仍在名册快照中
+    // The roster does not perceive migration (behavioral evidence for the D21
+    // item 1 gap): the leader is still in the roster snapshot
     TEST_ASSERT(std::find(binding_after->members.begin(), binding_after->members.end(),
                           kLeader) != binding_after->members.end(),
                 "roster unaware of migration (gap, recorded)");
@@ -862,7 +909,8 @@ bool test_scene_migration_activity_gameplay_sample() {
     std::cout << "  S2 migration: 5 steps confirmed, member left scene, "
                  "activity untouched" << std::endl;
 
-    // ---- S3 迁移后：计时续走（不重置）+ 击杀 2（留场成员归属）→ 目标达标 ----
+    // ---- S3 post-migration: timer continues (no reset) + kill 2 (attributed
+    // to the remaining member) -> goal met ----
     TEST_ASSERT(service.advance_tick(1, 2) ==
                     squad_instance::SquadInstanceService::GameplayError::Ok,
                 "timer continues after migration");
@@ -882,7 +930,8 @@ bool test_scene_migration_activity_gameplay_sample() {
                 "goal completion drives settlement");
     TEST_ASSERT(activity->settle(), "settlement advances to Rewarding");
 
-    // ---- S4 结算落账：958 按名册发放（迁移离场成员不缺席）----
+    // ---- S4 settlement accounting: 958 paid out by roster (the migrated-away
+    // member is not missing) ----
     TEST_ASSERT(sink_calls.size() == 2, "one credit per roster member");
     bool leader_paid = false;
     bool member_paid = false;
@@ -916,7 +965,8 @@ bool test_scene_migration_rejections() {
     auto session = fx.sessions.create_session(6006, player);
     session->set_state(apollo::game::world::WorldSessionState::Active);
 
-    // 源无 Avatar：运行态无从捕获——显式驳回，不静默降级为重建
+    // No source Avatar: runtime state cannot be captured - explicitly reject,
+    // no silent degradation to rebuild
     apollo::game::world::SceneTransferRequest no_avatar;
     no_avatar.player_id = player;
     no_avatar.target_scene_id = fx.scene_b->scene_id();
@@ -929,13 +979,14 @@ bool test_scene_migration_rejections() {
     TEST_ASSERT(outcome.confirmed_steps == 0, "no steps confirmed");
     TEST_ASSERT(fx.scene_b->avatar_count() == 0, "no side effect on target");
 
-    // 非 Active 会话驳回（冻结/转移中不可发起）
+    // Non-Active session rejected (cannot initiate while frozen or
+    // transferring)
     TEST_ASSERT(fx.sessions.suspend_session(6006) != nullptr, "suspended");
     outcome = apollo::game::world::execute_migration_transfer(fx.world, fx.sessions, no_avatar);
     TEST_ASSERT(outcome.result == apollo::game::world::SceneTransferResult::RejectedByState,
                 "non-active session rejected");
 
-    // 未知会话驳回
+    // Unknown session rejected
     apollo::game::world::SceneTransferRequest ghost;
     ghost.player_id = apollo::game::core::PlayerId(8889);
     ghost.target_scene_id = fx.scene_b->scene_id();
@@ -956,7 +1007,8 @@ bool test_transfer_disconnect_window() {
     session->assign_world(1);
     session->set_state(apollo::game::world::WorldSessionState::Active);
 
-    // 差距 ④：断线发生在转移中 → 挂机窗口（非瞬时消亡），pending 保留
+    // Gap 4: disconnect happens mid-transfer -> keepalive window (not
+    // instantaneous destruction), pending preserved
     TEST_ASSERT(manager.transfer_session(6004, 2, 13, 22, false) != nullptr, "transfer begun");
     TEST_ASSERT(manager.suspend_transfer_session(6004) != nullptr, "disconnect mid-transfer");
     TEST_ASSERT(session->state() == apollo::game::world::WorldSessionState::Suspended,
@@ -964,7 +1016,8 @@ bool test_transfer_disconnect_window() {
     TEST_ASSERT(session->pending_world_id() == 2 && session->pending_space_id() == 22,
                 "pending preserved across window");
 
-    // 纯挂机（无 pending）不可收口——守卫面不放宽
+    // Pure keepalive (no pending) cannot be resolved - the guard is not
+    // relaxed
     TEST_ASSERT(manager.suspend_session(manager.find_session(6004)->session_id()) == nullptr,
                 "suspend from window rejected");
     auto plain = manager.create_session(6005, apollo::game::core::PlayerId(7005));
@@ -972,14 +1025,14 @@ bool test_transfer_disconnect_window() {
     TEST_ASSERT(manager.complete_transfer(6005) == nullptr, "plain suspended cannot complete");
     TEST_ASSERT(manager.abort_transfer(6005) == nullptr, "plain suspended cannot abort");
 
-    // 重连收口路径一：确认——继续落到目标
+    // Reconnect resolution path 1: confirm - continue into the target
     TEST_ASSERT(manager.complete_transfer(6004) != nullptr, "resolve after reconnect");
     TEST_ASSERT(session->state() == apollo::game::world::WorldSessionState::Active,
                 "active after resolve");
     TEST_ASSERT(session->world_id() == 2 && session->space_id() == 22,
                 "fields switched after resolve");
 
-    // 重连收口路径二：回滚——回到转移前
+    // Reconnect resolution path 2: rollback - back to the pre-transfer state
     TEST_ASSERT(manager.transfer_session(6004, 3, 14, 23, false) != nullptr, "second transfer");
     TEST_ASSERT(manager.suspend_transfer_session(6004) != nullptr, "disconnect again");
     TEST_ASSERT(manager.abort_transfer(6004) != nullptr, "rollback after reconnect");
@@ -995,13 +1048,14 @@ bool test_transfer_disconnect_window() {
 } // namespace
 
 
-// ---- P2-4：Avatar 长期态字段模型 + 奖励单向落 Avatar 真实接线 ----
+// ---- P2-4: Avatar long-term state field model + real one-way reward wiring
+// into Avatar ----
 
 bool test_avatar_longterm_state_fields() {
     std::cout << "Running: test_avatar_longterm_state_fields..." << std::endl;
     apollo::game::base::Avatar avatar(1001);
 
-    // Inventory：同 id 合并 / 不足整体拒绝
+    // Inventory: merge on same id / reject the whole deduction when short
     TEST_ASSERT(avatar.add_item(7001, 3), "入包");
     TEST_ASSERT(avatar.add_item(7001, 2), "同 id 合并");
     TEST_ASSERT(avatar.inventory().size() == 1 && avatar.inventory()[0].count == 5,
@@ -1011,7 +1065,7 @@ bool test_avatar_longterm_state_fields() {
     TEST_ASSERT(avatar.inventory().empty(), "清零即收格");
     TEST_ASSERT(!avatar.add_item(0, 1) && !avatar.add_item(7001, 0), "非法入参拒绝");
 
-    // Equipment：固定槽位
+    // Equipment: fixed slots
     TEST_ASSERT(avatar.equip(0, 8001), "装 0 号位");
     TEST_ASSERT(avatar.equipment_at(0) == 8001, "槽位可查");
     TEST_ASSERT(!avatar.equip(apollo::game::base::Avatar::kEquipSlotCount, 8002), "越界槽位拒绝");
@@ -1019,26 +1073,27 @@ bool test_avatar_longterm_state_fields() {
     TEST_ASSERT(avatar.unequip(0) && avatar.equipment_at(0) == 0, "卸下");
     TEST_ASSERT(!avatar.unequip(0), "空槽卸下拒绝");
 
-    // Quest：进度写读
+    // Quest: progress write/read
     TEST_ASSERT(avatar.quest_progress(9001) == 0, "未接任务进度为 0");
     avatar.set_quest_progress(9001, 7);
     TEST_ASSERT(avatar.quest_progress(9001) == 7, "进度可查");
     avatar.set_quest_progress(9001, 9);
     TEST_ASSERT(avatar.quest_progress(9001) == 9, "进度覆盖写");
 
-    // Progress：通用成长键值
+    // Progress: generic growth key/values
     avatar.add_progress("exp", 100);
     avatar.add_progress("exp", 50);
     TEST_ASSERT(avatar.progress("exp") == 150, "累计");
     avatar.add_progress("exp", 0);
     TEST_ASSERT(avatar.progress("exp") == 150, "零增量无副作用");
 
-    // Social：公会归属
+    // Social: guild membership
     TEST_ASSERT(avatar.guild_id() == 0, "未入会");
     avatar.set_guild_id(1);
     TEST_ASSERT(avatar.guild_id() == 1, "归属可写");
 
-    // 长期态变更即脏：每域操作都应留痕
+    // Any long-term state change is dirty: every domain operation should leave
+    // a trace
     TEST_ASSERT(avatar.needs_save(), "长期态变更后需要保存");
     bool saw_inventory = false, saw_progress = false, saw_guild = false;
     for (const auto& r : avatar.dirty_reasons()) {
@@ -1057,26 +1112,30 @@ bool test_avatar_reward_sink_wiring() {
     apollo::game::base::Avatar avatar(2001);
     apollo::game::base::AvatarRewardSink sink(avatar);
 
-    // 奖励单向落 Avatar（P2-4 接线）：score 累计入 Progress「exp」
+    // Reward flows one-way into Avatar (P2-4 wiring): score accumulates into
+    // Progress "exp"
     sink.on_reward(2001, 30);
     sink.on_reward(2001, 12);
     TEST_ASSERT(avatar.progress(apollo::game::base::AvatarRewardSink::kExpKey) == 42, "奖励累计入 exp");
     TEST_ASSERT(avatar.needs_save(), "落账即脏（write-behind 面可见）");
 
-    // 单 Avatar 绑定：他人分账忽略；零分忽略
+    // Single-Avatar binding: ignore credits for others; ignore zero scores
     sink.on_reward(2999, 100);
     sink.on_reward(2001, 0);
     TEST_ASSERT(avatar.progress("exp") == 42, "越主/零分不落账");
 
-    // battle 只出不进：sink 侧无回写通道（编译面即证——IRewardSink 纯单向），
-    // 运行时证：经 BattleRuntime finish 结算，Avatar 收到账
+    // Battle is out-only: the sink has no writeback channel (evident at compile
+    // time - IRewardSink is purely one-way); runtime proof: after settlement
+    // via BattleRuntime::finish, the Avatar is credited
     apollo::game::base::Avatar winner(2001);
     apollo::game::base::AvatarRewardSink winner_sink(winner);
     apollo::game::battle::BattleRuntime battle(1, 777, &winner_sink);
     TEST_ASSERT(battle.enter_player(2001), "参战");
     TEST_ASSERT(battle.begin(), "开局");
-    // 确定性命中 tick：判定只依赖 (world_seed, tick, CombatRoll) 子流（约束④
-    // 无游标），测试用同源纯函数复算选出必命中的 tick 再驱动
+    // Deterministic hit tick: the decision depends only on the
+    // (world_seed, tick, CombatRoll) substream (constraint 4, no cursor); the
+    // test recomputes with the same pure function to pick a guaranteed-hit
+    // tick before driving it
     std::uint32_t hit_tick = 0;
     for (std::uint32_t t = 1; t <= 50; ++t) {
         if (battle.substream(t, apollo::base::StreamId::CombatRoll).next_double() <

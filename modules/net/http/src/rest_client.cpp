@@ -1,6 +1,6 @@
 /**
  * @file rest_client.cpp
- * @brief 基于 libcurl 的 REST 客户端实现 (类似 Spring RestTemplate)
+ * @brief libcurl-based REST client implementation (similar to Spring RestTemplate)
  */
 
 #include "apollo/net/http/rest_client.h"
@@ -10,8 +10,9 @@
 #include <cstring>
 #include <mutex>
 
-// libcurl 为本目标强制依赖（net-abstraction §5.10 裁决①：curl 进 vcpkg，
-// APOLLO_CURL_STUB 桩路径删除——桩与真实现并存是负资产）
+// libcurl is a mandatory dependency of this target (net-abstraction §5.10 ruling ①: curl goes
+// into vcpkg, the APOLLO_CURL_STUB stub path is deleted — keeping a stub alongside the real
+// implementation is a negative asset)
 #include <curl/curl.h>
 
 namespace apollo {
@@ -19,7 +20,7 @@ namespace net {
 namespace http {
 
 //==============================================================================
-// libcurl 初始化
+// libcurl initialization
 //==============================================================================
 
 namespace detail {
@@ -34,7 +35,7 @@ namespace detail {
 
     static CurlInitializer g_curlInit;
 
-    // URL 编码
+    // URL encoding
     inline std::string urlEncode(const std::string& str) {
         CURL* curl = curl_easy_init();
         if (!curl) return str;
@@ -49,16 +50,17 @@ namespace detail {
         return result;
     }
 
-    // ---- 出站目标白名单（net-abstraction §5.10 SSRF 面）----
-    // 条目三种形态：精确主机名 / 前导点后缀（子域）/ IPv4 网段 CIDR。
-    // 判定对象是 URL 字面 host——域名条目不覆盖经 DNS 解析出的 IP，
-    // 运行期不可追加（RestTemplateBuilder 构建期给定）。
+    // ---- outbound destination whitelist (net-abstraction §5.10 SSRF surface) ----
+    // Three entry forms: exact hostname / leading-dot suffix (subdomains) / IPv4 CIDR network.
+    // The subject of matching is the URL's literal host — a domain entry does not cover an IP
+    // resolved via DNS. Entries cannot be appended at runtime (given at RestTemplateBuilder
+    // construction time).
 
     inline char toLowerAscii(char c) {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
     }
 
-    // scheme://[userinfo@]host[:port] 取 host（去端口、去 userinfo、小写）
+    // Extract host from scheme://[userinfo@]host[:port] (drop port, drop userinfo, lowercase)
     inline std::string urlHost(const std::string& url) {
         static const std::string kSchemeSep = "://";
         const std::size_t scheme = url.find(kSchemeSep);
@@ -76,12 +78,12 @@ namespace detail {
         if (at != std::string::npos) {
             authority = authority.substr(at + 1);
         }
-        if (!authority.empty() && authority.front() == '[') {  // IPv6 字面量
+        if (!authority.empty() && authority.front() == '[') {  // IPv6 literal
             const std::size_t close = authority.find(']');
             if (close != std::string::npos) {
                 authority = authority.substr(0, close + 1);
             }
-        } else {  // IPv4 / 域名：端口在第一个 ':' 后
+        } else {  // IPv4 / domain: the port follows the first ':'
             const std::size_t colon = authority.find(':');
             if (colon != std::string::npos) {
                 authority = authority.substr(0, colon);
@@ -120,7 +122,7 @@ namespace detail {
         return begin == host.size();
     }
 
-    // 条目与 host 匹配：精确 / 前导点后缀 / IPv4 CIDR 网段
+    // Match an entry against a host: exact / leading-dot suffix / IPv4 CIDR network
     inline bool hostMatchesEntry(const std::string& host, const std::string& entry) {
         std::string normalized = entry;
         for (char& c : normalized) {
@@ -152,7 +154,8 @@ namespace detail {
             return (network & mask) == (address & mask);
         }
         if (normalized.front() == '.') {
-            // 前导点 = 子域（自然带标签边界，"notexample.com" 不中 ".example.com"）
+            // A leading dot means a subdomain (naturally label-bounded: "notexample.com"
+            // does not match ".example.com")
             return host.size() >= normalized.size() &&
                    host.compare(host.size() - normalized.size(), normalized.size(),
                                 normalized) == 0;
@@ -160,7 +163,8 @@ namespace detail {
         return host == normalized;
     }
 
-    // 整表白名单判定：空表 = 全拒（§5.10「目标必须可枚举」）
+    // Whole-table whitelist decision: an empty table means reject all (§5.10 "destinations
+    // must be enumerable")
     inline bool hostAllowed(const std::string& url, const std::vector<std::string>& hosts) {
         if (hosts.empty()) {
             return false;
@@ -176,7 +180,7 @@ namespace detail {
 }
 
 //==============================================================================
-// 回调数据结构
+// Callback data structures
 //==============================================================================
 
 struct CallbackData {
@@ -186,7 +190,7 @@ struct CallbackData {
 };
 
 //==============================================================================
-// libcurl 回调函数
+// libcurl callbacks
 //==============================================================================
 
 size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
@@ -200,13 +204,13 @@ size_t HeaderCallback(void* contents, size_t size, size_t nmemb, void* userp) {
     size_t totalSize = size * nmemb;
     std::string line(static_cast<char*>(contents), totalSize);
 
-    // 解析头部
+    // Parse the header
     size_t colonPos = line.find(':');
     if (colonPos != std::string::npos) {
         std::string name = line.substr(0, colonPos);
         std::string value = line.substr(colonPos + 1);
 
-        // 去除首尾空白和 \r\n
+        // Trim leading/trailing whitespace and \r\n
         size_t start = value.find_first_not_of(" \t\r\n");
         size_t end = value.find_last_not_of(" \t\r\n");
         if (start != std::string::npos && end != std::string::npos) {
@@ -220,9 +224,10 @@ size_t HeaderCallback(void* contents, size_t size, size_t nmemb, void* userp) {
     return totalSize;
 }
 
-// 重定向/每次连接前置面：跳转目标也须在白名单内（§5.10 SSRF 面的
-// 重定向兜底——FOLLOWLOCATION 的每一跳都过本守卫）。注意 clientp 在
-// 首位（curl_prereq_callback 原型，与 write/header 回调尾部序相反）。
+// Redirect / per-connection preflight surface: the redirect target must also pass the
+// whitelist (the redirect backstop of the §5.10 SSRF surface — every FOLLOWLOCATION hop
+// goes through this guard). Note clientp comes first (the curl_prereq_callback prototype,
+// the reverse of the trailing order in the write/header callbacks).
 #if LIBCURL_VERSION_NUM >= 0x075500
 int prereqHostGuard(void* clientp, char* url, char*, int, int) {
     const auto* hosts = static_cast<const std::vector<std::string>*>(clientp);
@@ -232,7 +237,7 @@ int prereqHostGuard(void* clientp, char* url, char*, int, int) {
 #endif
 
 //==============================================================================
-// RestTemplate 实现
+// RestTemplate implementation
 //==============================================================================
 
 class RestTemplate::Impl {
@@ -259,8 +264,9 @@ public:
             return response;
         }
 
-        // 出站目标白名单（§5.10 SSRF 面）：连接前置判定，拒绝不发起拨号；
-        // 重定向跳转由 CURLOPT_PREREQFUNCTION 前置面兜同纪律（下方）
+        // Outbound destination whitelist (§5.10 SSRF surface): a pre-connect decision,
+        // refusing to dial at all. Redirects are covered by the CURLOPT_PREREQFUNCTION
+        // preflight surface applying the same discipline (below).
         if (!detail::hostAllowed(url, allowedHosts_)) {
             response.error = "destination not allowed by outbound whitelist";
             return response;
@@ -270,19 +276,19 @@ public:
         struct curl_slist* headersList = nullptr;
         std::string requestBody;
 
-        // 重置 CURL 句柄
+        // Reset the CURL handle
         curl_easy_reset(curl_);
 
-        // 设置 URL
+        // Set the URL
         curl_easy_setopt(curl_, CURLOPT_URL, url.c_str());
 
-        // 应用默认头部
+        // Apply default headers
         for (const auto& [name, value] : defaultHeaders_) {
             std::string headerLine = name + ": " + value;
             headersList = curl_slist_append(headersList, headerLine.c_str());
         }
 
-        // 应用请求实体头部
+        // Apply entity headers
         if (entity) {
             for (const auto& [name, value] : entity->headers) {
                 std::string headerLine = name + ": " + value;
@@ -291,42 +297,43 @@ public:
             requestBody = entity->body;
         }
 
-        // 设置头部
+        // Set headers
         if (headersList) {
             curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, headersList);
         }
 
-        // 设置回调函数
+        // Set callbacks
         curl_easy_setopt(curl_, CURLOPT_WRITEFUNCTION, WriteCallback);
         curl_easy_setopt(curl_, CURLOPT_WRITEDATA, &response.body);
         curl_easy_setopt(curl_, CURLOPT_HEADERFUNCTION, HeaderCallback);
         curl_easy_setopt(curl_, CURLOPT_HEADERDATA, &response.headers);
 
-        // 应用选项
+        // Apply options
         const RequestOptions& opts = options ? *options : defaultOptions_;
 
-        // 超时设置
+        // Timeout settings
         curl_easy_setopt(curl_, CURLOPT_TIMEOUT_MS, opts.timeoutMs);
         curl_easy_setopt(curl_, CURLOPT_CONNECTTIMEOUT_MS, opts.connectTimeoutMs);
 
-        // 重定向
+        // Redirects
         curl_easy_setopt(curl_, CURLOPT_FOLLOWLOCATION, opts.followRedirects ? 1L : 0L);
         curl_easy_setopt(curl_, CURLOPT_MAXREDIRS, opts.maxRedirects);
 #if LIBCURL_VERSION_NUM >= 0x075500
         curl_easy_setopt(curl_, CURLOPT_PREREQFUNCTION, prereqHostGuard);
         curl_easy_setopt(curl_, CURLOPT_PREREQDATA, &allowedHosts_);
 #else
-        // 旧 curl 无前置面：白名单已配则禁跟随（跳转目标不可判 = 不跳）
+        // Older curl has no preflight surface: if a whitelist is configured, disable
+        // following (an unknowable redirect target means no redirect)
         if (!allowedHosts_.empty()) {
             curl_easy_setopt(curl_, CURLOPT_FOLLOWLOCATION, 0L);
         }
 #endif
 
-        // SSL 验证
+        // SSL verification
         curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, opts.verifyPeer ? 1L : 0L);
         curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, opts.verifyHost ? 2L : 0L);
 
-        // 代理
+        // Proxy
         if (!opts.proxy.empty()) {
             curl_easy_setopt(curl_, CURLOPT_PROXY, opts.proxy.c_str());
             if (!opts.proxyUsername.empty()) {
@@ -338,10 +345,10 @@ public:
         // User-Agent
         curl_easy_setopt(curl_, CURLOPT_USERAGENT, opts.userAgent.c_str());
 
-        // 设置方法
+        // Set the method
         switch (method) {
             case HttpMethod::GET:
-                // GET 是默认的，不需要特殊设置
+                // GET is the default, no special setting needed
                 break;
             case HttpMethod::POST:
                 curl_easy_setopt(curl_, CURLOPT_POST, 1L);
@@ -373,37 +380,37 @@ public:
                 break;
         }
 
-        // 设置基本认证
+        // Set basic authentication
         if (!basicAuthUsername_.empty()) {
             curl_easy_setopt(curl_, CURLOPT_USERNAME, basicAuthUsername_.c_str());
             curl_easy_setopt(curl_, CURLOPT_PASSWORD, basicAuthPassword_.c_str());
         }
 
-        // 设置 Bearer Token
+        // Set the Bearer token
         if (!bearerToken_.empty()) {
             std::string authHeader = "Authorization: Bearer " + bearerToken_;
             headersList = curl_slist_append(headersList, authHeader.c_str());
             curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, headersList);
         }
 
-        // 执行请求
+        // Perform the request
         code = curl_easy_perform(curl_);
 
-        // 清理头部列表
+        // Free the header list
         if (headersList) {
             curl_slist_free_all(headersList);
         }
 
-        // 处理结果
+        // Process the result
         if (code == CURLE_OK) {
             long httpCode = 0;
             curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &httpCode);
             response.statusCode = static_cast<int>(httpCode);
 
-            // 获取 Content-Type
+            // Get Content-Type
             response.contentType = response.getHeader("Content-Type");
 
-            // 获取 Content-Length
+            // Get Content-Length
             auto lenStr = response.getHeader("Content-Length");
             if (!lenStr.empty()) {
                 try {
@@ -411,7 +418,7 @@ public:
                 } catch (...) {}
             }
 
-            // 状态消息
+            // Status message
             response.statusMessage = getStatusMessage(response.statusCode);
         } else {
             response.error = curl_easy_strerror(code);
@@ -421,7 +428,7 @@ public:
         return response;
     }
 
-    // 配置方法
+    // Configuration methods
     void setTimeout(uint32_t timeoutMs) { defaultOptions_.timeoutMs = timeoutMs; }
     void setConnectTimeout(uint32_t timeoutMs) { defaultOptions_.connectTimeoutMs = timeoutMs; }
     void setDefaultHeader(const std::string& name, const std::string& value) {
@@ -438,13 +445,13 @@ public:
     void setVerifyHost(bool verify) { defaultOptions_.verifyHost = verify; }
 
     void enableConnectionPool(bool enable, size_t maxConnections) {
-        // 连接池配置 (在完整实现中会用到)
+        // Connection pool configuration (used in the full implementation)
         (void)enable;
         (void)maxConnections;
     }
 
     void setKeepAlive(bool enable, int idleTimeoutMs) {
-        // Keep-Alive 配置
+        // Keep-Alive configuration
         (void)enable;
         (void)idleTimeoutMs;
     }
@@ -478,11 +485,11 @@ private:
     std::string basicAuthUsername_;
     std::string basicAuthPassword_;
     std::string bearerToken_;
-    std::vector<std::string> allowedHosts_;  // 空 = 全拒（§5.10）；builder 构建期给定
+    std::vector<std::string> allowedHosts_;  // empty = reject all (§5.10); given at builder construction time
 
 public:
-    // 白名单只在构建期给定（§5.10 运行期不可加）；本方法仅
-    // RestTemplateBuilder::build() 可达（friend 面）。
+    // The whitelist is only given at construction time (§5.10: cannot be added at runtime);
+    // this method is reachable only from RestTemplateBuilder::build() (friend surface).
     void applyWhitelist(std::vector<std::string> hosts) {
         allowedHosts_ = std::move(hosts);
     }
@@ -493,7 +500,7 @@ public:
 };
 
 //==============================================================================
-// RestTemplate 公共接口实现
+// RestTemplate public interface implementation
 //==============================================================================
 
 RestTemplate::RestTemplate() : impl_(new Impl()) {}
@@ -516,7 +523,7 @@ RestTemplate& RestTemplate::operator=(RestTemplate&& other) noexcept {
     return *this;
 }
 
-// 同步请求方法
+// Synchronous request methods
 HttpResponse RestTemplate::get(const std::string& url) {
     return impl_->request(HttpMethod::GET, url, nullptr, nullptr);
 }
@@ -610,7 +617,7 @@ HttpResponse RestTemplate::request(HttpMethod method, const std::string& url,
     return impl_->request(method, url, &entity, &options);
 }
 
-// 异步请求方法
+// Asynchronous request methods
 std::future<HttpResponse> RestTemplate::getAsync(const std::string& url) {
     return std::async(std::launch::async, [this, url]() {
         return get(url);
@@ -644,7 +651,7 @@ void RestTemplate::postAsync(const std::string& url, const std::string& body,
     }).detach();
 }
 
-// JSON 便捷方法
+// JSON convenience methods
 HttpResponse RestTemplate::postForJson(const std::string& url,
                                        const std::string& jsonBody) {
     HttpEntity entity;
@@ -661,7 +668,7 @@ HttpResponse RestTemplate::putForJson(const std::string& url,
     return impl_->request(HttpMethod::PUT, url, &entity, nullptr);
 }
 
-// 表单便捷方法
+// Form convenience methods
 HttpResponse RestTemplate::postForForm(
     const std::string& url,
     const std::map<std::string, std::string>& formData) {
@@ -673,7 +680,7 @@ HttpResponse RestTemplate::postForForm(
     return impl_->request(HttpMethod::POST, url, &entity, nullptr);
 }
 
-// 配置方法
+// Configuration methods
 void RestTemplate::setTimeout(uint32_t timeoutMs) {
     impl_->setTimeout(timeoutMs);
 }
@@ -714,7 +721,8 @@ void RestTemplate::setKeepAlive(bool enable, int idleTimeoutMs) {
     impl_->setKeepAlive(enable, idleTimeoutMs);
 }
 
-// 出站目标白名单（§5.10：判定面公开可预检，配置面仅 builder）
+// Outbound destination whitelist (§5.10: the decision surface is public for preflight,
+// the configuration surface is builder-only)
 bool RestTemplate::destinationAllowed(const std::string& url) const {
     return impl_->destinationAllowed(url);
 }
@@ -727,7 +735,7 @@ std::string RestTemplate::hostOf(const std::string& url) {
     return detail::urlHost(url);
 }
 
-// 工具方法
+// Utility methods
 std::string RestTemplate::encodeUrl(const std::string& url) {
     return detail::urlEncode(url);
 }
@@ -752,7 +760,7 @@ std::string RestTemplate::buildQueryString(
 }
 
 //==============================================================================
-// RestTemplateBuilder 实现
+// RestTemplateBuilder implementation
 //==============================================================================
 
 RestTemplateBuilder::RestTemplateBuilder() = default;
@@ -838,10 +846,11 @@ RestTemplateBuilder& RestTemplateBuilder::allowHosts(
 RestTemplate RestTemplateBuilder::build() const {
     RestTemplate client;
 
-    // 白名单先于其余配置（§5.10 SSRF 面：构建期封闭，运行期不可加）
+    // The whitelist comes before all other configuration (§5.10 SSRF surface: sealed
+    // at construction time, cannot be appended at runtime)
     client.applyWhitelist(config_.allowedHosts);
 
-    // 应用配置
+    // Apply configuration
     client.setTimeout(config_.timeoutMs);
 
     for (const auto& [name, value] : config_.defaultHeaders) {

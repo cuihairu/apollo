@@ -1,13 +1,18 @@
-// NativeAdapter 回归（audit P1#5 修复 2026-11-12）。
-// ①NativeConnection::handleRecv 长度头原为 *reinterpret_cast<uint32_t*>
-//   原生序裸读——非对齐/别名 UB，且小端机上与发送侧（SessionHelper::
-//   sendPacket 大端编码）字节序互斥：正常包被判超长直接断连，一个包
-//   都收不到。修复为逐字节大端组装（socketpair 对拍：大端帧必须原样
-//   送达）。
-// ②NativeNetworkManager::processEvents/stop 原无锁迭代 listeners_/
-//   connectors_，与多 IO 线程并发及 createListener/removeListener 等
-//   持锁变更方构成数据竞争——修复为持锁快照、出锁处理（用例注册真实
-//   listener/connector 后 update() 走通快照路径，ASan 树加压）。
+// NativeAdapter regressions (audit P1#5 fix, 2026-11-12).
+// (1) NativeConnection::handleRecv read the length header as a native-endian
+//   *reinterpret_cast<uint32_t*> — misaligned/aliasing UB, and on
+//   little-endian machines byte-order-incompatible with the sender
+//   (SessionHelper::sendPacket encodes big-endian): valid packets were
+//   judged oversized and the connection was dropped, so not a single packet
+//   arrived. Fixed by assembling the header byte-by-byte in big-endian
+//   order (socketpair cross-check: big-endian frames must be delivered
+//   intact).
+// (2) NativeNetworkManager::processEvents/stop used to iterate listeners_/
+//   connectors_ without the lock, racing against multiple IO threads and
+//   locked mutators such as createListener/removeListener — fixed with a
+//   locked snapshot and processing after the lock is released (the test
+//   registers real listener/connector objects so update() exercises the
+//   snapshot path, with an ASan build under load).
 #include "apollo/net/adapters/native_adapter.h"
 
 #include <cstring>
@@ -29,7 +34,7 @@ using apollo::net::adapters::NativeNetworkManager;
 #define TEST_ASSERT(cond, msg) \
     do { if (!(cond)) { std::cerr << "FAIL: " << msg << " (" << __FILE__ << ":" << __LINE__ << ")" << std::endl; return false; } } while (0)
 
-// 按发送侧同款大端 4 字节长度头封装一帧
+// Wrap a frame with the same big-endian 4-byte length header as the sender
 static void appendFrame(std::string& wire, const std::string& payload) {
     const uint32_t n = static_cast<uint32_t>(payload.size());
     wire += static_cast<char>((n >> 24) & 0xFF);
@@ -40,8 +45,9 @@ static void appendFrame(std::string& wire, const std::string& payload) {
 }
 
 #ifndef _WIN32
-// 大端帧对拍：小端裸读把头 00 00 00 05 读成 0x05000000 判超长断连，
-// 修复前本用例收不到任何包且连接被标记关闭
+// Big-endian frame cross-check: a raw little-endian read turns the header
+// 00 00 00 05 into 0x05000000, judged oversized and disconnected; before
+// the fix this test received no packets and the connection was marked closed
 bool test_recv_framing_big_endian() {
     int fds[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
@@ -57,9 +63,11 @@ bool test_recv_framing_big_endian() {
     appendFrame(wire, "abc");
     const ssize_t wireLen = static_cast<ssize_t>(wire.size());
     TEST_ASSERT(::write(fds[1], wire.data(), wire.size()) == wireLen, "write frames");
-    ::close(fds[1]);  // 关写端：缓冲数据照常可读，后续 recv 立即返回不悬挂
+    ::close(fds[1]);  // close the write end: buffered data stays readable,
+                      // later recv returns immediately instead of hanging
 
-    // 对端已关，recv 必有返回；限次重试防意外分片
+    // the peer has closed, so recv must return; bounded retries guard
+    // against unexpected fragmentation
     for (int i = 0; i < 10 && got.size() < 2; ++i) {
         (void)conn->handleRecv();
     }
@@ -70,7 +78,7 @@ bool test_recv_framing_big_endian() {
     return true;
 }
 
-// 超长守卫：声明长度 > 64K 必须断连且不派发
+// Oversize guard: a declared length > 64K must disconnect and dispatch nothing
 bool test_recv_oversize_rejected() {
     int fds[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
@@ -90,41 +98,45 @@ bool test_recv_oversize_rejected() {
 }
 #endif
 
-// audit M4 同型残留：LengthPrefixPacketParser（公共 API 面第二份长度头
-// 解码）同为原生序裸读——大端帧在小端机上读成字节翻转值（5 → 0x05000000
-// 判超长返 -1）。修复为逐字节大端组装 + 减法判据防回绕（与 handleRecv
-// 同款）。
+// audit M4 same-pattern leftover: LengthPrefixPacketParser (a second length
+// header decode on the public API surface) also read native-endian raw — a
+// big-endian frame on a little-endian machine read as the byte-swapped value
+// (5 → 0x05000000, judged oversized, returns -1). Fixed with byte-by-byte
+// big-endian assembly + a subtraction-based guard against wraparound (same
+// as handleRecv).
 bool test_length_prefix_parser_big_endian() {
     using apollo::net::adapters::LengthPrefixPacketParser;
     LengthPrefixPacketParser parser;
 
-    // 大端帧 "hello"（5）：裸读当 0x05000000 超长返 -1
+    // big-endian frame "hello" (5): a raw read sees 0x05000000, oversized, -1
     std::string wire;
     appendFrame(wire, "hello");
     const int32_t r1 = parser.parse(wire.data(), static_cast<uint32_t>(wire.size()));
     TEST_ASSERT(r1 == static_cast<int32_t>(wire.size()), "big-endian frame accepted");
 
-    // 不完整帧（头+1 字节体）：needMore 形态 0
+    // incomplete frame (header + 1 body byte): needMore form, returns 0
     const int32_t r2 = parser.parse(wire.data(), 6);
     TEST_ASSERT(r2 == 0, "partial frame asks for more");
-    // 头都不足：0
+    // not even a full header: 0
     TEST_ASSERT(parser.parse(wire.data(), 3) == 0, "short header asks for more");
 
-    // 超长（65537 > 64K）：返 -1
+    // oversize (65537 > 64K): returns -1
     const unsigned char oversized[8] = {0x00, 0x01, 0x00, 0x01, 'x', 'x', 'x', 'x'};
     TEST_ASSERT(parser.parse(reinterpret_cast<const char*>(oversized),
                              sizeof(oversized)) == -1,
                 "oversize rejected");
 
-    // 两帧连排：首帧消费长度精确
+    // two frames back to back: the first frame's consumed length is exact
     appendFrame(wire, "abc");
     const int32_t r3 = parser.parse(wire.data(), static_cast<uint32_t>(wire.size()));
     TEST_ASSERT(r3 == static_cast<int32_t>(4 + 5), "first frame length exact");
     return true;
 }
 
-// 快照路径：注册 listener/connector 后 update() 持锁快照、出锁轮询，
-// 再 stop() 持锁收线——修复前此路径与 IO 线程/变更接口无锁互踩
+// Snapshot path: after registering a listener/connector, update() takes a
+// locked snapshot and polls outside the lock, then stop() winds down under
+// the lock — before the fix this path trampled the IO threads / mutation
+// entry points with no locking
 bool test_manager_snapshot_update_stop() {
     NativeNetworkManager mgr;
     apollo::net::NetworkConfig cfg;
