@@ -77,6 +77,11 @@ def _cpp_spans(src: str) -> list[tuple[int, int, str]]:
             i = j + 1
             continue
         if c == "'":
+            # C++14 digit separator (60'000): the quote between alnum chars is
+            # not a char-literal opener; skip one char and keep scanning.
+            if i > 0 and i + 1 < n and src[i - 1] in "0123456789ABCDEFabcdef_" and (src[i + 1].isalnum() or src[i + 1] == "_"):
+                i += 1
+                continue
             j = i + 1
             while j < n:
                 if src[j] == "\\":
@@ -162,7 +167,7 @@ def _py_spans(src: str) -> list[tuple[int, int, str]]:
         for tok in tokenize.generate_tokens(io.StringIO(src).readline):
             if tok.type == tokenize.COMMENT:
                 spans.append((off(tok.start), off(tok.end), "comment"))
-    except tokenize.TokenError:
+    except (tokenize.TokenError, IndentationError, TabError, SyntaxError):
         pass
     # Docstrings: authoritative via AST (first string statement of module /
     # class / function). Treated as translatable documentation, not strings.
