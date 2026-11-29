@@ -31,7 +31,7 @@
 ### F2【中】journal 叶子路径槽位元素类型：Lua number vs C++ string
 
 - 探针：同一持久叶子写，Lua `path[2]` = `1`（type **number**），
-  C++ `path[1]` = `"1"`（**string**，vector<string> 载体所限）。
+  C++ `path[1]` = `"1"`（**string**，`vector<string>` 载体所限）。
 - 影响面：数据存储消费方拿到的 journal 工件类型不同；进 JSON/wire 后
   3 与 "3" 是两种载荷。锁定面未断言 path[2] 类型（压力只对账条数/序号/
   属性归属），故两侧 24/24 仍成立。
