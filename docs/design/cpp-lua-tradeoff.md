@@ -26,5 +26,7 @@ C++ 版（modules/script/cpp/property_sync/）对照实现中（同一套 gtest 
 
 ## 结论
 - 语义正确性：Lua 版已验证 ✅（24/24+压力）
-- C++ 版：对照实现+性能量化进行中
-- 决策依据：cpp-sync-verification.md 的逐用例对照+性能数据（产出后更新本文）
+- C++ 版：对照实现+性能量化完成 ✅（24/24 同名移植 + 同轨迹压力两侧
+  逐位收敛 400 对/1073 条；Release -O3 每 tick C++ ~593µs vs Lua ~902µs，
+  快 ~1.6×，未调优镜像口径）
+- 决策依据：cpp-sync-verification.md 的逐用例对照+性能数据（已产出）

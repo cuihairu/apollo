@@ -3380,3 +3380,22 @@ if(MSVC)
     target_compile_options(lua_property_sync_tests PRIVATE /utf-8)
 endif()
 add_test(NAME LuaPropertySyncTests COMMAND lua_property_sync_tests)
+
+# ========== C++ Property Sync Tests (cpp/lua twin suite, 24-case lock) ====
+# C++17 对照实现（modules/script/cpp/property_sync/）的移植套件：用例名、
+# 写序列、tick 时序、错误前缀与 Lua 侧一一对应（语义漂移锁）；含同规格
+# 一致性压力（同一 LCG 写轨迹，两侧状态可交叉对账）。
+add_executable(cpp_property_sync_tests test_cpp_property_sync.cpp)
+target_link_libraries(cpp_property_sync_tests PRIVATE
+    apollo::property_sync
+    GTest::gtest
+    GTest::gtest_main
+)
+if(WIN32)
+    target_link_libraries(cpp_property_sync_tests PRIVATE ws2_32)
+    target_compile_definitions(cpp_property_sync_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+if(MSVC)
+    target_compile_options(cpp_property_sync_tests PRIVATE /utf-8)
+endif()
+add_test(NAME CppPropertySyncTests COMMAND cpp_property_sync_tests)

@@ -29,6 +29,10 @@ if(MSVC)
     target_compile_options(apollo_script PUBLIC /utf-8)
 endif()
 
+# C++ property sync — cross-checked twin of lua/property_sync/ (zero deps,
+# same 24-case semantic lock; see docs/cpp-sync-verification.md).
+add_subdirectory(cpp/property_sync)
+
 # §3.5 构建期预编译工具（与运行期同链 lua——bytecode 格式同源；manifest
 # 独占写面）。内容管线按需调用；构建默认不产出任何缓存目录。
 add_executable(lua_precompile tools/lua_precompile.cpp)

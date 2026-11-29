@@ -14,6 +14,8 @@
 // returns early would leave a dangling capture.
 #include "apollo/script/script_runtime.hpp"
 
+#include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -126,7 +128,18 @@ TEST(LuaPropertySync, StressConsistency100Entities5Observers100Ticks) {
     std::string fault;
     install_sink(rt, &fault);
     ASSERT_TRUE(load_module(rt, &fault)) << fault;
+    const auto t0 = std::chrono::steady_clock::now();
     ASSERT_TRUE(
         run_chunk(rt, "property_sync_stress.lua", "property_sync_stress", &fault))
         << fault;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    // Scope matches the C++ stress timing (setup + 100 ticks + 8-tick drain
+    // + verification); the Lua side additionally includes the chunk parse.
+    std::printf(
+        "lua_property_sync_stress: timing %lld us total (%lld us / tick "
+        "over 108 ticks)\n",
+        static_cast<long long>(us),
+        static_cast<long long>(us / 108));
 }
