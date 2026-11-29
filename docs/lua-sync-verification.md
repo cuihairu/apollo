@@ -4,7 +4,9 @@
 - 待裁决产物：`modules/script/lua/property_sync/property_sync.lua`（纯 Lua，BigWorld 式实体属性同步）
 - 验证载体：`tests/test_lua_property_sync.cpp`（ScriptRuntime 宿主桥，三个 gtest 用例）
 - 用例与压力脚本：`property_sync_tests.lua`（22 例）、`property_sync_stress.lua`（一致性压力）
-- **状态：验证完成，等用户裁决是否采纳为最终方案。**
+- **状态：已裁决（2026-11-29）——C++ 版采纳为热路径实现（见
+  `docs/cpp-sync-verification.md`），本 Lua 版降级为参考实现
+  （semantic reference），24 例语义锁继续生效。**
 
 ## 一、实现范围（派单 6 项清单逐项对账）
 

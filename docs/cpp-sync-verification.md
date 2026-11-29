@@ -4,7 +4,7 @@
 - C++ 实现：`modules/script/cpp/property_sync/`（静态库 `apollo::property_sync`，零 apollo 依赖、纯标准库）
 - Lua 参照：`modules/script/lua/property_sync/property_sync.lua`（24/24 已验证的语义基线）
 - C++ 测试：`tests/test_cpp_property_sync.cpp`（gtest 目标 `cpp_property_sync_tests`，24 例逐例移植 + 同规格压力）
-- **状态：验证完成，等用户裁决是否采纳 C++ 版为热路径实现（Lua 版降级为参考实现）。**
+- **状态：已采纳（2026-11-29 用户裁决：C++ 版为热路径实现，Lua 版降级为参考实现）。**
 
 ## 一、语义对齐方式
 
