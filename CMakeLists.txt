@@ -28,7 +28,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Apollo 专用选项
 option(APOLLO_BUILD_EXAMPLES "Build example applications" OFF)
 option(APOLLO_BUILD_TESTS "Build unit tests" ON)
-option(APOLLO_BUILD_GTESTS "Build GoogleTest-based tests" OFF)
 option(APOLLO_BUILD_APPS "Build modular app entrypoints under apps/" ON)
 option(APOLLO_ENABLE_COVERAGE "Enable code coverage (requires gcov/lcov)" OFF)
 option(APOLLO_ENABLE_DOXYGEN "Generate Doxygen documentation" OFF)
