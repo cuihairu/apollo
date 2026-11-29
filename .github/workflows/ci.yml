@@ -239,7 +239,6 @@ jobs:
           -DVCPKG_TARGET_TRIPLET=x64-linux \
           -DVCPKG_INSTALLED_DIR=${{ github.workspace }}/vcpkg_installed \
           -DAPOLLO_BUILD_TESTS=ON \
-          -DAPOLLO_ENABLE_COVERAGE=ON \
           -DCMAKE_CXX_FLAGS="--coverage -g -O0 -fprofile-update=atomic" \
           -DCMAKE_C_FLAGS="--coverage -g -O0 -fprofile-update=atomic" \
           -G "Ninja"
