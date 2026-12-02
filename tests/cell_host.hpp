@@ -56,6 +56,17 @@ struct CellLinkEgress final : public world_app::IM1Egress {
             register_client->sendIntentAck(request_id, code, message);
         }
     }
+    void sendSquadValidationRequest(std::uint64_t request_id, std::uint64_t party_id,
+                                    std::uint64_t instance_id, std::uint64_t cell_id,
+                                    const std::string& members_csv) override {
+        // 972 upstream (acceptance-reroute batch): rides the registration
+        // connection like the other cell→World returns.
+        if (register_client) {
+            register_client->sendSquadValidationRequest(request_id, party_id,
+                                                        instance_id, cell_id,
+                                                        members_csv);
+        }
+    }
 };
 
 struct CellHost {
@@ -332,6 +343,18 @@ struct CellHost {
                 if (world_app::decodeEnvelopeIntent(payload, intent)) {
                     cell->onIntent(std::move(intent));
                 }
+            });
+        // Squad validation relay intake (acceptance-reroute batch; production
+        // mirror face): 973 closes the launch-pending entry, 976 enters the wire
+        // credential into the admission face (callbacks fire in the pre-tick
+        // pump context = kernel thread, the squad service's single-writer domain).
+        register_client->set_squad_validation_listener(
+            [this](const world_app::SquadValidationReplyRecord& record) {
+                cell->onSquadValidationReply(record);
+            });
+        register_client->set_squad_credential_listener(
+            [this](const world_app::SquadCredentialRecord& record) {
+                cell->onSquadCredential(record);
             });
         register_client->set_world_drain_listener(
             [this](const world_app::CellWorldDrainRequest& request) {

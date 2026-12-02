@@ -389,25 +389,31 @@ void WorldApp::onCellRetire(const std::string& peer, const CellRetireRequest& re
 }
 
 // Squad capacity view (D11 issuer=Base batch-2 bridge, member class): the
-// target instance is known = present in the assignment table; draining = the
-// owning cell self-reports drain_state or World has the retire intent; the cell
-// free-slot figure = the config-side squadSlotsPerCell (the real self-reported
-// capacity arrives with the S03 landing batch).
+// target instance is attributed through its owning cell (instances are
+// cell-local authorities — the World's assignment table never sees squad
+// instance ids, so batch ④'s real-chain e2e exposed the assignment-table
+// lookup as a permanent reject); known = the owning cell is registered,
+// ready and not suspect; draining = the owning cell self-reports drain_state
+// or World has the retire intent; the cell free-slot figure = the
+// config-side squadSlotsPerCell (the real self-reported capacity arrives
+// with the S03 landing batch, which also tightens the attribution gate).
 // Call context = the management pump (registry/assignment pool single writer);
 // table lookups are direct and lock-free.
-bool WorldApp::SquadCapacityBridgeView::instance_known(std::uint64_t instance_id) const {
-    return owner != nullptr && owner->find_space_assignment(instance_id) != nullptr;
+bool WorldApp::SquadCapacityBridgeView::instance_known(std::uint64_t cell_id,
+                                                       std::uint64_t /*instance_id*/) const {
+    if (owner == nullptr) {
+        return false;  // not assembled = not admitted (defensive; owner is always present on normal paths)
+    }
+    const auto* reg = owner->find_cell_registration(cell_id);
+    return reg != nullptr && reg->ready && !reg->suspect;
 }
 
-bool WorldApp::SquadCapacityBridgeView::instance_draining(std::uint64_t instance_id) const {
+bool WorldApp::SquadCapacityBridgeView::instance_draining(std::uint64_t cell_id,
+                                                          std::uint64_t /*instance_id*/) const {
     if (owner == nullptr) {
         return true;  // not assembled = not admitted (defensive; owner is always present on normal paths)
     }
-    const auto* assignment = owner->find_space_assignment(instance_id);
-    if (assignment == nullptr) {
-        return true;
-    }
-    const auto* reg = owner->find_cell_registration(assignment->cell_id);
+    const auto* reg = owner->find_cell_registration(cell_id);
     return reg == nullptr || reg->drain_state != 0 || reg->retire;
 }
 

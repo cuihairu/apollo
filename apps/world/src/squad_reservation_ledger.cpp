@@ -12,11 +12,11 @@ SquadCapacityGrant SquadReservationLedger::request(const SquadCapacityRequest& r
     SquadCapacityGrant reply;
     reply.request_id = req.request_id;
 
-    if (!view_->instance_known(req.instance_id)) {
-        reply.code = 2;  // unknown instance
+    if (!view_->instance_known(req.cell_id, req.instance_id)) {
+        reply.code = 2;  // unknown instance (owning cell unattributable)
         return reply;
     }
-    if (view_->instance_draining(req.instance_id)) {
+    if (view_->instance_draining(req.cell_id, req.instance_id)) {
         reply.code = 3;  // draining
         return reply;
     }

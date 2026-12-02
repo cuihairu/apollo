@@ -124,6 +124,13 @@ CellApp::CellApp(const WorldAppConfig& config)
     // validity (covers the normal acceptance → everyone assembled → startup window).
     squadInstanceService_->enable_admission_credentials(
         "cell:" + std::to_string(config_.worldId), /*ttl_ms=*/300000);
+    if (config_.squadCredentialsViaBase) {
+        // Issuer=Base acceptance reroute (04 §4.3 batch ④): the face stays
+        // enabled (enter admission five gates unchanged) but launch stops
+        // self-issuing — the wire credentials pushed down as 976 enter through
+        // ingest_admission_credential and carry Base's issuer/expiry verbatim.
+        squadInstanceService_->set_wire_issued_credentials(true);
+    }
     // L132 settlement ID simulated epoch domain: the settlement idempotency key
     // folds in the process incarnation (same origin as the 960 registration
     // epoch) and cell identity — the instance number is a bare in-process

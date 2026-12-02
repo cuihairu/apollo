@@ -39,6 +39,7 @@
 // never unfreezes.
 
 #include "apollo/net/link/link_manager.hpp"
+#include "world_app/squad_wire_records.hpp"
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -187,6 +188,9 @@ struct CellWorldDrainReply {
 using DebugEvalListener = std::function<void(const CellDebugEvalRequest&)>;
 using ModuleRolloutListener = std::function<void(const CellModuleRolloutRequest&)>;
 using WorldDrainListener = std::function<void(const CellWorldDrainRequest&)>;
+// Squad validation relay records/listeners (acceptance-reroute batch) come from
+// the network-free squad_wire_records.hpp (included above; shared with the cell
+// kernel intake).
 // Intent-family listener (slice 2, World→cell intent forwarding): the World
 // sends the raw packed payload of a 932 internal_envelope in reverse over the
 // registration connection; the cell host unpacks it and delivers it to the
@@ -295,6 +299,28 @@ public:
     // Intent-family listener (slice 2): the World forwards the raw 932 envelope
     // in reverse over the registration connection.
     virtual void set_intent_listener(IntentPayloadListener fn) { (void)fn; }
+
+    // Squad validation relay faces (04 §4.3 acceptance-reroute batch): the cell
+    // host sends 972 upstream over the registration connection when a launch
+    // accepts under the issuer=Base flag (link not up = best-effort skip — the
+    // launch stays accepted and enter reports CredentialMissing until the wire
+    // credential lands; retry semantics belong to a later batch). World relays
+    // 973/976 back over the same connection; listeners are synchronous
+    // callbacks outside the pump-context lock (same discipline as 962 — must
+    // not re-enter pump/state).
+    virtual void sendSquadValidationRequest(std::uint64_t request_id,
+                                            std::uint64_t party_id,
+                                            std::uint64_t instance_id,
+                                            std::uint64_t cell_id,
+                                            const std::string& members_csv) {
+        (void)request_id;
+        (void)party_id;
+        (void)instance_id;
+        (void)cell_id;
+        (void)members_csv;
+    }
+    virtual void set_squad_validation_listener(SquadValidationListener fn) { (void)fn; }
+    virtual void set_squad_credential_listener(SquadCredentialListener fn) { (void)fn; }
 
     // Management command replies (cell→World, sent in reverse over the
     // registration connection). Link not connected = best-effort surface stays

@@ -88,6 +88,13 @@ public:
     // Single-use consumption (the reuse criterion): call after verify passes and the instance entry succeeds.
     void consume(std::uint64_t credential_id);
 
+    // Wire-issued credential ingest (issuer=Base chain): the credential is stored verbatim
+    // (credential ID / timestamps / issuer are all assigned by the issuing side), and the
+    // player index is maintained the same as self-issue. false = credential id 0 (reserved
+    // sentinel) or already on the books (replay drop surface). Same-thread discipline as
+    // the host service.
+    bool ingest(const AdmissionCredential& credential);
+
     // Rearm (member-exit return window): clear that member's consumed marker for that instance -- re-entering
     // after exit still follows the existing enter admission semantics; replays within the credential's
     // validity window (exit then re-enter without actually leaving) are still rejected.

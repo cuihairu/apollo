@@ -130,6 +130,12 @@ void SquadInstanceService::enable_admission_credentials(std::string issuer,
     admission_credential_face_->set_issuer(std::move(issuer), ttl_ms);
 }
 
+bool SquadInstanceService::ingest_admission_credential(
+    const AdmissionCredential& credential) {
+    return admission_credential_face_ &&
+           admission_credential_face_->ingest(credential);
+}
+
 std::size_t SquadInstanceService::ingest_restored_credentials() {
     if (!credential_store_) return 0;
     std::size_t ingested = 0;
@@ -703,7 +709,11 @@ LaunchResult SquadInstanceService::launch(const LaunchRequest& request) {
     party_to_instance_[binding.party_id] = binding.instance_id;
     ++worlds_[result.world_id].used;
     // D11 admission credential issuance: issued per member at acceptance close-out from the accepted snapshot (expiring, single-use).
-    if (admission_credential_face_) {
+    // Issuer=Base switch-over (acceptance-reroute batch): wire-issued mode skips self-issue
+    // -- the credential comes back from Base over the 976 push-down and enters through
+    // ingest_admission_credential; until it lands, enter reports CredentialMissing (the
+    // asynchronous window between acceptance and eligibility stamping).
+    if (admission_credential_face_ && !wire_issued_credentials_) {
         admission_credential_face_->issue_for(
             binding.party_id, binding.instance_id,
             static_cast<std::uint64_t>(binding.world_id), binding.members);

@@ -25,6 +25,7 @@
 
 #include "world_app/config.hpp"
 #include "world_app/acceptance_queue.hpp"
+#include "world_app/squad_wire_records.hpp"
 #include "world_app/world_types.hpp"
 #include "squad_instance/squad_instance.hpp"
 #include "apollo/game/cell/avatar.hpp"
@@ -92,6 +93,22 @@ public:
     // 929 cell_intent_ack: correlated by request_id (0 = legacy, not used as a key).
     virtual void sendIntentAck(std::uint64_t request_id, std::int32_t code,
                                const std::string& message) = 0;
+
+    // 972 squad validation request upstream (04 §4.3 acceptance-reroute batch;
+    // issuer=Base flag only): the members CSV is the launch roster snapshot in
+    // roster order. Default no-op = the seam predates the reroute batch (hosts
+    // not yet forwarding it keep the self-sign semantics via the service flag).
+    virtual void sendSquadValidationRequest(std::uint64_t request_id,
+                                            std::uint64_t party_id,
+                                            std::uint64_t instance_id,
+                                            std::uint64_t cell_id,
+                                            const std::string& members_csv) {
+        (void)request_id;
+        (void)party_id;
+        (void)instance_id;
+        (void)cell_id;
+        (void)members_csv;
+    }
 
     // Intake observation counters (source for metrics advance; default 0 = no transport face).
     virtual std::uint64_t receivedIntents() const { return 0; }
@@ -271,6 +288,26 @@ public:
     squad_instance::SquadInstanceService* squadInstanceService() noexcept {
         return squadInstanceService_.get();
     }
+    // Squad validation relay intake (04 §4.3 acceptance-reroute batch; the host
+    // wires the registration client's 973/976 listeners here — callbacks fire in
+    // the pre-tick pump context = kernel thread, the same single-writer domain as
+    // the squad service): 973 closes out the launch-pending entry (rejected =
+    // counted, no credentials will arrive for that request), 976 enters the wire
+    // credential into the admission face verbatim. Unknown request id / duplicate
+    // credential id = counted drop.
+    void onSquadValidationReply(const SquadValidationReplyRecord& record);
+    void onSquadCredential(const SquadCredentialRecord& record);
+    // Relay observation counters (atomic read; the e2e asserts arrival through
+    // these + the enter verdicts).
+    std::size_t squad_validations_sent() const {
+        return squadValidationsSent_.load(std::memory_order_acquire);
+    }
+    std::size_t squad_credentials_ingested() const {
+        return squadCredentialsIngested_.load(std::memory_order_acquire);
+    }
+    std::size_t squad_validation_rejections() const {
+        return squadValidationRejections_.load(std::memory_order_acquire);
+    }
     // Settlement recovery periodic redrive call count (wiring observation face,
     // atomic read).
     std::size_t settlementRedriveCalls() const {
@@ -393,6 +430,14 @@ private:
     // (skeleton): default target + first wave of monsters
     static constexpr std::uint64_t kHostGoalMonsters = 3;
     static constexpr std::uint64_t kHostGoalTimeoutTicks = 600;
+    // Squad validation relay state (acceptance-reroute batch; kernel-thread
+    // single writer): 972 correlation ids are cell-monotonic (0 reserved), the
+    // pending table keys request_id -> party_id until the 973 verdict closes it.
+    std::uint64_t nextSquadValidationId_ = 1;
+    std::unordered_map<std::uint64_t, std::uint64_t> pendingSquadValidations_;
+    std::atomic<std::size_t> squadValidationsSent_{0};
+    std::atomic<std::size_t> squadCredentialsIngested_{0};
+    std::atomic<std::size_t> squadValidationRejections_{0};
     apollo::game::world::InstancePtr defaultInstance_;
     std::uint64_t defaultSpaceId_ = 1;
     // space -> scene routing (P1-1 scene-change target resolution)

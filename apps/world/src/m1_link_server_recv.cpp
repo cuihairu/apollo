@@ -197,6 +197,133 @@ void M1LinkServerImpl::handle_squad_capacity_request_frame(
     on_squad_capacity_request_(peer, req);
 }
 
+bool M1LinkServerImpl::relay_squad_frame(const std::string& peer, std::uint16_t msg_id,
+                                         const std::vector<wire::FieldValue>& fields) {
+    auto mgr = manager_.load(std::memory_order_acquire);
+    if (!mgr) {
+        return false;
+    }
+    auto* target = mgr->link(peer);
+    if (target == nullptr || target->state() != link::LinkState::kUp) {
+        return false;
+    }
+    std::vector<std::uint8_t> payload;
+    if (!wire::encode_payload(msg_id, fields, payload)) {
+        return false;
+    }
+    // Dumb relay discipline (same as the Base pipe): kAccepted = handed to the
+    // link; every other outcome is a counted drop with no retry (retry semantics
+    // belong to a later batch).
+    return target->send(msg_id, payload.data(), payload.size(),
+                        link::SendClass::kReliable) == link::SendCode::kAccepted;
+}
+
+void M1LinkServerImpl::sweep_squad_relay(std::uint64_t now_ms) {
+    if (squad_relay_.empty()
+        || now_ms < last_squad_relay_sweep_ms_ + kSquadRelaySweepEveryMs) {
+        return;
+    }
+    last_squad_relay_sweep_ms_ = now_ms;
+    for (auto it = squad_relay_.begin(); it != squad_relay_.end();) {
+        if (now_ms - it->second.created_ms >= kSquadRelayRetentionMs) {
+            it = squad_relay_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void M1LinkServerImpl::handle_squad_validation_request_frame(
+    const std::string& peer, const std::uint8_t* data, std::size_t size) {
+    std::vector<wire::FieldValue> fields;
+    if (!wire::decode_payload(id_of(MsgId::squad_validation_request), data, size, fields)
+        || fields.size() != 5) {
+        ++rejected_;
+        return;
+    }
+    ++relay_validations_in_;
+    // Relay dormant (Base peer unconfigured) = counted drop; the default
+    // single-machine shape never reaches this handler (no cell sends 972 with
+    // the flag off).
+    if (config_.squad_base_peer.empty()) {
+        ++relay_drops_;
+        return;
+    }
+    const auto request_id = static_cast<std::uint64_t>(fields[0].integer);
+    if (request_id == 0) {
+        ++relay_drops_;  // 0 = reserved correlation key
+        return;
+    }
+    // Association record + verbatim relay to the configured Base peer. Capacity-
+    // capped like the gateway peer ledger (after a clear, unknown request ids are
+    // counted drops).
+    if (squad_relay_.size() >= kSquadRelayCap) {
+        squad_relay_.clear();
+    }
+    squad_relay_[request_id] = SquadRelayEntry{peer, pump_now_ms_};
+    if (!relay_squad_frame(config_.squad_base_peer,
+                           id_of(MsgId::squad_validation_request), fields)) {
+        ++relay_drops_;  // Base peer unknown / link not up (association kept; a
+                         // re-issued id overwrites the entry)
+    }
+}
+
+void M1LinkServerImpl::handle_squad_validation_reply_frame(
+    const std::string& peer, const std::uint8_t* data, std::size_t size) {
+    std::vector<wire::FieldValue> fields;
+    if (!wire::decode_payload(id_of(MsgId::squad_validation_reply), data, size, fields)
+        || fields.size() != 5) {
+        ++rejected_;
+        return;
+    }
+    // Only the configured Base peer may supply verdicts (forged-sender drop face);
+    // unknown/replayed request association = counted drop. Intake counts
+    // accepted frames only (forged senders never pollute the observation face).
+    if (config_.squad_base_peer.empty() || peer != config_.squad_base_peer) {
+        ++relay_drops_;
+        return;
+    }
+    ++relay_replies_in_;
+    const auto request_id = static_cast<std::uint64_t>(fields[0].integer);
+    const auto it = squad_relay_.find(request_id);
+    if (it == squad_relay_.end()) {
+        ++relay_drops_;
+        return;
+    }
+    if (!relay_squad_frame(it->second.peer, id_of(MsgId::squad_validation_reply),
+                           fields)) {
+        ++relay_drops_;
+    }
+}
+
+void M1LinkServerImpl::handle_squad_credential_frame(
+    const std::string& peer, const std::uint8_t* data, std::size_t size) {
+    std::vector<wire::FieldValue> fields;
+    if (!wire::decode_payload(id_of(MsgId::squad_credential_bundle), data, size, fields)
+        || fields.size() != 11) {
+        ++rejected_;
+        return;
+    }
+    // Same sender gate + association route as the 973 face (one frame per
+    // member, all keyed by the same request_id). Intake counts accepted
+    // frames only (forged senders never pollute the observation face).
+    if (config_.squad_base_peer.empty() || peer != config_.squad_base_peer) {
+        ++relay_drops_;
+        return;
+    }
+    ++relay_credentials_in_;
+    const auto request_id = static_cast<std::uint64_t>(fields[0].integer);
+    const auto it = squad_relay_.find(request_id);
+    if (it == squad_relay_.end()) {
+        ++relay_drops_;
+        return;
+    }
+    if (!relay_squad_frame(it->second.peer, id_of(MsgId::squad_credential_bundle),
+                           fields)) {
+        ++relay_drops_;
+    }
+}
+
 void M1LinkServerImpl::handle_cell_eval_result_frame(const std::string& peer, const std::uint8_t* data,
                                    std::size_t size) {
     std::vector<wire::FieldValue> fields;

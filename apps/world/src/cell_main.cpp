@@ -140,6 +140,17 @@ struct CellLinkEgress final : public IM1Egress {
     std::uint64_t rejectedFrames() const override {
         return link ? link->rejectedFrames() : 0;
     }
+    void sendSquadValidationRequest(std::uint64_t request_id, std::uint64_t party_id,
+                                    std::uint64_t instance_id, std::uint64_t cell_id,
+                                    const std::string& members_csv) override {
+        // 972 upstream (acceptance-reroute batch): rides the registration
+        // connection like the other cell→World returns.
+        if (register_client) {
+            register_client->sendSquadValidationRequest(request_id, party_id,
+                                                        instance_id, cell_id,
+                                                        members_csv);
+        }
+    }
 };
 
 // Extract WorldAppConfig from argv (the executor only takes cell-related fields;
@@ -242,6 +253,13 @@ WorldAppConfig load_cell_config(int argc, char* argv[], const char* prog) {
         } else if (arg == "--m1-authority-epoch" && i + 1 < argc) {
             config.m1AuthorityEpoch =
                 std::strtoull(argv[++i], nullptr, 10);
+        } else if (arg == "--squad-credentials-via-base") {
+            // Issuer=Base acceptance reroute (04 §4.3 batch ④): launch stops
+            // self-signing admission credentials; the roster snapshot goes
+            // upstream as 972 and enter consumes the wire credentials pushed
+            // down as 976 (requires the registration dial + World relay target
+            // configured on the World side).
+            config.squadCredentialsViaBase = true;
         } else if (arg == "--role" || arg.rfind("--role=", 0) == 0) {
             // The executor only accepts cell: the cellServer standalone entry
             // defaults to cell. Value validation is done explicitly here (previously
@@ -284,6 +302,7 @@ WorldAppConfig load_cell_config(int argc, char* argv[], const char* prog) {
                       << "  --dashboard-host <h>        Dashboard listen host (default: 127.0.0.1)\n"
                       << "  --dashboard-port <p>        Dashboard HTTP port, 0 = off (default: 0)\n"
                       << "  --dashboard-token <t>       Dashboard Bearer token (default: off)\n"
+                      << "  --squad-credentials-via-base  Squad admission credentials issued by Base over the wire (default: off)\n"
                       << "  --help, -h                 Show this help\n";
             std::exit(0);
         } else if (is_fleet_arg(arg)) {
@@ -853,6 +872,18 @@ int run_cell_entry_body(int argc, char* argv[],
                                  // best-effort surface (World already counts the rejection)
                     }
                     cell.onIntent(std::move(intent));
+                });
+            // Squad validation relay intake (acceptance-reroute batch): 973
+            // closes the launch-pending entry, 976 enters the wire credential
+            // into the admission face (callbacks fire in the pre-tick pump
+            // context = kernel thread, the squad service's single-writer domain).
+            register_client->set_squad_validation_listener(
+                [&cell](const SquadValidationReplyRecord& record) {
+                    cell.onSquadValidationReply(record);
+                });
+            register_client->set_squad_credential_listener(
+                [&cell](const SquadCredentialRecord& record) {
+                    cell.onSquadCredential(record);
                 });
         };
 

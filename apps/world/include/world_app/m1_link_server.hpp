@@ -46,6 +46,11 @@ struct M1LinkConfig {
     // simulated replacement within one process (e2e) explicitly injects a
     // different epoch here.
     std::uint64_t authority_epoch = 0;
+    // Squad validation relay target (04 §4.3 acceptance-reroute batch): the Base
+    // squad peer's dial-in self-name. 972 from cells relays to this peer;
+    // 973/976 from this peer route back to the requesting cell by request_id.
+    // Empty = relay face dormant (972 intake counted and dropped).
+    std::string squad_base_peer;
 };
 
 // Script debug eval request (contract 944, scripting-lua §7.1 attach
@@ -450,6 +455,14 @@ public:
     // dispatcher/link contract).
     virtual std::uint64_t receivedIntents() const { return 0; }
     virtual std::uint64_t rejectedFrames() const { return 0; }
+
+    // Squad relay intake observation (04 §4.3 acceptance-reroute batch):
+    // accepted frames per direction and counted drops (relay dormant / unknown
+    // request association / non-configured sender / capacity clear).
+    virtual std::uint64_t squadRelayValidationsIn() const { return 0; }
+    virtual std::uint64_t squadRelayRepliesIn() const { return 0; }
+    virtual std::uint64_t squadRelayCredentialsIn() const { return 0; }
+    virtual std::uint64_t squadRelayDrops() const { return 0; }
 
     // Per-link snapshot (DASH-1 dashboard read-only query face): the real
     // implementation proxies LinkManager; empty implementations (Null/Windows)

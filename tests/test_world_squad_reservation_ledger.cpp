@@ -30,12 +30,15 @@ int g_failures = 0;
     } while (0)
 
 // Programmable capacity view: test source of truth (instance known/draining/free injected per case).
+// The fake stays instance-keyed (the ledger paths under test are ruling
+// order + accounting, not attribution; the production bridge adjudicates
+// known/draining through the owning cell).
 struct FakeCapacityView final : SquadCapacityView {
     std::vector<std::uint64_t> known;
     std::vector<std::uint64_t> draining;
     std::vector<std::pair<std::uint64_t, std::int32_t>> free;  // cell -> free slots
 
-    bool instance_known(std::uint64_t instance_id) const override {
+    bool instance_known(std::uint64_t /*cell_id*/, std::uint64_t instance_id) const override {
         for (const auto id : known) {
             if (id == instance_id) {
                 return true;
@@ -43,7 +46,7 @@ struct FakeCapacityView final : SquadCapacityView {
         }
         return false;
     }
-    bool instance_draining(std::uint64_t instance_id) const override {
+    bool instance_draining(std::uint64_t /*cell_id*/, std::uint64_t instance_id) const override {
         for (const auto id : draining) {
             if (id == instance_id) {
                 return true;

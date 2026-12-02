@@ -95,6 +95,14 @@ void AdmissionCredentialFace::consume(std::uint64_t credential_id) {
     if (it != credentials_.end()) it->second.consumed = true;
 }
 
+bool AdmissionCredentialFace::ingest(const AdmissionCredential& credential) {
+    if (credential.credential_id == 0) return false;  // 0 = no-credential sentinel, never issued
+    if (credentials_.count(credential.credential_id) != 0) return false;  // replay drop
+    player_credential_ids_[credential.player_id].push_back(credential.credential_id);
+    credentials_.emplace(credential.credential_id, credential);
+    return true;
+}
+
 void AdmissionCredentialFace::rearm(std::uint64_t player_id, std::uint64_t instance_id) {
     for (const auto credential_id : player_credential_ids_[player_id]) {
         const auto it = credentials_.find(credential_id);

@@ -145,10 +145,12 @@ void M1LinkServerImpl::stop() {
 }
 
 void M1LinkServerImpl::pump(std::uint64_t now_ms) {
+    pump_now_ms_ = now_ms;  // intake instant for handlers fired by mgr->pump (same thread)
     auto mgr = manager_.load(std::memory_order_acquire);
     if (mgr) {
         mgr->pump(now_ms);
     }
+    sweep_squad_relay(now_ms);
 }
 
 void M1LinkServerImpl::on_peer_down(std::function<void(const std::string& peer)> fn) {
@@ -176,6 +178,22 @@ std::uint64_t M1LinkServerImpl::receivedIntents() const {
 
 std::uint64_t M1LinkServerImpl::rejectedFrames() const {
     return rejected_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t M1LinkServerImpl::squadRelayValidationsIn() const {
+    return relay_validations_in_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t M1LinkServerImpl::squadRelayRepliesIn() const {
+    return relay_replies_in_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t M1LinkServerImpl::squadRelayCredentialsIn() const {
+    return relay_credentials_in_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t M1LinkServerImpl::squadRelayDrops() const {
+    return relay_drops_.load(std::memory_order_relaxed);
 }
 
 link::InterServerLink* M1LinkServerImpl::gateway_link() {
@@ -296,6 +314,25 @@ void M1LinkServerImpl::install_dispatching(link::InterServerLink& link) {
         id_of(MsgId::squad_capacity_request),
         [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
             handle_squad_capacity_request_frame(link.peer_name(), data, size);
+        });
+    // 972/973/976 squad validation relay (04 §4.3 acceptance-reroute batch):
+    // cells dial in with 972 (association recorded, relayed to the configured
+    // Base peer); the Base squad peer dials in with 973/976 (routed back to the
+    // requesting cell by request_id). Relay-only: no adjudication on this face.
+    dispatcher.set_handler(
+        id_of(MsgId::squad_validation_request),
+        [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
+            handle_squad_validation_request_frame(link.peer_name(), data, size);
+        });
+    dispatcher.set_handler(
+        id_of(MsgId::squad_validation_reply),
+        [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
+            handle_squad_validation_reply_frame(link.peer_name(), data, size);
+        });
+    dispatcher.set_handler(
+        id_of(MsgId::squad_credential_bundle),
+        [&link, this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
+            handle_squad_credential_frame(link.peer_name(), data, size);
         });
     // 945/953/957 cell execution-side acks (slice 2 World->cell command forwarding):
     // the cell host sends back over its registered connection; World admits them here,

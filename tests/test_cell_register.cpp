@@ -3691,6 +3691,60 @@ bool test_journal_dynamic_space_across_restart() {
 
 } // namespace
 
+// ---------- production client: squad validation wire face (acceptance reroute batch) ----------
+// 972 upstream emission on the registration connection — the World relay
+// intake counter is the wire evidence; request_id 0 = silent skip (no
+// counter move, 0 reserved). 973/976 listener dispatch rides the real
+// relay wire (world squad relay test) and the flag-on full chain (squad
+// wire e2e) — not duplicated here.
+bool test_production_client_squad_validation_send() {
+    std::cout << "Running: test_production_client_squad_validation_send..."
+              << std::endl;
+    WorldEnd server;
+    server.config.squadValidationBasePeer = "base-squad-1";  // relay on (no Base dialed in)
+    TEST_ASSERT(server.start(118), "world started");
+    auto* m1 = &server.world->m1Link();
+
+    world_app::CellRegisterConfig cfg;
+    cfg.world_host = "127.0.0.1";
+    cfg.world_port = server.world->m1Link().listenPort();
+    cfg.cell_id = 41;
+    cfg.advertise_host = "127.0.0.1";
+    cfg.advertise_port = 8810;
+    cfg.start_epoch = 9;
+    cfg.route_json = kRouteJson;
+    cfg.heartbeat_ms = 40;
+    auto client = world_app::makeCellRegisterClient(cfg);
+    TEST_ASSERT(client->start(), "client started");
+    TEST_ASSERT(wait_until([&] {
+                    client->pump(now_ms());
+                    return client->state().replies >= 1;
+                }, 5000),
+                "first registration");
+
+    // Guard: request_id 0 reserved = silent skip, no counter move.
+    const auto before = m1->squadRelayValidationsIn();
+    client->sendSquadValidationRequest(0, 5, 9, 41, "100,101");
+    client->pump(now_ms());
+    TEST_ASSERT(m1->squadRelayValidationsIn() == before, "id 0 skipped silently");
+
+    // Real emission: 972 reaches the World relay intake; with no Base peer
+    // online the forward miss is a counted drop (dumb pipe, no retry).
+    client->sendSquadValidationRequest(1, 5, 9, 41, "100,101");
+    TEST_ASSERT(wait_until([&] {
+                    client->pump(now_ms());
+                    return m1->squadRelayValidationsIn() == before + 1;
+                }, 5000),
+                "972 reached the relay intake");
+    TEST_ASSERT(wait_until([&] { return m1->squadRelayDrops() >= 1; }, 5000),
+                "forward miss counted as drop");
+
+    client->stop();
+    server.stop();
+    std::cout << "  PASSED" << std::endl;
+    return true;
+}
+
 int main() {
 #if defined(_WIN32)
     std::cout << "SKIP: cell register e2e requires POSIX TCP\n";
@@ -3729,7 +3783,8 @@ int main() {
                     && test_cell_space_report_adjudication()
                     && test_production_client_space_report()
                     && test_world_restart_e2e_and_negative_cases()
-                    && test_cell_link_down_marks_suspect();
+                    && test_cell_link_down_marks_suspect()
+                    && test_production_client_squad_validation_send();
     if (!ok || g_failures != 0) {
         std::cout << "CELL REGISTER TESTS FAILED (" << g_failures << ")" << std::endl;
         return 1;

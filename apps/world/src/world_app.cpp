@@ -136,7 +136,7 @@ void WorldApp::start() {
     // after the pump starts)
     m1Link_ = makeM1LinkServer(
         M1LinkConfig{config_.host, config_.m1Port, config_.m1RouteJson,
-                     config_.m1AuthorityEpoch},
+                     config_.m1AuthorityEpoch, config_.squadValidationBasePeer},
         [this](IntentEnvelope /*intent*/) {
             // A held reply for successful forwarding comes back from the
             // registered cell; on failure / no cell, the raw callback replies

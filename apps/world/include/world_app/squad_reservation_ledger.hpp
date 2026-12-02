@@ -47,10 +47,18 @@ struct SquadCapacityRequest {
 class SquadCapacityView {
 public:
     virtual ~SquadCapacityView() = default;
-    // Whether the target instance is known (unknown → code 2).
-    virtual bool instance_known(std::uint64_t instance_id) const = 0;
-    // Whether the target instance is draining (→ code 3).
-    virtual bool instance_draining(std::uint64_t instance_id) const = 0;
+    // Whether the target instance is known (unknown → code 2). cell_id =
+    // the 974's owning-cell claim: instances are cell-local authorities
+    // (04 §4.3 roster authority stays cell-side — the World's assignment
+    // table never sees squad instance ids), so production adjudicates
+    // attribution through the owning cell; S03 self-reporting tightens
+    // this gate with real per-cell books.
+    virtual bool instance_known(std::uint64_t cell_id,
+                                std::uint64_t instance_id) const = 0;
+    // Whether the target instance is draining (→ code 3): judged via the
+    // owning cell's drain/retire state, same attribution as above.
+    virtual bool instance_draining(std::uint64_t cell_id,
+                                   std::uint64_t instance_id) const = 0;
     // The target cell's currently assignable free slots (raw value without the
     // ledger hold; an insufficient difference → code 1).
     virtual std::int32_t free_slots(std::uint64_t cell_id) const = 0;

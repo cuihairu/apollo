@@ -2799,6 +2799,129 @@ bool test_squad_settlement_cancelled_partial_surface() {
     return true;
 }
 
+// Wire credential intake (acceptance-reroute batch): ingest stores the wire
+// credential verbatim (id 0 / duplicate id = refusal); the admission gates
+// judge an ingested credential exactly like a self-issued one — single-use
+// consume semantics included. Expiry source becomes the wire's expires_at
+// field (0 = no limit), not the issuer ttl.
+bool test_admission_face_wire_ingest() {
+    using squad_instance::AdmissionCredentialFace;
+    using squad_instance::AdmissionReject;
+    using squad_instance::AdmissionCredential;
+    using squad_instance::roster_hash_of;
+    AdmissionCredentialFace face;
+    face.set_issuer("cell:7", 0);  // issuer face stays configured but unused
+
+    AdmissionCredential credential;
+    credential.credential_id = 11;
+    credential.player_id = 100;
+    credential.squad_id = 1;
+    credential.target_instance = 9001;
+    credential.target_cell = 7;
+    credential.roster_hash = roster_hash_of({100, 101});
+    credential.issued_at = 1000;
+    credential.expires_at = 0;
+    credential.issuer = "base:1";
+    TEST_ASSERT(face.ingest(credential), "wire credential ingested");
+    TEST_ASSERT(face.size() == 1, "ingest grows table");
+    TEST_ASSERT(!face.ingest(credential), "duplicate id refused");
+    {
+        AdmissionCredential zero = credential;
+        zero.credential_id = 0;
+        TEST_ASSERT(!face.ingest(zero), "id 0 refused");
+    }
+    TEST_ASSERT(face.size() == 1, "refusals leave table untouched");
+
+    const auto roster = std::vector<std::uint64_t>{100, 101};
+    const auto [ok, matched] = face.verify(1, 9001, 100, roster);
+    TEST_ASSERT(ok == AdmissionReject::Ok && matched == 11,
+                "ingested credential verifies");
+    face.consume(matched);
+    const auto [dup, dup_id] = face.verify(1, 9001, 100, roster);
+    TEST_ASSERT(dup == AdmissionReject::AlreadyConsumed && dup_id == 11,
+                "ingested credential single-use like issued");
+
+    // Wire expiry: the expires_at field gates entry under an injected clock;
+    // expiry does not spend the single-use right (still Expired afterwards).
+    AdmissionCredentialFace timed;
+    timed.set_issuer("cell:7", 0);
+    std::uint64_t now = 1000;
+    timed.set_clock([&now] { return now; });
+    AdmissionCredential shortlived = credential;
+    shortlived.credential_id = 12;
+    shortlived.expires_at = 1500;
+    TEST_ASSERT(timed.ingest(shortlived), "short-lived credential ingested");
+    const auto [fresh, _] = timed.verify(1, 9001, 100, roster);
+    TEST_ASSERT(fresh == AdmissionReject::Ok, "before the wire deadline accepted");
+    now = 2000;
+    const auto [expired, expired_id] = timed.verify(1, 9001, 100, roster);
+    TEST_ASSERT(expired == AdmissionReject::Expired && expired_id == 12,
+                "wire expires_at gates entry");
+    const auto [still, _2] = timed.verify(1, 9001, 100, roster);
+    TEST_ASSERT(still == AdmissionReject::Expired, "expired stays expired");
+    return true;
+}
+
+// Wire-issued service mode (acceptance-reroute batch): launch under the
+// wire-issued switch issues nothing locally; entry stays CredentialMissing
+// until the wire credential lands; the ingested credential then enters and
+// consumes exactly like a self-issued one.
+bool test_admission_service_wire_issued_mode() {
+    using squad_instance::AdmissionCredential;
+    using squad_instance::roster_hash_of;
+    PartyManager parties;
+    World world;
+    make_party(parties, 1);
+    SquadInstanceService service(parties, &world, 1);
+    service.register_world(1, 4);
+    service.enable_admission_credentials("cell:1", 0);
+    service.set_wire_issued_credentials(true);
+
+    const auto launch = service.launch(basic_request(1));
+    TEST_ASSERT(launch.error == LaunchError::Ok, "launched under wire mode");
+    TEST_ASSERT(launch.instance_id != 0, "instance bound at acceptance");
+    TEST_ASSERT(service.admission_face()->size() == 0,
+                "wire mode issues nothing at acceptance");
+    TEST_ASSERT(service.enter(1, kLeader) ==
+                    SquadInstanceService::EnterError::CredentialMissing,
+                "entry before the wire credential is missing-credential");
+
+    const auto roster = std::vector<std::uint64_t>{kLeader, kMemberB, kMemberC};
+    const auto hash = roster_hash_of(roster);
+    const auto wire_credential = [&](std::uint64_t id, std::uint64_t player) {
+        AdmissionCredential credential;
+        credential.credential_id = id;
+        credential.player_id = player;
+        credential.squad_id = 1;
+        credential.target_instance = launch.instance_id;
+        credential.roster_hash = hash;
+        credential.issued_at = 1000;
+        credential.issuer = "base:1";
+        return credential;
+    };
+    // Base-assigned ids/timestamps land verbatim; the cell never mints its
+    // own credentials in this mode.
+    TEST_ASSERT(service.admission_face()->ingest(wire_credential(1, kLeader)),
+                "leader credential ingested");
+    TEST_ASSERT(service.enter(1, kLeader) == SquadInstanceService::EnterError::Ok,
+                "leader enters under wire credential");
+    TEST_ASSERT(service.enter(1, kLeader) ==
+                    SquadInstanceService::EnterError::CredentialConsumed,
+                "wire credential single-use on entry");
+    TEST_ASSERT(service.admission_face()->ingest(wire_credential(2, kMemberB)),
+                "member B credential ingested");
+    TEST_ASSERT(service.admission_face()->ingest(wire_credential(3, kMemberC)),
+                "member C credential ingested");
+    TEST_ASSERT(service.enter(1, kMemberB) == SquadInstanceService::EnterError::Ok,
+                "member B enters under wire credential");
+    TEST_ASSERT(service.enter(1, kMemberC) == SquadInstanceService::EnterError::Ok,
+                "member C enters under wire credential");
+    TEST_ASSERT(service.start_gameplay(1, kLeader) ==
+                    SquadInstanceService::EnterError::Ok,
+                "all entered, gameplay starts");
+    return true;
+}
+
 
 } // namespace
 
@@ -2880,6 +3003,8 @@ int main() {
         {"admission_service_leave_rearms_reentry", test_admission_service_leave_rearms_reentry},
         {"admission_service_default_off", test_admission_service_default_off},
         {"admission_service_drop_on_release", test_admission_service_drop_on_release},
+        {"admission_face_wire_ingest", test_admission_face_wire_ingest},
+        {"admission_service_wire_issued_mode", test_admission_service_wire_issued_mode},
     };
 
     int passed = 0;

@@ -1,5 +1,7 @@
 #include "database/client.hpp"
 #include "login/m1_service_register_client.hpp"
+#include "base/squad_validation_service.hpp"
+#include "base/world_squad_client.hpp"
 #include "player_store/player_store.hpp"
 #include "apollo/game/session/fleet_recovery.hpp"
 #include "apollo/net/discovery/udp_transport.hpp"
@@ -60,6 +62,11 @@ int main(int argc, char** argv) {
         std::string serviceRegisterHost = "127.0.0.1";
         std::uint16_t serviceRegisterPort = 0;
         std::uint64_t serviceLogicalId = 0;
+        // Squad acceptance reroute (batch ④, 04 §4.3): dial the World M1
+        // management face as the squad validation Base; port 0 = off.
+        std::string squadLinkHost = "127.0.0.1";
+        std::uint16_t squadLinkPort = 0;
+        std::uint64_t squadBaseId = 0;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--help" || arg == "-h") {
@@ -68,7 +75,8 @@ int main(int argc, char** argv) {
                              "[--report-host IP] [--report-port N] [--report-component-id N] "
                              "[--report-zone-id N] [--report-interval-ms N] "
                              "[--service-register-host IP] [--service-register-port N] "
-                             "[--service-logical-id N]\n";
+                             "[--service-logical-id N] "
+                             "[--squad-link-host IP] [--squad-link-port N] [--squad-base-id N]\n";
                 return 0;
             }
             if (i + 1 == argc) throw std::runtime_error("missing option value");
@@ -88,12 +96,17 @@ int main(int argc, char** argv) {
             else if (arg == "--service-register-host") serviceRegisterHost = value;
             else if (arg == "--service-register-port") serviceRegisterPort = port(value, true);
             else if (arg == "--service-logical-id") serviceLogicalId = positive(value, "service logical id");
+            else if (arg == "--squad-link-host") squadLinkHost = value;
+            else if (arg == "--squad-link-port") squadLinkPort = port(value, true);
+            else if (arg == "--squad-base-id") squadBaseId = positive(value, "squad base id");
             else throw std::runtime_error("unknown option: " + arg);
         }
         if (reportPort != 0 && reportComponent == 0)
             throw std::runtime_error("--report-component-id required when fleet reporting enabled");
         if (serviceRegisterPort != 0 && serviceLogicalId == 0)
             throw std::runtime_error("--service-logical-id required when service register enabled");
+        if (squadLinkPort != 0 && squadBaseId == 0)
+            throw std::runtime_error("--squad-base-id required when squad link enabled");
         apollo::core::log::LogManagerConfig logging;
         logging.processIdentity = config.m1SelfName;
         apollo::core::log::global_log_manager().initialize(logging);
@@ -131,6 +144,37 @@ int main(int argc, char** argv) {
                           << std::endl;
             }
         }
+
+        // Squad acceptance reroute (batch ④): the eligibility stamp + 976
+        // issuance face above the dumb-pipe link. Assembly failure degrades
+        // to a warning (Windows stub / invalid route table), the pump rides
+        // the main loop's 20ms beat — the same convention as the register
+        // dial above. The view holds the store by reference; `base` outlives
+        // both.
+        base::PlayerStoreEligibilityView squadView{base};
+        std::unique_ptr<base::WorldSquadClient> squadLink;
+        std::unique_ptr<base::SquadValidationService> squadValidation;
+        if (squadLinkPort != 0) {
+            base::WorldSquadClientConfig squadConfig;
+            squadConfig.world_host = squadLinkHost;
+            squadConfig.world_port = squadLinkPort;
+            squadConfig.base_id = squadBaseId;
+            squadConfig.route_json = config.m1RouteJson;
+            squadLink = base::makeWorldSquadClient(std::move(squadConfig));
+            if (squadLink->start()) {
+                base::SquadValidationServiceConfig svcConfig;
+                svcConfig.base_id = squadBaseId;
+                squadValidation = std::make_unique<base::SquadValidationService>(
+                    *squadLink, squadView, svcConfig);
+                std::cout << "base squad link: dialing world " << squadLinkHost
+                          << ":" << squadLinkPort << " as base-squad-"
+                          << squadBaseId << std::endl;
+            } else {
+                squadLink.reset();
+                std::cerr << "base squad link degraded: config or route table invalid"
+                          << std::endl;
+            }
+        }
         const auto steady_now_ms = [] {
             return static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -161,6 +205,7 @@ int main(int argc, char** argv) {
         while (run) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             if (serviceRegister) serviceRegister->pump(steady_now_ms());
+            if (squadLink) squadLink->pump(steady_now_ms());
             if (reporter && reportIntervalMs != 0) {
                 const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::steady_clock::now() - lastReport)
@@ -174,6 +219,11 @@ int main(int argc, char** argv) {
         }
         reporter.reset();
         reportTransport.close();
+        squadValidation.reset();
+        if (squadLink) {
+            squadLink->stop();
+            squadLink.reset();
+        }
         if (serviceRegister) {
             serviceRegister->stop();
             serviceRegister.reset();

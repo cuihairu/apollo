@@ -51,6 +51,9 @@ constexpr std::uint16_t kRolloutReplyId = id_of(MsgId::module_rollout_reply);
 constexpr std::uint16_t kDrainReplyId = id_of(MsgId::world_drain_reply);
 constexpr std::uint16_t kIntentAckId = id_of(MsgId::cell_intent_ack);
 constexpr std::uint16_t kClientDeliverId = id_of(MsgId::client_deliver);
+constexpr std::uint16_t kSquadValidationRequestId = id_of(MsgId::squad_validation_request);
+constexpr std::uint16_t kSquadValidationReplyId = id_of(MsgId::squad_validation_reply);
+constexpr std::uint16_t kSquadCredentialBundleId = id_of(MsgId::squad_credential_bundle);
 
 class CellRegisterClientImpl final : public CellRegisterClient {
 public:
@@ -137,6 +140,20 @@ public:
             kInternalEnvelopeId,
             [this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
                 handle_intent_payload(data, size);
+            });
+        // Squad validation relay (acceptance-reroute batch): World relays the
+        // Base's 973 verdict and per-member 976 credential frames back over the
+        // registration connection; both fire the host listeners (973 acceptance
+        // correlates the launch-pending entry; 976 enters the credential table).
+        dispatcher.set_handler(
+            kSquadValidationReplyId,
+            [this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
+                handle_squad_validation_reply(data, size);
+            });
+        dispatcher.set_handler(
+            kSquadCredentialBundleId,
+            [this](std::uint16_t, const std::uint8_t* data, std::size_t size) {
+                handle_squad_credential(data, size);
             });
         up_seen_ = false;
         down_since_ms_ = 0;
@@ -243,6 +260,42 @@ public:
     void set_intent_listener(IntentPayloadListener fn) override {
         std::lock_guard<std::mutex> lock(state_mutex_);
         intent_listener_ = std::move(fn);
+    }
+
+    void set_squad_validation_listener(SquadValidationListener fn) override {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        squad_validation_listener_ = std::move(fn);
+    }
+
+    void set_squad_credential_listener(SquadCredentialListener fn) override {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        squad_credential_listener_ = std::move(fn);
+    }
+
+    void sendSquadValidationRequest(std::uint64_t request_id, std::uint64_t party_id,
+                                    std::uint64_t instance_id, std::uint64_t cell_id,
+                                    const std::string& members_csv) override {
+        // 972 upstream (acceptance-reroute batch): sent Reliable over the
+        // registration connection; link not up / refused send = best-effort skip
+        // (the launch stays accepted; enter reports CredentialMissing until the
+        // wire credential lands — retry semantics belong to a later batch).
+        auto* l = manager_ ? manager_->link("world") : nullptr;
+        if (l == nullptr || request_id == 0
+            || l->state() != link::LinkState::kUp) {
+            return;
+        }
+        std::vector<wire::FieldValue> f(5);
+        f[0].integer = static_cast<std::int64_t>(request_id);
+        f[1].integer = static_cast<std::int64_t>(party_id);
+        f[2].integer = static_cast<std::int64_t>(instance_id);
+        f[3].integer = static_cast<std::int64_t>(cell_id);
+        f[4].text = members_csv;
+        std::vector<std::uint8_t> payload;
+        if (!wire::encode_payload(kSquadValidationRequestId, f, payload)) {
+            return;
+        }
+        (void)l->send(kSquadValidationRequestId, payload.data(), payload.size(),
+                      link::SendClass::kReliable);
     }
 
     void set_link_freeze_listener(LinkFreezeListener fn) override {
@@ -497,6 +550,62 @@ private:
         }
     }
 
+    void handle_squad_validation_reply(const std::uint8_t* data, std::size_t size) {
+        // 973 eligibility verdict (acceptance-reroute batch): fields mirror
+        // contract 973 verbatim; truncated frames / no listener = dropped on the
+        // best-effort surface. Callback outside the lock (same discipline as 962).
+        std::vector<wire::FieldValue> fields;
+        if (!wire::decode_payload(kSquadValidationReplyId, data, size, fields)
+            || fields.size() != 5) {
+            return;
+        }
+        SquadValidationReplyRecord rec;
+        rec.request_id = static_cast<std::uint64_t>(fields[0].integer);
+        rec.accepted = fields[1].integer != 0;
+        rec.roster_hash = fields[2].text;
+        rec.failed_members = fields[3].text;
+        rec.code = static_cast<std::int32_t>(fields[4].integer);
+        SquadValidationListener fn;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            fn = squad_validation_listener_;
+        }
+        if (fn) {
+            fn(rec);
+        }
+    }
+
+    void handle_squad_credential(const std::uint8_t* data, std::size_t size) {
+        // 976 per-member credential push-down (acceptance-reroute batch): fields
+        // mirror contract 976 verbatim; truncated frames / no listener = dropped
+        // on the best-effort surface (the member's enter stays CredentialMissing).
+        std::vector<wire::FieldValue> fields;
+        if (!wire::decode_payload(kSquadCredentialBundleId, data, size, fields)
+            || fields.size() != 11) {
+            return;
+        }
+        SquadCredentialRecord rec;
+        rec.request_id = static_cast<std::uint64_t>(fields[0].integer);
+        rec.reservation_id = static_cast<std::uint64_t>(fields[1].integer);
+        rec.credential_id = static_cast<std::uint64_t>(fields[2].integer);
+        rec.player_id = static_cast<std::uint64_t>(fields[3].integer);
+        rec.squad_id = static_cast<std::uint64_t>(fields[4].integer);
+        rec.instance_id = static_cast<std::uint64_t>(fields[5].integer);
+        rec.cell_id = static_cast<std::uint64_t>(fields[6].integer);
+        rec.roster_hash = fields[7].text;
+        rec.issued_at = static_cast<std::uint64_t>(fields[8].integer);
+        rec.expires_at = static_cast<std::uint64_t>(fields[9].integer);
+        rec.issuer = fields[10].text;
+        SquadCredentialListener fn;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            fn = squad_credential_listener_;
+        }
+        if (fn) {
+            fn(rec);
+        }
+    }
+
     void send_space_reports() {
         // 967 per-entry uplink (batch B reconciliation uplink): one frame per owned
         // assignment (owner = this cell and ready) — the generation chain has no
@@ -715,6 +824,8 @@ private:
     ModuleRolloutListener module_rollout_listener_;  // host wires / pump context reads
     WorldDrainListener world_drain_listener_;        // host wires / pump context reads
     IntentPayloadListener intent_listener_;          // host wires / pump context reads
+    SquadValidationListener squad_validation_listener_;  // host wires / pump context reads
+    SquadCredentialListener squad_credential_listener_;  // host wires / pump context reads
     LinkFreezeListener freeze_listener_;             // host wires / pump context reads
     ReadmitListener readmit_listener_;               // host wires / pump context reads
     std::map<std::uint64_t, SpaceAssignRecord> applied_assigns_;  // space → applied view

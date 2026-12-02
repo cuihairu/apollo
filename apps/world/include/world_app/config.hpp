@@ -38,6 +38,18 @@ struct WorldAppConfig {
     // reclaimed if unconsumed at expiry; same order of magnitude as the
     // admission credential TTL of 5min).
     std::uint64_t squadGrantWindowMs = 300000;
+    // Issuer=Base acceptance reroute (04 §4.3 batch ④), cell-side flag: launch
+    // no longer self-signs admission credentials -- the cell sends 972
+    // squad_validation_request upstream (over the registration connection) and
+    // consumes the wire credentials pushed down as 976 in enter admission.
+    // false (default) = self-sign semantics unchanged (zero regression).
+    bool squadCredentialsViaBase = false;
+    // Same batch, World-side relay routing: the Base squad peer's dial-in
+    // self-name (default "base-squad-<id>", WorldSquadClientConfig.self_name).
+    // 972 from cells relays to this peer; 973/976 from this peer route back to
+    // the requesting cell by request_id. Empty = relay face dormant (972 intake
+    // counted and dropped -- the default single-machine shape stays unchanged).
+    std::string squadValidationBasePeer;
     // Listen configuration
     std::string host = "0.0.0.0";
 

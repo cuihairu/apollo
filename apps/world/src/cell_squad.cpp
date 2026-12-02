@@ -163,10 +163,73 @@ std::vector<uint8_t> CellApp::handleSquadLaunch(const std::vector<uint8_t>& requ
         case squad_instance::LaunchError::Draining: code = 1118; break;
     }
     const auto* binding = squadInstanceService_->find_by_party(msg.partyId);
+    // Issuer=Base acceptance reroute (04 §4.3 batch ④): a launch accepted under
+    // the flag sends no self-signed credential — the roster snapshot goes
+    // upstream as 972 over the registration connection (World relays to Base;
+    // eligibility stamping → capacity reservation → the per-member 976 push-down
+    // re-enters through onSquadCredential). Until the credential lands, enter
+    // reports CredentialMissing (1119) — the asynchronous window between
+    // acceptance and eligibility stamping.
+    if (code == 0 && config_.squadCredentialsViaBase && binding != nullptr
+        && egress_) {
+        std::string members_csv;
+        for (std::size_t i = 0; i < binding->members.size(); ++i) {
+            if (i != 0) members_csv += ',';
+            members_csv += std::to_string(binding->members[i]);
+        }
+        const auto request_id = nextSquadValidationId_++;
+        pendingSquadValidations_.emplace(request_id, msg.partyId);
+        egress_->sendSquadValidationRequest(
+            request_id, msg.partyId, binding->instance_id,
+            static_cast<std::uint64_t>(config_.cellId), members_csv);
+        squadValidationsSent_.fetch_add(1, std::memory_order_release);
+    }
     deliverSquadResult(header.sessionId,
                        static_cast<std::int32_t>(protocol::SquadOp::SQUAD_LAUNCH), code, binding);
     if (code == 0) deliverSquadStateToParty(msg.partyId);
     return {};
+}
+
+void CellApp::onSquadValidationReply(const SquadValidationReplyRecord& record) {
+    // 973 verdict close-out (kernel thread = pre-tick pump context, the same
+    // single-writer domain as the squad service): the pending entry is removed
+    // either way — accepted lets the capacity chain continue (974/975/976);
+    // rejected means no credential will ever arrive (the members keep hitting
+    // CredentialMissing until the instance closes out; the party-facing failure
+    // surfacing rides a later batch). Unknown/replayed correlation id = silent.
+    const auto it = pendingSquadValidations_.find(record.request_id);
+    if (it == pendingSquadValidations_.end()) {
+        return;
+    }
+    pendingSquadValidations_.erase(it);
+    if (!record.accepted) {
+        squadValidationRejections_.fetch_add(1, std::memory_order_release);
+        worldLog().warning("squad validation rejected: request="
+                           + std::to_string(record.request_id)
+                           + " code=" + std::to_string(record.code)
+                           + " failed=" + record.failed_members);
+    }
+}
+
+void CellApp::onSquadCredential(const SquadCredentialRecord& record) {
+    // 976 wire credential ingest (kernel thread): stored verbatim (credential
+    // id/timestamps/issuer are assigned by the issuing Base); enter admission's
+    // five gates keep running on the same face. Duplicate credential id = replay
+    // drop (ingest returns false, not counted).
+    squad_instance::AdmissionCredential credential;
+    credential.credential_id = record.credential_id;
+    credential.player_id = record.player_id;
+    credential.squad_id = record.squad_id;
+    credential.target_instance = record.instance_id;
+    credential.target_cell = record.cell_id;
+    credential.roster_hash = record.roster_hash;
+    credential.issued_at = record.issued_at;
+    credential.expires_at = record.expires_at;
+    credential.issuer = record.issuer;
+    if (squadInstanceService_ &&
+        squadInstanceService_->ingest_admission_credential(credential)) {
+        squadCredentialsIngested_.fetch_add(1, std::memory_order_release);
+    }
 }
 
 std::vector<uint8_t> CellApp::handleSquadEnter(const std::vector<uint8_t>& request) {

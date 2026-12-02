@@ -223,6 +223,16 @@ public:
     // compatible, zero regression). issuer = issuing party (this slice self-signs at the admission surface; Base switches to issuing after World
     // reserves capacity, in a later link batch). ttl_ms = validity period (0 = no expiry).
     void enable_admission_credentials(std::string issuer, std::uint64_t ttl_ms);
+    // Issuer=Base chain switch-over (04 §4.3 acceptance-reroute batch): after enabling,
+    // launch no longer self-issues (the acceptance face stops stamping credentials itself);
+    // wire-issued credentials pushed down from Base enter the table through
+    // ingest_admission_credential, while the enter admission five gates keep running on the
+    // same face. Disabled (default) = self-issue semantics unchanged (zero regression).
+    void set_wire_issued_credentials(bool on) noexcept { wire_issued_credentials_ = on; }
+    // Wire credential write-in (issuer=Base chain): the credential is stored verbatim
+    // (credential ID/timestamps/issuer are assigned by the issuing side); false = face not
+    // enabled or credential id duplicate/illegal (replay drop surface).
+    bool ingest_admission_credential(const AdmissionCredential& credential);
     // Admission surface access (for test clock control/direct testing; returns nullptr when disabled).
     [[nodiscard]] AdmissionCredentialFace* admission_face() noexcept {
         return admission_credential_face_.get();
@@ -372,6 +382,8 @@ private:
     std::optional<std::chrono::steady_clock::time_point> last_redrive_;
     // D11 entry-admission credential surface (issued at admission + redeemed at entry); nullptr when disabled.
     std::unique_ptr<AdmissionCredentialFace> admission_credential_face_;
+    // Issuer=Base switch (acceptance-reroute batch): true = launch skips self-issue; credentials arrive over the wire.
+    bool wire_issued_credentials_ = false;
 
     struct WorldSlot {
         std::size_t max_instances = 0;

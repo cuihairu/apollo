@@ -392,8 +392,10 @@ private:
     class SquadCapacityBridgeView final : public SquadCapacityView {
     public:
         WorldApp* owner = nullptr;
-        bool instance_known(std::uint64_t instance_id) const override;
-        bool instance_draining(std::uint64_t instance_id) const override;
+        bool instance_known(std::uint64_t cell_id,
+                            std::uint64_t instance_id) const override;
+        bool instance_draining(std::uint64_t cell_id,
+                               std::uint64_t instance_id) const override;
         std::int32_t free_slots(std::uint64_t cell_id) const override;
     };
     SquadCapacityBridgeView squadCapacityView_;

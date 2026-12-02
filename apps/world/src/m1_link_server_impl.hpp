@@ -134,6 +134,10 @@ public:
     bool gatewayConnected() const override;
     std::uint64_t receivedIntents() const override;
     std::uint64_t rejectedFrames() const override;
+    std::uint64_t squadRelayValidationsIn() const override;
+    std::uint64_t squadRelayRepliesIn() const override;
+    std::uint64_t squadRelayCredentialsIn() const override;
+    std::uint64_t squadRelayDrops() const override;
 
 private:
     link::InterServerLink* gateway_link();
@@ -159,6 +163,30 @@ private:
     void handle_squad_capacity_request_frame(const std::string& peer,
                                              const std::uint8_t* data,
                                              std::size_t size);
+    // Squad validation relay (04 §4.3 acceptance-reroute batch): 972 from cells
+    // records the request_id -> cell peer association and relays verbatim to the
+    // configured Base peer; 973/976 from the configured Base peer route back to
+    // the requesting cell by the same association. Relay-only face: no
+    // adjudication, unknown association / non-configured sender / relay dormant
+    // = counted drop.
+    void handle_squad_validation_request_frame(const std::string& peer,
+                                               const std::uint8_t* data,
+                                               std::size_t size);
+    void handle_squad_validation_reply_frame(const std::string& peer,
+                                             const std::uint8_t* data,
+                                             std::size_t size);
+    void handle_squad_credential_frame(const std::string& peer,
+                                       const std::uint8_t* data,
+                                       std::size_t size);
+    // Association ledger upkeep: whole-batch reclaim past the retention window
+    // (the grant window dominates every wait in the chain; anything older can no
+    // longer produce a reply). Throttled sweep, pump context.
+    void sweep_squad_relay(std::uint64_t now_ms);
+    // Relay send helper: re-encode fields and send Reliable to the named peer.
+    // Returns false when the peer is unknown or the link is not up (best-effort
+    // relay face).
+    bool relay_squad_frame(const std::string& peer, std::uint16_t msg_id,
+                           const std::vector<wire::FieldValue>& fields);
     void handle_cell_eval_result_frame(const std::string& peer, const std::uint8_t* data,
                                        std::size_t size);
     void handle_cell_rollout_reply_frame(const std::string& peer, const std::uint8_t* data,
@@ -217,6 +245,30 @@ private:
     mutable std::mutex peer_map_mutex_;
     std::unordered_map<std::uint64_t, std::string> request_peer_;
     std::unordered_map<std::uint64_t, std::string> session_peer_;
+
+    // Squad relay association ledger (written and read only in the M1 pump
+    // context = single-writer; no lock). request_id -> requesting cell peer +
+    // intake instant; retained past the grant window so late 973/976 frames can
+    // still route, then reclaimed whole. Capacity-capped like the gateway peer
+    // ledger (after a clear, unknown request ids are counted drops).
+    struct SquadRelayEntry {
+        std::string peer;
+        std::uint64_t created_ms = 0;
+    };
+    static constexpr std::size_t kSquadRelayCap = 4096;
+    static constexpr std::uint64_t kSquadRelayRetentionMs = 600000;
+    static constexpr std::uint64_t kSquadRelaySweepEveryMs = 30000;
+    std::unordered_map<std::uint64_t, SquadRelayEntry> squad_relay_;
+    std::uint64_t last_squad_relay_sweep_ms_ = 0;
+    // Intake instant source: pump() stamps it before mgr->pump() (the handlers
+    // fire inside that call, same thread = same value as the sweep clock).
+    std::uint64_t pump_now_ms_ = 0;
+    // Relay intake counters (observation face; pump-context writers, relaxed
+    // reads from tests/ops).
+    std::atomic<std::uint64_t> relay_validations_in_{0};
+    std::atomic<std::uint64_t> relay_replies_in_{0};
+    std::atomic<std::uint64_t> relay_credentials_in_{0};
+    std::atomic<std::uint64_t> relay_drops_{0};
 };
 
 } // namespace world_app

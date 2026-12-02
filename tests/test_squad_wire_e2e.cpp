@@ -18,6 +18,8 @@
 #include "store_host.hpp"
 #include "apollo/protocol/codec.hpp"
 #include "apollo/game/base/avatar_reward_sink.hpp"
+#include "base/squad_validation_service.hpp"
+#include "base/world_squad_client.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -555,6 +557,693 @@ void squad_wire_e2e() {
 
 } // namespace
 
+// Squad acceptance-reroute full-chain e2e (04 §4.3 acceptance-reroute batch,
+// flag on): cell launch reroutes upstream under --squad-credentials-via-base —
+// 972 (cell) → World relay → Base (real WorldSquadClient + eligibility stamp
+// over the profile store) → 973 verdict + 974/975 capacity + 976 credential
+// bundle → World relay route-back → cell intake → enter consumes the wire
+// credential. Nothing is self-issued on the cell in this mode.
+//
+// Wire-negative coverage (the four drivable cases): 1119 missing (enter
+// before the credential lands), 1122 reuse (double enter), 1123
+// roster-changed (late party joiner grows the roster past the launch
+// snapshot), 1120 expired (short grant window, scenario B). 1121 NotTarget
+// is not wire-producible (needs a presented-credential fault injection) and
+// stays at the face unit level; leave-rearm likewise stays at the face
+// level (the cell face has no leave intent handler yet — pre-existing gap,
+// not introduced by this batch).
+void squad_credential_via_base_e2e() {
+    namespace protocol = apollo::protocol;
+    using namespace std::chrono_literals;
+
+    TemporaryDirectory files;
+
+    // Base profile store (L19 anchor): eligibility source for all stacks
+    // (exists + not-frozen stamps; the store is the same production host the
+    // first-round e2e drives).
+    player_store::PlayerStoreConfig base_config;
+    base_config.host = "127.0.0.1";
+    base_config.m1Enabled = true;
+    base_config.m1Port = 0;
+    base_config.m1SelfName = "base";
+    base_config.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
+    base_config.dataDir = (files.path / "base/players").string();
+    base_config.journalPath = (files.path / "base/journal/persist.log").string();
+    StoreHost base(base_config, 0, 0, 0, 0);
+    require(base.store->m1_listen_port() != 0, "base store did not listen");
+    base::PlayerStoreEligibilityView squad_view{*base.store};
+
+    // ---- Stack A: relay on, no Base dialed in — deterministic 1119 ----
+    // The 972 relay-forward miss is a counted drop (dumb pipe, no retry), so
+    // no credential can ever arrive: every enter reports CredentialMissing
+    // (1119) without racing the issuance chain.
+    world_app::WorldAppConfig world_a_config;
+    world_a_config.worldId = 45;
+    world_a_config.host = "127.0.0.1";
+    world_a_config.m1Port = 0;
+    world_a_config.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
+    world_a_config.squadValidationBasePeer = "base-squad-45";
+    world_app::WorldApp world_a(world_a_config);
+    world_a.start();
+    require(world_a.m1Link().listenPort() != 0, "world A M1 link did not listen");
+
+    cell_test::CellHost cell_a;
+    cell_a.config = world_a_config;
+    cell_a.config.cellId = 22;
+    cell_a.config.squadCredentialsViaBase = true;
+    require(cell_a.start(world_a.m1Link().listenPort(), 22, 0, &world_a.m1Link()),
+            "cell A host started");
+    cell_a.set_world_link(&world_a.m1Link());
+    cell_a.pump_until_registered();
+    auto* squads_a = cell_a.squads();
+    require(squads_a != nullptr, "squad service not hosted on cell A");
+
+    gateway::M1EgressConfig egress_a_config;
+    egress_a_config.host = "127.0.0.1";
+    egress_a_config.port = world_a.m1Link().listenPort();
+    egress_a_config.route_json = APOLLO_TEST_ROUTE_JSON;
+    auto egress_a = gateway::makeM1Egress(std::move(egress_a_config));
+    require(egress_a->start(), "gateway M1 egress A did not start");
+    ClientFace clients;
+    egress_a->setClientDeliver(
+        [&clients](std::uint64_t session_id, std::uint32_t /*gateway_id*/,
+                   const std::vector<std::uint8_t>& payload) {
+            clients.accept(session_id, payload);
+        });
+
+    const auto pump_until_a = [&](auto&& done, int timeout_ms) {
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout_ms);
+        while (!done()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                throw std::runtime_error("stack A pump deadline exceeded");
+            }
+            egress_a->pump(now_ms());
+            std::this_thread::sleep_for(10ms);
+        }
+        egress_a->pump(now_ms());
+    };
+    const auto squad_acks_a = [&](std::uint64_t party, std::int32_t op_want,
+                                  std::int32_t want_code) {
+        std::size_t n = 0;
+        for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                 protocol::MessageType::SQUAD_RESULT))) {
+            const auto decoded =
+                protocol::MessageCodec::decodeBody<protocol::SquadResult>(frame.body);
+            if (decoded.op == op_want && decoded.code == want_code &&
+                decoded.partyId == static_cast<std::int64_t>(party))
+                ++n;
+        }
+        return n;
+    };
+
+    // Sessions 9101/9102/9103 <-> players 200/201/202, adopted through the
+    // Base host's real adoption path.
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> roster_a{
+        {9101, 200}, {9102, 201}, {9103, 202}};
+    for (const auto [session_id, player_id] : roster_a) {
+        require(base.store->adoptPlayer(player_id, "", session_id, 12, 45),
+                "base adopt failed");
+        protocol::CellCreateEntity spawn;
+        spawn.entityId = player_id;  // P0-2: player identity = create-request entity id
+        spawn.entityType = protocol::EntityType::PLAYER;
+        spawn.spaceId = 0;
+        require(egress_a->forwardIntent(
+                    session_id, protocol::MessageCodec::encode(spawn, session_id)),
+                "spawn A intent refused");
+    }
+    pump_until_a([&] { return egress_a->worldConnected(); }, 5000);
+
+    require(egress_a->forwardIntent(
+                9101,
+                protocol::MessageCodec::encode(protocol::PartyCreateRequest{}, 9101)),
+            "party A create refused");
+    std::uint64_t party_a = 0;
+    pump_until_a(
+        [&] {
+            for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                     protocol::MessageType::PARTY_RESULT))) {
+                if (frame.session_id != 9101) continue;
+                const auto decoded =
+                    protocol::MessageCodec::decodeBody<protocol::PartyResult>(frame.body);
+                if (decoded.op ==
+                        static_cast<std::int32_t>(protocol::SquadOp::PARTY_CREATE) &&
+                    decoded.code == 0)
+                    party_a = decoded.partyId;
+            }
+            return party_a != 0;
+        },
+        5000);
+    for (const auto session_id : {9102u, 9103u}) {
+        protocol::PartyJoinRequest join;
+        join.partyId = party_a;
+        require(egress_a->forwardIntent(
+                    session_id, protocol::MessageCodec::encode(join, session_id)),
+                "party A join refused");
+    }
+    pump_until_a(
+        [&] {
+            std::size_t joins = 0;
+            for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                     protocol::MessageType::PARTY_RESULT))) {
+                const auto decoded =
+                    protocol::MessageCodec::decodeBody<protocol::PartyResult>(frame.body);
+                if (decoded.op ==
+                        static_cast<std::int32_t>(protocol::SquadOp::PARTY_JOIN) &&
+                    decoded.code == 0)
+                    ++joins;
+            }
+            return joins >= 2;
+        },
+        5000);
+
+    std::cout << "  .. A: launch + 1119 x3" << std::endl;
+    protocol::SquadLaunch launch_a;
+    launch_a.partyId = party_a;
+    require(egress_a->forwardIntent(
+                9101, protocol::MessageCodec::encode(launch_a, 9101)),
+            "squad A launch refused");
+    pump_until_a([&] { return cell_a.cell->squad_validations_sent() >= 1; }, 5000);
+    require(squads_a->admission_face()->size() == 0,
+            "wire mode must not self-issue at acceptance");
+    // The 972 forward miss is a counted drop (no Base peer online).
+    pump_until_a([&] { return world_a.m1Link().squadRelayDrops() >= 1; }, 5000);
+    for (const auto session_id : {9101u, 9102u, 9103u}) {
+        protocol::SquadEnter enter;
+        enter.partyId = party_a;
+        require(egress_a->forwardIntent(
+                    session_id, protocol::MessageCodec::encode(enter, session_id)),
+                "squad A enter refused");
+    }
+    pump_until_a(
+        [&] {
+            return squad_acks_a(party_a,
+                                static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER),
+                                1119) >= 3;
+        },
+        5000);
+    require(squads_a->admission_face()->size() == 0,
+            "missing-credential enters must not mint credentials");
+    require(cell_a.cell->squad_credentials_ingested() == 0,
+            "no credential may arrive with the Base absent");
+
+    egress_a->stop();
+    cell_a.stop();
+    world_a.stop();
+
+    // ---- Stack B: full chain (issue -> push-down -> enter consume) plus
+    // the reuse / roster-changed / base-declines wire negatives ----
+    world_app::WorldAppConfig world_b_config;
+    world_b_config.worldId = 46;
+    world_b_config.host = "127.0.0.1";
+    world_b_config.m1Port = 0;
+    world_b_config.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
+    world_b_config.squadValidationBasePeer = "base-squad-46";
+    world_app::WorldApp world_b(world_b_config);
+    world_b.start();
+    require(world_b.m1Link().listenPort() != 0, "world B M1 link did not listen");
+
+    cell_test::CellHost cell_b;
+    cell_b.config = world_b_config;
+    cell_b.config.cellId = 23;
+    cell_b.config.squadCredentialsViaBase = true;
+    require(cell_b.start(world_b.m1Link().listenPort(), 23, 0, &world_b.m1Link()),
+            "cell B host started");
+    cell_b.set_world_link(&world_b.m1Link());
+    cell_b.pump_until_registered();
+    auto* squads_b = cell_b.squads();
+    require(squads_b != nullptr, "squad service not hosted on cell B");
+
+    // Production Base squad stack: dumb-pipe link (batch 1) + eligibility
+    // stamp + issuance orchestration (batch 3) over the profile store.
+    base::WorldSquadClientConfig squad_b_config;
+    squad_b_config.world_host = "127.0.0.1";
+    squad_b_config.world_port = world_b.m1Link().listenPort();
+    squad_b_config.base_id = 46;
+    squad_b_config.route_json = APOLLO_TEST_ROUTE_JSON;
+    auto squad_link_b = base::makeWorldSquadClient(std::move(squad_b_config));
+    require(squad_link_b->start(), "base squad link B did not start");
+    base::SquadValidationServiceConfig svc_b_config;
+    svc_b_config.base_id = 46;
+    base::SquadValidationService squad_service_b(*squad_link_b, squad_view,
+                                                svc_b_config);
+
+    gateway::M1EgressConfig egress_b_config;
+    egress_b_config.host = "127.0.0.1";
+    egress_b_config.port = world_b.m1Link().listenPort();
+    egress_b_config.route_json = APOLLO_TEST_ROUTE_JSON;
+    auto egress_b = gateway::makeM1Egress(std::move(egress_b_config));
+    require(egress_b->start(), "gateway M1 egress B did not start");
+    egress_b->setClientDeliver(
+        [&clients](std::uint64_t session_id, std::uint32_t /*gateway_id*/,
+                   const std::vector<std::uint8_t>& payload) {
+            clients.accept(session_id, payload);
+        });
+
+    // Test-thread pump: the gateway egress + the Base squad link (the World
+    // and cell pump on their own kernel threads).
+    const auto pump_until_b = [&](auto&& done, int timeout_ms) {
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout_ms);
+        while (!done()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                const auto svc = squad_service_b.counters();
+                std::cerr << "diag B: relay in=" << world_b.m1Link().squadRelayValidationsIn()
+                          << " replies=" << world_b.m1Link().squadRelayRepliesIn()
+                          << " creds=" << world_b.m1Link().squadRelayCredentialsIn()
+                          << " drops=" << world_b.m1Link().squadRelayDrops()
+                          << " | cell sent=" << cell_b.cell->squad_validations_sent()
+                          << " ingested=" << cell_b.cell->squad_credentials_ingested()
+                          << " | base 972in=" << svc.validations_in
+                          << " 973out=" << svc.accepted_out
+                          << " rej=" << svc.rejections_out
+                          << " badroster=" << svc.bad_rosters
+                          << " 974out=" << svc.capacity_requests_out
+                          << " 975in=" << svc.grants_in
+                          << " 975rej=" << svc.grants_rejected
+                          << " 975exp=" << svc.grants_expired
+                          << " 975unk=" << svc.grants_unknown
+                          << " 976out=" << svc.credentials_out
+                          << " sendfail=" << svc.send_failures
+                          << std::endl;
+                throw std::runtime_error("stack B pump deadline exceeded");
+            }
+            const auto now = now_ms();
+            egress_b->pump(now);
+            squad_link_b->pump(now);
+            std::this_thread::sleep_for(10ms);
+        }
+        const auto now = now_ms();
+        egress_b->pump(now);
+        squad_link_b->pump(now);
+    };
+    const auto squad_acks_b = [&](std::uint64_t party, std::int32_t op_want,
+                                  std::int32_t want_code) {
+        std::size_t n = 0;
+        for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                 protocol::MessageType::SQUAD_RESULT))) {
+            const auto decoded =
+                protocol::MessageCodec::decodeBody<protocol::SquadResult>(frame.body);
+            if (decoded.op == op_want && decoded.code == want_code &&
+                decoded.partyId == static_cast<std::int64_t>(party))
+                ++n;
+        }
+        return n;
+    };
+    const auto enter_b = [&](std::uint64_t session_id, std::uint64_t party) {
+        protocol::SquadEnter enter_msg;
+        enter_msg.partyId = party;
+        require(egress_b->forwardIntent(
+                    session_id, protocol::MessageCodec::encode(enter_msg, session_id)),
+                "squad B enter refused");
+    };
+
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> roster_b{
+        {9101, 210}, {9102, 211}, {9103, 212}};
+    for (const auto [session_id, player_id] : roster_b) {
+        require(base.store->adoptPlayer(player_id, "", session_id, 12, 46),
+                "base adopt B failed");
+        protocol::CellCreateEntity spawn;
+        spawn.entityId = player_id;
+        spawn.entityType = protocol::EntityType::PLAYER;
+        spawn.spaceId = 0;
+        require(egress_b->forwardIntent(
+                    session_id, protocol::MessageCodec::encode(spawn, session_id)),
+                "spawn B intent refused");
+    }
+    pump_until_b([&] { return egress_b->worldConnected(); }, 5000);
+
+    require(egress_b->forwardIntent(
+                9101,
+                protocol::MessageCodec::encode(protocol::PartyCreateRequest{}, 9101)),
+            "party B create refused");
+    std::uint64_t party_b = 0;
+    pump_until_b(
+        [&] {
+            for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                     protocol::MessageType::PARTY_RESULT))) {
+                if (frame.session_id != 9101) continue;
+                const auto decoded =
+                    protocol::MessageCodec::decodeBody<protocol::PartyResult>(frame.body);
+                if (decoded.op ==
+                        static_cast<std::int32_t>(protocol::SquadOp::PARTY_CREATE) &&
+                    decoded.code == 0)
+                    party_b = decoded.partyId;
+            }
+            return party_b != 0;
+        },
+        5000);
+    for (const auto session_id : {9102u, 9103u}) {
+        protocol::PartyJoinRequest join;
+        join.partyId = party_b;
+        require(egress_b->forwardIntent(
+                    session_id, protocol::MessageCodec::encode(join, session_id)),
+                "party B join refused");
+    }
+    pump_until_b(
+        [&] {
+            std::size_t joins = 0;
+            for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                     protocol::MessageType::PARTY_RESULT))) {
+                const auto decoded =
+                    protocol::MessageCodec::decodeBody<protocol::PartyResult>(frame.body);
+                if (decoded.op ==
+                        static_cast<std::int32_t>(protocol::SquadOp::PARTY_JOIN) &&
+                    decoded.code == 0)
+                    ++joins;
+            }
+            return joins >= 2;
+        },
+        5000);
+
+    std::cout << "  .. B: launch + credentials land" << std::endl;
+    protocol::SquadLaunch launch_b;
+    launch_b.partyId = party_b;
+    require(egress_b->forwardIntent(
+                9101, protocol::MessageCodec::encode(launch_b, 9101)),
+            "squad B launch refused");
+    // Full chain: 972 -> Base eligibility stamp -> 973/974 -> World capacity
+    // 975 -> Base 976 x3 -> World relay route-back -> cell ingest.
+    pump_until_b([&] { return cell_b.cell->squad_credentials_ingested() >= 3; }, 10000);
+    require(squads_b->admission_face()->size() == 3, "wire credentials not ingested");
+    require(world_b.m1Link().squadRelayValidationsIn() == 1 &&
+                world_b.m1Link().squadRelayRepliesIn() == 1 &&
+                world_b.m1Link().squadRelayCredentialsIn() == 3 &&
+                world_b.m1Link().squadRelayDrops() == 0,
+            "relay counters drifted on the happy chain");
+
+    std::cout << "  .. B: enter consumes wire credentials" << std::endl;
+    // Leader + member B consume their wire credentials on entry.
+    enter_b(9101, party_b);
+    enter_b(9102, party_b);
+    pump_until_b(
+        [&] {
+            return squad_acks_b(party_b,
+                                static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER),
+                                0) >= 2;
+        },
+        5000);
+
+    // 1122 reuse: the consumed credential replays.
+    enter_b(9101, party_b);
+    pump_until_b(
+        [&] {
+            return squad_acks_b(party_b,
+                                static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER),
+                                1122) >= 1;
+        },
+        5000);
+
+    std::cout << "  .. B: late join -> 1123 / 1119" << std::endl;
+    // Late joiner grows the party past the launch snapshot: member C still
+    // holds an unconsumed wire credential, but eligibility changed.
+    require(base.store->adoptPlayer(213, "", 9104, 12, 46), "late adopt failed");
+    {
+        protocol::CellCreateEntity spawn;
+        spawn.entityId = 213;
+        spawn.entityType = protocol::EntityType::PLAYER;
+        spawn.spaceId = 0;
+        require(egress_b->forwardIntent(9104,
+                                        protocol::MessageCodec::encode(spawn, 9104)),
+                "late spawn intent refused");
+        protocol::PartyJoinRequest join;
+        join.partyId = party_b;
+        require(egress_b->forwardIntent(9104,
+                                        protocol::MessageCodec::encode(join, 9104)),
+                "late join refused");
+    }
+    pump_until_b(
+        [&] {
+            std::size_t joins = 0;
+            for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                     protocol::MessageType::PARTY_RESULT))) {
+                const auto decoded =
+                    protocol::MessageCodec::decodeBody<protocol::PartyResult>(frame.body);
+                if (decoded.op ==
+                        static_cast<std::int32_t>(protocol::SquadOp::PARTY_JOIN) &&
+                    decoded.code == 0)
+                    ++joins;
+            }
+            return joins >= 3;  // two launch-roster joins + the late join
+        },
+        5000);
+    enter_b(9103, party_b);
+    pump_until_b(
+        [&] {
+            return squad_acks_b(party_b,
+                                static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER),
+                                1123) >= 1;
+        },
+        5000);
+    // The late joiner itself has no credential at all: 1119 is deterministic
+    // here (the validation snapshot closed with 973; the reroute does not
+    // re-validate mid-instance — retry belongs to a later batch).
+    enter_b(9104, party_b);
+    pump_until_b(
+        [&] {
+            return squad_acks_b(party_b,
+                                static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER),
+                                1119) >= 1;
+        },
+        5000);
+
+    std::cout << "  .. B: base declines (missing profile)" << std::endl;
+    // Second instance on the same stack: member 401 has no profile on the
+    // Base -> the 973 verdict is a real wire rejection (code 1), counted on
+    // the cell; no credential ever lands, enters stay 1119.
+    require(base.store->adoptPlayer(400, "", 9301, 12, 46), "adopt 400 failed");
+    {
+        protocol::CellCreateEntity spawn;
+        spawn.entityId = 400;
+        spawn.entityType = protocol::EntityType::PLAYER;
+        spawn.spaceId = 0;
+        require(egress_b->forwardIntent(9301,
+                                        protocol::MessageCodec::encode(spawn, 9301)),
+                "spawn 400 intent refused");
+        protocol::CellCreateEntity spawn_ghost;
+        spawn_ghost.entityId = 401;  // never adopted: the missing-profile member
+        spawn_ghost.entityType = protocol::EntityType::PLAYER;
+        spawn_ghost.spaceId = 0;
+        require(egress_b->forwardIntent(9302,
+                                        protocol::MessageCodec::encode(spawn_ghost, 9302)),
+                "spawn 401 intent refused");
+        protocol::PartyCreateRequest create;
+        require(egress_b->forwardIntent(9301,
+                                        protocol::MessageCodec::encode(create, 9301)),
+                "party 2 create refused");
+    }
+    std::uint64_t party_b2 = 0;
+    pump_until_b(
+        [&] {
+            for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                     protocol::MessageType::PARTY_RESULT))) {
+                if (frame.session_id != 9301) continue;
+                const auto decoded =
+                    protocol::MessageCodec::decodeBody<protocol::PartyResult>(frame.body);
+                if (decoded.op ==
+                        static_cast<std::int32_t>(protocol::SquadOp::PARTY_CREATE) &&
+                    decoded.code == 0)
+                    party_b2 = decoded.partyId;
+            }
+            return party_b2 != 0;
+        },
+        5000);
+    {
+        protocol::PartyJoinRequest join;
+        join.partyId = party_b2;
+        require(egress_b->forwardIntent(9302,
+                                        protocol::MessageCodec::encode(join, 9302)),
+                "party 2 join refused");
+    }
+    pump_until_b(
+        [&] {
+            std::size_t joins = 0;
+            for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                     protocol::MessageType::PARTY_RESULT))) {
+                if (frame.session_id == 9302) ++joins;
+            }
+            return joins >= 1;
+        },
+        5000);
+    {
+        protocol::SquadLaunch launch_b2;
+        launch_b2.partyId = party_b2;
+        require(egress_b->forwardIntent(9301,
+                                        protocol::MessageCodec::encode(launch_b2, 9301)),
+                "squad B2 launch refused");
+    }
+    pump_until_b([&] { return cell_b.cell->squad_validation_rejections() >= 1; }, 10000);
+    enter_b(9301, party_b2);
+    pump_until_b(
+        [&] {
+            return squad_acks_b(party_b2,
+                                static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER),
+                                1119) >= 1;
+        },
+        5000);
+    require(cell_b.cell->squad_credentials_ingested() == 3,
+            "declined roster must not mint credentials");
+
+    egress_b->stop();
+    squad_link_b->stop();
+    cell_b.stop();
+    world_b.stop();
+
+    // ---- Stack C: 1120 expired (short grant window) ----
+    world_app::WorldAppConfig world_c_config;
+    world_c_config.worldId = 47;
+    world_c_config.host = "127.0.0.1";
+    world_c_config.m1Port = 0;
+    world_c_config.m1RouteJson = APOLLO_TEST_ROUTE_JSON;
+    world_c_config.squadValidationBasePeer = "base-squad-47";
+    world_c_config.squadGrantWindowMs = 500;  // short window: credentials expire fast
+    world_app::WorldApp world_c(world_c_config);
+    world_c.start();
+    require(world_c.m1Link().listenPort() != 0, "world C M1 link did not listen");
+
+    cell_test::CellHost cell_c;
+    cell_c.config = world_c_config;
+    cell_c.config.cellId = 24;
+    cell_c.config.squadCredentialsViaBase = true;
+    require(cell_c.start(world_c.m1Link().listenPort(), 24, 0, &world_c.m1Link()),
+            "cell C host started");
+    cell_c.set_world_link(&world_c.m1Link());
+    cell_c.pump_until_registered();
+
+    base::WorldSquadClientConfig squad_c_config;
+    squad_c_config.world_host = "127.0.0.1";
+    squad_c_config.world_port = world_c.m1Link().listenPort();
+    squad_c_config.base_id = 47;
+    squad_c_config.route_json = APOLLO_TEST_ROUTE_JSON;
+    auto squad_link_c = base::makeWorldSquadClient(std::move(squad_c_config));
+    require(squad_link_c->start(), "base squad link C did not start");
+    base::SquadValidationServiceConfig svc_c_config;
+    svc_c_config.base_id = 47;
+    base::SquadValidationService squad_service_c(*squad_link_c, squad_view,
+                                                svc_c_config);
+
+    gateway::M1EgressConfig egress_c_config;
+    egress_c_config.host = "127.0.0.1";
+    egress_c_config.port = world_c.m1Link().listenPort();
+    egress_c_config.route_json = APOLLO_TEST_ROUTE_JSON;
+    auto egress_c = gateway::makeM1Egress(std::move(egress_c_config));
+    require(egress_c->start(), "gateway M1 egress C did not start");
+    egress_c->setClientDeliver(
+        [&clients](std::uint64_t session_id, std::uint32_t /*gateway_id*/,
+                   const std::vector<std::uint8_t>& payload) {
+            clients.accept(session_id, payload);
+        });
+
+    const auto pump_until_c = [&](auto&& done, int timeout_ms) {
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout_ms);
+        while (!done()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                throw std::runtime_error("stack C pump deadline exceeded");
+            }
+            const auto now = now_ms();
+            egress_c->pump(now);
+            squad_link_c->pump(now);
+            std::this_thread::sleep_for(10ms);
+        }
+        const auto now = now_ms();
+        egress_c->pump(now);
+        squad_link_c->pump(now);
+    };
+    const auto enter_acks_c = [&](std::uint64_t party, std::int32_t want_code) {
+        std::size_t n = 0;
+        for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                 protocol::MessageType::SQUAD_RESULT))) {
+            const auto decoded =
+                protocol::MessageCodec::decodeBody<protocol::SquadResult>(frame.body);
+            if (decoded.op ==
+                    static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER) &&
+                decoded.code == want_code &&
+                decoded.partyId == static_cast<std::int64_t>(party))
+                ++n;
+        }
+        return n;
+    };
+
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> roster_c{
+        {9201, 300}, {9202, 301}};
+    for (const auto [session_id, player_id] : roster_c) {
+        require(base.store->adoptPlayer(player_id, "", session_id, 12, 47),
+                "base adopt C failed");
+        protocol::CellCreateEntity spawn;
+        spawn.entityId = player_id;
+        spawn.entityType = protocol::EntityType::PLAYER;
+        spawn.spaceId = 0;
+        require(egress_c->forwardIntent(
+                    session_id, protocol::MessageCodec::encode(spawn, session_id)),
+                "spawn C intent refused");
+    }
+    pump_until_c([&] { return egress_c->worldConnected(); }, 5000);
+
+    require(egress_c->forwardIntent(
+                9201,
+                protocol::MessageCodec::encode(protocol::PartyCreateRequest{}, 9201)),
+            "party C create refused");
+    std::uint64_t party_c = 0;
+    pump_until_c(
+        [&] {
+            for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                     protocol::MessageType::PARTY_RESULT))) {
+                if (frame.session_id != 9201) continue;
+                const auto decoded =
+                    protocol::MessageCodec::decodeBody<protocol::PartyResult>(frame.body);
+                if (decoded.op ==
+                        static_cast<std::int32_t>(protocol::SquadOp::PARTY_CREATE) &&
+                    decoded.code == 0)
+                    party_c = decoded.partyId;
+            }
+            return party_c != 0;
+        },
+        5000);
+    {
+        protocol::PartyJoinRequest join;
+        join.partyId = party_c;
+        require(egress_c->forwardIntent(9202,
+                                        protocol::MessageCodec::encode(join, 9202)),
+                "party C join refused");
+    }
+    pump_until_c(
+        [&] {
+            std::size_t joins = 0;
+            for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                     protocol::MessageType::PARTY_RESULT))) {
+                if (frame.session_id == 9202) ++joins;
+            }
+            return joins >= 1;
+        },
+        5000);
+
+    std::cout << "  .. C: short window -> 1120 expired" << std::endl;
+    protocol::SquadLaunch launch_c;
+    launch_c.partyId = party_c;
+    require(egress_c->forwardIntent(9201,
+                                    protocol::MessageCodec::encode(launch_c, 9201)),
+            "squad C launch refused");
+    pump_until_c([&] { return cell_c.cell->squad_credentials_ingested() >= 2; }, 10000);
+
+    // Outlive the 500ms grant window; the wire credentials go stale on the
+    // books — entry is rejected without spending them (expiry semantics).
+    std::this_thread::sleep_for(800ms);
+    for (const auto session_id : {9201u, 9202u}) {
+        protocol::SquadEnter enter;
+        enter.partyId = party_c;
+        require(egress_c->forwardIntent(
+                    session_id, protocol::MessageCodec::encode(enter, session_id)),
+                "squad C enter refused");
+    }
+    pump_until_c([&] { return enter_acks_c(party_c, 1120) >= 2; }, 5000);
+
+    egress_c->stop();
+    squad_link_c->stop();
+    cell_c.stop();
+    world_c.stop();
+}
+
 int main() {
 #if defined(_WIN32)
     std::cout << "SKIP: squad wire e2e requires POSIX TCP\n";
@@ -562,6 +1251,7 @@ int main() {
 #else
     try {
         squad_wire_e2e();
+        squad_credential_via_base_e2e();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: " << ex.what() << '\n';
         return 1;

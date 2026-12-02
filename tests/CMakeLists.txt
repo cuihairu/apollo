@@ -1269,6 +1269,8 @@ add_executable(squad_wire_e2e_tests
     ../apps/gateway/src/m1_egress.cpp
     ../apps/gateway/src/m1_route_client.cpp
     ../apps/gateway/src/m1_base_client.cpp
+    ../apps/base/src/world_squad_client.cpp
+    ../apps/base/src/squad_validation_service.cpp
     ${APOLLO_WORLD_APP_SOURCES}
     ${APOLLO_CELL_APP_SOURCES}
     ${APOLLO_M1_LINK_SERVER_SOURCES}
@@ -1279,6 +1281,7 @@ add_executable(squad_wire_e2e_tests
 target_include_directories(squad_wire_e2e_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/tests
     ${CMAKE_SOURCE_DIR}/apps/gateway/include
+    ${CMAKE_SOURCE_DIR}/apps/base/include
     ${CMAKE_SOURCE_DIR}/apps/world/include
     ${CMAKE_SOURCE_DIR}/modules/protocol/include
     ${CMAKE_SOURCE_DIR}/modules/runtime/include
@@ -1299,6 +1302,44 @@ if(MSVC)
     target_compile_options(squad_wire_e2e_tests PRIVATE /utf-8)
 endif()
 add_test(NAME SquadWireE2eTests COMMAND squad_wire_e2e_tests)
+
+# ========== World Squad Relay Tests (04 §4.3 受理改道批) ==========
+# World M1 link server 的 squad relay 面：972 cell→配置 Base 对端转发；
+# 973/976 按 request_id 关联回流；dormant（未配对端）/伪造发送方/未知关联
+# 全部计数丢弃。真线装配 = makeM1LinkServer + 双 LinkManager 活动端点，
+# 测试线程泵全部端点（零内部线程）。Windows 下 link TCP 底座不进 M1 批，
+# 用例本体空转。
+if(TARGET apollo::game_core AND TARGET apollo::game_world AND TARGET apollo::runtime)
+add_executable(world_squad_relay_tests
+    test_world_squad_relay.cpp
+    ${APOLLO_WORLD_APP_SOURCES}
+    ${APOLLO_M1_LINK_SERVER_SOURCES}
+    ../modules/protocol/src/messages.cpp
+    ../modules/protocol/src/codec.cpp
+)
+target_include_directories(world_squad_relay_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests
+    ${CMAKE_SOURCE_DIR}/apps/world/include
+    ${CMAKE_SOURCE_DIR}/modules/protocol/include
+    ${CMAKE_SOURCE_DIR}/modules/runtime/include
+    ${CMAKE_SOURCE_DIR}/modules/script/include
+)
+target_compile_definitions(world_squad_relay_tests PRIVATE
+    APOLLO_TEST_ROUTE_JSON="${CMAKE_SOURCE_DIR}/sdks/cpp/generated/contract_route.json"
+)
+target_link_libraries(world_squad_relay_tests PRIVATE
+    apollo apollo::base apollo::core apollo::game_core apollo::game_world apollo::script
+    apollo::runtime apollo::net_link apollo::net_contract_wire apollo::net_linktrace
+    apollo::net_protocol apollo_protocol)
+if(WIN32)
+    target_link_libraries(world_squad_relay_tests PRIVATE ws2_32)
+    target_compile_definitions(world_squad_relay_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+if(MSVC)
+    target_compile_options(world_squad_relay_tests PRIVATE /utf-8)
+endif()
+add_test(NAME WorldSquadRelayTests COMMAND world_squad_relay_tests)
+endif()
 
 add_executable(world_drain_tests
     test_world_drain.cpp
@@ -2019,6 +2060,13 @@ add_executable(base_squad_validation_service_tests
 target_include_directories(base_squad_validation_service_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/apps/base/include
     ${CMAKE_SOURCE_DIR}/apps/common/include
+    # 批④: PlayerStoreEligibilityView 引 player_store/avatar 头链（只读头不引用
+    # 符号，仍零链接；头链根 = squad_validation_service.hpp 的两个新 include）
+    ${CMAKE_SOURCE_DIR}/modules/game/base/include
+    ${CMAKE_SOURCE_DIR}/modules/game/session/include
+    ${CMAKE_SOURCE_DIR}/modules/data/orm/include
+    ${CMAKE_SOURCE_DIR}/modules/protocol/include
+    ${CMAKE_SOURCE_DIR}/sdks/cpp/generated
 )
 if(MSVC)
     target_compile_options(base_squad_validation_service_tests PRIVATE /utf-8)
