@@ -28,9 +28,7 @@
 // cross-thread host/test reads. Inside a callback, send_* may be called
 // directly (same pump context); link.pump() must never be re-entered.
 
-#include "apollo/game/base/avatar.hpp"
 #include "base/world_squad_client.hpp"
-#include "player_store/player_store.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -41,36 +39,14 @@
 
 namespace base {
 
-// Eligibility view seam: production adapts PlayerStore (anchor on the books
-// = profile exists; Transferring = frozen), tests inject programmatically.
+// Eligibility view seam: production adapts PlayerStore (see
+// player_store_eligibility_view.hpp — kept out of this TU on purpose, see
+// its header note), tests inject programmatically.
 class SquadEligibilityView {
 public:
     virtual ~SquadEligibilityView() = default;
     [[nodiscard]] virtual bool member_exists(std::uint64_t player_id) const = 0;
     [[nodiscard]] virtual bool member_frozen(std::uint64_t player_id) const = 0;
-};
-
-// Production eligibility view over the original profile store (batch ④
-// acceptance reroute): anchor on the books (findAvatar hit) = profile
-// exists; the migration freeze marker Transferring = frozen. Same minimal
-// contract as 04 §4.3 — no extra gates invented.
-class PlayerStoreEligibilityView final : public SquadEligibilityView {
-public:
-    explicit PlayerStoreEligibilityView(const player_store::PlayerStore& store)
-        : store_(store) {}
-
-    [[nodiscard]] bool member_exists(std::uint64_t player_id) const override {
-        return store_.findAvatar(player_id) != nullptr;
-    }
-
-    [[nodiscard]] bool member_frozen(std::uint64_t player_id) const override {
-        const auto avatar = store_.findAvatar(player_id);
-        return avatar != nullptr &&
-               avatar->state() == apollo::game::base::AvatarState::Transferring;
-    }
-
-private:
-    const player_store::PlayerStore& store_;
 };
 
 // Orchestration face snapshot (written in pump context, read cross-thread by

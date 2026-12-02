@@ -2060,13 +2060,8 @@ add_executable(base_squad_validation_service_tests
 target_include_directories(base_squad_validation_service_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/apps/base/include
     ${CMAKE_SOURCE_DIR}/apps/common/include
-    # 批④: PlayerStoreEligibilityView 引 player_store/avatar 头链（只读头不引用
-    # 符号，仍零链接；头链根 = squad_validation_service.hpp 的两个新 include）
-    ${CMAKE_SOURCE_DIR}/modules/game/base/include
-    ${CMAKE_SOURCE_DIR}/modules/game/session/include
-    ${CMAKE_SOURCE_DIR}/modules/data/orm/include
-    ${CMAKE_SOURCE_DIR}/modules/protocol/include
-    ${CMAKE_SOURCE_DIR}/sdks/cpp/generated
+    # 纯 std 零链接口径保持：具体视图在 player_store_eligibility_view.hpp
+    # （见其头注 Release devirt 说明），本目标只编抽象接口面
 )
 if(MSVC)
     target_compile_options(base_squad_validation_service_tests PRIVATE /utf-8)

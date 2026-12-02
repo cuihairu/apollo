@@ -18,6 +18,7 @@
 #include "store_host.hpp"
 #include "apollo/protocol/codec.hpp"
 #include "apollo/game/base/avatar_reward_sink.hpp"
+#include "base/player_store_eligibility_view.hpp"
 #include "base/squad_validation_service.hpp"
 #include "base/world_squad_client.hpp"
 

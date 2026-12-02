@@ -1,5 +1,6 @@
 #include "database/client.hpp"
 #include "login/m1_service_register_client.hpp"
+#include "base/player_store_eligibility_view.hpp"
 #include "base/squad_validation_service.hpp"
 #include "base/world_squad_client.hpp"
 #include "player_store/player_store.hpp"
