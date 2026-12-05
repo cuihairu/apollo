@@ -1,8 +1,8 @@
 {
   "generator": "apollo-gen 0.2.0",
-  "schema_hash": "cae080551714d204b0c8e002501c65a93efeefd94704902236e5e53810499051",
+  "schema_hash": "5801ed0d33871e867d97d7948631ec545408746acc1fde5f7420b384d6373d84",
   "client_hash": "aeaed975e2f79043742d9af6b23a3d5784b9df70b9c78efb343c9ef430b613cd",
-  "internal_hash": "1e906a5b131a00d597980106b4ef74783eabae34519e1794cda45029ac6604e9",
+  "internal_hash": "b2555c718ac346e6462eadaecf8c74e867662111755247ec212480232970b4a3",
   "contract_version": 3,
   "aliases": [
     {
@@ -4262,6 +4262,35 @@
         }
       ],
       "desc": "小队入场凭证下推（Base→World→cell M1 管理面；预留 grant 后 Base 逐成员签发一帧一凭证——967 每条目一帧惯例，生成链无重复组；字段与 AdmissionCredentialFace 全口径对齐（roster_hash string）；cell 收帧入表即 enter 可验（issuer=base 语义切换随受理改道批启用））"
+    },
+    {
+      "id": 977,
+      "name": "party_leave_intent",
+      "dir": "P2P",
+      "channel": "events",
+      "domain": "internal",
+      "binding": "reflect",
+      "fields": [
+        {
+          "name": "request_id",
+          "type": "int64",
+          "wire_type": "int64",
+          "desc": "意图号（回执按此关联）"
+        },
+        {
+          "name": "session_id",
+          "type": "int64",
+          "wire_type": "int64",
+          "desc": "源客户端会话（回执路由）"
+        },
+        {
+          "name": "party_id",
+          "type": "int64",
+          "wire_type": "int64",
+          "desc": ""
+        }
+      ],
+      "desc": "副本离开意图（Zone→World 受理面；离场即 D11 凭证重臂——有效期内恢复单次消费权，重进走 enter 受理面）"
     }
   ],
   "entities": [

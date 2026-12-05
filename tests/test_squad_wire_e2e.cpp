@@ -570,9 +570,9 @@ void squad_wire_e2e() {
 // roster-changed (late party joiner grows the roster past the launch
 // snapshot), 1120 expired (short grant window, scenario B). 1121 NotTarget
 // is not wire-producible (needs a presented-credential fault injection) and
-// stays at the face unit level; leave-rearm likewise stays at the face
-// level (the cell face has no leave intent handler yet — pre-existing gap,
-// not introduced by this batch).
+// stays at the face unit level. Leave-rearm rides the wire leave intent
+// (contract 977): member B leaves over the wire and the re-enter succeeds
+// (re-arm restores the single-consumption right) further down in stack B.
 void squad_credential_via_base_e2e() {
     namespace protocol = apollo::protocol;
     using namespace std::chrono_literals;
@@ -858,6 +858,26 @@ void squad_credential_via_base_e2e() {
                     session_id, protocol::MessageCodec::encode(enter_msg, session_id)),
                 "squad B enter refused");
     };
+    const auto leave_b = [&](std::uint64_t session_id, std::uint64_t party) {
+        protocol::PartyLeaveRequest leave_msg;
+        leave_msg.partyId = party;
+        require(egress_b->forwardIntent(
+                    session_id, protocol::MessageCodec::encode(leave_msg, session_id)),
+                "squad B leave refused");
+    };
+    const auto party_acks_b = [&](std::uint64_t party, std::int32_t op_want,
+                                  std::int32_t want_code) {
+        std::size_t n = 0;
+        for (const auto& frame : clients.take(static_cast<std::uint16_t>(
+                 protocol::MessageType::PARTY_RESULT))) {
+            const auto decoded =
+                protocol::MessageCodec::decodeBody<protocol::PartyResult>(frame.body);
+            if (decoded.op == op_want && decoded.code == want_code &&
+                decoded.partyId == static_cast<std::int64_t>(party))
+                ++n;
+        }
+        return n;
+    };
 
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> roster_b{
         {9101, 210}, {9102, 211}, {9103, 212}};
@@ -955,6 +975,55 @@ void squad_credential_via_base_e2e() {
         },
         5000);
 
+    std::cout << "  .. B: wire leave rearms the single-consumption right" << std::endl;
+    // Wire leave (contract 977): the roster member leaves the instance and the
+    // ack rides the PARTY_RESULT op=4 face. Leaving is the D11 re-arm — the
+    // single-consumption right is restored within the validity period, so the
+    // re-enter is Ok again and exactly one more replay hits 1122. Deterministic
+    // negatives on the same stack: a roster member who never entered is 1117;
+    // an unknown party is 1108. (The party-member-but-not-admission-roster
+    // 1109 runs after the late joiner exists, further down.)
+    leave_b(9102, party_b);
+    pump_until_b(
+        [&] {
+            return party_acks_b(party_b,
+                                static_cast<std::int32_t>(protocol::SquadOp::PARTY_LEAVE),
+                                0) >= 1;
+        },
+        5000);
+    enter_b(9102, party_b);
+    pump_until_b(
+        [&] {
+            return squad_acks_b(party_b,
+                                static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER),
+                                0) >= 1;
+        },
+        5000);
+    enter_b(9102, party_b);
+    pump_until_b(
+        [&] {
+            return squad_acks_b(party_b,
+                                static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER),
+                                1122) >= 1;
+        },
+        5000);
+    leave_b(9103, party_b);
+    pump_until_b(
+        [&] {
+            return party_acks_b(party_b,
+                                static_cast<std::int32_t>(protocol::SquadOp::PARTY_LEAVE),
+                                1117) >= 1;
+        },
+        5000);
+    leave_b(9101, 99999);
+    pump_until_b(
+        [&] {
+            return party_acks_b(99999,
+                                static_cast<std::int32_t>(protocol::SquadOp::PARTY_LEAVE),
+                                1108) >= 1;
+        },
+        5000);
+
     std::cout << "  .. B: late join -> 1123 / 1119" << std::endl;
     // Late joiner grows the party past the launch snapshot: member C still
     // holds an unconsumed wire credential, but eligibility changed.
@@ -1005,6 +1074,16 @@ void squad_credential_via_base_e2e() {
             return squad_acks_b(party_b,
                                 static_cast<std::int32_t>(protocol::SquadOp::SQUAD_ENTER),
                                 1119) >= 1;
+        },
+        5000);
+    // The late joiner is on the party but not on the admission roster: the
+    // wire leave rejects 1109 (no rearm, no instance touch).
+    leave_b(9104, party_b);
+    pump_until_b(
+        [&] {
+            return party_acks_b(party_b,
+                                static_cast<std::int32_t>(protocol::SquadOp::PARTY_LEAVE),
+                                1109) >= 1;
         },
         5000);
 

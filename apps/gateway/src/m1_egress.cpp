@@ -97,6 +97,7 @@ std::uint16_t contract_id_for(apollo::protocol::MessageType type) {
         // source session, present before the admission face boxes the frame).
         case MT::PARTY_CREATE_REQUEST: return id_of(MsgId::party_create_intent);
         case MT::PARTY_JOIN_REQUEST: return id_of(MsgId::party_join_intent);
+        case MT::PARTY_LEAVE_REQUEST: return id_of(MsgId::party_leave_intent);
         case MT::SQUAD_LAUNCH: return id_of(MsgId::squad_launch_intent);
         case MT::SQUAD_ENTER: return id_of(MsgId::squad_enter_intent);
         case MT::SQUAD_START: return id_of(MsgId::squad_start_intent);
@@ -600,6 +601,13 @@ private:
             case id_of(MsgId::party_join_intent): {
                 const auto msg = apollo::protocol::MessageCodec::decodeBody<
                     apollo::protocol::PartyJoinRequest>(body);
+                fields.resize(3);
+                fields[2].integer = static_cast<std::int64_t>(msg.partyId);
+                break;
+            }
+            case id_of(MsgId::party_leave_intent): {
+                const auto msg = apollo::protocol::MessageCodec::decodeBody<
+                    apollo::protocol::PartyLeaveRequest>(body);
                 fields.resize(3);
                 fields[2].integer = static_cast<std::int64_t>(msg.partyId);
                 break;

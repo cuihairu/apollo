@@ -327,6 +327,7 @@ private:
     std::vector<uint8_t> handleCombatSkillCast(const std::vector<uint8_t>& request);
     std::vector<uint8_t> handlePartyCreate(const std::vector<uint8_t>& request);
     std::vector<uint8_t> handlePartyJoin(const std::vector<uint8_t>& request);
+    std::vector<uint8_t> handlePartyLeave(const std::vector<uint8_t>& request);
     std::vector<uint8_t> handleSquadLaunch(const std::vector<uint8_t>& request);
     std::vector<uint8_t> handleSquadEnter(const std::vector<uint8_t>& request);
     std::vector<uint8_t> handleSquadStart(const std::vector<uint8_t>& request);

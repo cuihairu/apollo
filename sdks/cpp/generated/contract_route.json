@@ -1,8 +1,8 @@
 {
   "generator": "apollo-gen 0.2.0",
-  "schema_hash": "cae080551714d204b0c8e002501c65a93efeefd94704902236e5e53810499051",
+  "schema_hash": "5801ed0d33871e867d97d7948631ec545408746acc1fde5f7420b384d6373d84",
   "client_hash": "aeaed975e2f79043742d9af6b23a3d5784b9df70b9c78efb343c9ef430b613cd",
-  "internal_hash": "1e906a5b131a00d597980106b4ef74783eabae34519e1794cda45029ac6604e9",
+  "internal_hash": "b2555c718ac346e6462eadaecf8c74e867662111755247ec212480232970b4a3",
   "contract_version": 3,
   "routes": [
     {
@@ -913,6 +913,15 @@
       "domain": "internal",
       "binding": "reflect",
       "handler": "squad_credential_bundle"
+    },
+    {
+      "id": 977,
+      "name": "party_leave_intent",
+      "dir": "P2P",
+      "channel": "events",
+      "domain": "internal",
+      "binding": "reflect",
+      "handler": "party_leave_intent"
     }
   ]
 }

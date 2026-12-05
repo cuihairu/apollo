@@ -634,6 +634,17 @@ void MessageCodec::decodeBody(const std::vector<uint8_t>& data, PartyJoinRequest
     std::memcpy(&msg.partyId, data.data(), sizeof(EntityID));
 }
 
+std::vector<uint8_t> MessageCodec::encodeBody(const PartyLeaveRequest& msg) {
+    std::vector<uint8_t> result(sizeof(EntityID));
+    std::memcpy(result.data(), &msg.partyId, sizeof(EntityID));
+    return result;
+}
+
+void MessageCodec::decodeBody(const std::vector<uint8_t>& data, PartyLeaveRequest& msg) {
+    if (data.size() < sizeof(EntityID)) throw std::runtime_error("body truncated");
+    std::memcpy(&msg.partyId, data.data(), sizeof(EntityID));
+}
+
 std::vector<uint8_t> MessageCodec::encodeBody(const SquadLaunch& msg) {
     std::vector<uint8_t> result(sizeof(EntityID) * 2);
     std::memcpy(result.data(), &msg.partyId, sizeof(EntityID));

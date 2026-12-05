@@ -86,6 +86,7 @@ public:
     static std::vector<uint8_t> encodeBody(const PlayerResolveRouteResponse& msg);
     static std::vector<uint8_t> encodeBody(const PartyCreateRequest& msg);
     static std::vector<uint8_t> encodeBody(const PartyJoinRequest& msg);
+    static std::vector<uint8_t> encodeBody(const PartyLeaveRequest& msg);
     static std::vector<uint8_t> encodeBody(const SquadLaunch& msg);
     static std::vector<uint8_t> encodeBody(const SquadEnter& msg);
     static std::vector<uint8_t> encodeBody(const SquadStart& msg);
@@ -163,6 +164,7 @@ public:
     static void decodeBody(const std::vector<uint8_t>& data, PlayerResolveRouteRequest& msg);
     static void decodeBody(const std::vector<uint8_t>& data, PlayerResolveRouteResponse& msg);
     static void decodeBody(const std::vector<uint8_t>& data, PartyJoinRequest& msg);
+    static void decodeBody(const std::vector<uint8_t>& data, PartyLeaveRequest& msg);
     static void decodeBody(const std::vector<uint8_t>& data, SquadLaunch& msg);
     static void decodeBody(const std::vector<uint8_t>& data, SquadEnter& msg);
     static void decodeBody(const std::vector<uint8_t>& data, SquadStart& msg);

@@ -64,6 +64,7 @@ debug_eval_result = function() end
 client_deliver = function() end
 party_create_intent = function() end
 party_join_intent = function() end
+party_leave_intent = function() end
 squad_launch_intent = function() end
 squad_enter_intent = function() end
 squad_start_intent = function() end

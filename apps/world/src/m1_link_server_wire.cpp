@@ -126,6 +126,16 @@ bool build_legacy_intent(std::uint16_t msg_id, const std::vector<wire::FieldValu
             out.frame = protocol::MessageCodec::encode(msg, out.session_id);
             return true;
         }
+        case id_of(MsgId::party_leave_intent): {
+            if (f.size() != 3) {
+                return false;
+            }
+            protocol::PartyLeaveRequest msg;
+            msg.partyId = static_cast<protocol::EntityID>(f[2].integer);
+            out.type = protocol::MessageType::PARTY_LEAVE_REQUEST;
+            out.frame = protocol::MessageCodec::encode(msg, out.session_id);
+            return true;
+        }
         case id_of(MsgId::squad_launch_intent): {
             if (f.size() != 4) {
                 return false;

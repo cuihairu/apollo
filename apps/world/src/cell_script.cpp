@@ -41,6 +41,7 @@ std::uint16_t contract_id_for(apollo::protocol::MessageType type) {
         case MT::COMBAT_SKILL_CAST: return static_cast<std::uint16_t>(MsgId::cell_skill_cast);
         case MT::PARTY_CREATE_REQUEST: return static_cast<std::uint16_t>(MsgId::party_create_intent);
         case MT::PARTY_JOIN_REQUEST: return static_cast<std::uint16_t>(MsgId::party_join_intent);
+        case MT::PARTY_LEAVE_REQUEST: return static_cast<std::uint16_t>(MsgId::party_leave_intent);
         case MT::SQUAD_LAUNCH: return static_cast<std::uint16_t>(MsgId::squad_launch_intent);
         case MT::SQUAD_ENTER: return static_cast<std::uint16_t>(MsgId::squad_enter_intent);
         case MT::SQUAD_START: return static_cast<std::uint16_t>(MsgId::squad_start_intent);

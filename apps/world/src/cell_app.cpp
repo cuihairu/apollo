@@ -438,6 +438,9 @@ void CellApp::executeIntent(const IntentEnvelope& intent) {
         case protocol::MessageType::PARTY_JOIN_REQUEST:
             (void)handlePartyJoin(intent.frame);
             break;
+        case protocol::MessageType::PARTY_LEAVE_REQUEST:
+            (void)handlePartyLeave(intent.frame);
+            break;
         case protocol::MessageType::SQUAD_LAUNCH:
             (void)handleSquadLaunch(intent.frame);
             break;

@@ -487,6 +487,11 @@
     <field name="party_id" type="int64"/>
     <field name="monster_entity_id" type="int64"/>
   </msg>
+  <msg id="977" name="party_leave_intent" dir="P2P" channel="events" domain="internal" desc="副本离开意图（Zone→World 受理面；离场即 D11 凭证重臂——有效期内恢复单次消费权，重进走 enter 受理面）">
+    <field name="request_id" type="int64" desc="意图号（回执按此关联）"/>
+    <field name="session_id" type="int64" desc="源客户端会话（回执路由）"/>
+    <field name="party_id" type="int64"/>
+  </msg>
 
   <!-- Guild/Party 族（P2-4：社交面归 Anchor 长期态，improvement-plan P2-4 消息面）。
        C2S 意图 only（服务端定夺，docs/05 §6.4）——操作码经唯一 S2C 结果回带

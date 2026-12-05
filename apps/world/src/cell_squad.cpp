@@ -132,6 +132,34 @@ std::vector<uint8_t> CellApp::handlePartyJoin(const std::vector<uint8_t>& reques
     return {};
 }
 
+std::vector<uint8_t> CellApp::handlePartyLeave(const std::vector<uint8_t>& request) {
+    auto header = protocol::MessageCodec::parseHeader(request);
+    std::vector<uint8_t> bodyData(request.begin() + sizeof(protocol::MessageHeader), request.end());
+    auto msg = protocol::MessageCodec::decodeBody<protocol::PartyLeaveRequest>(bodyData);
+
+    const auto player_id = resolveIntentPlayer(header.sessionId);
+    if (player_id == 0) {
+        worldLog().warning("party leave from unknown session "
+                           + std::to_string(header.sessionId));
+        return {};
+    }
+    std::int32_t code = 0;
+    switch (squadInstanceService_->leave(msg.partyId, player_id)) {
+        case squad_instance::SquadInstanceService::LeaveError::Ok: break;
+        case squad_instance::SquadInstanceService::LeaveError::NoBinding: code = 1108; break;
+        case squad_instance::SquadInstanceService::LeaveError::NotLocal: code = 2001; break;
+        case squad_instance::SquadInstanceService::LeaveError::NotRoster: code = 1109; break;
+        case squad_instance::SquadInstanceService::LeaveError::NotInInstance: code = 1117; break;
+    }
+    // Instance removal is the D11 credential re-arm (single-consumption right
+    // restored within the validity period) — the re-entry acceptance face is
+    // handleSquadEnter; nothing further to push here.
+    deliverPartyResult(header.sessionId,
+                       static_cast<std::int32_t>(protocol::SquadOp::PARTY_LEAVE), code,
+                       msg.partyId);
+    return {};
+}
+
 std::vector<uint8_t> CellApp::handleSquadLaunch(const std::vector<uint8_t>& request) {
     auto header = protocol::MessageCodec::parseHeader(request);
     std::vector<uint8_t> bodyData(request.begin() + sizeof(protocol::MessageHeader), request.end());

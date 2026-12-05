@@ -66,6 +66,7 @@ enum class MessageType : uint16_t {
     // client_deliver returns to the gateway for sessionId-based delivery. sessionId travels in the frame header.
     PARTY_CREATE_REQUEST  = 0x0070,
     PARTY_JOIN_REQUEST    = 0x0071,
+    PARTY_LEAVE_REQUEST   = 0x0079,
     SQUAD_LAUNCH          = 0x0072,
     SQUAD_ENTER           = 0x0073,
     SQUAD_START           = 0x0074,
@@ -472,6 +473,15 @@ struct PartyJoinRequest {
     static constexpr MessageType TYPE = MessageType::PARTY_JOIN_REQUEST;
 };
 
+// Leave the squad instance (op PARTY_LEAVE): removal from the instance is the
+// D11 credential re-arm — the single-consumption right is restored within the
+// validity period, re-entry rides the enter admission face again.
+struct PartyLeaveRequest {
+    EntityID partyId;
+
+    static constexpr MessageType TYPE = MessageType::PARTY_LEAVE_REQUEST;
+};
+
 struct SquadLaunch {
     EntityID partyId;
     EntityID mapId;  // 0 = server default
@@ -597,6 +607,7 @@ inline const char* toString(MessageType type) {
         case MessageType::PLAYER_RESOLVE_ROUTE_RESPONSE: return "PLAYER_RESOLVE_ROUTE_RESPONSE";
         case MessageType::PARTY_CREATE_REQUEST: return "PARTY_CREATE_REQUEST";
         case MessageType::PARTY_JOIN_REQUEST: return "PARTY_JOIN_REQUEST";
+        case MessageType::PARTY_LEAVE_REQUEST: return "PARTY_LEAVE_REQUEST";
         case MessageType::SQUAD_LAUNCH: return "SQUAD_LAUNCH";
         case MessageType::SQUAD_ENTER: return "SQUAD_ENTER";
         case MessageType::SQUAD_START: return "SQUAD_START";

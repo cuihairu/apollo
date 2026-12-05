@@ -62,6 +62,7 @@ bool ClientPacketDispatcher::isWorldMessage(apollo::protocol::MessageType messag
         // Party and squad instance family (P2 real path): executed via the World acceptance surface.
         case MessageType::PARTY_CREATE_REQUEST:
         case MessageType::PARTY_JOIN_REQUEST:
+        case MessageType::PARTY_LEAVE_REQUEST:
         case MessageType::SQUAD_LAUNCH:
         case MessageType::SQUAD_ENTER:
         case MessageType::SQUAD_START:
