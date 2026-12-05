@@ -563,9 +563,9 @@
 - [x] 证据：commit f51198b7；新用例 10 连绿 + ASan/UBSan 树 5/5（首版测试自身 UAF 被 ASan 抓出并修）；build-cov 全量 **122/123**（唯一红 WorldAppM1LinkTests 负载假红：load avg 33-87 下直跑 4/4 全绿、该目标不链 session_manager/apollo_net_rpc——环境噪声既证）。
 - [x] 附带（P1#9 Windows CI 红）：qos.h 缺 `<array>`/`<mutex>`/`<cstdint>`/`<unordered_map>` 等（GCC 传递可得、MSVC 不可），补齐（commit 1365ccde）。
 
-### P1-8 RedisServiceDiscovery stoi 裸抛 + 心跳持锁 I/O（redis_service_discovery.cpp:152-164）——阻塞
+### P1-8 RedisServiceDiscovery stoi 裸抛 + 心跳持锁 I/O（redis_service_discovery.cpp:152-164）——已关闭（死源删除）
 
-- [ ] **阻塞**：该 TU 依赖 `apollo/redis/redis_template.h`（RedisTemplate）——全仓无此文件，源码从未编译过、无测试入口；按「构建/测试绿才算完成」纪律无法验证修复。三处 stoi/stoll 裸抛与心跳线程持 registeredMutex_ 做 Redis I/O 的修复方案已定位（hashToEndpoint L152/158/164 包 try 返默认、heartbeatThreadFunc L550 快照出锁、另发现 stop() L227 持锁调 deregister（L313 再取同锁）自死锁），待 RedisTemplate 依赖落地后一并修。
+- [x] **已关闭（源头删除，2026-12-05 复核）**：该 TU（`src/apollo/ipc/redis_service_discovery.cpp` 558 行 + `include/apollo/ipc/redis_service_discovery.h` 225 行）已随 a30ce5bb「remove legacy build layout and dead ipc/config/server sources」整文件删除——复核时「全仓无 redis_template.h、源码从未编译过」的前提仍在，但被挂起的修复对象本身已不存在：三处 stoi/stoll 裸抛、心跳持锁 I/O、stop() 自死锁随死源一并移除，不再等 RedisTemplate 依赖落地。全仓扫残留：无任何 redis_service_discovery / RedisTemplate / hashToEndpoint / heartbeatThreadFunc 引用（余下仅 Packaging deb/rpm 依赖声明、service_discovery.h 配置面字段注释、net_util 端口表、可选 find_package——均非该 TU）。证据：`git show a30ce5bb --name-status`（D include/apollo/ipc/redis_service_discovery.h + D src/apollo/ipc/redis_service_discovery.cpp 两行）；删除态起后续批④全量门禁 140/140×2（9d347c31 修复前后各一轮，2026-12-02 记录在案）。
 
 ### P1-5 NativeAdapter 长度头字节序/对齐 UB + 无锁 map 迭代竞态（native_adapter.cpp:179, 816, 1036/1044）
 
